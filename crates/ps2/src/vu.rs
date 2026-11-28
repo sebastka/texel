@@ -18,6 +18,12 @@ use crate::gs::Gs;
 /// be read without stalling.
 const VF_LATENCY: u32 = 4;
 
+/// Whether a lower instruction waits for Q: WAITQ, and DIV, SQRT and
+/// RSQRT, which wait for the division under way.
+pub(crate) fn waits_for_q(lower: u32) -> bool {
+    lower >> 25 == 0x40 && lower & 0x3C == 0x3C && matches!((lower & 3) | ((lower >> 4) & 0x7C), 0x38..=0x3B)
+}
+
 /// A VF register and its lanes (x = 8, y = 4, z = 2, w = 1).
 pub(crate) type VfUse = (usize, u8);
 
@@ -487,6 +493,9 @@ impl Vu {
             let branch = self.branch.take();
             self.stall(upper, lower);
             self.tick();
+            if upper & (1 << 31) == 0 && waits_for_q(lower) {
+                self.stall_for_q();
+            }
             self.seen = self.flag_history[(n % 4) as usize];
             let commit = self.upper(upper);
             if upper & (1 << 31) != 0 {
@@ -544,6 +553,17 @@ impl Vu {
             }
         }
         self.cycle = self.cycle.wrapping_add(1);
+    }
+
+    /// A pair whose lower instruction waits for Q stalls whole until it
+    /// lands (VU User's Manual 3.4.2, 3.4.5): its upper instruction reads
+    /// it too.
+    fn stall_for_q(&mut self) {
+        if self.pending_q.left != 0 {
+            self.cycle = self.cycle.wrapping_add(self.pending_q.left);
+            self.q = self.pending_q.value;
+            self.pending_q = PendingQ::default();
+        }
     }
 
     fn tick(&mut self) {
@@ -1248,6 +1268,32 @@ mod tests {
         vu.special2(0x38, div, None);
         vu.macro_upper((0xF << 21) | (7 << 11) | (6 << 6) | 0x1C);
         assert_eq!(vu.vf[6], f([0.5; 4]));
+    }
+
+    /// WAITQ stalls its whole pair: the upper instruction beside it reads
+    /// the Q it waited for (VU User's Manual, figure 3-9); so does one
+    /// beside a division waiting for the one before.
+    #[test]
+    fn waitq_pair_reads_new_q() {
+        let div = |fs: u32, ft: u32| (0x40 << 25) | (ft << 16) | (fs << 11) | ((0x38 >> 2) << 6) | 0x3C;
+        let waitq = (0x40 << 25) | (0x3B & 3) | ((0x3B >> 2) << 6) | 0x3C;
+        let addq = |fd: u32| (0xF << 21) | (fd << 6) | 0x20;
+        let vu = run(
+            &[
+                (NOP, div(1, 2)),
+                (addq(5), waitq),
+                (NOP, div(2, 1)),
+                (addq(6), div(1, 1)),
+                (NOP | E, LNOP),
+                (NOP, LNOP),
+            ],
+            |vu| {
+                vu.vf[1] = f([1.0, 0.0, 0.0, 0.0]);
+                vu.vf[2] = f([4.0, 0.0, 0.0, 0.0]);
+            },
+        );
+        assert_eq!(f32::from_bits(vu.vf[5][0]), 0.25);
+        assert_eq!(f32::from_bits(vu.vf[6][0]), 4.0);
     }
 
     #[test]

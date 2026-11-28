@@ -749,6 +749,11 @@ impl Emitter {
         // Stalls on VF registers not written yet, then Q's latency.
         self.stall(upper, lower);
         self.tick_q();
+        // A pair whose lower instruction waits for Q stalls whole: the
+        // upper one reads it (`Vu::stall_for_q`).
+        if upper & (1 << 31) == 0 && crate::vu::waits_for_q(lower) {
+            self.stall_for_q();
+        }
         // The upper instruction's result (committed after the lower one).
         let commit = self.upper(upper);
         if upper & (1 << 31) != 0 {
@@ -876,6 +881,30 @@ impl Emitter {
             c.local_get(T0).i32_const(1).op(op::I32_SUB);
         });
         self.code.op(op::END).op(op::END);
+    }
+
+    /// The interpreter's `Vu::stall_for_q`: Q's pending value lands, the
+    /// cycles it had left counted.
+    fn stall_for_q(&mut self) {
+        let (value, left) = self.pending();
+        let cycle = field(offset_of!(Vu, cycle));
+        let vu = self.vu;
+        self.load_vu_i32(left);
+        self.code.if_();
+        self.store_i32(cycle, |c| {
+            c.local_get(vu)
+                .mem(op::I32_LOAD, 2, cycle)
+                .local_get(vu)
+                .mem(op::I32_LOAD, 2, left)
+                .op(op::I32_ADD);
+        });
+        self.store_i32(field(offset_of!(Vu, q)), |c| {
+            c.local_get(vu).mem(op::I32_LOAD, 2, value);
+        });
+        self.store_i32(left, |c| {
+            c.i32_const(0);
+        });
+        self.code.op(op::END);
     }
 
     /// WAITQ: Q's pending value lands now.
