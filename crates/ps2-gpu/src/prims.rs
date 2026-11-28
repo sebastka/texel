@@ -386,12 +386,14 @@ fn triangle(e: &Env, v: &[Vertex], words: &mut [u32; PRIM_WORDS]) -> Option<[i32
     // Attribute planes, from the barycentric weights' (as draw.rs).
     let inv = 1.0 / (area * sign) as f64;
     let base_w: [f64; 3] = unbiased.map(|u| u as f64 * inv);
-    let a = v.iter().map(attrs).collect::<Vec<_>>();
+    let step_x: [f64; 3] = sx.map(|s| s as f64 * inv);
+    let step_y: [f64; 3] = sy.map(|s| s as f64 * inv);
+    let a = [attrs(&v[0]), attrs(&v[1]), attrs(&v[2])];
     for k in 0..11 {
         let at = |weights: [f64; 3]| a[0][k] * weights[0] + a[1][k] * weights[1] + a[2][k] * weights[2];
         put_f(words, 14 + 3 * k, at(base_w));
-        put_f(words, 15 + 3 * k, at(sx.map(|s| s as f64 * inv)));
-        put_f(words, 16 + 3 * k, at(sy.map(|s| s as f64 * inv)));
+        put_f(words, 15 + 3 * k, at(step_x));
+        put_f(words, 16 + 3 * k, at(step_y));
     }
     words[0] = KIND_TRIANGLE;
     words[47] = color(&v[2]);
