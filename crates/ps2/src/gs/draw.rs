@@ -598,13 +598,16 @@ impl Gs {
         let u = Self::wrap(tex.wms, u, w, minu, maxu);
         let v = Self::wrap(tex.wmt, v, h, minv, maxv);
         let raw = self.mem.read(tex.psm, tbp, tbw, u as u32, v as u32);
+        // A depth buffer read as a texture reads as the colour format of
+        // its size (Kya: Dark Lineage makes its fog's alpha from its depth
+        // so).
         let c = match tex.psm {
-            psm::CT32 => raw,
-            psm::CT24 => {
+            psm::CT32 | psm::Z32 => raw,
+            psm::CT24 | psm::Z24 => {
                 let a = if tex.aem && raw & 0xFF_FFFF == 0 { 0 } else { tex.ta0 };
                 (raw & 0xFF_FFFF) | (a << 24)
             }
-            psm::CT16 | psm::CT16S => self.expand16_texa(tex, raw),
+            psm::CT16 | psm::CT16S | psm::Z16 | psm::Z16S => self.expand16_texa(tex, raw),
             _ => {
                 let index = if bits(tex.psm) == 4 {
                     (tex.csa * 16 + raw) & 255

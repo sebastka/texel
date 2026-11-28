@@ -670,6 +670,35 @@ mod tests {
         assert_eq!(levels, [(9248, 4), (9760, 2), (9888, 1)]);
     }
 
+    /// A depth buffer read as a texture reads as the colour format of its
+    /// size: Z32 as CT32, Z16 as CT16 (not as CLUT indices).
+    #[test]
+    fn depth_buffers_read_as_colour_textures() {
+        for (zpsm, raw, want) in [(psm::Z32, 0x0012_3456, 0x12_3456), (psm::Z16, 0x7C1F, 0xF8_00F8)] {
+            let mut gs = Gs::default();
+            gs.write_reg(reg::FRAME_1, 1 << 16);
+            gs.write_reg(reg::SCISSOR_1, (63 << 16) | (63 << 48));
+            gs.write_reg(reg::TEST_1, 0);
+            gs.write_reg(reg::PRMODECONT, 1);
+            for y in 0..4 {
+                for x in 0..4 {
+                    gs.mem.write(zpsm, 64, 1, x, y, raw);
+                }
+            }
+            // TEX0: block 64, width 64, the Z format, 4×4, RGBA, decal.
+            gs.write_reg(
+                reg::TEX0_1,
+                64 | (1 << 14) | (u64::from(zpsm) << 20) | (2 << 26) | (2 << 30) | (1 << 34) | (1 << 35),
+            );
+            gs.write_reg(reg::PRIM, 6 | (1 << 4) | (1 << 8));
+            gs.write_reg(reg::UV, 0);
+            gs.write_reg(reg::XYZ2, 0);
+            gs.write_reg(reg::UV, (4 * 16) | ((4 * 16) << 16));
+            gs.write_reg(reg::XYZ2, (4 * 16) | ((4 * 16) << 16));
+            assert_eq!(gs.mem.read(psm::CT32, 0, 1, 1, 1) & 0xFF_FFFF, want, "format {zpsm:#x}");
+        }
+    }
+
     /// A level of detail fixed at 1 (LCM, K = 1), MMIN nearest-mipmap
     /// (point), MXL 1: a sprite takes level 1's texels, not level 0's.
     #[test]

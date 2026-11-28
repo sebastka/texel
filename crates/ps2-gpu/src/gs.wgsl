@@ -338,14 +338,16 @@ fn texel(p: u32, level: u32, uu: i32, vv: i32) -> vec4<u32> {
     let raw = mem_read(psm, tbp, tbw, u32(u), u32(v));
     let texa = pw(p, REG_TEXA);
     var c: u32;
+    // A depth buffer read as a texture reads as the colour format of its
+    // size (as the software GS).
     switch psm {
-        case 0x00u: { c = raw; }
-        case 0x01u: {
+        case 0x00u, 0x30u: { c = raw; }
+        case 0x01u, 0x31u: {
             var a = texa & 0xFFu;
             if (((texa >> 15u) & 1u) != 0u && (raw & 0xFFFFFFu) == 0u) { a = 0u; }
             c = (raw & 0xFFFFFFu) | (a << 24u);
         }
-        case 0x02u, 0x0Au: { c = expand16_texa(p, raw); }
+        case 0x02u, 0x0Au, 0x32u, 0x3Au: { c = expand16_texa(p, raw); }
         default: {
             let cpsm = field(t1, 19u, 4u);
             let csa = field(t1, 24u, 5u);
