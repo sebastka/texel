@@ -188,6 +188,25 @@ impl Ps2Emulator {
         self.ps2.bus.vu1.steps as f64
     }
 
+    /// With the GS on the GPU: the batches of primitives it dispatched and
+    /// the primitives in them so far, for diagnostics.
+    #[wasm_bindgen(getter, js_name = gpuStats)]
+    pub fn gpu_stats(&self) -> Option<Vec<f64>> {
+        #[cfg(target_arch = "wasm32")]
+        if let Some(gpu) = &self.gpu {
+            let e = gpu.ended;
+            return Some(vec![
+                gpu.batches as f64,
+                gpu.primitives as f64,
+                e[0] as f64,
+                e[1] as f64,
+                e[2] as f64,
+                e[3] as f64,
+            ]);
+        }
+        None
+    }
+
     /// The GPU's name, when the GS is on it (empty when the browser does
     /// not tell).
     #[wasm_bindgen(getter)]
@@ -208,7 +227,8 @@ impl Ps2Emulator {
         self.ps2.settle();
         #[cfg(target_arch = "wasm32")]
         if let Some(gpu) = &mut self.gpu {
-            gpu.submit(&self.ps2.bus.gs.take_commands());
+            gpu.submit(self.ps2.bus.gs.commands());
+            self.ps2.bus.gs.clear_commands();
             let core = self.ps2.save_core();
             let read = gpu.read_state();
             return wasm_bindgen_futures::future_to_promise(async move {
@@ -305,7 +325,8 @@ impl Ps2Emulator {
         }
         #[cfg(target_arch = "wasm32")]
         if let Some(gpu) = &mut self.gpu {
-            gpu.submit(&self.ps2.bus.gs.take_commands());
+            gpu.submit(self.ps2.bus.gs.commands());
+            self.ps2.bus.gs.clear_commands();
             let (w, h) = texel_ps2_gpu::GpuGs::display_size(&self.ps2.bus.gs.privileged);
             self.size = (w as usize, h as usize);
             return;
@@ -430,7 +451,10 @@ impl texel_ps2::vu1q::Vu1Backend for JsVu1 {
 
     fn wait(&mut self) -> Vec<u8> {
         let records = self.wait.call0(&JsValue::NULL).expect("VU1's worker gave no records");
-        js_sys::Uint8Array::new(&records).to_vec()
+        // A Uint8Array already (`Vu1Link.wait`): copied once, into this
+        // module's memory (`Uint8Array::new` would copy it in JavaScript
+        // first).
+        records.unchecked_into::<js_sys::Uint8Array>().to_vec()
     }
 }
 

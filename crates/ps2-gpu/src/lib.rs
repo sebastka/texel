@@ -65,6 +65,15 @@ pub struct GpuGs {
     /// Batches and primitives submitted, for diagnostics.
     pub batches: u64,
     pub primitives: u64,
+    /// `submit`'s lists, kept for their room: primitives' words, transfers'
+    /// pixels and CLUT loads, dispatches.
+    prims: Vec<u32>,
+    data: Vec<u32>,
+    dispatches: Vec<Dispatch>,
+    /// Batches ended by a primitive reading what the batch writes, writing
+    /// what it reads, or writing what it writes through another layout; and
+    /// by size (diagnostics).
+    pub ended: [u64; 4],
     /// The adapter's name and backend (empty in browsers).
     pub adapter: String,
     /// Where pictures are shown, if anywhere.
@@ -200,6 +209,10 @@ impl GpuGs {
             clut_slot: 0,
             batches: 0,
             primitives: 0,
+            ended: [0; 4],
+            prims: Vec::new(),
+            data: Vec::new(),
+            dispatches: Vec::new(),
             adapter,
             output: None,
         }
@@ -207,9 +220,12 @@ impl GpuGs {
 
     /// Runs commands recorded by the software GS, in order.
     pub fn submit(&mut self, commands: &[Command]) {
-        let mut prims: Vec<u32> = Vec::new();
-        let mut data: Vec<u32> = Vec::new();
-        let mut dispatches: Vec<Dispatch> = Vec::new();
+        let mut prims = std::mem::take(&mut self.prims);
+        let mut data = std::mem::take(&mut self.data);
+        let mut dispatches = std::mem::take(&mut self.dispatches);
+        prims.clear();
+        data.clear();
+        dispatches.clear();
         let mut batch = Batch::default();
         for command in commands {
             match command {
@@ -217,8 +233,14 @@ impl GpuGs {
                     let Some(prim) = prims::setup(*kind, regs, vertices, self.clut_slot) else {
                         continue;
                     };
-                    if batch.count == BATCH || batch.conflicts(&prim) {
-                        batch.flush(&mut dispatches, &mut self.batches);
+                    let why = if batch.count == BATCH {
+                        Some(3)
+                    } else {
+                        batch.conflicts(&prim)
+                    };
+                    if let Some(why) = why {
+                        self.ended[why] += 1;
+                        batch.flush(&mut dispatches, &mut data, &mut self.batches);
                     }
                     if batch.count == 0 {
                         batch.first = (prims.len() / PRIM_WORDS) as u32;
@@ -237,7 +259,7 @@ impl GpuGs {
                     first,
                     data: pixels,
                 } => {
-                    batch.flush(&mut dispatches, &mut self.batches);
+                    batch.flush(&mut dispatches, &mut data, &mut self.batches);
                     let offset = data.len() as u32;
                     data.extend_from_slice(pixels);
                     let count = pixels.len() as u32;
@@ -265,7 +287,7 @@ impl GpuGs {
                     w,
                     h,
                 } => {
-                    batch.flush(&mut dispatches, &mut self.batches);
+                    batch.flush(&mut dispatches, &mut data, &mut self.batches);
                     let mut job = Job::default();
                     job.words[..12]
                         .copy_from_slice(&[*sbp, *sbw, *spsm, *w, *dbp, *dbw, *dpsm, *h, *sx, *sy, *dx, *dy]);
@@ -276,60 +298,61 @@ impl GpuGs {
                     });
                 }
                 Command::Clut { tex0 } => {
-                    batch.flush(&mut dispatches, &mut self.batches);
+                    // A load waits for the batch's draw (it goes just
+                    // before it, into a slot of its own: the draws before
+                    // it keep theirs), unless the batch draws into the
+                    // CLUT's memory (whole pages; a CLUT is at most 256
+                    // words).
+                    let start = (((*tex0 >> 37) as u32 & 0x3FFF) * 64) & !2047;
+                    let source = Region {
+                        start,
+                        end: start + 2 * 2048,
+                        layout: 0,
+                    };
+                    if batch.cluts.len() == BATCH || batch.writes.iter().any(|w| w.overlaps(&source)) {
+                        batch.flush(&mut dispatches, &mut data, &mut self.batches);
+                    }
                     let previous = self.clut_slot;
                     self.clut_slot = (self.clut_slot + 1) % CLUT_SLOTS;
-                    let mut job = Job::default();
-                    job.words[..6].copy_from_slice(&[
-                        self.clut_slot,
-                        previous,
-                        0,
-                        0,
-                        *tex0 as u32,
-                        (*tex0 >> 32) as u32,
-                    ]);
-                    dispatches.push(Dispatch {
-                        kernel: Kernel::Clut,
-                        job,
-                        groups: (4, 1),
-                    });
+                    batch
+                        .cluts
+                        .push([self.clut_slot, previous, *tex0 as u32, (*tex0 >> 32) as u32]);
                 }
             }
         }
-        batch.flush(&mut dispatches, &mut self.batches);
-        if dispatches.is_empty() {
-            return;
+        batch.flush(&mut dispatches, &mut data, &mut self.batches);
+        if !dispatches.is_empty() {
+            self.run(&prims, &data, &dispatches);
         }
-        self.run(&prims, &data, &dispatches);
+        (self.prims, self.data, self.dispatches) = (prims, data, dispatches);
     }
 
     /// Encodes and submits dispatches, with their primitives and data.
     fn run(&self, prims: &[u32], data: &[u32], dispatches: &[Dispatch]) {
         let storage = |label: &str, words: &[u32]| {
-            // Bindings may not be empty.
-            let contents: Vec<u8> = if words.is_empty() {
-                vec![0; 4]
+            // Bindings may not be empty. (The GPU's words are little-endian,
+            // as WebAssembly's and the hosts'.)
+            let contents: &[u8] = if words.is_empty() {
+                &[0; 4]
             } else {
-                words.iter().flat_map(|w| w.to_le_bytes()).collect()
+                bytemuck::cast_slice(words)
             };
             self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some(label),
-                contents: &contents,
+                contents,
                 usage: wgpu::BufferUsages::STORAGE,
             })
         };
         let prims = storage("prims", prims);
         let data = storage("data", data);
-        let mut jobs = vec![0u8; dispatches.len() * JOB_STRIDE as usize];
+        let stride = JOB_STRIDE as usize / 4;
+        let mut jobs = vec![0u32; dispatches.len() * stride];
         for (k, d) in dispatches.iter().enumerate() {
-            for (i, w) in d.job.words.iter().enumerate() {
-                let at = k * JOB_STRIDE as usize + 4 * i;
-                jobs[at..at + 4].copy_from_slice(&w.to_le_bytes());
-            }
+            jobs[k * stride..k * stride + d.job.words.len()].copy_from_slice(&d.job.words);
         }
         let jobs = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("jobs"),
-            contents: &jobs,
+            contents: bytemuck::cast_slice(&jobs),
             usage: wgpu::BufferUsages::UNIFORM,
         });
         let bind = self.bind_group(&prims, &jobs, &data);
@@ -622,6 +645,8 @@ struct Batch {
     area: Option<[i32; 4]>,
     writes: Vec<Region>,
     reads: Vec<Region>,
+    /// CLUT loads before its draw: slot, the slot it starts from, TEX0.
+    cluts: Vec<[u32; 4]>,
 }
 
 impl Batch {
@@ -629,7 +654,7 @@ impl Batch {
     /// batch's primitives in order, but threads run in no order, so `p` may
     /// not read what the batch writes, write what it reads, or write what it
     /// writes through another layout (another thread's pixel).
-    fn conflicts(&self, p: &Prim) -> bool {
+    fn conflicts(&self, p: &Prim) -> Option<usize> {
         let raw = p.reads.is_some_and(|r| self.writes.iter().any(|w| w.overlaps(&r)));
         let war = p
             .writes
@@ -641,7 +666,15 @@ impl Batch {
             .iter()
             .flatten()
             .any(|w| self.writes.iter().any(|o| o.overlaps(w) && o.layout != w.layout));
-        raw || war || waw
+        if raw {
+            Some(0)
+        } else if war {
+            Some(1)
+        } else if waw {
+            Some(2)
+        } else {
+            None
+        }
     }
 
     fn add(&mut self, p: &Prim) {
@@ -667,7 +700,19 @@ impl Batch {
         }
     }
 
-    fn flush(&mut self, dispatches: &mut Vec<Dispatch>, batches: &mut u64) {
+    /// Dispatches the batch: its CLUT loads (in one dispatch), then its
+    /// draw.
+    fn flush(&mut self, dispatches: &mut Vec<Dispatch>, data: &mut Vec<u32>, batches: &mut u64) {
+        if !self.cluts.is_empty() {
+            let mut job = Job::default();
+            job.words[..2].copy_from_slice(&[data.len() as u32, self.cluts.len() as u32]);
+            data.extend(self.cluts.iter().flatten());
+            dispatches.push(Dispatch {
+                kernel: Kernel::Clut,
+                job,
+                groups: (4, 1),
+            });
+        }
         if let (true, Some(area)) = (self.count > 0, self.area) {
             let mut job = Job::default();
             job.words[..4].copy_from_slice(&[self.first, self.count as u32, area[0] as u32, area[1] as u32]);

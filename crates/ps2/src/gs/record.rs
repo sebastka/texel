@@ -195,4 +195,15 @@ impl Gs {
     pub fn take_commands(&mut self) -> Vec<Command> {
         std::mem::take(&mut self.commands)
     }
+
+    /// The commands recorded since `clear_commands`: for a renderer run
+    /// every frame, the list keeping its room (`take_commands` would leave
+    /// it to grow again from nothing).
+    pub fn commands(&self) -> &[Command] {
+        &self.commands
+    }
+
+    pub fn clear_commands(&mut self) {
+        self.commands.clear();
+    }
 }

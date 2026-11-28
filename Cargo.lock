@@ -2859,6 +2859,7 @@ dependencies = [
 name = "texel-ps2-gpu"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
  "pollster",
  "texel-disc",
  "texel-ps1",

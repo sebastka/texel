@@ -648,16 +648,22 @@ fn copy(@builtin(global_invocation_id) id: vec3<u32>) {
     mem_write(job.b.z, job.b.x, job.b.y, (job.c.z + id.x) % 2048u, (job.c.w + id.y) % 2048u, v);
 }
 
-// A CLUT load into slot job.a.x, from slot job.a.y's contents:
-// job.b = (TEX0 low, high, 0, 0).
+// CLUT loads, in order: job.a = (first word in `data`, count), each load
+// four words (slot, the slot it starts from, TEX0 low, high). An invocation
+// per entry: entry i of a slot depends on entry i of the one before only, so
+// each invocation runs the loads in order on its own entry.
 @compute @workgroup_size(64)
 fn clut(@builtin(global_invocation_id) id: vec3<u32>) {
     let i = id.x;
     if (i >= 256u) { return; }
-    let slot = job.a.x;
-    let prev = job.a.y;
-    let t0 = job.b.x;
-    let t1 = job.b.y;
+    for (var n = 0u; n < job.a.y; n++) {
+        let at = job.a.x + 4u * n;
+        clut_entry(i, data[at], data[at + 1u], data[at + 2u], data[at + 3u]);
+    }
+}
+
+// Entry i of a CLUT load into `slot`, from `prev`'s contents.
+fn clut_entry(i: u32, slot: u32, prev: u32, t0: u32, t1: u32) {
     let psm = field(t0, 20u, 6u);
     let cbp = field(t1, 5u, 14u);
     let cpsm = field(t1, 19u, 4u);
