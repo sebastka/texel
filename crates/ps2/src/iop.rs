@@ -13,7 +13,7 @@ use texel_ps1::cpu::CpuBus;
 use crate::cdvd::Cdvd;
 use crate::sif::{FIFO_WORDS, Sif};
 use crate::sio2::Sio2;
-use crate::spu2::Spu2;
+use crate::spu2::{ADMA_BYTES, Spu2};
 
 /// The IOP's clock, in Hz.
 const IOP_CLOCK: u64 = 36_864_000;
@@ -239,6 +239,10 @@ pub struct Dma {
     pub sio2_out_waiting: bool,
     /// Auto-DMA under way to the SPU2's cores (channels 4 and 7).
     pub adma: [bool; 2],
+    /// Its bytes left to move (a block at a time). Not saved: a state
+    /// from before moved them all at the start.
+    #[serde(skip)]
+    pub adma_left: [u32; 2],
     /// The last CDVD transfers, for diagnostics: (MADR, bytes, BCR at the
     /// start).
     #[serde(skip)]
@@ -450,9 +454,7 @@ impl IopBus {
         }
         for core in 0..2 {
             if self.dma.adma[core] && self.spu2.adma_wants(core) {
-                self.dma.adma[core] = false;
-                self.spu2.dma_done(core);
-                self.dma.complete(if core == 0 { 4 } else { 7 }, &mut self.intc);
+                self.adma_block(core);
             }
         }
         let mut k = 0;
@@ -653,10 +655,14 @@ impl IopBus {
             // (the sound library's sceSdBlockTrans stop) never completes,
             // and raises no interrupt (Sitting Ducks: its interrupt handler
             // took one for the end of a half of its looping transfer, and
-            // started the next, keeping the channel busy for good).
+            // started the next, keeping the channel busy for good). The
+            // core is no longer busy with it (GTA III: its sound driver
+            // stops an auto-DMA, resets the core and waits for it idle).
             if reg == 2 && mask & CHCR_BUSY != 0 && v & CHCR_BUSY == 0 && (ch == 4 || ch == 7) {
                 self.dma.pending.retain(|&(c, _)| c != ch);
                 self.dma.adma[usize::from(ch == 7)] = false;
+                self.dma.adma_left[usize::from(ch == 7)] = 0;
+                self.spu2.dma_stopped(usize::from(ch == 7));
             }
             if start && (ch == 9 || ch == 10) {
                 self.sif.log_tag(
@@ -768,16 +774,41 @@ impl IopBus {
                 self.ram[at(k)] = b;
             }
             self.wrote_ram(madr, len);
+        } else if self.spu2.auto_dma(core) {
+            self.dma.adma[core] = true;
+            self.dma.adma_left[core] = len as u32;
+            if self.spu2.adma_wants(core) {
+                self.adma_block(core);
+            }
+            return;
         } else {
             let data: Vec<u8> = (0..len).map(|k| self.ram[at(k)]).collect();
-            if self.spu2.auto_dma(core) {
-                self.spu2.adma_write(core, &data);
-                self.dma.adma[core] = true;
-                return;
-            }
             self.spu2.dma_write(core, &data);
         }
         self.dma.pending.push((ch, (words * SPU2_DMA_CYCLES_PER_WORD).max(64)));
+    }
+
+    /// Auto-DMA: the core wants more, the next block of its transfer
+    /// (256 samples a side), MADR past it, as the console moves it; the
+    /// transfer is done with its last block. Sound drivers time the SPU2
+    /// by where MADR is (GTA: Vice City's waits for core 1's output to
+    /// change, a few times, and looks where its transfer to core 0 is: on
+    /// a half's edge, it looks again).
+    fn adma_block(&mut self, core: usize) {
+        let ch = if core == 0 { 4 } else { 7 };
+        let n = (self.dma.adma_left[core] as usize).min(ADMA_BYTES);
+        if n > 0 {
+            let madr = self.dma.ch[ch][0] as usize;
+            let data: Vec<u8> = (0..n).map(|k| self.ram[(madr + k) & (IOP_RAM_SIZE - 1)]).collect();
+            self.spu2.adma_write(core, &data);
+            self.dma.ch[ch][0] = (madr + n) as u32;
+            self.dma.adma_left[core] -= n as u32;
+        }
+        if self.dma.adma_left[core] == 0 {
+            self.dma.adma[core] = false;
+            self.spu2.dma_done(core);
+            self.dma.complete(ch, &mut self.intc);
+        }
     }
 
     /// Channel 12, waiting for SIO2's transfer: done once it has run.
@@ -1032,8 +1063,50 @@ mod tests {
         assert_eq!(bus.dma.ch[4][2], CHCR_BUSY | 0x0201);
     }
 
+    /// Auto-DMA moves a block (1024 bytes) at a time, MADR going past
+    /// each: the first at once into a core that has nothing, then one each
+    /// time the core's output crosses 256 samples; the transfer completes
+    /// with its last.
+    #[test]
+    fn auto_dma_moves_a_block_at_a_time() {
+        let mut bus = IopBus::new(&[]);
+        bus.store32(0xBF80_10F4, 1 << 20 | 1 << 23);
+        // Core 0's ADMAS: auto-DMA to its sound data input.
+        bus.store16(0xBF90_01B0, 1);
+        // 2048 bytes (16 words, 32 blocks).
+        let start = |bus: &mut IopBus, madr: u32| {
+            bus.store32(0xBF80_10C0, madr);
+            bus.store32(0xBF80_10C4, 0x0020_0010);
+            bus.store32(0xBF80_10C8, CHCR_BUSY | 0x0201);
+        };
+        start(&mut bus, 0x1000);
+        assert_eq!(bus.dma.ch[4][0], 0x1400);
+        bus.advance(255 * 768, 0);
+        assert_eq!(bus.dma.ch[4][0], 0x1400);
+        assert_ne!(bus.dma.ch[4][2] & CHCR_BUSY, 0);
+        bus.advance(768, 0);
+        assert_eq!(bus.dma.ch[4][0], 0x1800);
+        assert_eq!(bus.dma.ch[4][2] & CHCR_BUSY, 0);
+        assert_ne!(bus.dma.dicr & (1 << 28), 0);
+        // The next half, the core still playing the last block: it waits
+        // for the next boundary.
+        start(&mut bus, 0x1800);
+        assert_eq!(bus.dma.ch[4][0], 0x1800);
+        bus.advance(255 * 768, 0);
+        assert_eq!(bus.dma.ch[4][0], 0x1800);
+        bus.advance(768, 0);
+        assert_eq!(bus.dma.ch[4][0], 0x1C00);
+        // Stopped, ADMAS off and on, started again: the core's samples
+        // went, the first block moves at once.
+        bus.store32(0xBF80_10C8, 0x0201);
+        bus.store16(0xBF90_01B0, 0);
+        bus.store16(0xBF90_01B0, 1);
+        start(&mut bus, 0x1800);
+        assert_eq!(bus.dma.ch[4][0], 0x1C00);
+    }
+
     /// An SPU2 transfer stopped by clearing its start bit never completes:
-    /// no interrupt flag, nothing left pending.
+    /// no interrupt flag, nothing left pending, the core not left busy.
     #[test]
     fn a_stopped_spu2_transfer_raises_nothing() {
         let mut bus = IopBus::new(&[]);
@@ -1043,8 +1116,10 @@ mod tests {
         bus.store32(0xBF80_10C4, 0x00C0_0010);
         bus.store32(0xBF80_10C8, CHCR_BUSY | 0x0201);
         assert_eq!(bus.dma.pending.len(), 1);
+        assert_ne!(bus.spu2.read16(0x344) & 0x400, 0);
         bus.store32(0xBF80_10C8, 0x0201);
         assert!(bus.dma.pending.is_empty());
+        assert_eq!(bus.spu2.read16(0x344) & 0x7FF, 0);
         bus.advance(1_000_000, 0);
         assert_eq!(bus.dma.dicr & (1 << 28), 0);
         assert_eq!(bus.dma.ch[4][2] & CHCR_BUSY, 0);

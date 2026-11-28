@@ -608,6 +608,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]
             );
         }
+        // All of them, by their registers, with their depths.
+        let mut by: BTreeMap<[u64; 8], (usize, BTreeMap<u32, usize>)> = BTreeMap::new();
+        for (v, r) in hits {
+            let e = by.entry(*r).or_default();
+            e.0 += 1;
+            *e.1.entry(v[0][2]).or_insert(0) += 1;
+        }
+        println!("Triangles over {at:?} by registers:");
+        for (r, (n, zs)) in &by {
+            println!(
+                "  {n:5} PRIM {:x} TEX0 {:x} FRAME {:x} ALPHA {:x} TEST {:x}, first vertex z {zs:x?}",
+                r[0], r[1], r[3], r[5], r[6]
+            );
+        }
     }
     // SPU2=1: the sound chip's cores and playing voices, at the end.
     if std::env::var("SPU2").is_ok() {

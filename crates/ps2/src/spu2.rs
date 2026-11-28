@@ -29,6 +29,8 @@ const CYCLES_PER_SAMPLE: u64 = 768;
 const MAX_OUTPUT: usize = 48_000 * 2;
 /// Auto-DMA: samples (per channel) a core plays per block of 1024 bytes.
 const ADMA_BLOCK: usize = 256;
+/// An auto-DMA block in bytes: its samples, left then right.
+pub const ADMA_BYTES: usize = 4 * ADMA_BLOCK;
 
 /// Per core, from its base (core 1 is 0x400 further).
 mod reg {
@@ -164,10 +166,19 @@ struct Core {
     statx: u16,
     /// Auto-DMA: the PCM waiting to be played (left, right).
     adma: VecDeque<(i16, i16)>,
+    /// Auto-DMA: a block is due (the core asks for one each time its
+    /// output position crosses a 256-sample boundary, and keeps asking
+    /// until it gets it). Not saved: due at the next boundary.
+    #[serde(skip)]
+    adma_due: bool,
     master_l: Sweep,
     master_r: Sweep,
     /// This sample's output.
     out: (i32, i32),
+    /// This sample's mixes of its voices: dry left and right, wet left and
+    /// right (MEMOUT). Made again each sample: not saved.
+    #[serde(skip)]
+    memout: [i32; 4],
     /// Reverb: the position in its work area (from ESA), the input summed
     /// over two samples (it runs at 24 kHz), its last output.
     reverb_at: u32,
@@ -184,9 +195,11 @@ impl Default for Core {
             transfer: 0,
             statx: STATX_READY,
             adma: VecDeque::new(),
+            adma_due: false,
             master_l: Sweep::default(),
             master_r: Sweep::default(),
             out: (0, 0),
+            memout: [0; 4],
             reverb_at: 0,
             reverb_odd: false,
             reverb_in: (0, 0),
@@ -364,6 +377,14 @@ impl Spu2 {
             r if r == reg::TSA || r == reg::TSA + 2 => {
                 self.cores[core].transfer = self.core_addr(core, reg::TSA);
             }
+            // Auto-DMA turned off: what the core had of it goes, a new one
+            // starts afresh (GTA: Vice City's sound driver restarts its
+            // transfer so, and looks for its first block to move at once).
+            reg::ADMAS if v & (1 << core) == 0 => {
+                let c = &mut self.cores[core];
+                c.adma.clear();
+                c.adma_due = false;
+            }
             reg::DATA => self.port_write(core, v),
             r if r == reg::KON || r == reg::KON + 2 => {
                 let bits = if r == reg::KON {
@@ -469,6 +490,12 @@ impl Spu2 {
         self.cores[core].statx = (self.cores[core].statx & !STATX_BUSY) | STATX_READY;
     }
 
+    /// It was stopped before it finished: the core is no longer busy with
+    /// it, nor ready.
+    pub fn dma_stopped(&mut self, core: usize) {
+        self.cores[core].statx &= !(STATX_BUSY | STATX_READY);
+    }
+
     /// Manual DMA: `data` into sound memory at the transfer address.
     pub fn dma_write(&mut self, core: usize, data: &[u8]) {
         let halves = data.len() as u32 / 2;
@@ -500,17 +527,20 @@ impl Spu2 {
     /// queued for the core's sound data input.
     pub fn adma_write(&mut self, core: usize, data: &[u8]) {
         let samples = |b: &[u8]| -> Vec<i16> { b.as_chunks::<2>().0.iter().map(|h| i16::from_le_bytes(*h)).collect() };
-        for block in data.chunks(4 * ADMA_BLOCK) {
+        for block in data.chunks(ADMA_BYTES) {
             let (l, r) = block.split_at(block.len() / 2);
             let (l, r) = (samples(l), samples(r));
             self.cores[core].adma.extend(l.into_iter().zip(r));
         }
+        self.cores[core].adma_due = false;
     }
 
-    /// Auto-DMA: whether the core has room for another block (its transfer
-    /// completes once it has played what it had but a block).
+    /// Auto-DMA: whether the core asks for its next block: one is due (a
+    /// boundary of 256 samples passed), or it has nothing at all (a
+    /// transfer started afresh moves its first block at once).
     pub fn adma_wants(&self, core: usize) -> bool {
-        self.cores[core].adma.len() <= ADMA_BLOCK
+        let c = &self.cores[core];
+        c.adma_due || c.adma.is_empty()
     }
 
     /// Decodes the block at the voice's address.
@@ -663,18 +693,24 @@ impl Spu2 {
         self.output.push_back(r.clamp(-0x8000, 0x7FFF) as i16);
     }
 
-    /// Each core writes its outputs to sound memory, a halfword a sample in
-    /// areas of 512 that it goes round: its dry left and right, then voices
-    /// 1 and 3 (core 0 from 0x400, core 1 from 0xC00). The writes reach
-    /// IRQA as any access does: games aim it there for a regular interrupt
-    /// (RenderWare Audio's tick, at 0x400).
+    /// The cores write what they make to sound memory, a halfword a sample
+    /// in areas of 512 that they go round (the manual's sound data output
+    /// areas): core 0 its voices 1 and 3 (from 0x400) and its mixes of its
+    /// voices, dry left and right, wet left and right (MEMOUT, from 0x1000);
+    /// core 1 core 0's output as it gets it (SIN, from 0x800), its voices 1
+    /// and 3 (from 0xC00) and its mixes (from 0x1800). The writes reach IRQA
+    /// as any access does: games aim it there for a regular interrupt
+    /// (RenderWare Audio's tick, at 0x400). Games read them too (GTA: Vice
+    /// City's sound driver waits for core 1's dry left to change).
     fn write_outputs(&mut self) {
         let pos = self.out_pos;
-        for core in 0..2 {
-            let base = if core == 0 { 0x400 } else { 0xC00 };
-            let c = &self.cores[core];
-            let values = [c.out.0, c.out.1, c.voices[1].last, c.voices[3].last];
-            for (k, v) in values.into_iter().enumerate() {
+        let [c0, c1] = &self.cores;
+        let voices = |c: &Core| [c.voices[1].last, c.voices[3].last];
+        let (v0, v1, sin) = (voices(c0), voices(c1), [c0.out.0, c0.out.1]);
+        let (m0, m1) = (c0.memout, c1.memout);
+        let areas: [(u32, &[i32]); 5] = [(0x400, &v0), (0x1000, &m0), (0x800, &sin), (0xC00, &v1), (0x1800, &m1)];
+        for (base, values) in areas {
+            for (k, &v) in values.iter().enumerate() {
                 let at = base + 0x200 * k as u32 + pos;
                 let v = v.clamp(-0x8000, 0x7FFF) as i16;
                 self.ram[2 * at as usize..2 * at as usize + 2].copy_from_slice(&v.to_le_bytes());
@@ -682,6 +718,11 @@ impl Spu2 {
             }
         }
         self.out_pos = (pos + 1) & 0x1FF;
+        if self.out_pos.is_multiple_of(ADMA_BLOCK as u32) {
+            for c in &mut self.cores {
+                c.adma_due = true;
+            }
+        }
     }
 
     /// One sample of a core: its voices, inputs and master volume.
@@ -749,6 +790,7 @@ impl Spu2 {
                 self.decode_block(core, i);
             }
         }
+        self.cores[core].memout = [dry_l, dry_r, wet_l, wet_r];
         let mmix = self.core_reg(core, reg::MMIX);
         // EVOL, AVOL, BVOL: signed, -0x8000 to 0x7FFF.
         let vol = |v: i32, reg: u16| (v * i32::from(reg as i16)) >> 15;
@@ -826,7 +868,7 @@ mod tests {
     #[test]
     fn outputs_written_to_memory_reach_irqa() {
         let mut s = Spu2::default();
-        // Core 0: interrupts on, IRQA at 0x405 (its dry left, sample 5).
+        // Core 0: interrupts on, IRQA at 0x405 (its voice 1, sample 5).
         s.write16(reg::ATTR, ATTR_ENABLE | ATTR_IRQ);
         s.write16(reg::IRQA, 0);
         s.write16(reg::IRQA + 2, 0x405);
@@ -889,6 +931,11 @@ mod tests {
         assert!(out[300..].iter().all(|&v| v > 0x2000));
         // The loop flag set ENDX.
         assert_eq!(s.read16(0x400 + reg::ENDX), 1);
+        // Its dry mix written to core 1's MEMOUT areas (left at 0x1800,
+        // right at 0x1A00), none to the wet ones; sample 150 of the lap.
+        let half = |at: usize| i16::from_le_bytes([s.ram[2 * at], s.ram[2 * at + 1]]);
+        assert!(half(0x1800 + 150) > 0x2000 && half(0x1A00 + 150) > 0x2000);
+        assert_eq!((half(0x1C00 + 150), half(0x1E00 + 150)), (0, 0));
     }
 
     #[test]
