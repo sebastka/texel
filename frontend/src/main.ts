@@ -250,7 +250,6 @@ function header(active: Page | null, ...right: Node[]): DocumentFragment {
     ? [
         tab("games", `#/games/${shownConsole}`, "Games"),
         tab("bios", `#/bios/${shownConsole}`, "BIOS"),
-        tab("cards", `#/cards/${shownConsole}`, "Memory cards"),
         tab("join", "#/join", "Join"),
       ]
     : [tab("join", "#/join", "Join")];
