@@ -121,6 +121,12 @@ pub struct Ee {
     /// how many, the last a0, the cycle of the last, the last a1.
     #[serde(skip)]
     pub syscalls: Option<SyscallLog>,
+    /// Diagnostics, when on: an ELF to run in place of the program the
+    /// next ExecPS2 starts (the BIOS's browser, say): its segments go to
+    /// memory, its entry replaces the one asked for. The kernel then starts
+    /// it as any program, the IOP set up as for one.
+    #[serde(skip)]
+    pub exec_elf: Option<Vec<u8>>,
     /// Diagnostics, when on: an address, and its 32-bit loads by EE
     /// instruction: how many, the last value, the values' OR.
     #[serde(skip)]
@@ -187,6 +193,7 @@ impl Ee {
             unimplemented: BTreeMap::new(),
             trace: std::collections::VecDeque::new(),
             syscalls: None,
+            exec_elf: None,
             read_watch: None,
         }
     }
@@ -426,6 +433,15 @@ impl Ee {
         let imm = i & 0xFFFF;
         let simm = sext16(imm as u16);
         match op {
+            // SYSCALL ExecPS2, with an ELF to run in its program's place.
+            0x00 if i & 0x3F == 0x0C && self.r32(3) == 7 && self.exec_elf.is_some() => {
+                let image = self.exec_elf.take().unwrap_or_default();
+                match crate::elf::load(&mut bus.ram, &image) {
+                    Ok(entry) => self.gpr[4] = u128::from(entry),
+                    Err(e) => eprintln!("exec_elf: {e}"),
+                }
+                self.special(i, rs, rt, rd, sa);
+            }
             // SYSCALL, after a fast boot: the system configuration.
             0x00 if i & 0x3F == 0x0C && self.osd_config.is_some() => {
                 match self.r32(3) {

@@ -283,6 +283,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         })
         .collect();
     let mut break_saved = false;
+    // ELF=path: an EE program (a test's, say) run in place of the one the
+    // BIOS starts (see `Ee::exec_elf`).
+    // What reaches the IOP's tty is printed then (the program's printf).
+    if let Ok(path) = std::env::var("ELF") {
+        ps2.ee.exec_elf = Some(std::fs::read(&path)?);
+        if let Some(p) = &mut ps2.iop_printf {
+            p.tty = true;
+        }
+    }
     while done < total {
         let now = done as f64 / EE_CLOCK as f64;
         let held = presses

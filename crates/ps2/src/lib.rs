@@ -10,6 +10,7 @@ pub mod bus;
 pub mod cdvd;
 pub mod dualshock2;
 pub mod ee;
+pub mod elf;
 pub mod gif;
 pub mod gs;
 pub mod intc;

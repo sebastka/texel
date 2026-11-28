@@ -12,11 +12,19 @@ use texel_ps1::cpu::Cpu;
 /// An import table's first word, and stdio's `printf` function number.
 const IMPORT_MAGIC: u32 = 0x41E0_0000;
 const PRINTF: u32 = 4;
+/// ioman's `write`: see `IopPrintf::tty`.
+const WRITE: u32 = 7;
 
 #[derive(Default)]
 pub struct IopPrintf {
     /// Where `printf` is (it moves when the IOP restarts).
     targets: Vec<u32>,
+    /// Where ioman's `write` is.
+    writes: Vec<u32>,
+    /// What goes to the tty (ioman's `write` to descriptors 1 and 2)
+    /// rather than what `printf` formats: `printf` ends there too, and so
+    /// does FILEIO's writing for the EE's programs (their printf).
+    pub tty: bool,
     /// What was printed.
     pub out: Vec<u8>,
     /// Calls to the linked imports, when on: by (library, function
@@ -54,6 +62,7 @@ impl IopPrintf {
     /// Looks for stdio's linked import tables, to find `printf`.
     pub fn scan(&mut self, ram: &[u8]) {
         self.targets.clear();
+        self.writes.clear();
         self.imports.clear();
         for at in (0..ram.len() as u32 - 32).step_by(4) {
             if word(ram, at) != IMPORT_MAGIC {
@@ -68,6 +77,17 @@ impl IopPrintf {
                     if jump >> 26 == 0x02 && number >> 16 == 0x2400 {
                         self.imports
                             .insert((jump & 0x03FF_FFFF) << 2, (name.clone(), number & 0xFFFF));
+                    }
+                    stub += 8;
+                }
+            }
+            if &ram[at as usize + 12..at as usize + 20] == b"ioman\0\0\0" {
+                let mut stub = at + 20;
+                while word(ram, stub) != 0 && stub < at + 20 + 8 * 64 {
+                    let (jump, number) = (word(ram, stub), word(ram, stub + 4));
+                    let target = (jump & 0x03FF_FFFF) << 2;
+                    if jump >> 26 == 0x02 && number == 0x2400_0000 | WRITE && !self.writes.contains(&target) {
+                        self.writes.push(target);
                     }
                     stub += 8;
                 }
@@ -97,7 +117,13 @@ impl IopPrintf {
         if let Some(pcs) = &mut self.pcs {
             *pcs.entry(cpu.pc).or_insert(0) += 1;
         }
-        if self.targets.contains(&(cpu.pc & 0x1FFF_FFFF)) {
+        if self.tty {
+            if matches!(cpu.reg(4), 1 | 2) && self.writes.contains(&(cpu.pc & 0x1FFF_FFFF)) {
+                let (at, len) = (cpu.reg(5), cpu.reg(6).min(4096));
+                self.out
+                    .extend((0..len).map(|k| ram[(at.wrapping_add(k) as usize) & (ram.len() - 1)]));
+            }
+        } else if self.targets.contains(&(cpu.pc & 0x1FFF_FFFF)) {
             self.format(cpu, ram);
         }
         if let Some(calls) = &mut self.calls
