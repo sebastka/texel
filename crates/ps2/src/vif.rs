@@ -34,6 +34,12 @@ pub trait VuSink {
     fn values(&self) -> bool {
         true
     }
+    /// Whether the VIF stops after an MSKPATH3 that lifts path 3's mask
+    /// (`Vif::path3_released`): the bus then lets path 3 go there, between
+    /// the work before and after it.
+    fn stops_for_path3(&self) -> bool {
+        false
+    }
 }
 
 /// Acting on a VU at once.
@@ -141,6 +147,10 @@ pub struct Vif {
     /// states: games mask it around a transfer, never across frames.
     #[serde(skip)]
     pub mask_path3: bool,
+    /// An MSKPATH3 just lifted the mask: the VIF took no more words
+    /// (`write`), for path 3 to go first (see `VuSink::stops_for_path3`).
+    #[serde(skip)]
+    pub path3_released: bool,
     /// Diagnostics: VU memory's quadwords to watch (from, to), and what
     /// wrote there: UNPACKs, their vectors, programs started.
     #[serde(skip)]
@@ -182,6 +192,7 @@ impl Vif {
             mask_irq: false,
             calls: 0,
             mask_path3: false,
+            path3_released: false,
             watch: None,
             watched: Vec::new(),
             dma_source: 0,
@@ -192,7 +203,7 @@ impl Vif {
     /// IRQ bit stalled it: the rest are for after the stall, see `held`).
     pub fn write(&mut self, words: &[u32], vu: &mut impl VuSink) -> usize {
         let mut i = 0;
-        while i < words.len() && !self.stalled {
+        while i < words.len() && !self.stalled && !self.path3_released {
             // UNPACK's data, vectors at a time, from the words themselves.
             if matches!(self.pending, Pending::Unpack(_)) && self.bytes.is_empty() {
                 let n = self.unpack_words(&words[i..], vu);
@@ -395,7 +406,13 @@ impl Vif {
             }
             // MSKPATH3 (VIF1): path 3 masked (bit 15) or not; games wait
             // for GIF_STAT to show it.
-            0x06 if self.index == 1 => self.mask_path3 = imm & 0x8000 != 0,
+            0x06 if self.index == 1 => {
+                let masked = imm & 0x8000 != 0;
+                if self.mask_path3 && !masked && vu.stops_for_path3() {
+                    self.path3_released = true;
+                }
+                self.mask_path3 = masked;
+            }
             // NOP, FLUSHE, FLUSH, FLUSHA: nothing to wait for.
             _ => {}
         }

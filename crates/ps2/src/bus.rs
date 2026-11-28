@@ -216,6 +216,13 @@ pub struct Bus {
     /// save states: it lasts a slice.
     #[serde(skip)]
     path3_seen: bool,
+    /// Path 3 let go by VIF1's MSKPATH3 (`vif1`): it moves a packet group
+    /// (to EOP) at a time, there and at each slice (`advance`), as a
+    /// masked path 3 stops at the end of its packet (VIF1 masks it again
+    /// soon after on the console). Not in save states (the next release
+    /// paces it again).
+    #[serde(skip)]
+    path3_paced: bool,
     /// Diagnostics: an address range whose stores are counted by EE
     /// instruction (0xDA00000n: DMA channel n), as `value_watch`.
     #[serde(skip)]
@@ -286,6 +293,7 @@ impl Bus {
             store_pc: 0,
             value_watch: None,
             path3_seen: false,
+            path3_paced: false,
             addr_watch: None,
             tag_watch: None,
         }
@@ -314,6 +322,10 @@ impl Bus {
         self.sync_irqs();
         let raised = self.intc.stat;
         self.path3_seen = false;
+        // A paced path 3 moves on (see `path3_paced`).
+        if self.path3_paced {
+            self.resume_path3();
+        }
         self.vu1q.now += cycles;
         self.bus_remainder += cycles;
         let bus_cycles = self.bus_remainder / 2;
@@ -590,9 +602,12 @@ impl Bus {
                 match pa & 0xF000 {
                     0x4000 => self.vif_write(0, &words),
                     0x5000 => {
-                        self.vu1q.vif1(&mut self.vif1, &mut self.vu1, &words);
+                        self.vif1(&words);
                         self.path3_mask_by_dma = false;
-                        self.resume_path3();
+                        // (A paced path 3 moved at the release already.)
+                        if !self.path3_paced {
+                            self.resume_path3();
+                        }
                     }
                     _ => {
                         self.sync_vu1(Why::Gif);
@@ -1292,7 +1307,19 @@ impl Bus {
                 }
                 let words: [u32; 4] = std::array::from_fn(|k| (q >> (32 * k)) as u32);
                 self.dma_sink(ch, &words, q);
+                // A paced path 3 stops at the end of its packet group, when
+                // more follows.
+                if ch == 2
+                    && self.path3_paced
+                    && self.gif.at_eop(2)
+                    && (self.qwc(base) != 0 || (chain && !self.chain_end[2]))
+                {
+                    return;
+                }
             }
+        }
+        if ch == 2 {
+            self.path3_paced = false;
         }
         self.dma_complete(ch);
         // VIF1's data may have lifted path 3's mask; one it left on is a
@@ -1314,7 +1341,7 @@ impl Bus {
     fn dma_sink(&mut self, ch: u32, words: &[u32], q: u128) {
         match ch {
             0 => self.vif_write(0, words),
-            1 => self.vu1q.vif1(&mut self.vif1, &mut self.vu1, words),
+            1 => self.vif1(words),
             2 => {
                 self.sync_vu1(Why::Gif);
                 self.gif.write(2, q, &mut self.gs);
@@ -1353,6 +1380,24 @@ impl Bus {
 
     fn vif_mut(&mut self, ch: u32) -> &mut Vif {
         if ch == 0 { &mut self.vif0 } else { &mut self.vif1 }
+    }
+
+    /// VIF1's words, to VU1's queue. Where an MSKPATH3 lifts path 3's
+    /// mask, VIF1 stops: path 3's transfer waiting goes there, after the
+    /// work queued before it (its sync runs that), then the rest. (Games
+    /// mask path 3 around each batch's draws and let the next texture in
+    /// between: Kya: Dark Lineage streams its textures so.)
+    fn vif1(&mut self, words: &[u32]) {
+        self.vu1q.vif1(&mut self.vif1, &mut self.vu1, words);
+        while std::mem::take(&mut self.vif1.path3_released) {
+            self.path3_paced = true;
+            self.resume_path3();
+            if self.vif1.stalled {
+                break;
+            }
+            let rest = std::mem::take(&mut self.vif1.held);
+            self.vu1q.vif1(&mut self.vif1, &mut self.vu1, &rest);
+        }
     }
 
     /// Runs VU1's queued work (see `vu1q`): before anything reads or
@@ -1629,6 +1674,30 @@ mod tests {
         bus.write128(0x1000_5000, 0x0600_0000);
         assert_eq!(bus.read32(GIF_BASE) & CHCR_STR, 0);
         assert_eq!(bus.read32(GIF_STAT) >> 24 & 0x1F, 0);
+    }
+
+    /// Let go by VIF1's MSKPATH3, path 3 moves a packet group (to EOP) at
+    /// a time: one there, then one each slice; the channel ends with its
+    /// last.
+    #[test]
+    fn path3_let_go_by_vif1_moves_a_packet_at_a_time() {
+        let mut bus = Bus::new(&[]);
+        bus.write128(0x1000_5000, 0x0600_8000);
+        // Three empty GIF tags, each the last of its packet (EOP).
+        for k in 0..3 {
+            bus.write128(0x1000 + 16 * k, 1 << 15);
+        }
+        bus.write32(GIF_BASE + MADR, 0x1000);
+        bus.write32(GIF_BASE + QWC, 3);
+        bus.write32(GIF_BASE, CHCR_STR);
+        bus.write128(0x1000_5000, 0x0600_0000);
+        assert_eq!(bus.read32(GIF_BASE + MADR), 0x1010);
+        bus.advance(1);
+        assert_eq!(bus.read32(GIF_BASE + MADR), 0x1020);
+        assert_ne!(bus.read32(GIF_BASE) & CHCR_STR, 0);
+        bus.advance(1);
+        assert_eq!(bus.read32(GIF_BASE + MADR), 0x1030);
+        assert_eq!(bus.read32(GIF_BASE) & CHCR_STR, 0);
     }
 
     /// Path 3's DMA moves at once, but GIF_STAT shows it under way (OPH,

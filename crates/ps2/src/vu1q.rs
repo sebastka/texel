@@ -679,6 +679,12 @@ impl VuSink for Feed<'_> {
         MICRO
     }
 
+    // Path 3 goes between the queued work before the MSKPATH3 lifting its
+    // mask and what comes after (`Bus::vif1`).
+    fn stops_for_path3(&self) -> bool {
+        true
+    }
+
     fn start(&mut self, pc: Option<u32>, itop: u16, top: Option<u16>) {
         self.q.stats.starts += 1;
         if self.q.backend.is_none() {

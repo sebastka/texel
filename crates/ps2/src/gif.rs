@@ -57,6 +57,11 @@ impl Gif {
         self.paths[path].nloop == 0
     }
 
+    /// Whether a path just finished a packet marked as the last (EOP).
+    pub fn at_eop(&self, path: usize) -> bool {
+        self.paths[path].nloop == 0 && self.paths[path].eop
+    }
+
     /// One quadword on a path (0, 1, 2 for paths 1, 2, 3).
     pub fn write(&mut self, path: usize, qword: u128, gs: &mut Gs) {
         self.path = path;
