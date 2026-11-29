@@ -141,6 +141,9 @@ pub struct Vif {
     stall_next: bool,
     #[serde(skip)]
     pub mask_irq: bool,
+    /// STAT's MRK: a MARK was met, until FBRST's RST. Not in save states.
+    #[serde(skip)]
+    pub mrk: bool,
     /// Microprograms started, for diagnostics.
     pub calls: u64,
     /// VIF1's MSKPATH3: path 3 masked (GIF_STAT's M3P). Not in save
@@ -188,6 +191,7 @@ impl Vif {
             int: false,
             stalled: false,
             held: Vec::new(),
+            mrk: false,
             stall_next: false,
             mask_irq: false,
             calls: 0,
@@ -220,6 +224,12 @@ impl Vif {
         i
     }
 
+    /// What the VIF's FIFO holds, in words (VIF0's 8 quadwords, VIF1's
+    /// 16): a stalled VIF's channel goes on until it is full.
+    pub fn fifo_words(&self) -> usize {
+        if self.index == 0 { 32 } else { 64 }
+    }
+
     /// A code with its IRQ bit, done with its data: the VIF stalls.
     fn check_stall(&mut self) {
         if self.stall_next && matches!(self.pending, Pending::None) {
@@ -242,6 +252,7 @@ impl Vif {
         self.stalled = false;
         self.stall_next = false;
         self.held.clear();
+        self.mrk = false;
         self.pending = Pending::None;
         self.buffer.clear();
         self.bytes.clear();
@@ -339,17 +350,19 @@ impl Vif {
         let num = (w >> 16) & 0xFF;
         let imm = w & 0xFFFF;
         // The IRQ bit: an interrupt, and a stall once the code is done
-        // (unless ERR's MII masks them).
+        // (unless ERR's MII masks them); MARK's interrupts without a stall.
         if w & (1 << 31) != 0 && !self.mask_irq {
             self.irq = true;
             self.int = true;
-            self.stall_next = true;
+            self.stall_next = cmd != 0x07;
         }
         match cmd {
             0x00 => {}
+            // WL 0 writes 256 vectors a cycle (a filling unpack of 256 from
+            // one input, say).
             0x01 => {
                 self.cl = imm & 0xFF;
-                self.wl = imm >> 8;
+                self.wl = if imm >> 8 == 0 { 256 } else { imm >> 8 };
             }
             0x02 => {
                 self.ofst = imm & 0x3FF;
@@ -359,7 +372,10 @@ impl Vif {
             0x03 => self.base = imm & 0x3FF,
             0x04 => self.itops = imm & 0x3FF,
             0x05 => self.mode = imm & 3,
-            0x07 => self.mark = imm,
+            0x07 => {
+                self.mark = imm;
+                self.mrk = true;
+            }
             // MSCAL, MSCALF; MSCNT.
             0x14 | 0x15 => self.start(Some(imm), vu),
             0x17 => self.start(None, vu),
@@ -447,6 +463,37 @@ impl Vif {
         if vn == 3 && vl == 3 { (4, 5) } else { (vn + 1, 32 >> vl) }
     }
 
+    /// A register the VIF keeps, by its offset in the VIF's block: STAT's
+    /// VPS (waiting for a code's data), MRK, CYCLE, MODE, NUM (vectors left of
+    /// an UNPACK; VIF0's 8 bits, VIF1's 10), MASK, the ROW and COL
+    /// registers, ITOPS, and VIF1's BASE, OFST and TOPS. Others: `None`.
+    pub fn read_reg(&self, offset: u32) -> Option<u32> {
+        Some(match offset {
+            // VPS: waiting for a code's data (1), or stalled with codes
+            // waiting (2, decoding).
+            0x00 => {
+                let vps = if self.stalled && !self.held.is_empty() {
+                    2
+                } else {
+                    u32::from(self.pending != Pending::None)
+                };
+                vps | u32::from(self.mrk) << 6 | u32::from(self.stalled) << 10 | u32::from(self.int) << 11
+            }
+            0x40 => (self.cl & 0xFF) | (self.wl & 0xFF) << 8,
+            0x50 => self.mode,
+            0x60 => self.vectors_left() & if self.index == 0 { 0xFF } else { 0x3FF },
+            0x70 => self.mask,
+            0x80 => self.code,
+            0x90 => self.itops,
+            0xA0 if self.index == 1 => self.base,
+            0xB0 if self.index == 1 => self.ofst,
+            0xC0 if self.index == 1 => self.tops,
+            0x100..0x140 => self.row[((offset - 0x100) / 0x10) as usize],
+            0x140..0x180 => self.col[((offset - 0x140) / 0x10) as usize],
+            _ => return None,
+        })
+    }
+
     fn vectors_left(&self) -> u32 {
         match self.pending {
             Pending::Unpack(n) => n,
@@ -469,6 +516,13 @@ impl Vif {
             let mut data = [0u8; 16];
             data[..vector_bytes].copy_from_slice(&self.bytes[..vector_bytes]);
             self.bytes.drain(..vector_bytes);
+            // V3's w: the next element, when in the word already read
+            // (read, not used up).
+            let next_bytes = vector_bytes / 3;
+            let has_next = elements == 3 && bits != 5 && self.bytes.len() >= next_bytes;
+            if has_next {
+                data[vector_bytes..vector_bytes + next_bytes].copy_from_slice(&self.bytes[..next_bytes]);
+            }
             let signed = self.code & (1 << 14) == 0;
             let get = |k: usize| -> u32 {
                 match bits {
@@ -495,14 +549,8 @@ impl Vif {
                     }
                 }
             };
-            let values: [Option<u32>; 4] = match elements {
-                // A scalar fills the four lanes; V2 and V3 leave the rest.
-                1 => [Some(get(0)); 4],
-                2 => [Some(get(0)), Some(get(1)), None, None],
-                3 => [Some(get(0)), Some(get(1)), Some(get(2)), None],
-                _ => [Some(get(0)), Some(get(1)), Some(get(2)), Some(get(3))],
-            };
-            self.write_vector(values, vu);
+            let next = has_next.then(|| get(3));
+            self.write_vector(lanes(elements, get, next), vu);
             // Filling vectors after this one, if any.
             self.unpack_fill(vu);
         }
@@ -547,14 +595,13 @@ impl Vif {
             if at + size > total {
                 break;
             }
-            let values: [Option<u32>; 4] = match elements {
-                // A scalar fills the four lanes; V2 and V3 leave the rest.
-                1 => [Some(get(at, 0)); 4],
-                2 => [Some(get(at, 0)), Some(get(at, 1)), None, None],
-                3 => [Some(get(at, 0)), Some(get(at, 1)), Some(get(at, 2)), None],
-                _ => [Some(get(at, 0)), Some(get(at, 1)), Some(get(at, 2)), Some(get(at, 3))],
-            };
-            self.write_vector(values, vu);
+            // V3's w: the next element, if in the word already read (as
+            // `unpack_word` sees it).
+            let end = at + size;
+            let next =
+                (elements == 3 && !end.is_multiple_of(4) && end + size / 3 <= end.next_multiple_of(4).min(total))
+                    .then(|| get(at, 3));
+            self.write_vector(lanes(elements, |k| get(at, k), next), vu);
             at += size;
         }
         at
@@ -632,6 +679,12 @@ impl Vif {
                         self.row[k] = self.row[k].wrapping_add(v);
                         self.row[k]
                     }
+                    // Mode 3 (undocumented): the value as it is, kept in
+                    // the row (a lane masked to the row repeats it).
+                    3 => {
+                        self.row[k] = v;
+                        v
+                    }
                     _ => v,
                 }),
                 (0, None) => None,
@@ -646,6 +699,18 @@ impl Vif {
         if let Pending::Unpack(n) = self.pending {
             self.pending = Pending::Unpack(n - 1);
         }
+    }
+}
+
+/// An unpacked vector's lanes, from its elements (`get`): a scalar fills
+/// the four; V2 writes x, y, x, y; V3 writes the next element in the input
+/// as w (`next`: read, not used up), when it came already.
+fn lanes(elements: u32, get: impl Fn(usize) -> u32, next: Option<u32>) -> [Option<u32>; 4] {
+    match elements {
+        1 => [Some(get(0)); 4],
+        2 => [Some(get(0)), Some(get(1)), Some(get(0)), Some(get(1))],
+        3 => [Some(get(0)), Some(get(1)), Some(get(2)), next],
+        _ => [Some(get(0)), Some(get(1)), Some(get(2)), Some(get(3))],
     }
 }
 
@@ -760,6 +825,42 @@ mod tests {
         vif.mask_irq = true;
         assert_eq!(feed(&mut vif, &mut vu, &[0x8000_0000, 0x0500_0002]), 2);
         assert!(!vif.stalled && !vif.irq && vif.mode == 2);
+    }
+
+    /// What the console does (ps2autotests' dma/vif): V2 writes x, y, x,
+    /// y; V3 the next element as w; STCYCL's WL 0 is 256; STMOD 3 keeps
+    /// what it writes in the row; MARK's IRQ bit stalls nothing but sets
+    /// MRK; an UNPACK waiting for its data shows in VPS and NUM.
+    #[test]
+    fn unpack_lanes_cycles_and_registers() {
+        let mut vif = Vif::new(0);
+        let mut vu = Vu::new(0);
+        // UNPACK V2-32 at 0, V3-8 at 1 (bytes 1, 2, 3 and then 4).
+        feed(&mut vif, &mut vu, &[0x6401_0000, 7, 8, 0x6A01_0001, 0x0403_0201]);
+        assert_eq!(vu.read_q(0), [7, 8, 7, 8]);
+        assert_eq!(vu.read_q(1), [1, 2, 3, 4]);
+        // STCYCL CL 1, WL 0; STCOL; STMASK all COL; UNPACK S-8 with
+        // masks, 256 vectors at 0: one byte of input.
+        feed(
+            &mut vif,
+            &mut vu,
+            &[0x0100_0001, 0x3100_0000, 10, 11, 12, 13, 0x2000_0000, 0xAAAA_AAAA],
+        );
+        feed(&mut vif, &mut vu, &[0x7200_0000, 0]);
+        assert_eq!(vu.read_q(0), [10; 4]);
+        assert_eq!(vu.read_q(255), [13; 4]);
+        // STCYCL 1, 1; STMOD 3; UNPACK V4-32 at 0: the row keeps it.
+        feed(&mut vif, &mut vu, &[0x0100_0101, 0x0500_0003, 0x6C01_0000, 1, 2, 3, 4]);
+        assert_eq!(vif.row, [1, 2, 3, 4]);
+        // MARK with its IRQ bit: no stall, MRK.
+        feed(&mut vif, &mut vu, &[0x8700_BEEF]);
+        assert!(!vif.stalled && vif.int);
+        assert_eq!(vif.read_reg(0).map(|stat| stat & 1 << 6), Some(1 << 6));
+        // UNPACK S-8, 5 vectors, no data yet: VPS 1, NUM 5.
+        vif.reset();
+        feed(&mut vif, &mut vu, &[0x6205_0000]);
+        assert_eq!(vif.read_reg(0).map(|stat| stat & 3), Some(1));
+        assert_eq!(vif.read_reg(0x60), Some(5));
     }
 
     #[test]

@@ -23,7 +23,10 @@ pub struct IopPrintf {
     writes: Vec<u32>,
     /// What goes to the tty (ioman's `write` to descriptors 1 and 2)
     /// rather than what `printf` formats: `printf` ends there too, and so
-    /// does FILEIO's writing for the EE's programs (their printf).
+    /// does FILEIO's writing for the EE's programs (their printf). The
+    /// write is done here, whole, as ps2link's tty does (the BIOS's, on a
+    /// console without DECI2, takes less, and FILEIO then drops the rest
+    /// of an EE program's write).
     pub tty: bool,
     /// What was printed.
     pub out: Vec<u8>,
@@ -113,15 +116,18 @@ impl IopPrintf {
     /// Before the IOP runs the instruction at its PC: formats a call to
     /// `printf`.
     #[inline]
-    pub fn check(&mut self, cpu: &Cpu, ram: &[u8]) {
+    pub fn check(&mut self, cpu: &mut Cpu, ram: &[u8]) {
         if let Some(pcs) = &mut self.pcs {
             *pcs.entry(cpu.pc).or_insert(0) += 1;
         }
         if self.tty {
             if matches!(cpu.reg(4), 1 | 2) && self.writes.contains(&(cpu.pc & 0x1FFF_FFFF)) {
-                let (at, len) = (cpu.reg(5), cpu.reg(6).min(4096));
+                let (at, len) = (cpu.reg(5), cpu.reg(6));
                 self.out
-                    .extend((0..len).map(|k| ram[(at.wrapping_add(k) as usize) & (ram.len() - 1)]));
+                    .extend((0..len.min(4096)).map(|k| ram[(at.wrapping_add(k) as usize) & (ram.len() - 1)]));
+                // Written whole: the length back, to the caller.
+                cpu.set_reg_now(2, len);
+                cpu.jump(cpu.reg(31));
             }
         } else if self.targets.contains(&(cpu.pc & 0x1FFF_FFFF)) {
             self.format(cpu, ram);

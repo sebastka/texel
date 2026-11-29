@@ -256,10 +256,20 @@ impl Ee {
         self.delay_pending = true;
     }
 
+    /// The address after the instruction running (`current_pc`): branches'
+    /// targets and links count from there. `pc` is the next instruction
+    /// to run already, which for a branch in a branch's delay slot is the
+    /// first one's target: the console then runs that target as the second
+    /// branch's delay slot, and goes to the second's target (ps2autotests'
+    /// cpu/ee branchdelay).
+    pub(super) fn after(&self) -> u32 {
+        self.current_pc.wrapping_add(4)
+    }
+
     /// A conditional branch: `likely` branches skip their delay slot when
     /// not taken.
     fn cond_branch(&mut self, taken: bool, offset: u32, likely: bool) {
-        let target = self.pc.wrapping_add(offset << 2);
+        let target = self.after().wrapping_add(offset << 2);
         if taken {
             self.branch(target);
         } else if likely {
@@ -459,10 +469,10 @@ impl Ee {
             }
             0x00 => self.special(i, rs, rt, rd, sa),
             0x01 => self.regimm(rs, rt, imm),
-            0x02 => self.branch((self.pc & 0xF000_0000) | ((i & 0x03FF_FFFF) << 2)),
+            0x02 => self.branch((self.after() & 0xF000_0000) | ((i & 0x03FF_FFFF) << 2)),
             0x03 => {
-                self.set64(31, u64::from(self.pc.wrapping_add(4)));
-                self.branch((self.pc & 0xF000_0000) | ((i & 0x03FF_FFFF) << 2));
+                self.set64(31, u64::from(self.after().wrapping_add(4)));
+                self.branch((self.after() & 0xF000_0000) | ((i & 0x03FF_FFFF) << 2));
             }
             0x04 => {
                 if rs == 0 && rt == 0 && (simm as i64) < 0 && (simm as i64) >= -16 && self.idle.is_none() {
@@ -583,7 +593,7 @@ impl Ee {
             0x08 => self.branch(s as u32),
             0x09 => {
                 let target = s as u32;
-                self.set64(rd, u64::from(self.pc.wrapping_add(4)));
+                self.set64(rd, u64::from(self.after().wrapping_add(4)));
                 self.branch(target);
             }
             0x0A => {
@@ -707,7 +717,7 @@ impl Ee {
                 }
             }
             0x10..=0x13 => {
-                self.set64(31, u64::from(self.pc.wrapping_add(4)));
+                self.set64(31, u64::from(self.after().wrapping_add(4)));
                 let taken = if rt & 1 == 0 { s < 0 } else { s >= 0 };
                 self.cond_branch(taken, offset, rt & 2 != 0);
             }
@@ -981,6 +991,7 @@ impl Ee {
             0x02 => {
                 let v = match rd {
                     27 => bus.cmsar0,
+                    31 => bus.cmsar1,
                     _ => bus.vu0.control(rd),
                 };
                 self.set64(rt, sext32(v));
@@ -1000,7 +1011,10 @@ impl Ee {
                         }
                     }
                     // CMSAR1: starts VU1 there.
-                    31 => bus.vu1q.feed(&mut bus.vu1).start_at(v & 0xFFFF),
+                    31 => {
+                        bus.cmsar1 = v & 0xFFFF;
+                        bus.vu1q.feed(&mut bus.vu1).start_at(v & 0xFFFF);
+                    }
                     _ => bus.vu0.set_control(rd, v),
                 }
             }

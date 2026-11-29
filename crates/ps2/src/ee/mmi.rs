@@ -226,6 +226,17 @@ impl Ee {
             0x19 => map_b(s, t, |a, b| (a as i8).saturating_sub(b as i8) as u8),
             0x1A => from_bytes(interleave(bytes(s), bytes(t), false)),
             0x1B => from_bytes(pack(bytes(s), bytes(t))),
+            // PEXT5: each word's low half, 1-5-5-5, to a byte each (the
+            // colours shifted up 3, the alpha bit to bit 31).
+            0x1E => from_words(words(t).map(|w| {
+                let c = |k: u32| ((w >> (5 * k)) & 0x1F) << (8 * k + 3);
+                c(0) | c(1) | c(2) | ((w >> 15) & 1) << 31
+            })),
+            // PPAC5: the other way, each word's bytes to 1-5-5-5.
+            0x1F => from_words(words(t).map(|w| {
+                let c = |k: u32| ((w >> (8 * k + 3)) & 0x1F) << (5 * k);
+                c(0) | c(1) | c(2) | (w >> 31) << 15
+            })),
             _ => {
                 self.unimplemented("MMI0 ?");
                 return;
@@ -337,13 +348,12 @@ impl Ee {
                     };
                     v as u32
                 });
-                let (mut lo, mut hi) = (words(self.lo), words(self.hi));
-                lo[0] = q[0];
-                hi[0] = q[1];
-                lo[2] = q[2];
-                hi[2] = q[3];
-                self.lo = from_words(lo);
-                self.hi = from_words(hi);
+                // Words 1 and 3 of LO and HI: the upper products (their
+                // complements for PHMSBH), as the console leaves them
+                // (ps2autotests' cpu/ee_simd muldiv).
+                let odd = |k: usize| if f == 0x11 { p[k] as u32 } else { !(p[k] as u32) };
+                self.lo = from_words([q[0], odd(1), q[2], odd(5)]);
+                self.hi = from_words([q[1], odd(3), q[3], odd(7)]);
                 from_words(q)
             }
             0x1D => {
@@ -428,6 +438,24 @@ impl Ee {
 
     fn mmi3(&mut self, i: u32, rs: u32, rd: u32, s: u128, t: u128) {
         let v = match (i >> 6) & 31 {
+            0x00 => {
+                // PMADDUW: words 0 and 2's unsigned products, added to
+                // HI:LO's.
+                let (a, b) = (words(s), words(t));
+                let (lo, hi) = (words(self.lo), words(self.hi));
+                let mut out = [0u64; 2];
+                let (mut new_lo, mut new_hi) = ([0u64; 2], [0u64; 2]);
+                for k in 0..2 {
+                    let acc = (u64::from(hi[2 * k]) << 32) | u64::from(lo[2 * k]);
+                    let r = acc.wrapping_add(u64::from(a[2 * k]) * u64::from(b[2 * k]));
+                    out[k] = r;
+                    new_lo[k] = sext32(r as u32);
+                    new_hi[k] = sext32((r >> 32) as u32);
+                }
+                self.lo = from_dwords(new_lo);
+                self.hi = from_dwords(new_hi);
+                from_dwords(out)
+            }
             0x03 => {
                 // PSRAVW
                 let (a, b) = (words(s), words(t));

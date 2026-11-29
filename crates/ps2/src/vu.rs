@@ -1084,28 +1084,33 @@ impl Vu {
         self.micro_gen = generation;
     }
 
-    /// Control registers 16-31 as CFC2 reads them (VU0).
+    /// Control registers 16-31 as CFC2 reads them (VU0): R's 23 bits;
+    /// 19 and 24 (reserved) read 0x2E30 and 0x0C0C on the console
+    /// (ps2autotests' cpu/vu0_macro transfer).
     pub fn control(&self, reg: u32) -> u32 {
         match reg {
             0..=15 => u32::from(self.vi[reg as usize]),
             16 => self.status,
             17 => self.mac,
             18 => self.clip,
-            20 => self.r,
+            19 => 0x2E30,
+            20 => self.r & 0x7F_FFFF,
             21 => self.i,
             22 => self.q,
+            24 => 0x0C0C,
             26 => self.pc,
             _ => 0,
         }
     }
 
+    /// CTC2: the MAC flags are read-only; R takes 23 bits (its exponent
+    /// stays 1.0's).
     pub fn set_control(&mut self, reg: u32, v: u32) {
         match reg {
             1..=15 => self.vi[reg as usize] = v as u16,
             16 => self.status = (self.status & 0x3F) | (v & 0xFC0),
-            17 => self.mac = v & 0xFFFF,
             18 => self.clip = v & 0xFF_FFFF,
-            20 => self.r = v,
+            20 => self.r = 0x3F80_0000 | (v & 0x7F_FFFF),
             21 => self.i = v,
             22 => self.q = v,
             _ => {}

@@ -399,7 +399,7 @@ impl Ps2 {
                 }
                 self.bus.iop.pc = self.iop.pc;
                 if let Some(p) = &mut self.iop_printf {
-                    p.check(&self.iop, &self.bus.iop.ram);
+                    p.check(&mut self.iop, &self.bus.iop.ram);
                 }
                 // A cycle an instruction: the PlayStation's memory waits
                 // (`Cpu::step`'s count) would make the IOP about four times

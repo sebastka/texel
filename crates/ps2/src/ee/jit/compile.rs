@@ -23,19 +23,15 @@ use crate::vu_jit::{MACRO_I32_LOCALS, MACRO_V128_LOCALS, V128_TYPE, macro_upper}
 pub const MAX_LEN: usize = 64;
 
 /// Float opcodes the shared encoder does not name.
-const F32_CONST: u8 = 0x43;
-const F32_EQ: u8 = 0x5B;
-const F32_LT: u8 = 0x5D;
-const F32_LE: u8 = 0x5F;
-const F32_ABS: u8 = 0x8B;
-const F32_SQRT: u8 = 0x91;
-const F32_ADD: u8 = 0x92;
-const F32_SUB: u8 = 0x93;
-const F32_MUL: u8 = 0x94;
-const F32_DIV: u8 = 0x95;
-const F32_CONVERT_I32_S: u8 = 0xB2;
-const I32_REINTERPRET_F32: u8 = 0xBC;
-const F32_REINTERPRET_I32: u8 = 0xBE;
+const F64_EQ: u8 = 0x61;
+const F64_LT: u8 = 0x63;
+const F64_LE: u8 = 0x65;
+const F64_ADD: u8 = 0xA0;
+const F64_SUB: u8 = 0xA1;
+const F64_MUL: u8 = 0xA2;
+const F64_CONVERT_I32_S: u8 = 0xB7;
+const I64_REINTERPRET_F64: u8 = 0xBD;
+const F64_REINTERPRET_I64: u8 = 0xBF;
 
 /// SIMD opcodes (after the 0xFD prefix).
 mod simd {
@@ -131,9 +127,11 @@ const TMP: u32 = 8;
 /// VU0's address, for its macro instructions (whose code uses locals up to
 /// 18: see `vu_jit::macro_upper`).
 const VU0: u32 = 9;
-/// An f32: the FPU's divisor (after the VU's locals, see `Gen::locals`).
+/// Two f64s for the FPU (after the VU's locals, see `Gen::locals`): a
+/// divisor, a result being cut to the PS2's (`f64_to_ps2`).
 const COND_F: u32 = 19;
-const F32: u8 = 0x7D;
+const RES_F: u32 = 20;
+const F64: u8 = 0x7C;
 const _: () = assert!(COND_F == 3 + MACRO_I32_LOCALS + MACRO_V128_LOCALS);
 
 /// Where the state compiled blocks read directly is, in the emulator's
@@ -385,51 +383,122 @@ impl Gen {
         self.code.if_().i32_const(index as i32 + 1).op(op::RETURN).op(op::END);
     }
 
-    /// The bits on the stack (i32) as the PS2 has them: the largest
-    /// exponent is ±max, denormals are ±0 (`fpu::value`, and `fpu::result`
-    /// on a result's bits).
-    fn ps2_float(&mut self) {
+    /// The PS2 float on the stack (its bits, i32) as an f64, as
+    /// `fpu::to_f64` makes it: the largest exponent ordinary, denormals 0.
+    fn ps2_to_f64(&mut self) {
+        let sign = |g: &mut Self| {
+            g.code
+                .local_get(TMP)
+                .i32_const(i32::MIN)
+                .op(op::I32_AND)
+                .op(op::I64_EXTEND_I32_U)
+                .i64_const(32)
+                .op(op::I64_SHL);
+        };
         self.code
             .local_tee(TMP)
             .i32_const(0x7F80_0000)
             .op(op::I32_AND)
             .local_set(PA);
-        // ±max
+        // Exponent and mantissa moved to the f64's places, rebiased.
         self.code
             .local_get(TMP)
-            .i32_const(i32::MIN)
+            .i32_const(0x7FFF_FFFF)
             .op(op::I32_AND)
-            .i32_const(0x7F7F_FFFF)
+            .op(op::I64_EXTEND_I32_U)
+            .i64_const(29)
+            .op(op::I64_SHL)
+            .i64_const((1023 - 127) << 52)
+            .op(op::I64_ADD);
+        sign(self);
+        self.code.op(op::I64_OR);
+        // ±0 if the exponent is 0.
+        sign(self);
+        self.code.local_get(PA).op(op::SELECT).op(F64_REINTERPRET_I64);
+    }
+
+    /// The f64 on the stack as a PS2 float's bits (i32), as `fpu::from_f64`
+    /// makes them: rounded toward zero, ±max (0x7FFFFFFF) beyond the
+    /// largest exponent, ±0 below the smallest.
+    fn f64_to_ps2(&mut self) {
+        let bits = |g: &mut Self, shift: i64| {
+            g.code
+                .local_get(RES_F)
+                .op(I64_REINTERPRET_F64)
+                .i64_const(shift)
+                .op(op::I64_SHR_U)
+                .op(op::I32_WRAP_I64);
+        };
+        self.code.local_set(RES_F);
+        bits(self, 32);
+        self.code.i32_const(i32::MIN).op(op::I32_AND).local_set(TMP);
+        bits(self, 52);
+        self.code
+            .i32_const(0x7FF)
+            .op(op::I32_AND)
+            .i32_const(1023 - 127)
+            .op(op::I32_SUB)
+            .local_set(PA);
+        // ±0, ±max, and the value.
+        self.code.local_get(TMP);
+        self.code.local_get(TMP).i32_const(0x7FFF_FFFF).op(op::I32_OR);
+        self.code
+            .local_get(TMP)
+            .local_get(PA)
+            .i32_const(23)
+            .op(op::I32_SHL)
             .op(op::I32_OR);
-        // ±0 if the exponent is 0, else the bits
-        self.code
-            .local_get(TMP)
-            .i32_const(i32::MIN)
-            .op(op::I32_AND)
-            .local_get(TMP)
-            .local_get(PA)
-            .op(op::I32_EQZ)
-            .op(op::SELECT);
+        bits(self, 29);
+        self.code.i32_const(0x7F_FFFF).op(op::I32_AND).op(op::I32_OR);
         self.code
             .local_get(PA)
-            .i32_const(0x7F80_0000)
-            .op(op::I32_EQ)
+            .i32_const(255)
+            .op(op::I32_GT_S)
+            .op(op::SELECT)
+            .local_get(PA)
+            .i32_const(1)
+            .op(op::I32_LT_S)
             .op(op::SELECT);
     }
 
-    /// Pushes an FPU register (or ACC, at `offset`) as an f32, the PS2's way.
+    /// Pushes an FPU register (or ACC, at `offset`) as an f64, the PS2's
+    /// value.
     fn fpu_operand(&mut self, offset: u32) {
         self.code.local_get(EE).mem(op::I32_LOAD, 2, offset);
-        self.ps2_float();
-        self.code.op(F32_REINTERPRET_I32);
+        self.ps2_to_f64();
     }
 
-    /// Stores the f32 on the stack, clamped the PS2's way, at `offset`.
-    fn fpu_result(&mut self, offset: u32) {
-        self.code.op(I32_REINTERPRET_F32);
-        self.ps2_float();
+    /// Stores the f64 on the stack, cut to the PS2's, at `offset`; with
+    /// `flags` (adds and multiplies), FCR31's O and U cleared, O and SO set
+    /// on overflow (as `Ee::fpu_single`'s `arith`).
+    fn fpu_result(&mut self, offset: u32, flags: bool) {
+        self.f64_to_ps2();
         self.code.local_set(VA);
         self.code.local_get(EE).local_get(VA).mem(op::I32_STORE, 2, offset);
+        if flags {
+            self.fpu_overflow_flags();
+        }
+    }
+
+    /// FCR31's O and U cleared, O and SO set if the last `f64_to_ps2` went
+    /// beyond the largest exponent (PA above 255).
+    fn fpu_overflow_flags(&mut self) {
+        let fcr31 = (offset_of!(Ee, fpu) + offset_of!(super::super::fpu::Fpu, fcr31)) as u32;
+        let (o, u, so) = (super::super::fpu::O, super::super::fpu::U, super::super::fpu::SO);
+        self.code
+            .local_get(EE)
+            .local_get(EE)
+            .mem(op::I32_LOAD, 2, fcr31)
+            .i32_const(!(o | u) as i32)
+            .op(op::I32_AND)
+            .i32_const((o | so) as i32)
+            .i32_const(0)
+            .local_get(PA)
+            .i32_const(255)
+            .op(op::I32_GT_S)
+            .op(op::SELECT)
+            .op(op::I32_OR)
+            .mem(op::I32_STORE, 2, fcr31);
     }
 
     /// COP1's single-precision instructions, as `Ee::fpu_single` does them
@@ -448,43 +517,12 @@ impl Gen {
             0x00..=0x02 | 0x18..=0x1A => {
                 self.fpu_operand(fpr(fs));
                 self.fpu_operand(fpr(ft));
-                self.code.op([F32_ADD, F32_SUB, F32_MUL][(funct & 3) as usize]);
-                self.fpu_result(if funct < 0x18 { fpr(fd) } else { acc });
+                self.code.op([F64_ADD, F64_SUB, F64_MUL][(funct & 3) as usize]);
+                self.fpu_result(if funct < 0x18 { fpr(fd) } else { acc }, true);
             }
-            // DIV: by zero, ±max with the operands' signs.
-            0x03 => {
-                self.fpu_operand(fpr(ft));
-                self.code.local_set(COND_F);
-                self.code
-                    .local_get(COND_F)
-                    .op(F32_CONST)
-                    .bytes
-                    .extend_from_slice(&0f32.to_le_bytes());
-                self.code.op(F32_EQ).if_();
-                self.code
-                    .local_get(EE)
-                    .local_get(EE)
-                    .mem(op::I32_LOAD, 2, fpr(fs))
-                    .local_get(EE)
-                    .mem(op::I32_LOAD, 2, fpr(ft))
-                    .op(op::I32_XOR)
-                    .i32_const(i32::MIN)
-                    .op(op::I32_AND)
-                    .i32_const(0x7F7F_FFFF)
-                    .op(op::I32_OR)
-                    .mem(op::I32_STORE, 2, fpr(fd));
-                self.code.op(op::ELSE);
-                self.fpu_operand(fpr(fs));
-                self.code.local_get(COND_F).op(F32_DIV);
-                self.fpu_result(fpr(fd));
-                self.code.op(op::END);
-            }
-            // SQRT: of |ft|.
-            0x04 => {
-                self.fpu_operand(fpr(ft));
-                self.code.op(F32_ABS).op(F32_SQRT);
-                self.fpu_result(fpr(fd));
-            }
+            // DIV, SQRT (rounded to nearest, with FCR31's I and D): the
+            // interpreter's.
+            0x03 | 0x04 => return false,
             // ABS, MOV, NEG: the bits.
             0x05..=0x07 => {
                 self.code.local_get(EE).local_get(EE).mem(op::I32_LOAD, 2, fpr(fs));
@@ -499,43 +537,41 @@ impl Gen {
                 }
                 self.code.mem(op::I32_STORE, 2, fpr(fd));
             }
-            // RSQRT: fs / sqrt(|ft|), max if that is 0.
-            0x16 => {
-                self.fpu_operand(fpr(ft));
-                self.code.op(F32_ABS).op(F32_SQRT).local_set(COND_F);
-                self.code
-                    .local_get(COND_F)
-                    .op(F32_CONST)
-                    .bytes
-                    .extend_from_slice(&0f32.to_le_bytes());
-                self.code.op(F32_EQ).if_();
-                self.code
-                    .local_get(EE)
-                    .i32_const(0x7F7F_FFFF)
-                    .mem(op::I32_STORE, 2, fpr(fd));
-                self.code.op(op::ELSE);
-                self.fpu_operand(fpr(fs));
-                self.code.local_get(COND_F).op(F32_DIV);
-                self.fpu_result(fpr(fd));
-                self.code.op(op::END);
-            }
-            // MADD, MSUB (to fd); MADDA, MSUBA (to ACC): ACC ± fs×ft.
+            // RSQRT: the interpreter's (as DIV).
+            0x16 => return false,
+            // MADD, MSUB (to fd); MADDA, MSUBA (to ACC): ACC ± fs×ft, the
+            // product as the PS2 has it; one beyond ±max is the result
+            // (negated for MSUB).
             0x1C..=0x1F => {
-                self.fpu_operand(acc);
+                let dest = if funct < 0x1E { fpr(fd) } else { acc };
                 self.fpu_operand(fpr(fs));
                 self.fpu_operand(fpr(ft));
-                self.code.op(F32_MUL);
-                self.code.op(if funct & 1 == 0 { F32_ADD } else { F32_SUB });
-                self.fpu_result(if funct < 0x1E { fpr(fd) } else { acc });
+                self.code.op(F64_MUL);
+                self.f64_to_ps2();
+                self.code.local_set(VA);
+                self.code.local_get(PA).i32_const(255).op(op::I32_GT_S).if_();
+                self.code.local_get(EE).local_get(VA);
+                if funct & 1 != 0 {
+                    self.code.i32_const(i32::MIN).op(op::I32_XOR);
+                }
+                self.code.mem(op::I32_STORE, 2, dest);
+                self.fpu_overflow_flags();
+                self.code.op(op::ELSE);
+                self.fpu_operand(acc);
+                self.code.local_get(VA);
+                self.ps2_to_f64();
+                self.code.op(if funct & 1 == 0 { F64_ADD } else { F64_SUB });
+                self.fpu_result(dest, true);
+                self.code.op(op::END);
             }
             // CVT.W.S: truncating, saturating.
             0x24 => {
                 self.code.local_get(EE);
                 self.fpu_operand(fpr(fs));
-                self.code.op(0xFC).op(0x00); // i32.trunc_sat_f32_s
+                self.code.op(0xFC).op(0x02); // i32.trunc_sat_f64_s
                 self.code.mem(op::I32_STORE, 2, fpr(fd));
             }
-            // C.F; C.EQ, C.LT, C.LE.
+            // C.F; C.EQ, C.LT, C.LE: the PS2's values (as f64s) ordered.
             0x30 | 0x32 | 0x34 | 0x36 => {
                 self.code.local_get(EE).local_get(EE).mem(op::I32_LOAD, 2, fcr31);
                 self.code.i32_const(!C).op(op::I32_AND);
@@ -543,9 +579,9 @@ impl Gen {
                     self.fpu_operand(fpr(fs));
                     self.fpu_operand(fpr(ft));
                     self.code.op(match funct {
-                        0x32 => F32_EQ,
-                        0x34 => F32_LT,
-                        _ => F32_LE,
+                        0x32 => F64_EQ,
+                        0x34 => F64_LT,
+                        _ => F64_LE,
                     });
                     self.code.i32_const(23).op(op::I32_SHL).op(op::I32_OR);
                 }
@@ -563,8 +599,8 @@ impl Gen {
         self.code
             .local_get(EE)
             .mem(op::I32_LOAD, 2, fpr(fs))
-            .op(F32_CONVERT_I32_S);
-        self.fpu_result(fpr(fd));
+            .op(F64_CONVERT_I32_S);
+        self.fpu_result(fpr(fd), false);
     }
 
     /// A SIMD instruction (after the 0xFD prefix).
@@ -1322,7 +1358,7 @@ pub fn compile(src: &Source, exec: u32, layout: Layout) -> Option<Compiled> {
     }
     g.code.op(op::END);
     let locals = if g.vu0 {
-        vec![(MACRO_I32_LOCALS, I32), (MACRO_V128_LOCALS, V128_TYPE), (1, F32)]
+        vec![(MACRO_I32_LOCALS, I32), (MACRO_V128_LOCALS, V128_TYPE), (2, F64)]
     } else {
         vec![(6, I32)]
     };

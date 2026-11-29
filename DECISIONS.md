@@ -938,3 +938,39 @@ Two things Grand Theft Auto: Vice City's sound driver (SAMPMAN2) measures before
 - **Auto-DMA** moved a whole transfer (a half of the looping buffer, 2048 bytes) at its start, MADR left at its start, and completed once the core had played all but 256 samples: MADR read only 0 or 0x800 into the buffer. Now it moves a block (1024 bytes: 256 samples of each side) at a time, MADR past it, as the console does (`IopBus::adma_block`): the first at once when the core has nothing, then one each time the core's output position crosses 256 samples (the core asks then, and until it gets one: `adma_due`); the transfer completes with its last block. ADMAS turned off empties the core's input (its samples and its request): a transfer started again moves its first block at once. A test follows MADR through two halves and a restart.
 - **Checked.** Vice City gets past its loading screens (the pictures PCSX2 shows, some 15 s later). Over the library (a minute each, against the build before D113 and D114): besides the two GTAs, three games change. Sitting Ducks loads for longer, to its menu at 45 s rather than 20 s (PCSX2 is still loading at 50 s). Grooverider shows the same menus, its animations at other points from 28 s. Midnight Club 3 differs by a few pixels in its last picture. The others give the same pictures every second.
 - **Not changed:** BCR, which the console counts down as blocks move; no game read here looks at it.
+
+## D115. The VIFs as the hardware tests have them
+
+The ps2autotests suite runs small EE programs whose output a real console recorded (github.com/unknownbrackets/ps2autotests; run with `ELF=` in the boot example, `Ee::exec_elf`). Its VIF tests found these differences, all fixed in `vif.rs`:
+
+- **UNPACK V2** writes x, y, x, y (it left z and w); **V3** writes the next element of its input as w, read and not used up, when it is in the word already read (it left w).
+- **STCYCL's WL 0** is 256: a filling UNPACK of 256 vectors from one input (it was 1). The COL register a masked lane takes is the write cycle's (C3 from the fourth), as before.
+- **STMOD 3** (undocumented) writes the data as it is and keeps it in the row, which a lane masked to the row then repeats.
+- **A code's IRQ bit** stalls the VIF, but its channel goes on into the VIF's FIFO (8 quadwords on VIF0, 16 on VIF1: `Vif::fifo_words`) before it waits: a short transfer completes with the rest of its codes held (it stopped at once). **MARK's IRQ bit** interrupts without a stall, and MARK sets STAT's MRK.
+- **The VIF's registers** read from the VIF (`Vif::read_reg`): STAT's VPS (1 waiting for a code's data, 2 stalled with codes held), NUM (the vectors an UNPACK still waits for), CYCLE, MODE, MASK, CODE, ITOPS, BASE, OFST, TOPS, the ROW and COL registers (most were what the EE last wrote, or nothing).
+- **Checked.** dma/vif: basic, mskpath3, stcycl, stmod and intstall pass; unpack differs only in V3-32's w (its next word comes in the next quadword: unwritten). Over the library (50 games, a minute each, against the same build without the change): only Midnight Club 3 changes, its menu's animation at other points from 36 s.
+
+## D116. The FPU rounds and saturates as the console does
+
+`fpu.rs` did f32 arithmetic on values clamped to IEEE's range: the largest exponent was ±0x7F7FFFFF, results rounded to nearest. The console (ps2autotests' cpu/ee_fpu) treats the largest exponent as an ordinary one, saturates at ±0x7FFFFFFF, and rounds toward zero; DIV, SQRT and RSQRT round to nearest.
+
+- **Now** values go to f64 (which holds every PS2 float exactly, `fpu::to_f64`), and results come back cut to 23 bits of mantissa (`fpu::from_f64`; `fpu::nearest` first for DIV, SQRT, RSQRT, the latter dividing by the square root rounded so), beyond the largest exponent ±0x7FFFFFFF, below the smallest ±0. A MADD or MSUB whose product overflows gives that product's ±max (negated for MSUB), whatever ACC holds. MAX and MIN order -0 below +0; the C.cond compares order values (±0 equal, the largest exponent ordinary). CVT.S.W rounds toward zero.
+- **FCR31** keeps its flags: O and SO on an add's or multiply's overflow (O and U cleared first), D and SD on a division by zero, I and SI on 0/0 and on a negative square root (I and D cleared first); U never (the console sets none in its underflow case). Its bits 0 and 24 read 1; CFC1 and CTC1 take FCR0 for registers below 16, FCR31 above.
+- **The compiler** (`jit/compile.rs`) does the same in WebAssembly: f64 operands from the PS2's bits, results cut by bit operations, FCR31's O updated inline; DIV, SQRT and RSQRT go to the interpreter, as MAX and MIN did. Compiled and interpreted consoles stay the same (`check-ps2-compiler.mjs`, BIOS, Kya, Jak II); Kya runs as fast.
+- **Checked.** cpu/ee_fpu: arithmetic, compare, convert, fcr, transfer pass (branch and branchdelay too, with D117). Left: MUL's and MADD's product is one unit low when the second operand's mantissa is all ones (1 × 0x3FFFFFFF is 0x3FFFFFFE, 0x3FFFFFFF × 1 is 0x3FFFFFFF: the multiplier's own way), and a few RSQRTs of the largest values.
+- **Over the library** (50 games, a minute each, against the same build without the change): 30 games show the same screens, their animations at other points (rounding reaches their physics and animation); none breaks. Jak and Daxter's and Jak II's memory card notices now show all their text, as in PCSX2: a half-transparent box drawn behind the last line took its depth from the games' own float code (see the 2026-11-29 investigation), and hid the text where our rounding made that depth larger.
+
+## D117. A branch in a branch's delay slot
+
+The EE counted a branch's target and its link from `pc`, which, while an instruction runs, is the next one to run already: for a branch in a taken branch's delay slot, the first one's target. Now from the instruction's own address (`Ee::after`). The console then runs the first branch's target as the second's delay slot and goes to the second's target (cpu/ee branchdelay: BEQ, and BC1TL). BC1F and BC1T, not likely, take the next instruction in memory as their delay slot there instead (cpu/ee_fpu branchdelay).
+
+- **Checked.** Both tests pass; compiled and interpreted consoles stay the same (BIOS, Kya, Jak II). Over the library (50 games, a minute each, with D118, against the same build without either): the same pictures every second.
+
+## D118. Smaller differences the hardware tests found
+
+- **MMI.** PEXT5 and PPAC5 (1-5-5-5 colours to bytes and back) and PMADDUW (unsigned, as PMADDW) were missing. PHMADH and PHMSBH write all of LO and HI: words 1 and 3 get the upper products (their complements for PHMSBH), as the console leaves them. cpu/ee_simd: all four tests pass.
+- **VU0's control registers through CTC2 and CFC2.** The MAC flags are read-only; R takes 23 bits; 19 and 24 (reserved) read 0x2E30 and 0x0C0C; CMSAR1 reads back what was written (`Bus::cmsar1`). cpu/vu0_macro transfer passes.
+- **The scratchpad channels.** SADR keeps a quadword's address in the 16 KiB (`& 0x3FF0`) and MADR no SPR bit, as written. dma/spr normal passes.
+- **COP0's performance counters.** MFPS reads PCCR whatever its specifier; MTPS writes it only through specifier 0, its CTE, event and mode bits (0x800FFBFE). cpu/ee_cop0 performance passes.
+- **The harness** prints the IOP's tty writes whole, as ps2link's tty takes them (the BIOS's takes less, and FILEIO then dropped the rest of a program's write): the EE kernel's thread and interrupt tests and the GS's signal and label tests, which seemed not to finish, pass.
+- **Checked.** 50 of the suite's 55 EE tests pass. Left: the FPU's multiplier (a unit low with some operands) and a few RSQRTs, V3-32's w in UNPACK, and VU1's EFU functions and its "triace" test, whose arithmetic rounds toward zero on the console (the VUs here round to nearest).

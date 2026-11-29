@@ -53,6 +53,17 @@ pub struct Cop0 {
     pub(super) pages: super::tlb::PageTable,
 }
 
+/// PCCR's bits written by MTPS: CTE and the two counters' event and mode
+/// fields (ps2autotests' cpu/ee_cop0 performance).
+const PCCR_WRITTEN: u32 = 0x800F_FBFE;
+
+/// Register 25's register for MFPS/MTPS and MFPC/MTPC's low bits: PCCR for
+/// any MFPS specifier (bit 0 clear), else PCR0 or PCR1 by the specifier's
+/// parity.
+fn perf_index(low: u32) -> usize {
+    if low & 1 == 0 { 0 } else { 1 + ((low >> 1) & 1) as usize }
+}
+
 impl Cop0 {
     pub fn new() -> Self {
         let mut regs = [0; 32];
@@ -146,7 +157,7 @@ impl Cop0 {
     pub fn read(&self, reg: u32, low: u32) -> u32 {
         match reg as usize {
             24 => self.debug[(low & 7) as usize],
-            25 => self.perf[((low >> 1) & 1) as usize + usize::from(low & 1 == 1)],
+            25 => self.perf[perf_index(low)],
             r => self.regs[r],
         }
     }
@@ -169,7 +180,14 @@ impl Cop0 {
                 self.regs[CAUSE] = (self.regs[CAUSE] & !0x300) | (v & 0x300);
             }
             24 => self.debug[(low & 7) as usize] = v,
-            25 => self.perf[((low >> 1) & 1) as usize + usize::from(low & 1 == 1)] = v,
+            // MTPS: PCCR only through specifier 0, its writable bits (CTE
+            // and the events' fields); MTPC: either counter.
+            25 if low & 1 == 0 => {
+                if low == 0 {
+                    self.perf[0] = v & PCCR_WRITTEN;
+                }
+            }
+            25 => self.perf[perf_index(low)] = v,
             r => self.regs[r] = v,
         }
     }

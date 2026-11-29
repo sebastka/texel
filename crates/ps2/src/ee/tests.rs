@@ -159,7 +159,8 @@ fn fpu_saturates() {
         3,
         |ee, _| ee.gpr[1] = u128::from(f32::MAX.to_bits()),
     );
-    assert_eq!(ee.fpu.fpr[1], 0x7F7F_FFFF);
+    // ±max is 0x7FFFFFFF (the largest exponent is an ordinary one).
+    assert_eq!(ee.fpu.fpr[1], 0x7FFF_FFFF);
     assert_eq!(ee.fpu.fpr[2], i32::MAX as u32);
 }
 

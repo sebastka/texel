@@ -150,6 +150,10 @@ pub struct Bus {
     pub vu1q: crate::vu1q::Vu1Queue,
     /// CMSAR0: where VCALLMSR starts VU0.
     pub cmsar0: u32,
+    /// VU1's CMSAR1, as CFC2 reads it back (its write starts VU1). Not in
+    /// save states.
+    #[serde(skip)]
+    pub cmsar1: u32,
     /// The IOP's memory and devices, which the EE reaches too: its RAM
     /// at 0x1C000000, and the SIF.
     pub iop: IopBus,
@@ -268,6 +272,7 @@ impl Bus {
             ipu: Default::default(),
             vu1q: Default::default(),
             cmsar0: 0,
+            cmsar1: 0,
             iop: IopBus::new(bios),
             sif0_end: false,
             chain_end: [false; 10],
@@ -638,6 +643,25 @@ impl Bus {
     }
 
     fn hw_read32(&mut self, pa: u32) -> u32 {
+        // The VIFs' registers they keep (`Vif::read_reg`): STAT's VPS, INT
+        // (bit 11) after a code with its IRQ bit, VIS (bit 10) while that
+        // stalls the VIF; CODE, the last VIFcode (Batman: Vengeance's
+        // interrupt lifts VIF1's stall only after its own marker code);
+        // NUM, CYCLE and the like.
+        let vif = match pa {
+            VIF0_STAT..0x1000_3980 => Some(&self.vif0),
+            VIF1_STAT..0x1000_3D80 => Some(&self.vif1),
+            _ => None,
+        };
+        if let Some(v) = vif.and_then(|vif| vif.read_reg(pa & 0x3FF)) {
+            // STAT's bits written (FDR, the direction), with the VIF's.
+            let written = if pa & 0x3FF == 0 {
+                self.regs.get(&pa).copied().unwrap_or(0)
+            } else {
+                0
+            };
+            return written | v;
+        }
         match pa {
             0x1000_0000..0x1000_2000 => self.timers.read(pa - 0x1000_0000),
             INTC_STAT => self.intc.stat,
@@ -664,16 +688,6 @@ impl Bus {
                 stat
             }
             SIO_ISR => 0,
-            // The VIFs' STAT: INT (bit 11) after a code with its IRQ bit,
-            // VIS (bit 10) while that stalls the VIF.
-            VIF0_STAT | VIF1_STAT => {
-                let vif = if pa == VIF0_STAT { &self.vif0 } else { &self.vif1 };
-                self.regs.get(&pa).copied().unwrap_or(0) | u32::from(vif.int) << 11 | u32::from(vif.stalled) << 10
-            }
-            // The VIFs' CODE: the last VIFcode. Batman: Vengeance's
-            // interrupt lifts VIF1's stall only after its own marker code.
-            VIF0_CODE => self.vif0.code,
-            VIF1_CODE => self.vif1.code,
             IPU_CMD => self.ipu.read_cmd().0,
             IPU_CMD_HI => u32::from(self.ipu.read_cmd().1) << 31,
             IPU_CTRL => self.ipu.read_ctrl(),
@@ -707,6 +721,14 @@ impl Bus {
     fn hw_write32(&mut self, pa: u32, value: u32) {
         match pa {
             0x1000_0000..0x1000_2000 => self.timers.write(pa - 0x1000_0000, value),
+            // The scratchpad channels' SADR: a quadword in its 16 KiB; their
+            // MADR: no SPR bit (ps2autotests' dma/spr normal).
+            0x1000_D080 | 0x1000_D480 => {
+                self.regs.insert(pa, value & 0x3FF0);
+            }
+            0x1000_D010 | 0x1000_D410 => {
+                self.regs.insert(pa, value & 0x7FFF_FFFF);
+            }
             // FBRST: RST drops what the VIF was doing; STC lifts the stall
             // a code's IRQ bit left (and STAT's INT), the words held
             // meanwhile go on, then the channel's DMA.
@@ -896,7 +918,7 @@ const VIF1_STAT: u32 = 0x1000_3C00;
 const VIF1_FBRST: u32 = 0x1000_3C10;
 const VIF0_ERR: u32 = 0x1000_3820;
 const VIF1_ERR: u32 = 0x1000_3C20;
-const VIF0_CODE: u32 = 0x1000_3880;
+#[cfg(test)]
 const VIF1_CODE: u32 = 0x1000_3C80;
 const IPU_CMD: u32 = 0x1000_2000;
 const IPU_CMD_HI: u32 = 0x1000_2004;
@@ -1239,8 +1261,9 @@ impl Bus {
         let mut in_run = 0;
         for _ in 0..0x40_0000 {
             // A VIF stalled by a code's IRQ bit takes no more: the channel
-            // waits, until STC (see `hw_write32`).
-            if ch <= 1 && self.vif_mut(ch).stalled {
+            // fills its FIFO (`Vif::held`), then waits until STC (see
+            // `hw_write32`). A short transfer ends so, its rest in the FIFO.
+            if ch <= 1 && self.vif_mut(ch).stalled && self.vif_mut(ch).held.len() + 4 > self.vif_mut(ch).fifo_words() {
                 return;
             }
             let chcr = self.reg(base);
