@@ -7,7 +7,7 @@
 //! blocks of code are also compiled to WebAssembly (`jit`).
 
 mod cop0;
-mod fpu;
+pub(crate) mod fpu;
 pub mod jit;
 mod mmi;
 mod tlb;

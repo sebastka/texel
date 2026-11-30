@@ -721,6 +721,14 @@ impl Bus {
     fn hw_write32(&mut self, pa: u32, value: u32) {
         match pa {
             0x1000_0000..0x1000_2000 => self.timers.write(pa - 0x1000_0000, value),
+            // The VIFs' MARK, written by the EE: its value, and STAT's MRK
+            // cleared. Games read it back to tell their frame's last MARK
+            // code (True Crime's VIF1 interrupt flips the frame on 0xFFFF).
+            0x1000_3830 | 0x1000_3C30 => {
+                let vif = self.vif_mut(u32::from(pa == 0x1000_3C30));
+                vif.mark = value & 0xFFFF;
+                vif.mrk = false;
+            }
             // The scratchpad channels' SADR: a quadword in its 16 KiB; their
             // MADR: no SPR bit (ps2autotests' dma/spr normal).
             0x1000_D080 | 0x1000_D480 => {

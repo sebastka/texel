@@ -974,3 +974,19 @@ The EE counted a branch's target and its link from `pc`, which, while an instruc
 - **COP0's performance counters.** MFPS reads PCCR whatever its specifier; MTPS writes it only through specifier 0, its CTE, event and mode bits (0x800FFBFE). cpu/ee_cop0 performance passes.
 - **The harness** prints the IOP's tty writes whole, as ps2link's tty takes them (the BIOS's takes less, and FILEIO then dropped the rest of a program's write): the EE kernel's thread and interrupt tests and the GS's signal and label tests, which seemed not to finish, pass.
 - **Checked.** 50 of the suite's 55 EE tests pass. Left: the FPU's multiplier (a unit low with some operands) and a few RSQRTs, V3-32's w in UNPACK, and VU1's EFU functions and its "triace" test, whose arithmetic rounds toward zero on the console (the VUs here round to nearest).
+
+## D119. The VUs round toward zero; the EFU follows the manual
+
+The VUs' arithmetic was f32's, rounded to nearest. The console's rounds toward zero, like its FPU (D116; ps2autotests' vu tests).
+
+- **Now** the upper instructions' adds, subtracts and multiplies (and MADD's and OPMSUB's products, rounded before the add) are done in f64, exact for one operation, their mantissa cut to the f32's, then converted (`vu::rz`, `add`, `sub`, `mul`): rounded toward zero, the range as before (beyond it ±infinity, which `res` clamps and flags as overflow). ITOF rounds toward zero too. The compiled code does the same with f64x2 lanes, two at a time (`Emitter::rz_binary`), and stays the same as the interpreter (`check-ps2-vu.mjs`, Kya and Jak II, 10 s each); the browser runs Jak's benchmark about 1% slower (14.7-14.9 fps against 14.8-15.0).
+- **The EFU** (interpreted, compiled code calls it) computes as the console does where that could be fitted to the hardware test's results: values as the FPU takes them, ESUM, ESADD and ERSADD summed in order with each step rounded toward zero (exact), quotients and square roots rounded to nearest (most exact, a unit off for a few), and EATAN, EATANxy, EATANxz, ESIN and EEXP from the manual's series and constants (closer than the host's functions, a few units off: the unit's own precision). Overflow is ±0x7FFFFFFF.
+- **Checked.** vu/games triace differs by one value in one unit (was two), vu/lower efu by 122 lines (was 236): the series and a few roots.
+- **Over the library** (50 games, a minute each, against the same build without the change): 19 games show the same screens, their animations or geometry a little off from 3 s to 45 s on (the Jak games, Kya, the Raymans the most); none breaks.
+
+## D120. VIF MARK reads back
+
+The EE read the VIFs' MARK register as what it last wrote there; a MARK code's value went nowhere it could see. Now MARK reads the VIF's (`Vif::read_reg`), set by MARK codes and by the EE's writes (which clear STAT's MRK too).
+
+- **True Crime: Streets of LA** chains its path 3 transfers from VIF1's interrupt and flips a frame when that interrupt reads MARK 0xFFFF: reading 0, it never flipped, and its renderer waited for good on its title screen, presses ignored. It reaches its main menu now, as in PCSX2 (at 40 s). A test reads a MARK code's value back.
+- **Checked.** Over the library (50 games, a minute each, against the same build without the change): only True Crime changes.

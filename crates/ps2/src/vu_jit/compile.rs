@@ -60,12 +60,14 @@ mod simd {
     pub const I32X4_SHR_S: u32 = 0xAC;
     pub const I32X4_SUB: u32 = 0xB1;
     pub const F32X4_NEG: u32 = 0xE1;
-    pub const F32X4_ADD: u32 = 0xE4;
-    pub const F32X4_SUB: u32 = 0xE5;
+    pub const F32X4_DEMOTE_F64X2_ZERO: u32 = 0x5E;
+    pub const F64X2_PROMOTE_LOW_F32X4: u32 = 0x5F;
+    pub const F64X2_ADD: u32 = 0xF0;
+    pub const F64X2_SUB: u32 = 0xF1;
+    pub const F64X2_MUL: u32 = 0xF2;
+    pub const F64X2_CONVERT_LOW_I32X4_S: u32 = 0xFE;
     pub const F32X4_MUL: u32 = 0xE6;
-    pub const F32X4_DIV: u32 = 0xE7;
     pub const I32X4_TRUNC_SAT_F32X4_S: u32 = 0xF8;
-    pub const F32X4_CONVERT_I32X4_S: u32 = 0xFA;
 }
 
 /// The function's parameters and locals.
@@ -491,6 +493,45 @@ impl Emitter {
         }
     }
 
+    /// The two f32x4 on the stack, `a` `op` `b` (an f64x2 operation),
+    /// rounded toward zero as `vu::rz` does: two lanes at a time in f64
+    /// (exact), the mantissa cut to the f32's, then converted. Uses VX,
+    /// VY and VZ.
+    fn rz_binary(&mut self, op64: u32) {
+        self.code.local_set(VZ).local_set(VY);
+        for half in 0..2 {
+            for v in [VY, VZ] {
+                self.code.local_get(v);
+                if half == 1 {
+                    self.code.local_get(v);
+                    self.shuffle([2, 3, 2, 3]);
+                }
+                self.simd(simd::F64X2_PROMOTE_LOW_F32X4);
+            }
+            self.simd(op64);
+            self.rz_demote();
+            if half == 0 {
+                self.code.local_set(VX);
+            }
+        }
+        self.halves_joined();
+    }
+
+    /// The f64x2 on the stack, its mantissas cut to f32's, as f32s in
+    /// lanes 0 and 1.
+    fn rz_demote(&mut self) {
+        self.v128_const([0xE000_0000_u32 as i32, -1, 0xE000_0000_u32 as i32, -1]);
+        self.simd(simd::AND);
+        self.simd(simd::F32X4_DEMOTE_F64X2_ZERO);
+    }
+
+    /// VX's lanes 0 and 1, then those of the vector on the stack.
+    fn halves_joined(&mut self) {
+        self.code.local_set(VY);
+        self.code.local_get(VX).local_get(VY);
+        self.shuffle([0, 1, 4, 5]);
+    }
+
     fn lane_op(&mut self, opcode: u32, lane: u32) {
         self.simd(opcode);
         self.code.bytes.push(lane as u8);
@@ -638,10 +679,10 @@ impl Emitter {
             Op::Add | Op::Sub | Op::Mul => {
                 self.code.local_get(VS);
                 self.operand(src);
-                self.simd(match op {
-                    Op::Add => simd::F32X4_ADD,
-                    Op::Sub => simd::F32X4_SUB,
-                    _ => simd::F32X4_MUL,
+                self.rz_binary(match op {
+                    Op::Add => simd::F64X2_ADD,
+                    Op::Sub => simd::F64X2_SUB,
+                    _ => simd::F64X2_MUL,
                 });
             }
             Op::Madd | Op::Msub => {
@@ -649,11 +690,11 @@ impl Emitter {
                 self.sanitize();
                 self.code.local_get(VS);
                 self.operand(src);
-                self.simd(simd::F32X4_MUL);
-                self.simd(if matches!(op, Op::Madd) {
-                    simd::F32X4_ADD
+                self.rz_binary(simd::F64X2_MUL);
+                self.rz_binary(if matches!(op, Op::Madd) {
+                    simd::F64X2_ADD
                 } else {
-                    simd::F32X4_SUB
+                    simd::F64X2_SUB
                 });
             }
         }
@@ -1051,13 +1092,13 @@ impl Emitter {
         self.shuffle([1, 2, 0, 3]);
         self.code.local_get(VT).local_get(VT);
         self.shuffle([2, 0, 1, 3]);
-        self.simd(simd::F32X4_MUL);
+        self.rz_binary(simd::F64X2_MUL);
         self.code.op(op::I32_CONST);
         wasm::sleb(&mut self.code.bytes, 0);
         self.code.op(F32_REINTERPRET_I32);
         self.lane_op(simd::F32X4_REPLACE, 3);
         if sub {
-            self.simd(simd::F32X4_SUB);
+            self.rz_binary(simd::F64X2_SUB);
         }
         self.result_with_flags();
     }
@@ -1071,11 +1112,26 @@ impl Emitter {
             0x0C..=0x0F => (Op::Msub, Src::Lane(bc)),
             // ITOF0/4/12/15: fs's raw bits, as integers.
             0x10..=0x13 => {
-                let scale = [1.0f32, 16.0, 4096.0, 32768.0][bc as usize];
+                // In f64 (exact: a power of two), rounded toward zero.
+                let scale = [1.0f64, 16.0, 4096.0, 32768.0][bc as usize];
                 self.load_vu_v128(vf(fs));
-                self.simd(simd::F32X4_CONVERT_I32X4_S);
-                self.splat_i32(scale.to_bits() as i32);
-                self.simd(simd::F32X4_DIV);
+                self.code.local_set(VZ);
+                for half in 0..2 {
+                    self.code.local_get(VZ);
+                    if half == 1 {
+                        self.code.local_get(VZ);
+                        self.shuffle([2, 3, 2, 3]);
+                    }
+                    self.simd(simd::F64X2_CONVERT_LOW_I32X4_S);
+                    let bits = (1.0 / scale).to_bits();
+                    self.v128_const([bits as i32, (bits >> 32) as i32, bits as i32, (bits >> 32) as i32]);
+                    self.simd(simd::F64X2_MUL);
+                    self.rz_demote();
+                    if half == 0 {
+                        self.code.local_set(VX);
+                    }
+                }
+                self.halves_joined();
                 self.sanitize();
                 self.code.local_set(VUP);
                 return Some((Some(ft), mask, false));

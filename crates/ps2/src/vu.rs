@@ -143,6 +143,126 @@ fn minmax(fd: usize, mask: u32, s: [u32; 4], t: [u32; 4], max: bool) -> Option<C
     })
 }
 
+/// An f64 (one operation on f32s, exact) to f32 rounded toward zero, as
+/// the VUs round (ps2autotests' vu tests): its mantissa cut to the f32's,
+/// then converted (exactly, or to ±infinity beyond f32's range, which
+/// `res` clamps).
+#[inline(always)]
+fn rz(v: f64) -> f32 {
+    f64::from_bits(v.to_bits() & !0x1FFF_FFFF) as f32
+}
+
+#[inline(always)]
+fn add(a: f32, b: f32) -> f32 {
+    rz(f64::from(a) + f64::from(b))
+}
+
+#[inline(always)]
+fn sub(a: f32, b: f32) -> f32 {
+    rz(f64::from(a) - f64::from(b))
+}
+
+/// A product rounded so (MADD and the like add it rounded already).
+#[inline(always)]
+fn mul(a: f32, b: f32) -> f32 {
+    rz(f64::from(a) * f64::from(b))
+}
+
+/// The EFU's operations (`op`: the lower special opcode, 0x70-0x7E) on a
+/// register (`v`) or one of its fields (`e`), as the console computes them
+/// (ps2autotests' vu/lower efu): values as the FPU takes them (the largest
+/// exponent ordinary), sums and products rounded toward zero, step by step
+/// in the order given; quotients and square roots to nearest; the
+/// manual's series for EATAN, ESIN, EEXP (with its constants); ±0x7FFFFFFF
+/// past the largest. The sums match the console exactly; the rest mostly,
+/// the series to a few units (the unit's own precision).
+fn efu(op: u32, v: [u32; 4], e: u32) -> Option<u32> {
+    use crate::ee::fpu::{from_f64, nearest, to_f64};
+    let x = v.map(to_f64);
+    let e = to_f64(e);
+    let rz = |a: f64| to_f64(from_f64(a));
+    let rn = |a: f64| to_f64(from_f64(nearest(a)));
+    let max = |sign_of: f64| {
+        if sign_of.is_sign_negative() {
+            0xFFFF_FFFF
+        } else {
+            0x7FFF_FFFF
+        }
+    };
+    let squares = || rz(rz(rz(x[0] * x[0]) + rz(x[1] * x[1])) + rz(x[2] * x[2]));
+    let recip = |d: f64| if d == 0.0 { max(d) } else { from_f64(nearest(1.0 / d)) };
+    // arctan(num / den) as the manual has it: t = num / den, the odd
+    // powers of t against T1-T8, plus π/4.
+    let atan = |num: f64, den: f64| {
+        const T: [u32; 8] = [
+            0x3F7F_FFF5,
+            0xBEAA_A61C,
+            0x3E4C_40A6,
+            0xBE0E_6C63,
+            0x3DC5_77DF,
+            0xBD65_01C4,
+            0x3CB3_1652,
+            0xBB84_D7E7,
+        ];
+        let t = if den == 0.0 { to_f64(max(num)) } else { rn(num / den) };
+        let t2 = rz(t * t);
+        let (mut p, mut acc) = (t, rz(to_f64(T[0]) * t));
+        for &c in &T[1..] {
+            p = rz(p * t2);
+            acc = rz(acc + rz(to_f64(c) * p));
+        }
+        from_f64(acc + to_f64(0x3F49_0FDB))
+    };
+    Some(match op {
+        // ESADD, ERSADD, ELENG, ERLENG.
+        0x70 => from_f64(squares()),
+        0x71 => recip(squares()),
+        0x72 => from_f64(nearest(squares().sqrt())),
+        0x73 => recip(rn(squares().sqrt())),
+        // EATANxy, EATANxz: arctan(y/x), arctan(z/x), with t = (y-x)/(y+x).
+        0x74 => atan(rz(x[1] - x[0]), rz(x[1] + x[0])),
+        0x75 => atan(rz(x[2] - x[0]), rz(x[2] + x[0])),
+        // ESUM.
+        0x76 => from_f64(rz(rz(x[0] + x[1]) + x[2]) + x[3]),
+        // ESQRT, ERSQRT, ERCPR.
+        0x78 => from_f64(nearest(e.abs().sqrt())),
+        0x79 => recip(rn(e.abs().sqrt())),
+        0x7A => recip(e),
+        // ESIN: S1-S5 against the odd powers.
+        0x7C => {
+            const S: [u32; 5] = [0x3F80_0000, 0xBE2A_AAA4, 0x3C08_873E, 0xB94F_B21F, 0x362E_9C14];
+            let x2 = rz(e * e);
+            let (mut p, mut acc) = (e, rz(to_f64(S[0]) * e));
+            for &c in &S[1..] {
+                p = rz(p * x2);
+                acc = rz(acc + rz(to_f64(c) * p));
+            }
+            from_f64(acc)
+        }
+        // EATAN: t = (x-1)/(x+1).
+        0x7D => atan(rz(e - 1.0), rz(e + 1.0)),
+        // EEXP: exp(-x) = 1 / (1 + E1 x + ... + E6 x^6)^4.
+        0x7E => {
+            const E: [u32; 6] = [
+                0x3E7F_FFA8,
+                0x3D00_07F4,
+                0x3B29_D3FF,
+                0x3933_E553,
+                0x36B6_3510,
+                0x3539_61AC,
+            ];
+            let (mut p, mut acc) = (e, rz(1.0 + rz(to_f64(E[0]) * e)));
+            for &c in &E[1..] {
+                p = rz(p * e);
+                acc = rz(acc + rz(to_f64(c) * p));
+            }
+            let a2 = rz(acc * acc);
+            recip(rz(a2 * a2))
+        }
+        _ => return None,
+    })
+}
+
 /// A result, clamped the PS2 way; and its flags (zero, sign, underflow,
 /// overflow).
 #[inline]
@@ -645,35 +765,35 @@ impl Vu {
         };
         let fdr = Some(fd);
         match funct {
-            0x00..=0x03 => to(fdr, lanes(|k| s[k] + broadcast[k])),
-            0x04..=0x07 => to(fdr, lanes(|k| s[k] - broadcast[k])),
-            0x08..=0x0B => to(fdr, lanes(|k| acc[k] + s[k] * broadcast[k])),
-            0x0C..=0x0F => to(fdr, lanes(|k| acc[k] - s[k] * broadcast[k])),
+            0x00..=0x03 => to(fdr, lanes(|k| add(s[k], broadcast[k]))),
+            0x04..=0x07 => to(fdr, lanes(|k| sub(s[k], broadcast[k]))),
+            0x08..=0x0B => to(fdr, lanes(|k| add(acc[k], mul(s[k], broadcast[k])))),
+            0x0C..=0x0F => to(fdr, lanes(|k| sub(acc[k], mul(s[k], broadcast[k])))),
             0x10..=0x13 => minmax(fd, mask, raw_s, [raw_t[bc]; 4], true),
             0x14..=0x17 => minmax(fd, mask, raw_s, [raw_t[bc]; 4], false),
-            0x18..=0x1B => to(fdr, lanes(|k| s[k] * broadcast[k])),
-            0x1C => to(fdr, lanes(|k| s[k] * q[k])),
+            0x18..=0x1B => to(fdr, lanes(|k| mul(s[k], broadcast[k]))),
+            0x1C => to(fdr, lanes(|k| mul(s[k], q[k]))),
             0x1D => minmax(fd, mask, raw_s, [self.i; 4], true),
-            0x1E => to(fdr, lanes(|k| s[k] * iv[k])),
+            0x1E => to(fdr, lanes(|k| mul(s[k], iv[k]))),
             0x1F => minmax(fd, mask, raw_s, [self.i; 4], false),
-            0x20 => to(fdr, lanes(|k| s[k] + q[k])),
-            0x21 => to(fdr, lanes(|k| acc[k] + s[k] * q[k])),
-            0x22 => to(fdr, lanes(|k| s[k] + iv[k])),
-            0x23 => to(fdr, lanes(|k| acc[k] + s[k] * iv[k])),
-            0x24 => to(fdr, lanes(|k| s[k] - q[k])),
-            0x25 => to(fdr, lanes(|k| acc[k] - s[k] * q[k])),
-            0x26 => to(fdr, lanes(|k| s[k] - iv[k])),
-            0x27 => to(fdr, lanes(|k| acc[k] - s[k] * iv[k])),
-            0x28 => to(fdr, lanes(|k| s[k] + t[k])),
-            0x29 => to(fdr, lanes(|k| acc[k] + s[k] * t[k])),
-            0x2A => to(fdr, lanes(|k| s[k] * t[k])),
+            0x20 => to(fdr, lanes(|k| add(s[k], q[k]))),
+            0x21 => to(fdr, lanes(|k| add(acc[k], mul(s[k], q[k])))),
+            0x22 => to(fdr, lanes(|k| add(s[k], iv[k]))),
+            0x23 => to(fdr, lanes(|k| add(acc[k], mul(s[k], iv[k])))),
+            0x24 => to(fdr, lanes(|k| sub(s[k], q[k]))),
+            0x25 => to(fdr, lanes(|k| sub(acc[k], mul(s[k], q[k])))),
+            0x26 => to(fdr, lanes(|k| sub(s[k], iv[k]))),
+            0x27 => to(fdr, lanes(|k| sub(acc[k], mul(s[k], iv[k])))),
+            0x28 => to(fdr, lanes(|k| add(s[k], t[k]))),
+            0x29 => to(fdr, lanes(|k| add(acc[k], mul(s[k], t[k])))),
+            0x2A => to(fdr, lanes(|k| mul(s[k], t[k]))),
             0x2B => minmax(fd, mask, raw_s, raw_t, true),
-            0x2C => to(fdr, lanes(|k| s[k] - t[k])),
-            0x2D => to(fdr, lanes(|k| acc[k] - s[k] * t[k])),
+            0x2C => to(fdr, lanes(|k| sub(s[k], t[k]))),
+            0x2D => to(fdr, lanes(|k| sub(acc[k], mul(s[k], t[k])))),
             0x2E => {
                 // OPMSUB: fd.xyz = ACC.xyz - fs.yzx * ft.zxy.
-                let cross = [s[1] * t[2], s[2] * t[0], s[0] * t[1], 0.0];
-                to(fdr, lanes(|k| acc[k] - cross[k]))
+                let cross = [mul(s[1], t[2]), mul(s[2], t[0]), mul(s[0], t[1]), 0.0];
+                to(fdr, lanes(|k| sub(acc[k], cross[k])))
             }
             0x2F => minmax(fd, mask, raw_s, raw_t, false),
             0x3C..=0x3F => {
@@ -716,14 +836,14 @@ impl Vu {
             })
         };
         match op {
-            0x00..=0x03 => to_acc(lanes(|k| s[k] + broadcast[k])),
-            0x04..=0x07 => to_acc(lanes(|k| s[k] - broadcast[k])),
-            0x08..=0x0B => to_acc(lanes(|k| acc[k] + s[k] * broadcast[k])),
-            0x0C..=0x0F => to_acc(lanes(|k| acc[k] - s[k] * broadcast[k])),
+            0x00..=0x03 => to_acc(lanes(|k| add(s[k], broadcast[k]))),
+            0x04..=0x07 => to_acc(lanes(|k| sub(s[k], broadcast[k]))),
+            0x08..=0x0B => to_acc(lanes(|k| add(acc[k], mul(s[k], broadcast[k])))),
+            0x0C..=0x0F => to_acc(lanes(|k| sub(acc[k], mul(s[k], broadcast[k])))),
             // ITOF0/4/12/15.
             0x10..=0x13 => {
                 let scale = [1.0, 16.0, 4096.0, 32768.0][(op & 3) as usize];
-                plain(ft, self.vf[fs].map(|w| res(w as i32 as f32 / scale).0))
+                plain(ft, self.vf[fs].map(|w| res(rz(f64::from(w as i32) / scale)).0))
             }
             // FTOI0/4/12/15: truncating, saturating.
             0x14..=0x17 => {
@@ -736,10 +856,10 @@ impl Vu {
                     }),
                 )
             }
-            0x18..=0x1B => to_acc(lanes(|k| s[k] * broadcast[k])),
-            0x1C => to_acc(lanes(|k| s[k] * q[k])),
+            0x18..=0x1B => to_acc(lanes(|k| mul(s[k], broadcast[k]))),
+            0x1C => to_acc(lanes(|k| mul(s[k], q[k]))),
             0x1D => plain(ft, self.vf[fs].map(|w| w & 0x7FFF_FFFF)),
-            0x1E => to_acc(lanes(|k| s[k] * iv[k])),
+            0x1E => to_acc(lanes(|k| mul(s[k], iv[k]))),
             0x1F => {
                 // CLIP: fs.xyz against ±|ft.w|, 6 new bits under the old ones.
                 let w = t[3].abs();
@@ -752,22 +872,22 @@ impl Vu {
                 self.clip = ((self.clip << 6) | bits) & 0xFF_FFFF;
                 None
             }
-            0x20 => to_acc(lanes(|k| s[k] + q[k])),
-            0x21 => to_acc(lanes(|k| acc[k] + s[k] * q[k])),
-            0x22 => to_acc(lanes(|k| s[k] + iv[k])),
-            0x23 => to_acc(lanes(|k| acc[k] + s[k] * iv[k])),
-            0x24 => to_acc(lanes(|k| s[k] - q[k])),
-            0x25 => to_acc(lanes(|k| acc[k] - s[k] * q[k])),
-            0x26 => to_acc(lanes(|k| s[k] - iv[k])),
-            0x27 => to_acc(lanes(|k| acc[k] - s[k] * iv[k])),
-            0x28 => to_acc(lanes(|k| s[k] + t[k])),
-            0x29 => to_acc(lanes(|k| acc[k] + s[k] * t[k])),
-            0x2A => to_acc(lanes(|k| s[k] * t[k])),
-            0x2C => to_acc(lanes(|k| s[k] - t[k])),
-            0x2D => to_acc(lanes(|k| acc[k] - s[k] * t[k])),
+            0x20 => to_acc(lanes(|k| add(s[k], q[k]))),
+            0x21 => to_acc(lanes(|k| add(acc[k], mul(s[k], q[k])))),
+            0x22 => to_acc(lanes(|k| add(s[k], iv[k]))),
+            0x23 => to_acc(lanes(|k| add(acc[k], mul(s[k], iv[k])))),
+            0x24 => to_acc(lanes(|k| sub(s[k], q[k]))),
+            0x25 => to_acc(lanes(|k| sub(acc[k], mul(s[k], q[k])))),
+            0x26 => to_acc(lanes(|k| sub(s[k], iv[k]))),
+            0x27 => to_acc(lanes(|k| sub(acc[k], mul(s[k], iv[k])))),
+            0x28 => to_acc(lanes(|k| add(s[k], t[k]))),
+            0x29 => to_acc(lanes(|k| add(acc[k], mul(s[k], t[k])))),
+            0x2A => to_acc(lanes(|k| mul(s[k], t[k]))),
+            0x2C => to_acc(lanes(|k| sub(s[k], t[k]))),
+            0x2D => to_acc(lanes(|k| sub(acc[k], mul(s[k], t[k])))),
             0x2E => {
                 // OPMULA: ACC.xyz = fs.yzx * ft.zxy.
-                let cross = [s[1] * t[2], s[2] * t[0], s[0] * t[1], 0.0];
+                let cross = [mul(s[1], t[2]), mul(s[2], t[0]), mul(s[0], t[1]), 0.0];
                 to_acc(lanes(|k| cross[k]))
             }
             // NOP, and the rest.
@@ -1039,8 +1159,6 @@ impl Vu {
             // waits for the one under way (it lands first).
             0x70..=0x7E => {
                 self.land_p(true);
-                let v = vfs.map(val);
-                let e = val(vfs[fsf]);
                 let latency = match op {
                     0x70 => 11,
                     0x71 | 0x72 | 0x79 => 18,
@@ -1050,23 +1168,10 @@ impl Vu {
                     0x7E => 44,
                     _ => 12,
                 };
-                let p = match op {
-                    0x70 => v[0] * v[0] + v[1] * v[1] + v[2] * v[2],
-                    0x71 => 1.0 / (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]),
-                    0x72 => (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt(),
-                    0x73 => 1.0 / (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt(),
-                    0x74 => (v[1] / v[0]).atan(),
-                    0x75 => (v[2] / v[0]).atan(),
-                    0x76 => v[0] + v[1] + v[2] + v[3],
-                    0x78 => e.abs().sqrt(),
-                    0x79 => 1.0 / e.abs().sqrt(),
-                    0x7A => 1.0 / e,
-                    0x7C => e.sin(),
-                    0x7D => e.atan(),
-                    0x7E => (-e).exp(),
-                    _ => return,
+                let Some(p) = efu(op, vfs, vfs[fsf]) else {
+                    return;
                 };
-                self.pending_p = Some((res(p).0, self.cycle.wrapping_add(latency)));
+                self.pending_p = Some((p, self.cycle.wrapping_add(latency)));
             }
             _ => {}
         }

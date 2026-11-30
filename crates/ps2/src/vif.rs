@@ -464,7 +464,7 @@ impl Vif {
     }
 
     /// A register the VIF keeps, by its offset in the VIF's block: STAT's
-    /// VPS (waiting for a code's data), MRK, CYCLE, MODE, NUM (vectors left of
+    /// VPS (waiting for a code's data), MRK, MARK, CYCLE, MODE, NUM (vectors left of
     /// an UNPACK; VIF0's 8 bits, VIF1's 10), MASK, the ROW and COL
     /// registers, ITOPS, and VIF1's BASE, OFST and TOPS. Others: `None`.
     pub fn read_reg(&self, offset: u32) -> Option<u32> {
@@ -479,6 +479,8 @@ impl Vif {
                 };
                 vps | u32::from(self.mrk) << 6 | u32::from(self.stalled) << 10 | u32::from(self.int) << 11
             }
+            // MARK: the last MARK code's (or the EE's write).
+            0x30 => self.mark,
             0x40 => (self.cl & 0xFF) | (self.wl & 0xFF) << 8,
             0x50 => self.mode,
             0x60 => self.vectors_left() & if self.index == 0 { 0xFF } else { 0x3FF },
@@ -856,6 +858,7 @@ mod tests {
         feed(&mut vif, &mut vu, &[0x8700_BEEF]);
         assert!(!vif.stalled && vif.int);
         assert_eq!(vif.read_reg(0).map(|stat| stat & 1 << 6), Some(1 << 6));
+        assert_eq!(vif.read_reg(0x30), Some(0xBEEF));
         // UNPACK S-8, 5 vectors, no data yet: VPS 1, NUM 5.
         vif.reset();
         feed(&mut vif, &mut vu, &[0x6205_0000]);
