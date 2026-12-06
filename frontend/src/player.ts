@@ -1,6 +1,6 @@
 // The player: owns the emulator worker, the canvas, audio and input.
 
-import type { Console, GameDetail } from "./api";
+import { api, type Console, type GameDetail } from "./api";
 import { createRing } from "./audio";
 import workletUrl from "./audio-worklet.ts?worker&url";
 import { Input } from "./input";
@@ -169,6 +169,8 @@ export class Player {
   }
 
   private async launch(what: Pick<StartMessage, "console" | "biosId" | "gameId" | "cards" | "cue" | "files" | "sbi" | "room" | "codes">) {
+    // For the administrators' activity log: never in the game's way.
+    if (what.gameId) void api.played(what.gameId).catch(() => undefined);
     const canvas = document.createElement("canvas");
     canvas.width = 640;
     canvas.height = 480;

@@ -20,6 +20,9 @@ pub struct UserRow {
     /// Unix seconds.
     pub created_at: u64,
     pub last_seen_at: Option<u64>,
+    /// Their memory cards, per console.
+    pub cards_ps1: u64,
+    pub cards_ps2: u64,
 }
 
 #[derive(Serialize)]
@@ -497,7 +500,9 @@ impl Db {
         let rows = sqlx::query(
             "SELECT id, name, role, email, oidc_subject, avatar_version, theme, \
              CAST(UNIX_TIMESTAMP(created_at) AS UNSIGNED) AS created_at, \
-             CAST(UNIX_TIMESTAMP(last_seen_at) AS UNSIGNED) AS last_seen_at \
+             CAST(UNIX_TIMESTAMP(last_seen_at) AS UNSIGNED) AS last_seen_at, \
+             (SELECT COUNT(*) FROM cards c WHERE c.user_id = users.id AND c.console = 'ps1') AS cards_ps1, \
+             (SELECT COUNT(*) FROM cards c WHERE c.user_id = users.id AND c.console = 'ps2') AS cards_ps2 \
              FROM users ORDER BY name",
         )
         .fetch_all(&self.pool)
@@ -514,6 +519,8 @@ impl Db {
                     avatar: u.avatar,
                     created_at: r.try_get("created_at")?,
                     last_seen_at: r.try_get("last_seen_at")?,
+                    cards_ps1: r.try_get::<i64, _>("cards_ps1")?.unsigned_abs(),
+                    cards_ps2: r.try_get::<i64, _>("cards_ps2")?.unsigned_abs(),
                 })
             })
             .collect()

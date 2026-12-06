@@ -347,6 +347,11 @@ pub async fn host(
             code
         };
         tracing::info!(%code, "netplay room opened");
+        let entry = crate::activity::Entry {
+            detail: Some(&code),
+            ..Default::default()
+        };
+        crate::activity::record(&state.db, user.id, crate::activity::Kind::OpenedRoom, entry).await;
         member(socket, rx, &state, &code, OPENER).await;
     })
 }
@@ -447,6 +452,14 @@ pub async fn join(
             id
         };
         tracing::info!(%code, id, "netplay member joined");
+        // Guests without an account are not users: only a name.
+        if let Some(user) = &viewer.user {
+            let entry = crate::activity::Entry {
+                detail: Some(&code),
+                ..Default::default()
+            };
+            crate::activity::record(&state.db, user.id, crate::activity::Kind::JoinedRoom, entry).await;
+        }
         member(socket, rx, &state, &code, id).await;
     })
 }

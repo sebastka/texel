@@ -176,13 +176,21 @@ export function biosModels(b: Bios): { retail: string[]; debug: string[] } {
   return { retail: list.filter((m) => m.startsWith("SCPH")), debug: list.filter((m) => m.startsWith("DTL")) };
 }
 
+/** A BIOS image's own name, from its file: the entry of a zip (`dir/x.zip#x.bin`)
+ * or the file, without its directories or extension ("x"). */
+export function biosFileName(file: string): string {
+  const image = file.slice(file.lastIndexOf("#") + 1);
+  const name = image.slice(image.lastIndexOf("/") + 1);
+  return name.replace(/\.(bin|rom|bios?)$/i, "") || name;
+}
+
 export function biosName(b: Bios): string {
   if (b.variant) {
     if (!b.version) return b.variant;
     return `${b.variant} · ${/^\d/.test(b.version) ? "v" : ""}${b.version}`;
   }
   const { retail } = biosModels(b);
-  const base = retail.length ? retail.join(", ") : b.file.split("/").pop() ?? b.file;
+  const base = retail.length ? retail.join(", ") : biosFileName(b.file);
   return `${base} · v${b.version ?? "?"}`;
 }
 

@@ -179,6 +179,47 @@ export interface UserRow {
   avatar: string | null;
   createdAt: number;
   lastSeenAt: number | null;
+  /** Their memory cards, per console. */
+  cardsPs1: number;
+  cardsPs2: number;
+}
+
+/** What a user did (the server's activity.rs), for administrators. */
+export interface ActivityEntry {
+  id: number;
+  /** Unix milliseconds. */
+  at: number;
+  userId: number;
+  user: string;
+  kind:
+    | "signed-in"
+    | "played"
+    | "opened-room"
+    | "joined-room"
+    | "card-created"
+    | "card-renamed"
+    | "card-deleted"
+    | "card-replaced"
+    | "save-deleted"
+    | "save-copied"
+    | "save-moved";
+  gameId: string | null;
+  /** A game's title, a card's name: as named then. */
+  subject: string | null;
+  detail: string | null;
+  /** Whose card it was, when an administrator changed someone else's. */
+  owner: string | null;
+}
+
+/** A game a user played: how often, and when last. */
+export interface PlayedGame {
+  userId: number;
+  user: string;
+  gameId: string;
+  title: string | null;
+  times: number;
+  /** Unix milliseconds. */
+  last: number;
 }
 
 /** The administrators' settings (see the server's settings.rs). */
@@ -241,7 +282,15 @@ export interface SaveState {
 }
 
 /** A card's image: what the emulator inserts and writes back. */
-export const cardUrl = (id: number) => `/api/cards/${id}/data`;
+/** `?user=` for another user's cards (administrators), with more parameters. */
+const owner = (user?: number, more: Record<string, string> = {}) => {
+  const q = new URLSearchParams(more);
+  if (user !== undefined) q.set("user", String(user));
+  const s = q.toString();
+  return s ? `?${s}` : "";
+};
+
+export const cardUrl = (id: number, user?: number) => `/api/cards/${id}/data${owner(user)}`;
 
 /** A code as DuckStation's database gives it (the server parses it). */
 export interface FileCode {
@@ -297,18 +346,32 @@ export const api = {
   createInvite: (note: string) => send<{ id: number; token: string }>("POST", "/api/admin/invites", { note }),
   deleteInvite: (id: number) => send("DELETE", `/api/admin/invites/${id}`),
   /** The user's memory cards (of a console), with their saves. */
-  cards: (console?: Console) => json<Card[]>(console ? `/api/cards?console=${console}` : "/api/cards"),
+  /** The user's cards (`user`: another user's, for administrators, as for
+   * the calls below). */
+  cards: (console?: Console, user?: number) => json<Card[]>(`/api/cards${owner(user, console ? { console } : {})}`),
   /** A new card, formatted. */
-  createCard: (console: Console, name: string) => send<Card>("POST", "/api/cards", { console, name }),
-  renameCard: (id: number, name: string) => send("PATCH", `/api/cards/${id}`, { name }),
-  deleteCard: (id: number) => send("DELETE", `/api/cards/${id}`),
-  deleteSave: (card: number, save: string) => send("DELETE", `/api/cards/${card}/saves/${encodeURIComponent(save)}`),
+  createCard: (console: Console, name: string, user?: number) => send<Card>("POST", `/api/cards${owner(user)}`, { console, name }),
+  renameCard: (id: number, name: string, user?: number) => send("PATCH", `/api/cards/${id}${owner(user)}`, { name }),
+  deleteCard: (id: number, user?: number) => send("DELETE", `/api/cards/${id}${owner(user)}`),
+  deleteSave: (card: number, save: string, user?: number) =>
+    send("DELETE", `/api/cards/${card}/saves/${encodeURIComponent(save)}${owner(user)}`),
   /** Copies (or moves) a save to another card of the same console. */
-  copySave: (card: number, save: string, to: number, move: boolean) =>
-    send("POST", `/api/cards/${card}/saves/${encodeURIComponent(save)}/copy`, { to, move }),
-  /** A whole card image: replaces the card's. */
-  putCard: (id: number, data: ArrayBuffer) => fetch(cardUrl(id), { method: "PUT", body: data }).then(check),
+  copySave: (card: number, save: string, to: number, move: boolean, user?: number) =>
+    send("POST", `/api/cards/${card}/saves/${encodeURIComponent(save)}/copy${owner(user)}`, { to, move }),
+  /** A whole card image, from a file the user chose: replaces the card's. */
+  uploadCard: (id: number, data: ArrayBuffer, user?: number) =>
+    fetch(`/api/cards/${id}/data${owner(user, { upload: "1" })}`, { method: "PUT", body: data }).then(check),
   cardUrl,
+  /** A game started here (for the administrators' activity log). */
+  played: (game: string) => send("POST", `/api/games/${encodeURIComponent(game)}/played`),
+  /** The latest activity (of a user, or everyone's), before an entry. */
+  activity: (q: { user?: number; before?: number; limit?: number } = {}) => {
+    const p = new URLSearchParams();
+    for (const [k, v] of Object.entries(q)) if (v !== undefined) p.set(k, String(v));
+    return json<ActivityEntry[]>(`/api/admin/activity${p.size ? `?${p}` : ""}`);
+  },
+  /** The games played (by a user, or by each). */
+  playedGames: (user?: number) => json<PlayedGame[]>(`/api/admin/played${owner(user)}`),
   /** Records the cards a game is played with, chosen again next time. */
   setGameCards: (game: string, cards: [number | null, number | null]) =>
     send("PUT", `/api/games/${encodeURIComponent(game)}/cards`, { cards }),

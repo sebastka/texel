@@ -64,6 +64,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/admin/invites", get(auth::list_invites).post(auth::create_invite))
         .route("/admin/invites/{id}", axum::routing::delete(auth::delete_invite))
         .route("/admin/settings", get(crate::settings::get).put(crate::settings::put))
+        .route("/admin/activity", get(crate::activity::list))
+        .route("/admin/played", get(crate::activity::played))
         .route(
             "/cards",
             get(list_cards).post(create_card).layer(DefaultBodyLimit::max(4096)),
@@ -98,6 +100,7 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/games/{id}/cards",
             axum::routing::put(put_game_cards).layer(DefaultBodyLimit::max(4096)),
         )
+        .route("/games/{id}/played", post(crate::activity::game_started))
         .route("/games/{id}/states", get(list_states))
         .route("/games/{id}/bios", axum::routing::put(put_bios))
         .route(
@@ -938,6 +941,48 @@ fn no_store(mut resp: Response) -> Response {
 #[derive(serde::Deserialize)]
 struct CardsQuery {
     console: Option<Console>,
+    /// Another user's (administrators).
+    user: Option<u64>,
+}
+
+/// Whose cards a request is about.
+#[derive(serde::Deserialize)]
+struct OwnerQuery {
+    /// Another user's (administrators); else the user's own.
+    user: Option<u64>,
+    /// A card's image: a file the user chose (logged), not the emulator's.
+    #[serde(default)]
+    upload: bool,
+}
+
+/// The user whose cards a request is about: the user's own, or, for an
+/// administrator, anyone's.
+fn card_owner(user: &auth::User, asked: Option<u64>) -> Result<u64, Box<Response>> {
+    match asked {
+        None => Ok(user.id),
+        Some(id) if id == user.id || user.role == auth::Role::Admin => Ok(id),
+        Some(_) => Err(Box::new(
+            (StatusCode::FORBIDDEN, "another user's memory cards: for administrators").into_response(),
+        )),
+    }
+}
+
+/// A change to a card, in the activity log.
+async fn card_changed(
+    state: &AppState,
+    user: u64,
+    owner: u64,
+    kind: crate::activity::Kind,
+    card: &str,
+    detail: Option<&str>,
+) {
+    let entry = crate::activity::Entry {
+        subject: Some(card),
+        detail,
+        owner: Some(owner),
+        ..Default::default()
+    };
+    crate::activity::record(&state.db, user, kind, entry).await;
 }
 
 /// The user's cards (of a console, or all), with their saves.
@@ -946,13 +991,17 @@ async fn list_cards(
     CurrentUser(user, _): CurrentUser,
     Query(q): Query<CardsQuery>,
 ) -> Response {
+    let owner = match card_owner(&user, q.user) {
+        Ok(o) => o,
+        Err(r) => return *r,
+    };
     let consoles = match q.console {
         Some(c) => vec![c],
         None => vec![Console::Ps1, Console::Ps2],
     };
     let mut out = Vec::new();
     for c in consoles {
-        match state.db.cards(user.id, console_key(c)).await {
+        match state.db.cards(owner, console_key(c)).await {
             Ok(cards) => out.extend(cards.into_iter().map(|(meta, data)| card_json(meta, &data))),
             Err(e) => return db_error("listing memory cards", &e),
         }
@@ -970,13 +1019,18 @@ struct NewCard {
 async fn create_card(
     State(state): AppStateRef,
     CurrentUser(user, _): CurrentUser,
+    Query(q): Query<OwnerQuery>,
     Json(req): Json<NewCard>,
 ) -> Response {
+    let owner = match card_owner(&user, q.user) {
+        Ok(o) => o,
+        Err(r) => return *r,
+    };
     let Some(name) = card_name(&req.name) else {
         return (StatusCode::BAD_REQUEST, "a card needs a name").into_response();
     };
     let console = console_key(req.console);
-    match state.db.count_cards(user.id, console).await {
+    match state.db.count_cards(owner, console).await {
         Ok(n) if n >= MAX_CARDS => {
             return (StatusCode::CONFLICT, format!("at most {MAX_CARDS} cards per console")).into_response();
         }
@@ -984,9 +1038,12 @@ async fn create_card(
         Err(e) => return db_error("counting memory cards", &e),
     }
     let data = crate::cards::blank(req.console);
-    match state.db.create_card(user.id, console, &name, &data).await {
-        Ok(id) => match state.db.card(user.id, id).await {
-            Ok(Some((meta, data))) => (StatusCode::CREATED, Json(card_json(meta, &data))).into_response(),
+    match state.db.create_card(owner, console, &name, &data).await {
+        Ok(id) => match state.db.card(owner, id).await {
+            Ok(Some((meta, data))) => {
+                card_changed(&state, user.id, owner, crate::activity::Kind::CardCreated, &name, None).await;
+                (StatusCode::CREATED, Json(card_json(meta, &data))).into_response()
+            }
             Ok(None) => not_found("memory card"),
             Err(e) => db_error("reading a memory card", &e),
         },
@@ -1003,29 +1060,70 @@ async fn rename_card(
     State(state): AppStateRef,
     CurrentUser(user, _): CurrentUser,
     Path(id): Path<u64>,
+    Query(q): Query<OwnerQuery>,
     Json(req): Json<CardRename>,
 ) -> Response {
+    let owner = match card_owner(&user, q.user) {
+        Ok(o) => o,
+        Err(r) => return *r,
+    };
     let Some(name) = card_name(&req.name) else {
         return (StatusCode::BAD_REQUEST, "a card needs a name").into_response();
     };
-    match state.db.rename_card(user.id, id, &name).await {
-        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+    let before = state.db.card_name(owner, id).await.ok().flatten();
+    match state.db.rename_card(owner, id, &name).await {
+        Ok(true) => {
+            let old = before.as_deref().unwrap_or(&name);
+            card_changed(
+                &state,
+                user.id,
+                owner,
+                crate::activity::Kind::CardRenamed,
+                old,
+                Some(&name),
+            )
+            .await;
+            StatusCode::NO_CONTENT.into_response()
+        }
         Ok(false) => not_found("memory card"),
         Err(e) => db_error("renaming a memory card", &e),
     }
 }
 
-async fn delete_card(State(state): AppStateRef, CurrentUser(user, _): CurrentUser, Path(id): Path<u64>) -> Response {
-    match state.db.delete_card(user.id, id).await {
-        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+async fn delete_card(
+    State(state): AppStateRef,
+    CurrentUser(user, _): CurrentUser,
+    Path(id): Path<u64>,
+    Query(q): Query<OwnerQuery>,
+) -> Response {
+    let owner = match card_owner(&user, q.user) {
+        Ok(o) => o,
+        Err(r) => return *r,
+    };
+    let name = state.db.card_name(owner, id).await.ok().flatten();
+    match state.db.delete_card(owner, id).await {
+        Ok(true) => {
+            let name = name.as_deref().unwrap_or("?");
+            card_changed(&state, user.id, owner, crate::activity::Kind::CardDeleted, name, None).await;
+            StatusCode::NO_CONTENT.into_response()
+        }
         Ok(false) => not_found("memory card"),
         Err(e) => db_error("deleting a memory card", &e),
     }
 }
 
 /// A card's image: what the emulator inserts, or a download.
-async fn get_card_data(State(state): AppStateRef, CurrentUser(user, _): CurrentUser, Path(id): Path<u64>) -> Response {
-    match state.db.card(user.id, id).await {
+async fn get_card_data(
+    State(state): AppStateRef,
+    CurrentUser(user, _): CurrentUser,
+    Path(id): Path<u64>,
+    Query(q): Query<OwnerQuery>,
+) -> Response {
+    let owner = match card_owner(&user, q.user) {
+        Ok(o) => o,
+        Err(r) => return *r,
+    };
+    match state.db.card(owner, id).await {
         Ok(Some((_, data))) => blob(data, "application/octet-stream"),
         Ok(None) => not_found("memory card"),
         Err(e) => db_error("reading a memory card", &e),
@@ -1037,9 +1135,14 @@ async fn put_card_data(
     State(state): AppStateRef,
     CurrentUser(user, _): CurrentUser,
     Path(id): Path<u64>,
+    Query(q): Query<OwnerQuery>,
     body: Bytes,
 ) -> Response {
-    let console = match state.db.card_console(user.id, id).await {
+    let owner = match card_owner(&user, q.user) {
+        Ok(o) => o,
+        Err(r) => return *r,
+    };
+    let console = match state.db.card_console(owner, id).await {
         Ok(Some(c)) => console_of(&c),
         Ok(None) => return not_found("memory card"),
         Err(e) => return db_error("reading a memory card", &e),
@@ -1051,8 +1154,15 @@ async fn put_card_data(
         )
             .into_response();
     }
-    match state.db.put_card(user.id, id, &body).await {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+    match state.db.put_card(owner, id, &body).await {
+        Ok(()) => {
+            if q.upload {
+                let name = state.db.card_name(owner, id).await.ok().flatten();
+                let name = name.as_deref().unwrap_or("?");
+                card_changed(&state, user.id, owner, crate::activity::Kind::CardReplaced, name, None).await;
+            }
+            StatusCode::NO_CONTENT.into_response()
+        }
         Err(e) => db_error("saving a memory card", &e),
     }
 }
@@ -1080,16 +1190,34 @@ async fn delete_save(
     State(state): AppStateRef,
     CurrentUser(user, _): CurrentUser,
     Path((id, save)): Path<(u64, String)>,
+    Query(q): Query<OwnerQuery>,
 ) -> Response {
-    let (console, mut card) = match card_of(&state, user.id, id).await {
+    let owner = match card_owner(&user, q.user) {
+        Ok(o) => o,
+        Err(r) => return *r,
+    };
+    let (console, mut card) = match card_of(&state, owner, id).await {
         Ok(c) => c,
         Err(r) => return *r,
     };
     if let Err(e) = crate::cards::delete(console, &mut card, &save) {
         return card_error(&e);
     }
-    match state.db.put_card(user.id, id, &card).await {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+    match state.db.put_card(owner, id, &card).await {
+        Ok(()) => {
+            let name = state.db.card_name(owner, id).await.ok().flatten();
+            let name = name.as_deref().unwrap_or("?");
+            card_changed(
+                &state,
+                user.id,
+                owner,
+                crate::activity::Kind::SaveDeleted,
+                name,
+                Some(&save),
+            )
+            .await;
+            StatusCode::NO_CONTENT.into_response()
+        }
         Err(e) => db_error("saving a memory card", &e),
     }
 }
@@ -1109,16 +1237,21 @@ async fn copy_save(
     State(state): AppStateRef,
     CurrentUser(user, _): CurrentUser,
     Path((id, save)): Path<(u64, String)>,
+    Query(q): Query<OwnerQuery>,
     Json(req): Json<CopyRequest>,
 ) -> Response {
+    let owner = match card_owner(&user, q.user) {
+        Ok(o) => o,
+        Err(r) => return *r,
+    };
     if req.to == id {
         return (StatusCode::BAD_REQUEST, "the save is already on this card").into_response();
     }
-    let (console, mut from) = match card_of(&state, user.id, id).await {
+    let (console, mut from) = match card_of(&state, owner, id).await {
         Ok(c) => c,
         Err(r) => return *r,
     };
-    let (to_console, to) = match card_of(&state, user.id, req.to).await {
+    let (to_console, to) = match card_of(&state, owner, req.to).await {
         Ok(c) => c,
         Err(r) => return *r,
     };
@@ -1140,12 +1273,32 @@ async fn copy_save(
         if let Err(e) = crate::cards::delete(console, &mut from, &save) {
             return card_error(&e);
         }
-        state.db.put_cards(user.id, [(req.to, &to), (id, &from)]).await
+        state.db.put_cards(owner, [(req.to, &to), (id, &from)]).await
     } else {
-        state.db.put_card(user.id, req.to, &to).await
+        state.db.put_card(owner, req.to, &to).await
     };
     match written {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Ok(()) => {
+            let name = |card| {
+                let db = &state.db;
+                async move {
+                    db.card_name(owner, card)
+                        .await
+                        .ok()
+                        .flatten()
+                        .unwrap_or_else(|| "?".into())
+                }
+            };
+            let (from_name, to_name) = (name(id).await, name(req.to).await);
+            let kind = if req.r#move {
+                crate::activity::Kind::SaveMoved
+            } else {
+                crate::activity::Kind::SaveCopied
+            };
+            let detail = format!("{save} → {to_name}");
+            card_changed(&state, user.id, owner, kind, &from_name, Some(&detail)).await;
+            StatusCode::NO_CONTENT.into_response()
+        }
         Err(e) => db_error("saving a memory card", &e),
     }
 }

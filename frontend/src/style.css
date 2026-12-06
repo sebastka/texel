@@ -2067,3 +2067,11 @@ main.page .error,
 .admin-table td button + button {
   margin-left: 6px;
 }
+
+/* Administration: whose activity is shown. */
+.activity-who {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}

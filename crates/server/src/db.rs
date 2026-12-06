@@ -153,6 +153,16 @@ impl Db {
         )
     }
 
+    pub async fn card_name(&self, user: u64, id: u64) -> anyhow::Result<Option<String>> {
+        Ok(
+            sqlx::query_scalar("SELECT name FROM cards WHERE user_id = ? AND id = ?")
+                .bind(user)
+                .bind(id)
+                .fetch_optional(&self.pool)
+                .await?,
+        )
+    }
+
     pub async fn count_cards(&self, user: u64, console: &str) -> anyhow::Result<u64> {
         let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM cards WHERE user_id = ? AND console = ?")
             .bind(user)

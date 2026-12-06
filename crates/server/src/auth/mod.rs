@@ -504,6 +504,16 @@ pub async fn update_me(
     }
 }
 
+/// A sign-in, in the activity log: `how` "password", "oidc" or "registered".
+async fn signed_in_now(state: &AppState, user: u64, how: &str) {
+    use crate::activity::{Entry, Kind, record};
+    let entry = Entry {
+        detail: Some(how),
+        ..Entry::default()
+    };
+    record(&state.db, user, Kind::SignedIn, entry).await;
+}
+
 fn signed_in(cookie: HeaderValue, user: &User) -> Response {
     let mut resp = Json(user).into_response();
     resp.headers_mut().append(header::SET_COOKIE, cookie);
@@ -538,7 +548,10 @@ pub async fn password_login(State(state): State<Arc<AppState>>, Json(c): Json<Cr
     }
     let user = user.expect("verified: a user");
     match state.auth.start_session(&state.db, user.id, None).await {
-        Ok(cookie) => signed_in(cookie, &user),
+        Ok(cookie) => {
+            signed_in_now(&state, user.id, "password").await;
+            signed_in(cookie, &user)
+        }
         Err(e) => internal("signing in", &e),
     }
 }
@@ -617,7 +630,10 @@ pub async fn register(State(state): State<Arc<AppState>>, Json(r): Json<Registra
         Err(e) => return internal("registering", &e),
     };
     match state.auth.start_session(&state.db, user.id, None).await {
-        Ok(cookie) => signed_in(cookie, &user),
+        Ok(cookie) => {
+            signed_in_now(&state, user.id, "registered").await;
+            signed_in(cookie, &user)
+        }
         Err(e) => internal("signing in", &e),
     }
 }
@@ -830,6 +846,7 @@ pub async fn oidc_callback(
         Ok(c) => c,
         Err(e) => return internal("signing in", &e),
     };
+    signed_in_now(&state, user.id, "oidc").await;
     let mut resp = Redirect::to(&format!("/{return_to}")).into_response();
     let h = resp.headers_mut();
     h.append(header::SET_COOKIE, session);

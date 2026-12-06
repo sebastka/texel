@@ -1,6 +1,7 @@
 //! Texel server: the web app, the BIOS and game library, memory cards, and
 //! game metadata from Redump, libretro and (optionally) IGDB.
 
+mod activity;
 mod api;
 mod auth;
 mod cards;
@@ -353,6 +354,9 @@ async fn background(state: Arc<state::AppState>) {
     loop {
         if let Err(e) = state.db.clean_auth().await {
             tracing::warn!(error = %e, "cleaning sessions up failed");
+        }
+        if let Err(e) = state.db.prune_activity().await {
+            tracing::warn!(error = %e, "pruning activity failed");
         }
         metadata::prefetch(&state).await;
         if state.config.verify {

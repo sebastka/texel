@@ -16,6 +16,7 @@ import {
   biosGames,
   biosKind,
   biosModels,
+  biosFileName,
   biosName,
   biosRelevance,
   firstSentence,
@@ -317,7 +318,8 @@ export interface Shell {
   games: () => GameListItem[];
   stopPlayer: () => void;
   /** One tab per console, under a page's title. */
-  consoleTabs: (page: "games" | "bios" | "cards", active: Console, count: (c: Console) => number) => HTMLElement;
+  /** `suffix`: after the console in the tabs' links (another user's cards: `/<id>`). */
+  consoleTabs: (page: "games" | "bios" | "cards", active: Console, count: (c: Console) => number, suffix?: string) => HTMLElement;
 }
 
 const shell: Shell = {
@@ -343,14 +345,14 @@ const shell: Shell = {
 };
 
 /** One tab per console, under a page's title: `#/games/ps2`, `#/bios/ps1`... */
-function consoleTabs(page: "games" | "bios" | "cards", active: Console, count: (c: Console) => number) {
+function consoleTabs(page: "games" | "bios" | "cards", active: Console, count: (c: Console) => number, suffix = "") {
   return h(
     "nav.subtabs",
     { "aria-label": "Console" },
     ...CONSOLES.map(({ id, name }) =>
       h(
         `a.subtab${id === active ? ".active" : ""}`,
-        id === active ? { href: `#/${page}/${id}`, "aria-current": "page" } : { href: `#/${page}/${id}` },
+        id === active ? { href: `#/${page}/${id}${suffix}`, "aria-current": "page" } : { href: `#/${page}/${id}${suffix}` },
         name,
         h("span.subtab-count", {}, String(count(id))),
       ),
@@ -1171,7 +1173,7 @@ function renderBios(platform: Console = shownConsole) {
     const isPreferred = preferred.get(b.region)?.id === b.id;
     const n = biosGames(b, games);
     // The version has its own column.
-    const name = b.variant ?? (retail.join(", ") || b.file.split("/").pop() || b.file);
+    const name = b.variant ?? (retail.join(", ") || biosFileName(b.file));
     const defaultBadge = isPreferred
       ? h(
           "span.badge.accent",
@@ -1891,7 +1893,9 @@ function route() {
   if (view === "cards") {
     stopPlayer();
     shownConsole = parseConsole(id);
-    void renderCards(shell, shownConsole);
+    // Another user's (administrators): #/cards/<console>/<user id>.
+    const owner = extra && /^\d+$/.test(extra) ? Number(extra) : undefined;
+    void renderCards(shell, shownConsole, owner);
   } else if (view === "admin") {
     stopPlayer();
     void renderAdmin(shell);

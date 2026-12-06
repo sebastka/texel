@@ -1,13 +1,62 @@
 // Administration: invitations (tokens handed over to friends, who type
-// them when registering), users (reset tokens, deletion), and features
-// still being tried out (the server's settings).
+// them when registering), users (reset tokens, deletion, their memory
+// cards), what they do (the activity log, the games they play), and
+// features still being tried out (the server's settings).
 
 import { avatar } from "./account-menu";
-import { ApiError, api, type InviteRow, type Settings, type UserRow } from "./api";
+import { ApiError, api, type ActivityEntry, type InviteRow, type PlayedGame, type Settings, type UserRow } from "./api";
 import { h } from "./dom";
 import type { Shell } from "./main";
 
 const when = (secs: number | null) => (secs ? new Date(secs * 1000).toLocaleString() : "—");
+
+const quoted = (s: string | null) => `“${s ?? "?"}”`;
+
+/** An activity entry, in words. */
+function describe(e: ActivityEntry): string {
+  const card = quoted(e.subject);
+  const text = (() => {
+    switch (e.kind) {
+      case "signed-in":
+        return e.detail === "registered"
+          ? "Registered"
+          : e.detail === "oidc"
+            ? "Signed in with the sign-in provider"
+            : "Signed in with a password";
+      case "played":
+        return `Played ${e.subject ?? e.gameId ?? "a game"}`;
+      case "opened-room":
+        return `Opened room ${e.detail ?? ""}`;
+      case "joined-room":
+        return `Joined room ${e.detail ?? ""}`;
+      case "card-created":
+        return `Created the card ${card}`;
+      case "card-renamed":
+        return `Renamed the card ${card} to ${quoted(e.detail)}`;
+      case "card-deleted":
+        return `Deleted the card ${card}`;
+      case "card-replaced":
+        return `Replaced the card ${card} with a file`;
+      case "save-deleted":
+        return `Deleted the save ${e.detail ?? "?"} from ${card}`;
+      case "save-copied":
+      case "save-moved": {
+        const [save, to] = (e.detail ?? "").split(" → ");
+        return `${e.kind === "save-moved" ? "Moved" : "Copied"} the save ${save || "?"} from ${card} to ${quoted(to ?? null)}`;
+      }
+      default:
+        return e.kind;
+    }
+  })();
+  return e.owner ? `${text} (${e.owner}'s)` : text;
+}
+
+/** A user's cards, as a link to them. */
+function cardsCell(u: UserRow): Node {
+  const parts = [u.cardsPs1 ? `${u.cardsPs1} PS1` : null, u.cardsPs2 ? `${u.cardsPs2} PS2` : null].filter(Boolean);
+  if (!parts.length) return h("span.muted", {}, "—");
+  return h("a", { href: `#/cards/${u.cardsPs1 ? "ps1" : "ps2"}/${u.id}`, title: `${u.name}'s memory cards: see and manage them` }, parts.join(" · "));
+}
 
 /** A token just created: shown once, with its link and copy buttons. */
 function tokenBox(token: string, what: string): HTMLElement {
@@ -145,6 +194,7 @@ export async function renderAdmin(shell: Shell) {
       h("td", { "data-label": "Signs in with" }, u.kind === "oidc" ? "Sign-in provider" : (u.email ?? "—")),
       h("td", { "data-label": "Since" }, when(u.createdAt)),
       h("td", { "data-label": "Last seen" }, when(u.lastSeenAt)),
+      h("td", { "data-label": "Memory cards" }, cardsCell(u)),
       h(
         "td",
         {},
@@ -172,6 +222,7 @@ export async function renderAdmin(shell: Shell) {
       invitesBody.replaceChildren(...invites.map(inviteRow));
       usersBody.replaceChildren(...users.map(userRow));
       renderFeatures(settings);
+      activity.users(users);
     } catch (e) {
       fail(e);
     }
@@ -179,6 +230,8 @@ export async function renderAdmin(shell: Shell) {
 
   const table = (heads: string[], body: HTMLElement) =>
     h("div.table-wrap", {}, h("table.admin-table", {}, h("thead", {}, h("tr", {}, ...heads.map((t) => h("th", {}, t)))), body));
+
+  const activity = activitySection(table, fail);
 
   shell.app.replaceChildren(
     shell.header("admin"),
@@ -218,11 +271,88 @@ export async function renderAdmin(shell: Shell) {
         "Administrators are the sign-in provider's users the configuration names; everyone else is a guest. " +
           "Deleting a user deletes their memory cards and save states.",
       ),
-      table(["Name", "Signs in with", "Since", "Last seen", ""], usersBody),
+      table(["Name", "Signs in with", "Since", "Last seen", "Memory cards", ""], usersBody),
+      h("h2", {}, "Activity"),
+      h(
+        "p.muted",
+        {},
+        "What users do: sign-ins, games started, rooms, and changes to memory cards (theirs, or an administrator's " +
+          "to someone else's). What games write to their cards as they save is not listed. Kept a year.",
+      ),
+      activity.element,
       h("h2", {}, "Features"),
       h("p.muted", {}, "Features still being tried out: off until turned on here, for everyone."),
       features,
     ),
   );
   await refresh();
+  await activity.load();
+}
+
+/** The activity log and the games played, of everyone or of a user. */
+function activitySection(table: (heads: string[], body: HTMLElement) => HTMLElement, fail: (e: unknown) => void) {
+  const who = h("select", { "aria-label": "Whose activity" }, h("option", { value: "" }, "Everyone")) as HTMLSelectElement;
+  const playedBody = h("tbody");
+  const logBody = h("tbody");
+  const playedWrap = h("div");
+  const more = h("button.ghost.small-button", { hidden: true }, "Older…") as HTMLButtonElement;
+  const PAGE = 100;
+  let oldest: number | undefined;
+  const user = () => (who.value ? Number(who.value) : undefined);
+  const at = (ms: number) => new Date(ms).toLocaleString();
+
+  const playedRow = (p: PlayedGame, everyone: boolean) =>
+    h(
+      "tr",
+      {},
+      everyone ? h("td", { "data-label": "User" }, p.user) : null,
+      h("td", { "data-label": "Game" }, p.title ?? p.gameId),
+      h("td.num", { "data-label": "Times" }, String(p.times)),
+      h("td", { "data-label": "Last" }, at(p.last)),
+    );
+  const logRow = (e: ActivityEntry) =>
+    h("tr", {}, h("td.nowrap", { "data-label": "When" }, at(e.at)), h("td", { "data-label": "User" }, e.user), h("td", { "data-label": "What" }, describe(e)));
+
+  async function page(reset: boolean) {
+    try {
+      const entries = await api.activity({ user: user(), before: reset ? undefined : oldest, limit: PAGE });
+      if (reset) logBody.replaceChildren();
+      logBody.append(...entries.map(logRow));
+      if (!logBody.childElementCount) logBody.append(h("tr", {}, h("td.muted", { colSpan: 3 }, "Nothing yet.")));
+      oldest = entries.at(-1)?.id;
+      more.hidden = entries.length < PAGE;
+    } catch (e) {
+      fail(e);
+    }
+  }
+
+  async function load() {
+    const everyone = user() === undefined;
+    try {
+      const played = await api.playedGames(user());
+      playedWrap.replaceChildren(
+        h("h3", {}, "Games played"),
+        played.length
+          ? table(everyone ? ["User", "Game", "Times", "Last"] : ["Game", "Times", "Last"], playedBody)
+          : h("p.muted", {}, "None yet."),
+      );
+      playedBody.replaceChildren(...played.map((p) => playedRow(p, everyone)));
+    } catch (e) {
+      fail(e);
+    }
+    await page(true);
+  }
+
+  who.onchange = () => void load();
+  more.onclick = () => void page(false);
+  return {
+    element: h("div.activity", {}, h("label.activity-who", {}, "Whose ", who), playedWrap, h("h3", {}, "Log"), table(["When", "User", "What"], logBody), more),
+    load,
+    /** The users to choose from (kept when the list is drawn again). */
+    users(list: UserRow[]) {
+      const chosen = who.value;
+      who.replaceChildren(h("option", { value: "" }, "Everyone"), ...list.map((u) => h("option", { value: String(u.id) }, u.name)));
+      who.value = chosen;
+    },
+  };
 }

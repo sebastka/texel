@@ -2,6 +2,7 @@
 // whichever game they play (chosen before it starts). Here: creating,
 // renaming and deleting cards, and their saves (with their icons): delete
 // a save, copy or move it to another card, download or replace a card.
+// Administrators see and manage anyone's, the same way (`owner`).
 
 import { ApiError, api, type Card, type CardSave, type Console } from "./api";
 import { h } from "./dom";
@@ -52,7 +53,10 @@ function confirmButton(label: string, run: () => void): HTMLElement {
   return b;
 }
 
-export async function renderCards(shell: Shell, platform: Console) {
+/** `owner`: another user's cards (administrators). */
+export async function renderCards(shell: Shell, platform: Console, owner?: number) {
+  const me = shell.me();
+  const user = owner !== undefined && owner !== me?.id ? owner : undefined;
   const status = h("p.error", { hidden: true, role: "alert" });
   const fail = (e: unknown) => {
     status.textContent = e instanceof ApiError ? e.message : String(e);
@@ -61,7 +65,7 @@ export async function renderCards(shell: Shell, platform: Console) {
   const body = h("div.cards", {}, h("p.muted", {}, "Loading…"));
   const tabs = h("div");
   const name = h("input", { placeholder: "Name", maxLength: 64, required: true, "aria-label": "New card's name" });
-  const reload = () => void renderCards(shell, platform);
+  const reload = () => void renderCards(shell, platform, user);
   const act = async (what: () => Promise<unknown>) => {
     status.hidden = true;
     try {
@@ -77,24 +81,28 @@ export async function renderCards(shell: Shell, platform: Console) {
       onsubmit: (e: Event) => {
         e.preventDefault();
         const n = name.value.trim();
-        if (n) void act(() => api.createCard(platform, n));
+        if (n) void act(() => api.createCard(platform, n, user));
       },
     },
     name,
     h("button.primary", { type: "submit" }, "New card"),
   );
+  const title = h("h1", {}, "Memory cards");
   shell.app.replaceChildren(
     shell.header("cards"),
     h(
       "main.page",
       {},
-      h("div.page-head", {}, h("h1", {}, "Memory cards")),
+      h("div.page-head", {}, title),
       tabs,
       h(
         "p.muted",
         {},
-        "Your memory cards, yours alone: you choose which ones a game gets before it starts, and it saves to them. " +
-          "Here, their saves: copy one to another card, move it, or delete it.",
+        user === undefined
+          ? "Your memory cards, yours alone: you choose which ones a game gets before it starts, and it saves to them. " +
+              "Here, their saves: copy one to another card, move it, or delete it."
+          : "Another user's memory cards, as an administrator: what you change here is theirs (and in the activity log). " +
+              "A game they are playing writes its card again as it saves.",
       ),
       create,
       status,
@@ -103,12 +111,17 @@ export async function renderCards(shell: Shell, platform: Console) {
   );
   let all: Card[];
   try {
-    all = await api.cards();
+    all = await api.cards(undefined, user);
+    if (user !== undefined) {
+      const name = (await api.users()).find((u) => u.id === user)?.name ?? `user ${user}`;
+      title.textContent = `Memory cards of ${name}`;
+    }
   } catch (e) {
     body.replaceChildren();
     return fail(e);
   }
-  tabs.replaceChildren(shell.consoleTabs("cards", platform, (c) => all.filter((card) => card.console === c).length));
+  const suffix = user === undefined ? "" : `/${user}`;
+  tabs.replaceChildren(shell.consoleTabs("cards", platform, (c) => all.filter((card) => card.console === c).length, suffix));
   const cards = all.filter((c) => c.console === platform);
   name.value = `Card ${cards.length + 1}`;
   if (!cards.length) {
@@ -116,7 +129,9 @@ export async function renderCards(shell: Shell, platform: Console) {
       h(
         "p.muted",
         {},
-        `No ${CONSOLE_NAMES[platform]} memory card yet: create one here, or one is made for the first game you start.`,
+        user === undefined
+          ? `No ${CONSOLE_NAMES[platform]} memory card yet: create one here, or one is made for the first game you start.`
+          : `No ${CONSOLE_NAMES[platform]} memory card.`,
       ),
     );
     return;
@@ -129,7 +144,7 @@ export async function renderCards(shell: Shell, platform: Console) {
       { "aria-label": "Destination card" },
       ...others.map((c) => h("option", { value: String(c.id) }, c.name)),
     );
-    const go = (move: boolean) => () => void act(() => api.copySave(card.id, save.id, Number(target.value), move));
+    const go = (move: boolean) => () => void act(() => api.copySave(card.id, save.id, Number(target.value), move, user));
     return h(
       "div.copy-form",
       { hidden: true },
@@ -155,7 +170,7 @@ export async function renderCards(shell: Shell, platform: Console) {
         "div.save-actions",
         {},
         h("button.ghost.small-button", { onclick: () => (form.hidden = !form.hidden) }, "Copy or move…"),
-        confirmButton("Delete", () => void act(() => api.deleteSave(card.id, save.id))),
+        confirmButton("Delete", () => void act(() => api.deleteSave(card.id, save.id, user))),
       ),
       form,
     );
@@ -167,7 +182,7 @@ export async function renderCards(shell: Shell, platform: Console) {
       hidden: true,
       onchange: () => {
         const file = upload.files?.[0];
-        if (file) void act(async () => api.putCard(card.id, await file.arrayBuffer()));
+        if (file) void act(async () => api.uploadCard(card.id, await file.arrayBuffer(), user));
       },
     }) as HTMLInputElement;
     // Renaming in place.
@@ -180,7 +195,7 @@ export async function renderCards(shell: Shell, platform: Console) {
         onsubmit: (e: Event) => {
           e.preventDefault();
           const n = rename.value.trim();
-          if (n && n !== card.name) void act(() => api.renameCard(card.id, n));
+          if (n && n !== card.name) void act(() => api.renameCard(card.id, n, user));
           else renameForm.hidden = true;
         },
       },
@@ -226,11 +241,11 @@ export async function renderCards(shell: Shell, platform: Console) {
           ),
           h(
             "a.button.ghost.small-button",
-            { href: api.cardUrl(card.id), download: `${card.name}.${card.console === "ps1" ? "mcd" : "ps2"}` },
+            { href: api.cardUrl(card.id, user), download: `${card.name}.${card.console === "ps1" ? "mcd" : "ps2"}` },
             "Download",
           ),
           h("button.ghost.small-button", { onclick: () => upload.click(), title: "Replace this card with an image file" }, "Replace…"),
-          confirmButton("Delete the card", () => void act(() => api.deleteCard(card.id))),
+          confirmButton("Delete the card", () => void act(() => api.deleteCard(card.id, user))),
           upload,
         ),
       ),
