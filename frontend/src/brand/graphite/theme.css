@@ -1,0 +1,186 @@
+/*
+ * Graphite: a theme users choose in their account (see theme.ts). One light
+ * source, upper left: panels raised, fields and the tab bar recessed,
+ * buttons as keys. Each colour is given for light and dark (`light-dark`):
+ * the mode is the page's (style.css). Loaded after style.css and Texel's
+ * theme: its rules win by order, their selectors as specific as the ones
+ * they override (the theme's condition is in `:where`).
+ */
+
+:root[data-theme='graphite'] {
+  --bg: light-dark(#e4e8ed, #252629);
+  --surface: light-dark(#e8ecf0, #292c30);
+  --surface-2: light-dark(#d8dfe6, #33373c);
+  --border: light-dark(#a3adb7, #404449);
+  --text: light-dark(#212932, #f1f2f3);
+  --muted: light-dark(#505c68, #acb0b5);
+  --accent: light-dark(#983e19, #ff885a);
+  --accent-text: #fff8f4;
+  /* One middle stop for both (light-dark gives colours, not positions). */
+  --shell: linear-gradient(
+    166deg,
+    light-dark(#f4f6f8, #34393f),
+    light-dark(#e1e5e9, #292c30) 48%,
+    light-dark(#d2d8df, #191a1d)
+  );
+  --face: linear-gradient(145deg, light-dark(#eff2f5, #303439), light-dark(#dfe4e9, #25282b));
+  --ember: linear-gradient(108deg, #ff885a, #bb4705);
+  --good: light-dark(#23633e, #82d7a0);
+  --warn: light-dark(#775800, #f0c865);
+  --bad: light-dark(#a33032, #ff938a);
+  --radius: 16px;
+  --light-edge: light-dark(rgb(255 255 255 / 90%), rgb(255 255 255 / 7%));
+  --shade: light-dark(rgb(82 96 114 / 26%), rgb(8 9 11 / 46%));
+  --raised: inset 0 1px 0 var(--light-edge), -2px -2px 7px rgb(255 255 255 / 3%), 4px 5px 10px var(--shade);
+  --key: inset 0 1px 0 var(--light-edge), -2px -2px 5px var(--light-edge), 3px 4px 6px var(--shade);
+  --well: inset 2px 3px 5px var(--shade), inset -2px -2px 4px var(--light-edge);
+}
+
+:where(:root[data-theme='graphite']) body {
+  font: 15px/1.5 'Share Tech Mono', ui-monospace, monospace;
+}
+
+/* Raised panels; dense tables and status badges stay flat. */
+:where(:root[data-theme='graphite']) :is(.info-card, .facts, .panel, .states-panel, .room-side, .card-box, .token-box) {
+  box-shadow: var(--raised);
+}
+
+:where(:root[data-theme='graphite'])
+  :is(.page, .game, .player)
+  :is(.info-card, .facts, .panel, .states-panel, .card-box, .room-side) {
+  background: var(--face);
+  border-color: color-mix(in srgb, var(--border) 45%, transparent);
+}
+
+:where(:root[data-theme='graphite']) :where(button, .button, select):not(:where(.menu-entry, .avatar-button)) {
+  box-shadow: var(--key);
+}
+
+:where(:root[data-theme='graphite'])
+  :where(
+    input:not([type]),
+    input:is([type='text'], [type='email'], [type='password'], [type='search'], [type='url'], [type='number']),
+    textarea,
+    .chat-log
+  ) {
+  box-shadow: var(--well);
+}
+
+:where(:root[data-theme='graphite']) :where(input[type='checkbox'], input[type='radio'], input[type='range']) {
+  accent-color: var(--accent);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  :where(:root[data-theme='graphite']) :where(button, .button, .tab, .subtab) {
+    transition:
+      box-shadow 140ms ease,
+      background-color 140ms ease;
+  }
+}
+
+/* Pressed: recessed. */
+:where(:root[data-theme='graphite'])
+  :where(button, .button):not(:where(:disabled, [aria-disabled='true'], .menu-entry, .avatar-button)):active,
+:where(:root[data-theme='graphite']) :is(.tab, .subtab, .filter).active,
+:where(:root[data-theme='graphite']) .toggle[aria-pressed='true'] {
+  box-shadow: var(--well);
+}
+
+:where(:root[data-theme='graphite']) button:disabled {
+  box-shadow: none;
+}
+
+:where(:root[data-theme='graphite']) :focus-visible,
+:where(:root[data-theme='graphite']) .menu-entry:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+:where(:root[data-theme='graphite']) nav .tab:focus-visible,
+:where(:root[data-theme='graphite']) .menu-entry:focus-visible {
+  outline-offset: -3px;
+}
+
+/* --- Header ---------------------------------------------------------------------- */
+
+/* The logo has the name in it: the name stays for screen readers only. */
+:where(:root[data-theme='graphite']) .logo {
+  display: inline-block;
+  width: clamp(88px, 12vw, 120px);
+  height: auto;
+  aspect-ratio: 1421 / 423;
+  background: url('./logo.svg') center / contain no-repeat;
+  margin: 0;
+}
+
+:where(:root[data-theme='graphite']) .brand-name {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+:where(:root[data-theme='graphite']) nav {
+  padding: 4px;
+  border-radius: 12px;
+  background: var(--bg);
+  box-shadow: var(--well);
+}
+
+:where(:root[data-theme='graphite']) .tab.active {
+  color: var(--accent);
+  background: var(--surface);
+  font-weight: 650;
+}
+
+/* --- Player ---------------------------------------------------------------------- */
+
+:where(:root[data-theme='graphite']) .player-bar {
+  padding: 10px 14px;
+  border-radius: var(--radius);
+  background: var(--face);
+  box-shadow: var(--raised);
+}
+
+:where(:root[data-theme='graphite']) .player-buttons :where(button, .button) {
+  border-radius: 999px;
+}
+
+:where(:root[data-theme='graphite']) .player-buttons button:where([aria-label], [title]):not(.primary) {
+  min-width: 2.25rem;
+  min-height: 2.25rem;
+  padding-inline: 0.6em;
+}
+
+/* --- Buttons and pages ------------------------------------------------------------- */
+
+:where(:root[data-theme='graphite']) .primary {
+  background: var(--ember);
+  color: var(--accent-text);
+  border-color: rgb(255 146 76 / 30%);
+  border-radius: 999px;
+  font-size: 0.85rem;
+  font-weight: 700;
+  letter-spacing: 0.055em;
+  text-transform: uppercase;
+  padding: 10px 28px;
+}
+
+:where(:root[data-theme='graphite']) .page {
+  width: calc(100% - clamp(16px, 4vw, 48px));
+  margin: clamp(12px, 2.5vw, 32px) auto;
+  padding: clamp(18px, 3vw, 40px) clamp(12px, 2.5vw, 32px) 40px;
+  border-radius: clamp(20px, 3vw, 34px);
+  background: var(--shell);
+  box-shadow:
+    inset 0 1px 1px var(--light-edge),
+    10px 16px 32px var(--shade);
+}
+
+:where(:root[data-theme='graphite']) .page-head {
+  padding-block: 8px 18px;
+  margin-bottom: 22px;
+  border-bottom: 1px solid var(--border);
+}

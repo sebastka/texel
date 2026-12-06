@@ -1,0 +1,29 @@
+/*
+ * Texel, the default theme (see theme.ts): its palette and its logo. Each
+ * colour is given for light and dark (`light-dark`): the mode is the page's
+ * `color-scheme`, the system's or the one chosen (style.css).
+ */
+
+:root {
+  --bg: light-dark(#f5f6f8, #111317);
+  --surface: light-dark(#ffffff, #1a1d23);
+  --surface-2: light-dark(#eceef2, #232730);
+  --border: light-dark(#d8dce3, #2e333d);
+  --text: light-dark(#1b1e24, #e8eaee);
+  --muted: light-dark(#5d6573, #9aa1ad);
+  --accent: light-dark(#c06d1a, #d9822b);
+  --accent-text: light-dark(#ffffff, #1a1206);
+  --good: light-dark(#23864a, #3fae6a);
+  --warn: light-dark(#9a7409, #d4a72c);
+  --bad: light-dark(#c23a35, #e0605b);
+  --radius: 10px;
+}
+
+/* A diamond, its corners into the gap around it (as an 18 px square
+   turned would be). */
+.logo {
+  width: 26px;
+  height: 26px;
+  margin: -4px;
+  background: url("./logo.svg") center / contain no-repeat;
+}

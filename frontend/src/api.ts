@@ -1,5 +1,7 @@
 // Typed client of the server API.
 
+import type { Theme } from "./theme";
+
 /** The console a game or a BIOS belongs to. */
 export type Console = "ps1" | "ps2";
 
@@ -152,6 +154,8 @@ export interface User {
   oidc: boolean;
   /** Their picture (from the provider), served by Texel; else initials. */
   avatar: string | null;
+  /** The app's theme they chose (see theme.ts). */
+  theme: Theme;
 }
 
 export interface AuthConfig {
@@ -283,7 +287,7 @@ export const api = {
   register: (r: { token: string; email?: string; name?: string; password: string }) =>
     send<User>("POST", "/api/auth/register", r),
   logout: () => send<{ redirect: string | null }>("POST", "/api/auth/logout"),
-  updateMe: (u: { name?: string; password?: string; currentPassword?: string }) => send<User>("PATCH", "/api/me", u),
+  updateMe: (u: { name?: string; password?: string; currentPassword?: string; theme?: Theme }) => send<User>("PATCH", "/api/me", u),
   users: () => json<UserRow[]>("/api/admin/users"),
   deleteUser: (id: number) => send("DELETE", `/api/admin/users/${id}`),
   resetUser: (id: number) => send<{ id: number; token: string }>("POST", `/api/admin/users/${id}/reset`),

@@ -80,7 +80,13 @@ pub struct User {
     pub oidc: bool,
     /// Their picture's URL (versioned), when the provider gave one.
     pub avatar: Option<String>,
+    /// The app's theme they chose (one of `THEMES`).
+    pub theme: String,
 }
+
+/// The app's themes (the page's `theme.ts`); the first is the default.
+pub const THEMES: [&str; 2] = ["texel", "graphite"];
+pub const DEFAULT_THEME: &str = THEMES[0];
 
 pub struct AuthConfig {
     /// The address users reach Texel at, e.g. "https://texel.example.com".
@@ -441,20 +447,30 @@ pub struct MeUpdate {
     name: Option<String>,
     password: Option<String>,
     current_password: Option<String>,
+    theme: Option<String>,
 }
 
-/// Invited users change their name or password (the provider's users have
-/// theirs from the provider).
+/// Users change their theme; invited users their name or password too (the
+/// provider's users have theirs from the provider).
 pub async fn update_me(
     State(state): State<Arc<AppState>>,
     CurrentUser(user, session): CurrentUser,
     Json(update): Json<MeUpdate>,
 ) -> Response {
-    if user.oidc {
+    if user.oidc && (update.name.is_some() || update.password.is_some()) {
         return error(
             StatusCode::BAD_REQUEST,
             "your account is managed by your sign-in provider",
         );
+    }
+    if let Some(theme) = &update.theme {
+        if !THEMES.contains(&theme.as_str()) {
+            return error(StatusCode::BAD_REQUEST, "no such theme");
+        }
+        let stored = (theme != DEFAULT_THEME).then_some(theme.as_str());
+        if let Err(e) = state.db.set_theme(user.id, stored).await {
+            return internal("setting a theme", &e);
+        }
     }
     if let Some(name) = &update.name {
         let Some(name) = clean_name(name) else {

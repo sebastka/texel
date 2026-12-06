@@ -1,34 +1,15 @@
+/* Light or dark: as the system is, unless chosen (theme.ts's mode toggle).
+   The themes' colours follow it (`light-dark`, brand/<theme>/theme.css). */
 :root {
-  --bg: #111317;
-  --surface: #1a1d23;
-  --surface-2: #232730;
-  --border: #2e333d;
-  --text: #e8eaee;
-  --muted: #9aa1ad;
-  --accent: #d9822b;
-  --accent-text: #1a1206;
-  --good: #3fae6a;
-  --warn: #d4a72c;
-  --bad: #e0605b;
-  --radius: 10px;
-  color-scheme: dark;
+  color-scheme: light dark;
 }
 
-@media (prefers-color-scheme: light) {
-  :root {
-    --bg: #f5f6f8;
-    --surface: #ffffff;
-    --surface-2: #eceef2;
-    --border: #d8dce3;
-    --text: #1b1e24;
-    --muted: #5d6573;
-    --accent: #c06d1a;
-    --accent-text: #ffffff;
-    --good: #23864a;
-    --warn: #9a7409;
-    --bad: #c23a35;
-    color-scheme: light;
-  }
+:root[data-mode="light"] {
+  color-scheme: light;
+}
+
+:root[data-mode="dark"] {
+  color-scheme: dark;
 }
 
 * {
@@ -101,14 +82,6 @@ header {
   font-weight: 700;
   letter-spacing: 0.02em;
   margin-right: 12px;
-}
-
-.logo {
-  width: 18px;
-  height: 18px;
-  background: linear-gradient(135deg, #f2b33d, #c4302b);
-  transform: rotate(45deg);
-  border-radius: 3px;
 }
 
 nav {
@@ -1311,6 +1284,14 @@ input.switch:disabled {
 .view-select[hidden],
 .open-room[hidden] {
   display: none;
+}
+
+/* Light or dark (theme.ts): an icon, as square as the avatar is round. */
+.mode-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 6px;
 }
 
 .room-line {

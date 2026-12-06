@@ -7,6 +7,7 @@ import { ApiError, api } from "./api";
 import { h } from "./dom";
 import type { Shell } from "./main";
 import { setWebgpuAllowed, webgpuAllowed } from "./player";
+import { applyTheme, THEMES, themeOf } from "./theme";
 
 const MIN_PASSWORD = 10;
 
@@ -220,7 +221,7 @@ export function renderAccount(shell: Shell) {
       h("dd", {}, me.oidc ? "the sign-in provider" : (me.email ?? "an e-mail address")),
     ),
   ];
-  parts.push(browserSettings());
+  parts.push(appearance(shell, error), browserSettings());
   if (me.oidc) {
     parts.push(h("p.muted", {}, "Your name and password are your sign-in provider's: change them there."));
   } else {
@@ -278,6 +279,39 @@ export function renderAccount(shell: Shell) {
   shell.app.replaceChildren(
     shell.header("account"),
     h("main.auth", {}, h("div.account-title", {}, avatar(me, "large"), h("h1", {}, "Your account")), error.el, done, ...parts),
+  );
+}
+
+/** The app's theme: the account's (shown at once, saved to it). */
+function appearance(shell: Shell, error: { show: (text: string) => void }): Node {
+  const me = shell.me()!;
+  const rows = THEMES.map((t) => {
+    const radio = h("input", { type: "radio", name: "theme", value: t.id, checked: themeOf(me) === t.id }) as HTMLInputElement;
+    radio.onchange = async () => {
+      if (!radio.checked) return;
+      const before = themeOf(shell.me() ?? me);
+      applyTheme(t.id);
+      try {
+        shell.updated(await api.updateMe({ theme: t.id }));
+      } catch (err) {
+        applyTheme(before);
+        for (const r of rows) r.checked = r.value === before;
+        error.show(message(err));
+      }
+    };
+    return radio;
+  });
+  return h(
+    "section",
+    {},
+    h("h2", {}, "Appearance"),
+    h(
+      "div.admin-features",
+      { role: "radiogroup", "aria-label": "Theme" },
+      ...THEMES.map((t, i) =>
+        h("label.admin-feature", {}, h("span.admin-feature-text", {}, h("strong", {}, t.name), h("span.muted.small", {}, t.about)), rows[i]!),
+      ),
+    ),
   );
 }
 

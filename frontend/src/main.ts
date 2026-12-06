@@ -1,4 +1,6 @@
 import "./style.css";
+// After style.css: its themes override it.
+import { applyTheme, cachedTheme, modeToggle, themeOf } from "./theme";
 import { renderAccount, renderRegister, renderSignIn } from "./account";
 import { accountMenu } from "./account-menu";
 import { renderAdmin } from "./admin";
@@ -40,6 +42,8 @@ import { roomBar, saveName, savedName } from "./room";
 import { Room, wsUrl, type RoomGame } from "./room-link";
 
 const app = document.querySelector<HTMLDivElement>("#app")!;
+// The theme last shown here, until the account says which.
+applyTheme(cachedTheme());
 showBuild(document.querySelector<HTMLElement>("#build")!);
 
 const BIOS_KEY = "texel.bios";
@@ -278,10 +282,10 @@ function header(active: Page | null, ...right: Node[]): DocumentFragment {
       h(
         "div.header-main",
         {},
-        h("a.brand", { href: me ? `#/games/${shownConsole}` : "#/signin" }, h("span.logo", {}, ""), "Texel"),
+        h("a.brand", { href: me ? `#/games/${shownConsole}` : "#/signin" }, h("span.logo", {}, ""), h("span.brand-name", {}, "Texel")),
         h("nav", { "aria-label": "Sections" }, ...tabs),
       ),
-      h("div.header-tools", {}, ...right, ...(together ? [together] : []), account),
+      h("div.header-tools", {}, ...right, ...(together ? [together] : []), modeToggle(), account),
     ),
     bar.element,
   );
@@ -308,6 +312,8 @@ export interface Shell {
   me: () => User | null;
   /** After signing in or out: reloads the lists and shows `hash`. */
   signedIn: (user: User | null, hash?: string) => void;
+  /** The user changed (their own settings): nothing to reload. */
+  updated: (user: User) => void;
   games: () => GameListItem[];
   stopPlayer: () => void;
   /** One tab per console, under a page's title. */
@@ -326,6 +332,10 @@ const shell: Shell = {
       if (location.hash === hash) route();
       else location.hash = hash;
     });
+  },
+  updated: (user) => {
+    me = user;
+    applyTheme(themeOf(user));
   },
   games: () => games,
   stopPlayer,
@@ -1841,6 +1851,7 @@ function consoleCards(platform: Console, biosId: string, cards: Slots): HTMLElem
 
 async function load() {
   me = await api.me();
+  if (me) applyTheme(themeOf(me));
   if (!me) {
     // Only signed-in users see the library.
     [biosList, ps2BiosList, games, firmwareList] = [[], [], [], []];

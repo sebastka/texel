@@ -60,13 +60,17 @@ fn user_from(r: &sqlx::mysql::MySqlRow) -> Result<User, sqlx::Error> {
                 r.try_get::<u64, _>("id").unwrap_or_default()
             )
         }),
+        theme: r
+            .try_get::<Option<String>, _>("theme")?
+            .filter(|t| super::THEMES.contains(&t.as_str()))
+            .unwrap_or_else(|| super::DEFAULT_THEME.to_owned()),
     })
 }
 
 /// The columns `user_from` reads (a macro: queries stay literal strings).
 macro_rules! user_columns {
     () => {
-        "u.id, u.name, u.role, u.email, u.oidc_subject, u.avatar_version"
+        "u.id, u.name, u.role, u.email, u.oidc_subject, u.avatar_version, u.theme"
     };
 }
 
@@ -333,6 +337,7 @@ impl Db {
             email: Some(email.to_owned()),
             oidc: false,
             avatar: None,
+            theme: super::DEFAULT_THEME.to_owned(),
         }))
     }
 
@@ -380,6 +385,16 @@ impl Db {
         sqlx::query("DELETE FROM sessions WHERE user_id = ? AND token_hash <> ?")
             .bind(user)
             .bind(keep_session)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// The user's theme (`None`: the default one).
+    pub async fn set_theme(&self, user: u64, theme: Option<&str>) -> anyhow::Result<()> {
+        sqlx::query("UPDATE users SET theme = ? WHERE id = ?")
+            .bind(theme)
+            .bind(user)
             .execute(&self.pool)
             .await?;
         Ok(())
@@ -480,7 +495,7 @@ impl Db {
 
     pub async fn users(&self) -> anyhow::Result<Vec<UserRow>> {
         let rows = sqlx::query(
-            "SELECT id, name, role, email, oidc_subject, avatar_version, \
+            "SELECT id, name, role, email, oidc_subject, avatar_version, theme, \
              CAST(UNIX_TIMESTAMP(created_at) AS UNSIGNED) AS created_at, \
              CAST(UNIX_TIMESTAMP(last_seen_at) AS UNSIGNED) AS last_seen_at \
              FROM users ORDER BY name",
