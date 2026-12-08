@@ -17,7 +17,7 @@ pub use wgpu;
 use texel_ps2::gs::{Command, Privileged};
 use wgpu::util::DeviceExt;
 
-use prims::{PRIM_WORDS, Prim, Region};
+use prims::{PRIM_WORDS, Prim, REG_WORDS, Region};
 
 /// GS local memory, in 32-bit words.
 const VRAM_WORDS: u64 = 1024 * 1024;
@@ -65,11 +65,15 @@ pub struct GpuGs {
     /// Batches and primitives submitted, for diagnostics.
     pub batches: u64,
     pub primitives: u64,
-    /// `submit`'s lists, kept for their room: primitives' words, transfers'
-    /// pixels and CLUT loads, dispatches.
+    /// `submit`'s lists, kept for their room: primitives' words, their
+    /// register sets, transfers' pixels and CLUT loads, dispatches.
     prims: Vec<u32>,
+    sets: Vec<u32>,
     data: Vec<u32>,
     dispatches: Vec<Dispatch>,
+    jobs: Vec<u32>,
+    /// Upload buffers kept from run to run: primitives, data, jobs.
+    uploads: [Option<wgpu::Buffer>; 3],
     /// Batches ended by a primitive reading what the batch writes, writing
     /// what it reads, or writing what it writes through another layout; and
     /// by size (diagnostics).
@@ -211,8 +215,11 @@ impl GpuGs {
             primitives: 0,
             ended: [0; 4],
             prims: Vec::new(),
+            sets: Vec::new(),
             data: Vec::new(),
             dispatches: Vec::new(),
+            jobs: Vec::new(),
+            uploads: [None, None, None],
             adapter,
             output: None,
         }
@@ -221,9 +228,11 @@ impl GpuGs {
     /// Runs commands recorded by the software GS, in order.
     pub fn submit(&mut self, commands: &[Command]) {
         let mut prims = std::mem::take(&mut self.prims);
+        let mut sets = std::mem::take(&mut self.sets);
         let mut data = std::mem::take(&mut self.data);
         let mut dispatches = std::mem::take(&mut self.dispatches);
         prims.clear();
+        sets.clear();
         data.clear();
         dispatches.clear();
         let mut batch = Batch::default();
@@ -245,7 +254,15 @@ impl GpuGs {
                     if batch.count == 0 {
                         batch.first = (prims.len() / PRIM_WORDS) as u32;
                     }
-                    prims.extend_from_slice(&prim.words);
+                    // Register sets after the primitives, each stored once
+                    // while consecutive primitives share it; its index above
+                    // the kind's two bits.
+                    if sets.len() < REG_WORDS || sets[sets.len() - REG_WORDS..] != prim.regs {
+                        sets.extend_from_slice(&prim.regs);
+                    }
+                    let set = (sets.len() / REG_WORDS - 1) as u32;
+                    prims.push(prim.words[0] | set << 2);
+                    prims.extend_from_slice(&prim.words[1..]);
                     batch.add(&prim);
                     self.primitives += 1;
                 }
@@ -322,39 +339,33 @@ impl GpuGs {
         }
         batch.flush(&mut dispatches, &mut data, &mut self.batches);
         if !dispatches.is_empty() {
-            self.run(&prims, &data, &dispatches);
+            // The register sets go after the primitives (draws find them
+            // from job.b.x).
+            let first_set = prims.len() as u32;
+            prims.extend_from_slice(&sets);
+            self.run(&prims, &data, &dispatches, first_set);
         }
-        (self.prims, self.data, self.dispatches) = (prims, data, dispatches);
+        (self.prims, self.sets, self.data, self.dispatches) = (prims, sets, data, dispatches);
     }
 
     /// Encodes and submits dispatches, with their primitives and data.
-    fn run(&self, prims: &[u32], data: &[u32], dispatches: &[Dispatch]) {
-        let storage = |label: &str, words: &[u32]| {
-            // Bindings may not be empty. (The GPU's words are little-endian,
-            // as WebAssembly's and the hosts'.)
-            let contents: &[u8] = if words.is_empty() {
-                &[0; 4]
-            } else {
-                bytemuck::cast_slice(words)
-            };
-            self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some(label),
-                contents,
-                usage: wgpu::BufferUsages::STORAGE,
-            })
-        };
-        let prims = storage("prims", prims);
-        let data = storage("data", data);
+    fn run(&mut self, prims: &[u32], data: &[u32], dispatches: &[Dispatch], first_set: u32) {
         let stride = JOB_STRIDE as usize / 4;
-        let mut jobs = vec![0u32; dispatches.len() * stride];
+        let mut jobs = std::mem::take(&mut self.jobs);
+        jobs.clear();
+        jobs.resize(dispatches.len() * stride, 0);
         for (k, d) in dispatches.iter().enumerate() {
             jobs[k * stride..k * stride + d.job.words.len()].copy_from_slice(&d.job.words);
+            if let Kernel::Draw = d.kernel {
+                jobs[k * stride + 4] = first_set;
+            }
         }
-        let jobs = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("jobs"),
-            contents: bytemuck::cast_slice(&jobs),
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
+        let storage = wgpu::BufferUsages::STORAGE;
+        let prims = self.upload(0, "prims", storage, prims);
+        let data = self.upload(1, "data", storage, data);
+        let jobs_buffer = self.upload(2, "jobs", wgpu::BufferUsages::UNIFORM, &jobs);
+        self.jobs = jobs;
+        let jobs = jobs_buffer;
         let bind = self.bind_group(&prims, &jobs, &data);
         let mut encoder = self
             .device
@@ -376,6 +387,27 @@ impl GpuGs {
             }
         }
         self.queue.submit([encoder.finish()]);
+    }
+
+    /// Writes `words` to upload buffer `slot` (kept from run to run, grown
+    /// when too small: no buffer made, and no copy, each frame).
+    fn upload(&mut self, slot: usize, label: &str, usage: wgpu::BufferUsages, words: &[u32]) -> wgpu::Buffer {
+        // Bindings may not be empty. (The GPU's words are little-endian, as
+        // WebAssembly's and the hosts'.)
+        let size = (words.len().max(1) * 4) as u64;
+        if self.uploads[slot].as_ref().is_none_or(|b| b.size() < size) {
+            self.uploads[slot] = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: size.next_power_of_two().max(JOB_STRIDE),
+                usage: usage | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+        }
+        let buffer = self.uploads[slot].clone().expect("made above");
+        if !words.is_empty() {
+            self.queue.write_buffer(&buffer, 0, bytemuck::cast_slice(words));
+        }
+        buffer
     }
 
     fn bind_group(&self, prims: &wgpu::Buffer, jobs: &wgpu::Buffer, data: &wgpu::Buffer) -> wgpu::BindGroup {

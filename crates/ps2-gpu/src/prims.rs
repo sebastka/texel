@@ -1,12 +1,14 @@
 //! Primitive setup, on the CPU: a recorded draw becomes a record of
 //! `PRIM_WORDS` words for the shader (see gs.wgsl): its covered area, edge
-//! functions (triangles) or end points (lines), its attributes as planes,
-//! and the registers its pixels need. The same setup as the software GS's
+//! functions (triangles) or end points (lines), its attributes as planes;
+//! and the registers its pixels need, `REG_WORDS` words that consecutive
+//! primitives mostly share (stored once, see `GpuGs::submit`). The same setup as the software GS's
 //! draw.rs, so that both draw the same pixels.
 
 use texel_ps2::gs::{DrawRegs, Vertex};
 
-pub const PRIM_WORDS: usize = 72;
+pub const PRIM_WORDS: usize = 48;
+pub const REG_WORDS: usize = 24;
 
 const KIND_RECT: u32 = 0;
 const KIND_TRIANGLE: u32 = 1;
@@ -19,6 +21,8 @@ fn field(v: u64, lo: u32, n: u32) -> u32 {
 /// A primitive ready for the GPU, and what batching needs to know of it.
 pub struct Prim {
     pub words: [u32; PRIM_WORDS],
+    /// The registers its pixels need (see gs.wgsl's REG_*).
+    pub regs: [u32; REG_WORDS],
     /// Covered area: x0, y0, x1, y1 (end excluded).
     pub bbox: [i32; 4],
     /// Memory it writes (frame and depth buffers) and reads (its texture).
@@ -86,30 +90,30 @@ fn env(r: &DrawRegs) -> Env {
 
 /// The record's registers, and the memory the primitive touches.
 fn registers(
-    words: &mut [u32; PRIM_WORDS],
+    words: &mut [u32; REG_WORDS],
     r: &DrawRegs,
     prim: u64,
     clut: u32,
     y1: i32,
 ) -> ([Option<Region>; 2], Option<Region>) {
-    words[48] = prim as u32;
-    words[49] = r.frame as u32;
-    words[50] = (r.frame >> 32) as u32;
+    words[0] = prim as u32;
+    words[1] = r.frame as u32;
+    words[2] = (r.frame >> 32) as u32;
     // ZMSK (bit 32) moves to bit 31, which ZBUF does not use.
-    words[51] = (r.zbuf as u32 & 0x0F00_01FF) | (field(r.zbuf, 32, 1) << 31);
-    words[52] = r.test as u32;
-    words[53] = r.alpha as u32;
-    words[54] = field(r.alpha, 32, 8);
-    words[55] = r.tex0 as u32;
-    words[56] = (r.tex0 >> 32) as u32;
-    words[57] = r.clamp as u32;
-    words[58] = (r.clamp >> 32) as u32;
-    words[59] = r.texa as u32;
-    words[60] = field(r.texa, 32, 8);
-    words[61] = r.fogcol as u32;
+    words[3] = (r.zbuf as u32 & 0x0F00_01FF) | (field(r.zbuf, 32, 1) << 31);
+    words[4] = r.test as u32;
+    words[5] = r.alpha as u32;
+    words[6] = field(r.alpha, 32, 8);
+    words[7] = r.tex0 as u32;
+    words[8] = (r.tex0 >> 32) as u32;
+    words[9] = r.clamp as u32;
+    words[10] = (r.clamp >> 32) as u32;
+    words[11] = r.texa as u32;
+    words[12] = field(r.texa, 32, 8);
+    words[13] = r.fogcol as u32;
     // Flags: FBA, COLCLAMP; TEX1's MXL, LCM, L, MMAG, MMIN and K, for
     // filtering and mipmaps.
-    words[62] = field(r.fba, 0, 1)
+    words[14] = field(r.fba, 0, 1)
         | (field(r.colclamp, 0, 1) << 1)
         | (field(r.tex1, 2, 3).min(6) << 2)
         | (field(r.tex1, 0, 1) << 8)
@@ -117,11 +121,11 @@ fn registers(
         | (field(r.tex1, 5, 1) << 11)
         | (field(r.tex1, 6, 3) << 12)
         | (field(r.tex1, 32, 12) << 16);
-    words[63] = clut;
+    words[15] = clut;
     // Mipmap levels 1 to 6: base pointer, and buffer width from bit 14.
     for (i, miptbp) in [r.miptbp1, r.miptbp2].into_iter().enumerate() {
         for j in 0..3 {
-            words[64 + 3 * i + j] = field(miptbp, 20 * j as u32, 20);
+            words[16 + 3 * i + j] = field(miptbp, 20 * j as u32, 20);
         }
     }
     // Frame and depth buffers: whole pages, down to the last row drawn.
@@ -237,9 +241,11 @@ pub fn setup(kind: u32, regs: &DrawRegs, v: &[Vertex], clut: u32) -> Option<Prim
     for (k, b) in bbox.iter().enumerate() {
         words[1 + k] = *b as u32;
     }
-    let (writes, reads) = registers(&mut words, regs, prim, clut, bbox[3]);
+    let mut reg_words = [0u32; REG_WORDS];
+    let (writes, reads) = registers(&mut reg_words, regs, prim, clut, bbox[3]);
     Some(Prim {
         words,
+        regs: reg_words,
         bbox,
         writes,
         reads,

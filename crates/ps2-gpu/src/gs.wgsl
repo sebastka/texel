@@ -31,7 +31,8 @@ const Z16S: u32 = 0x3Au;
 @group(0) @binding(5) var<storage, read_write> screen: array<u32>;
 
 struct Job {
-    // Draw: first primitive, count, origin of the dispatch's area.
+    // Draw: first primitive, count, origin of the dispatch's area; where
+    // the register sets start (b.x).
     // Pixels: offset in `data`, count, rectangle.
     a: vec4<u32>,
     b: vec4<u32>,
@@ -197,38 +198,44 @@ fn field(v: u32, lo: u32, n: u32) -> u32 {
 // --- Primitives ---------------------------------------------------------------
 //
 // A primitive is PRIM_WORDS words (see prims.rs, which writes them):
-//   0      kind (0 rectangle, 1 triangle, 2 line)
+//   0      kind (0 rectangle, 1 triangle, 2 line) in bits 0-1; its register
+//          set's index from bit 2
 //   1-4    bounding box: x0, y0, x1, y1 (end excluded)
 //   5-13   triangles: edge values at (x0, y0), steps per pixel and per row
 //          lines: x0, y0, x1, y1 (i32, 1/16 pixels), steps (i32)
 //   14-46  attribute planes, 11 × (value at (x0, y0), per pixel, per row):
 //          z, r, g, b, a, s, t, q, u, v, fog
 //   47     flat color
-//   48-63  registers (see REG_*)
-//   64-69  mipmap levels 1 to 6: base pointer, buffer width from bit 14
+// A register set is REG_WORDS words, after the primitives (from job.b.x in
+// a draw), shared by consecutive primitives:
+//   0-15   registers (see REG_*)
+//   16-21  mipmap levels 1 to 6: base pointer, buffer width from bit 14
 
-const PRIM_WORDS: u32 = 72u;
-const MIPS: u32 = 64u;
-const REG_PRIM: u32 = 48u;
-const REG_FRAME: u32 = 49u;
-const REG_FBMSK: u32 = 50u;
-const REG_ZBUF: u32 = 51u;
-const REG_TEST: u32 = 52u;
-const REG_ALPHA: u32 = 53u;
-const REG_FIX: u32 = 54u;
-const REG_TEX0: u32 = 55u;
-const REG_TEX0_HI: u32 = 56u;
-const REG_CLAMP: u32 = 57u;
-const REG_CLAMP_HI: u32 = 58u;
-const REG_TEXA: u32 = 59u;
-const REG_TA1: u32 = 60u;
-const REG_FOGCOL: u32 = 61u;
-const REG_FLAGS: u32 = 62u;  // bit 0: FBA, bit 1: COLCLAMP; TEX1: 2-4 MXL, 8 LCM, 9-10 L, 11 MMAG, 12-14 MMIN, 16-27 K
-const REG_CLUT: u32 = 63u;   // the CLUT slot
+const PRIM_WORDS: u32 = 48u;
+const REG_WORDS: u32 = 24u;
+const MIPS: u32 = 16u;
+const REG_PRIM: u32 = 0u;
+const REG_FRAME: u32 = 1u;
+const REG_FBMSK: u32 = 2u;
+const REG_ZBUF: u32 = 3u;
+const REG_TEST: u32 = 4u;
+const REG_ALPHA: u32 = 5u;
+const REG_FIX: u32 = 6u;
+const REG_TEX0: u32 = 7u;
+const REG_TEX0_HI: u32 = 8u;
+const REG_CLAMP: u32 = 9u;
+const REG_CLAMP_HI: u32 = 10u;
+const REG_TEXA: u32 = 11u;
+const REG_TA1: u32 = 12u;
+const REG_FOGCOL: u32 = 13u;
+const REG_FLAGS: u32 = 14u;  // bit 0: FBA, bit 1: COLCLAMP; TEX1: 2-4 MXL, 8 LCM, 9-10 L, 11 MMAG, 12-14 MMIN, 16-27 K
+const REG_CLUT: u32 = 15u;   // the CLUT slot
 
 fn pw(p: u32, i: u32) -> u32 { return prims[p * PRIM_WORDS + i]; }
 fn pf(p: u32, i: u32) -> f32 { return bitcast<f32>(prims[p * PRIM_WORDS + i]); }
 fn pi(p: u32, i: u32) -> i32 { return bitcast<i32>(prims[p * PRIM_WORDS + i]); }
+/// Word `i` of primitive `p`'s register set.
+fn rw(p: u32, i: u32) -> u32 { return prims[job.b.x + (prims[p * PRIM_WORDS] >> 2u) * REG_WORDS + i]; }
 
 /// Attribute `k` at pixel offset (i, j) from the bounding box's corner.
 fn plane(p: u32, k: u32, i: f32, j: f32) -> f32 {
@@ -247,7 +254,7 @@ fn line_at(a: i32, b: i32, n: i32, steps: i32) -> i32 {
 /// Whether primitive `p` covers pixel (x, y); for lines, the position
 /// along them (in the planes' i), else -1.
 fn cover(p: u32, x: i32, y: i32) -> vec2<f32> {
-    let kind = pw(p, 0u);
+    let kind = pw(p, 0u) & 3u;
     let i = x - pi(p, 1u);
     let j = y - pi(p, 2u);
     if (kind == 0u) {
@@ -294,10 +301,10 @@ fn wrap(mode: u32, c: i32, size: i32, mn: i32, mx: i32) -> i32 {
 
 fn expand16_texa(p: u32, raw: u32) -> u32 {
     let rgb = expand16(raw) & 0xFFFFFFu;
-    let texa = pw(p, REG_TEXA);
+    let texa = rw(p, REG_TEXA);
     var a: u32;
     if ((raw & 0x8000u) != 0u) {
-        a = pw(p, REG_TA1) & 0xFFu;
+        a = rw(p, REG_TA1) & 0xFFu;
     } else if (((texa >> 15u) & 1u) != 0u && (raw & 0x7FFFu) == 0u) {
         a = 0u;
     } else {
@@ -309,10 +316,10 @@ fn expand16_texa(p: u32, raw: u32) -> u32 {
 // A level's texel (draw.rs's texel): levels above 0 halve the size and
 // the region clamp's bounds each.
 fn texel(p: u32, level: u32, uu: i32, vv: i32) -> vec4<u32> {
-    let t0 = pw(p, REG_TEX0);
-    let t1 = pw(p, REG_TEX0_HI);
-    let cl = pw(p, REG_CLAMP);
-    let ch = pw(p, REG_CLAMP_HI);
+    let t0 = rw(p, REG_TEX0);
+    let t1 = rw(p, REG_TEX0_HI);
+    let cl = rw(p, REG_CLAMP);
+    let ch = rw(p, REG_CLAMP_HI);
     var tbp = field(t0, 0u, 14u);
     var tbw = field(t0, 14u, 6u);
     let psm = field(t0, 20u, 6u);
@@ -325,7 +332,7 @@ fn texel(p: u32, level: u32, uu: i32, vv: i32) -> vec4<u32> {
     var minv = i32(field(cl, 24u, 8u) | (field(ch, 0u, 2u) << 8u));
     var maxv = i32(field(ch, 2u, 10u));
     if (level > 0u) {
-        let m = pw(p, MIPS + level - 1u);
+        let m = rw(p, MIPS + level - 1u);
         tbp = field(m, 0u, 14u);
         tbw = field(m, 14u, 6u);
         w = max(w >> level, 1);
@@ -336,7 +343,7 @@ fn texel(p: u32, level: u32, uu: i32, vv: i32) -> vec4<u32> {
     let u = wrap(wms, uu, i32(w), minu, maxu);
     let v = wrap(wmt, vv, i32(h), minv, maxv);
     let raw = mem_read(psm, tbp, tbw, u32(u), u32(v));
-    let texa = pw(p, REG_TEXA);
+    let texa = rw(p, REG_TEXA);
     var c: u32;
     // A depth buffer read as a texture reads as the colour format of its
     // size (as the software GS).
@@ -353,7 +360,7 @@ fn texel(p: u32, level: u32, uu: i32, vv: i32) -> vec4<u32> {
             let csa = field(t1, 24u, 5u);
             var index = raw & 255u;
             if (bits_of(psm) == 4u) { index = (csa * 16u + raw) & 255u; }
-            let entry = cluts[pw(p, REG_CLUT) * 256u + index];
+            let entry = cluts[rw(p, REG_CLUT) * 256u + index];
             if (cpsm == CT32 || cpsm == CT24) { c = entry; } else { c = expand16_texa(p, entry); }
         }
     }
@@ -362,7 +369,7 @@ fn texel(p: u32, level: u32, uu: i32, vv: i32) -> vec4<u32> {
 
 // The level of detail at that Q (TEX1's LCM, L and K; draw.rs's lod).
 fn lod_at(p: u32, q: f32) -> f32 {
-    let f = pw(p, REG_FLAGS);
+    let f = rw(p, REG_FLAGS);
     let k = f32(i32(((f >> 16u) & 0xFFFu) << 20u) >> 20u) / 16.0;
     if (((f >> 8u) & 1u) != 0u) { return k; }
     return log2(1.0 / abs(q)) * f32(1u << ((f >> 9u) & 3u)) + k;
@@ -373,7 +380,7 @@ fn lod_at(p: u32, q: f32) -> f32 {
 // the minifying one, and with MMIN 2 to 5 a mipmap: the nearest level
 // (2, 4) or the two around it blended in sixteenths (3, 5), up to MXL.
 fn sample(p: u32, tc: vec3<f32>) -> vec4<u32> {
-    let f = pw(p, REG_FLAGS);
+    let f = rw(p, REG_FLAGS);
     let mmin = (f >> 12u) & 7u;
     let mxl = (f >> 2u) & 7u;
     let lod = lod_at(p, tc.z);
@@ -426,7 +433,7 @@ fn sample_level(p: u32, level: u32, uu: f32, vv: f32, linear: bool) -> vec4<u32>
 // --- The pixel pipeline (draw.rs's fragment) ------------------------------------
 
 fn shade(p: u32, x: u32, y: u32, z_in: u32, color: vec4<u32>, tc: vec3<f32>, fog_in: u32) {
-    let prim = pw(p, REG_PRIM);
+    let prim = rw(p, REG_PRIM);
     let fge = ((prim >> 5u) & 1u) != 0u;
     let abe = ((prim >> 6u) & 1u) != 0u;
     let tme = ((prim >> 4u) & 1u) != 0u;
@@ -436,7 +443,7 @@ fn shade(p: u32, x: u32, y: u32, z_in: u32, color: vec4<u32>, tc: vec3<f32>, fog
     var a = color.w;
     if (tme) {
         let t = sample(p, tc);
-        let t1 = pw(p, REG_TEX0_HI);
+        let t1 = rw(p, REG_TEX0_HI);
         let tcc = ((t1 >> 2u) & 1u) != 0u;
         let tfx = (t1 >> 3u) & 3u;
         let mr = min((t.x * r) >> 7u, 255u);
@@ -463,13 +470,13 @@ fn shade(p: u32, x: u32, y: u32, z_in: u32, color: vec4<u32>, tc: vec3<f32>, fog
     }
     if (fge) {
         let f = min(fog_in, 255u);
-        let fc = pw(p, REG_FOGCOL);
+        let fc = rw(p, REG_FOGCOL);
         r = (f * r + (255u - f) * (fc & 0xFFu)) >> 8u;
         g = (f * g + (255u - f) * ((fc >> 8u) & 0xFFu)) >> 8u;
         b = (f * b + (255u - f) * ((fc >> 16u) & 0xFFu)) >> 8u;
     }
-    let test = pw(p, REG_TEST);
-    let zbuf = pw(p, REG_ZBUF);
+    let test = rw(p, REG_TEST);
+    let zbuf = rw(p, REG_ZBUF);
     let zmsk = ((zbuf >> 31u) & 1u) != 0u;
     var write_fb = true;
     var write_z = !zmsk;
@@ -496,7 +503,7 @@ fn shade(p: u32, x: u32, y: u32, z_in: u32, color: vec4<u32>, tc: vec3<f32>, fog
             }
         }
     }
-    let frame = pw(p, REG_FRAME);
+    let frame = rw(p, REG_FRAME);
     let fbp = field(frame, 0u, 9u) * 32u;
     let fbw = field(frame, 16u, 6u);
     let fpsm = field(frame, 24u, 6u);
@@ -516,7 +523,7 @@ fn shade(p: u32, x: u32, y: u32, z_in: u32, color: vec4<u32>, tc: vec3<f32>, fog
             if (ztst == 3u && z <= old) { return; }
         }
     }
-    let fbmsk = pw(p, REG_FBMSK);
+    let fbmsk = rw(p, REG_FBMSK);
     let date = ((test >> 14u) & 1u) != 0u;
     var old_raw = 0u;
     var old = 0u;
@@ -536,9 +543,9 @@ fn shade(p: u32, x: u32, y: u32, z_in: u32, color: vec4<u32>, tc: vec3<f32>, fog
         let datm = ((test >> 15u) & 1u) != 0u;
         if (bit != datm) { return; }
     }
-    let flags = pw(p, REG_FLAGS);
+    let flags = rw(p, REG_FLAGS);
     if (abe) {
-        let alpha = pw(p, REG_ALPHA);
+        let alpha = rw(p, REG_ALPHA);
         let src = vec3<i32>(i32(r), i32(g), i32(b));
         let dst = vec3<i32>(i32(old & 0xFFu), i32((old >> 8u) & 0xFFu), i32((old >> 16u) & 0xFFu));
         let ad = old >> 24u;
@@ -546,7 +553,7 @@ fn shade(p: u32, x: u32, y: u32, z_in: u32, color: vec4<u32>, tc: vec3<f32>, fog
         switch field(alpha, 4u, 2u) {
             case 0u: { cf = i32(a); }
             case 1u: { cf = i32(ad); }
-            default: { cf = i32(pw(p, REG_FIX)); }
+            default: { cf = i32(rw(p, REG_FIX)); }
         }
         var sa = vec3<i32>(0);
         var sb = vec3<i32>(0);
@@ -582,7 +589,8 @@ fn shade(p: u32, x: u32, y: u32, z_in: u32, color: vec4<u32>, tc: vec3<f32>, fog
 
 // --- Kernels ------------------------------------------------------------------------
 
-// A batch: job.a = (first primitive, count, x0, y0) of the dispatch's area.
+// A batch: job.a = (first primitive, count, x0, y0) of the dispatch's area,
+// job.b.x = the first register set's word.
 @compute @workgroup_size(8, 8)
 fn draw(@builtin(global_invocation_id) id: vec3<u32>) {
     let x = i32(job.a.z + id.x);
@@ -595,10 +603,10 @@ fn draw(@builtin(global_invocation_id) id: vec3<u32>) {
         // Rectangles and triangles: planes by pixel; lines: by position.
         var i = f32(x - pi(p, 1u));
         var j = f32(y - pi(p, 2u));
-        if (pw(p, 0u) == 2u) { i = c.y; j = 0.0; }
+        if ((pw(p, 0u) & 3u) == 2u) { i = c.y; j = 0.0; }
         let z = u32(clamp(plane(p, 0u, i, j), 0.0, 4294967040.0));
         var color: vec4<u32>;
-        if ((pw(p, REG_PRIM) & 8u) != 0u) {
+        if ((rw(p, REG_PRIM) & 8u) != 0u) {
             color = vec4<u32>(
                 u32(clamp(plane(p, 1u, i, j), 0.0, 255.0)),
                 u32(clamp(plane(p, 2u, i, j), 0.0, 255.0)),
@@ -610,14 +618,14 @@ fn draw(@builtin(global_invocation_id) id: vec3<u32>) {
             color = vec4<u32>(f & 0xFFu, (f >> 8u) & 0xFFu, (f >> 16u) & 0xFFu, f >> 24u);
         }
         var tc = vec3<f32>(0.0, 0.0, 1.0);
-        if ((pw(p, REG_PRIM) & 16u) != 0u) {
-            if ((pw(p, REG_PRIM) & 0x100u) != 0u) {
+        if ((rw(p, REG_PRIM) & 16u) != 0u) {
+            if ((rw(p, REG_PRIM) & 0x100u) != 0u) {
                 tc = vec3<f32>(plane(p, 8u, i, j) / 16.0, plane(p, 9u, i, j) / 16.0, 1.0);
             } else {
                 var q = plane(p, 7u, i, j);
                 if (q == 0.0) { q = 1.0; }
-                let t0 = pw(p, REG_TEX0);
-                let t1 = pw(p, REG_TEX0_HI);
+                let t0 = rw(p, REG_TEX0);
+                let t1 = rw(p, REG_TEX0_HI);
                 let w = f32(1u << min(field(t0, 26u, 4u), 10u));
                 let h = f32(1u << min(field(t0, 30u, 2u) | (field(t1, 0u, 2u) << 2u), 10u));
                 tc = vec3<f32>(plane(p, 5u, i, j) / q * w, plane(p, 6u, i, j) / q * h, q);
