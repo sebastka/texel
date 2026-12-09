@@ -1203,7 +1203,8 @@ fn dump_draws(ps2: &mut Ps2, frames: u64) {
         Some((u32::from_str_radix(a, 16).ok()?, u32::from_str_radix(b, 16).ok()?))
     });
     ps2.run(frames * ps2.bus.frame_cycles());
-    let commands = ps2.bus.gs.take_commands();
+    let recording = ps2.bus.gs.take_commands();
+    let commands = &recording.commands;
     let kicks = ps2.bus.vu1.kicks.take().unwrap_or_default();
     // The context's changes, and the draws near the origin in the main
     // view's (offset 0x7000) between them.
@@ -1211,7 +1212,7 @@ fn dump_draws(ps2: &mut Ps2, frames: u64) {
     println!("--- FRAME_1 / XYOFFSET_1 / TEX0_1 / TEX2_1 writes (path, register, value, at command):");
     let near = |c: &Command| {
         matches!(c, Command::Draw { regs, vertices, .. }
-        if regs.xyoffset & 0xFFFF == 0x7000 && vertices.iter().any(|v| v.x < 0x100 || v.y < 0x100))
+        if recording.regs(*regs).xyoffset & 0xFFFF == 0x7000 && vertices.iter().any(|v| v.x < 0x100 || v.y < 0x100))
     };
     for (i, (path, r, v, at)) in log.iter().enumerate() {
         let until = log.get(i + 1).map_or(commands.len(), |l| l.3);
@@ -1405,8 +1406,9 @@ fn dump_draws(ps2: &mut Ps2, frames: u64) {
     // Draw contexts (FRAME, XYOFFSET, SCISSOR): draws, and ones with
     // vertices near the origin.
     let mut contexts: BTreeMap<(u64, u64, u64), (u32, u32)> = BTreeMap::new();
-    for c in &commands {
+    for c in commands {
         if let Command::Draw { kind, regs, vertices } = c {
+            let regs = recording.regs(*regs);
             let e = contexts.entry((regs.frame, regs.xyoffset, regs.scissor)).or_default();
             e.0 += 1;
             if vertices.iter().any(|v| v.x < 0x100 || v.y < 0x100) {
@@ -1438,8 +1440,9 @@ fn dump_draws(ps2: &mut Ps2, frames: u64) {
         type State = (u32, u64, u64, u64, u64, u64, u64);
         let mut groups: std::collections::BTreeMap<State, (usize, Vec<texel_ps2::gs::Vertex>)> =
             std::collections::BTreeMap::new();
-        for c in &commands {
+        for c in commands {
             if let Command::Draw { kind, regs, vertices } = c {
+                let regs = recording.regs(*regs);
                 let key = (
                     *kind,
                     regs.prim & 0x7F8,

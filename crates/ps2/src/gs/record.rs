@@ -25,6 +25,20 @@ impl Rendering {
     }
 }
 
+/// Commands taken from the GS, and the register sets their draws index.
+#[derive(Default)]
+pub struct Recording {
+    pub commands: Vec<Command>,
+    pub sets: Vec<DrawRegs>,
+}
+
+impl Recording {
+    /// A draw's registers (`Command::Draw`'s `regs`).
+    pub fn regs(&self, index: u32) -> &DrawRegs {
+        &self.sets[index as usize]
+    }
+}
+
 /// The registers a draw depends on, for its context.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DrawRegs {
@@ -89,7 +103,9 @@ pub enum Command {
     /// 4 strip, 5 fan, 6 sprite) and vertices.
     Draw {
         kind: u32,
-        regs: DrawRegs,
+        /// Its registers: an index into the recording's register sets
+        /// (`Gs::draw_sets`), shared by consecutive draws.
+        regs: u32,
         vertices: Vertices,
     },
     /// Pixels written by a host to local transfer, in raster order over a
@@ -157,6 +173,17 @@ impl Gs {
     /// Records a transferred pixel: appended to the last command when it
     /// continues it.
     pub(super) fn record_pixel(&mut self, target: (u32, u32, u32, u32, u32, u32), index: u32, value: u32) {
+        self.record_pixels(target, index, std::iter::once(value));
+    }
+
+    /// Records transferred pixels from pixel `index` on: appended to the
+    /// last command when they continue it.
+    pub(super) fn record_pixels(
+        &mut self,
+        target: (u32, u32, u32, u32, u32, u32),
+        index: u32,
+        values: impl Iterator<Item = u32>,
+    ) {
         let (bp, bw, psm, x, y, w) = target;
         if let Some(Command::Pixels {
             bp: b,
@@ -171,7 +198,7 @@ impl Gs {
             && (*b, *bwl, *p, *xl, *yl, *wl) == (bp, bw, psm, x, y, w)
             && *first + data.len() as u32 == index
         {
-            data.push(value);
+            data.extend(values);
             return;
         }
         self.commands.push(Command::Pixels {
@@ -182,18 +209,41 @@ impl Gs {
             y,
             w,
             first: index,
-            data: vec![value],
+            data: values.collect(),
         });
     }
 
-    /// The commands recorded since the last call.
     /// Commands recorded so far (diagnostics).
     pub fn recorded(&self) -> usize {
         self.commands.len()
     }
 
-    pub fn take_commands(&mut self) -> Vec<Command> {
-        std::mem::take(&mut self.commands)
+    /// The commands recorded since the last call, and the register sets
+    /// their draws index.
+    pub fn take_commands(&mut self) -> Recording {
+        self.sets_current = false;
+        Recording {
+            commands: std::mem::take(&mut self.commands),
+            sets: std::mem::take(&mut self.draw_sets),
+        }
+    }
+
+    /// The register sets the recorded draws index.
+    pub fn draw_sets(&self) -> &[DrawRegs] {
+        &self.draw_sets
+    }
+
+    /// The index of the registers the next draw depends on: a new set
+    /// only after a write to one of them (`sets_current` cleared).
+    pub(super) fn draw_set(&mut self) -> u32 {
+        if !self.sets_current {
+            let regs = self.draw_regs();
+            if self.draw_sets.last() != Some(&regs) {
+                self.draw_sets.push(regs);
+            }
+            self.sets_current = true;
+        }
+        (self.draw_sets.len() - 1) as u32
     }
 
     /// The commands recorded since `clear_commands`: for a renderer run
@@ -205,5 +255,7 @@ impl Gs {
 
     pub fn clear_commands(&mut self) {
         self.commands.clear();
+        self.draw_sets.clear();
+        self.sets_current = false;
     }
 }

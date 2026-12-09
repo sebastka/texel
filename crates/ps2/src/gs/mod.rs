@@ -10,7 +10,7 @@ mod privileged;
 mod record;
 
 pub use privileged::{CSR_VSINT, Privileged, REG_NAMES};
-pub use record::{Command, DrawRegs, Rendering, Vertices};
+pub use record::{Command, DrawRegs, Recording, Rendering, Vertices};
 
 use mem::{Memory, bits, psm};
 use privileged::{CSR_FINISH, CSR_SIGNAL};
@@ -143,6 +143,13 @@ pub struct Gs {
     pub rendering: Rendering,
     #[serde(skip)]
     commands: Vec<Command>,
+    /// The register sets recorded draws index (see `Command::Draw`), and
+    /// whether the last one is still the registers' state (no register a
+    /// draw depends on written since).
+    #[serde(skip)]
+    draw_sets: Vec<DrawRegs>,
+    #[serde(skip)]
+    sets_current: bool,
     /// Diagnostics, when set: the transfers started (direction, then the
     /// destination's base, width, format, position and size, the source's
     /// base, width and format, the 64-bit words of data the transfer
@@ -195,6 +202,8 @@ impl Default for Gs {
             drawn: 0,
             rendering: Rendering::Software,
             commands: Vec::new(),
+            draw_sets: Vec::new(),
+            sets_current: false,
             transfer_log: None,
             dma_source: 0,
             probe: None,
@@ -252,6 +261,30 @@ impl Gs {
             }
         }
         let a = addr as usize;
+        // Registers drawing depends on: a new register set for the next
+        // draw (the per-vertex ones and the others drawing does not read
+        // leave it).
+        if !matches!(
+            addr,
+            reg::RGBAQ
+                | reg::ST
+                | reg::UV
+                | reg::XYZ2
+                | reg::XYZF2
+                | reg::XYZ3
+                | reg::XYZF3
+                | reg::FOG
+                | reg::HWREG
+                | reg::BITBLTBUF
+                | reg::TRXPOS
+                | reg::TRXREG
+                | reg::TRXDIR
+                | reg::SIGNAL
+                | reg::FINISH
+                | reg::LABEL
+        ) {
+            self.sets_current = false;
+        }
         match addr {
             reg::PRIM => {
                 self.regs[a] = data;
@@ -370,7 +403,7 @@ impl Gs {
                 self.draw(kind, &verts);
             }
             if self.rendering.records() {
-                let regs = self.draw_regs();
+                let regs = self.draw_set();
                 self.commands.push(Command::Draw {
                     kind,
                     regs,
@@ -527,6 +560,35 @@ impl Gs {
             return;
         }
         let bpp = bits(dpsm);
+        // Recording only (the GPU draws), the word's pixels all within the
+        // transfer: in one go, onto the recorded upload.
+        let n = 64 / bpp;
+        let t = &self.transfer;
+        if !self.rendering.software()
+            && self.rendering.records()
+            && matches!(bpp, 4 | 8 | 16 | 32)
+            && !(bpp == 32 && (dpsm == psm::CT24 || dpsm == psm::Z24))
+            && (h - t.y) * w - t.x >= n
+        {
+            let index = t.y * w + t.x;
+            let mask = if bpp == 32 {
+                u64::from(u32::MAX)
+            } else {
+                (1u64 << bpp) - 1
+            };
+            let values = (0..n).map(|k| ((data >> (bpp * k)) & mask) as u32);
+            self.record_pixels((dbp, dbw, dpsm, dx, dy, w), index, values);
+            let t = &mut self.transfer;
+            t.x += n;
+            while t.x >= w {
+                t.x -= w;
+                t.y += 1;
+            }
+            if t.y >= h {
+                t.active = false;
+            }
+            return;
+        }
         let put = |gs: &mut Gs, value: u32| {
             let t = &mut gs.transfer;
             if !t.active {

@@ -148,6 +148,9 @@ pub struct Bus {
     /// VU1's work, queued until something needs what it owns (`vu1q`).
     #[serde(skip)]
     pub vu1q: crate::vu1q::Vu1Queue,
+    /// A VIF1 transfer's words, kept for their room (`vif1_run`).
+    #[serde(skip)]
+    vif1_words: Vec<u32>,
     /// CMSAR0: where VCALLMSR starts VU0.
     pub cmsar0: u32,
     /// VU1's CMSAR1, as CFC2 reads it back (its write starts VU1). Not in
@@ -271,6 +274,7 @@ impl Bus {
             vu1: Vu::new(1),
             ipu: Default::default(),
             vu1q: Default::default(),
+            vif1_words: Vec::new(),
             cmsar0: 0,
             cmsar1: 0,
             iop: IopBus::new(bios),
@@ -1299,6 +1303,17 @@ impl Bus {
                 }
                 continue;
             }
+            // VIF1's quadwords in one go (not the memory FIFO's ring, nor
+            // with a diagnostic watching each one's address).
+            if ch == 1
+                && self.mfifo_drain() != Some(1)
+                && !self.vif1.stalled
+                && self.vif1.held.is_empty()
+                && self.vif1.watch.is_none()
+            {
+                self.vif1_run(base, qwc);
+                continue;
+            }
             let madr = self.mfifo_addr(ch, self.reg(base + MADR));
             let mfifo_fill = ch == 8 && self.mfifo_drain().is_some();
             let q = if ch == 8 {
@@ -1365,6 +1380,38 @@ impl Bus {
             && self.reg(CHANNELS[drain as usize].0) & CHCR_STR != 0
         {
             self.run_dma(drain);
+        }
+    }
+
+    /// `qwc` quadwords from VIF1's MADR, to VIF1 in one call rather than one
+    /// a quadword. A code's IRQ bit stalling it leaves in its FIFO what the
+    /// quadwords one by one would (the rest of the quadword it stopped in,
+    /// then whole ones while they fit), the rest still to transfer.
+    fn vif1_run(&mut self, base: u32, qwc: u32) {
+        let madr = self.reg(base + MADR);
+        let mut words = std::mem::take(&mut self.vif1_words);
+        words.clear();
+        for k in 0..qwc {
+            let q = self.read128(Self::dma_address(madr.wrapping_add(16 * k)));
+            words.extend((0..4).map(|i| (q >> (32 * i)) as u32));
+        }
+        self.vif1.dma_source = madr;
+        self.regs.insert(base + MADR, madr.wrapping_add(16 * qwc));
+        self.regs.insert(base + QWC, 0);
+        self.vif1(&words);
+        self.vif1_words = words;
+        if self.vif1.stalled {
+            // (Its FIFO was empty: what it holds is what it did not take.)
+            let untaken = self.vif1.held.len();
+            let (rest, extra) = (untaken % 4, (untaken / 4) as u32);
+            let fit = (self.vif1.fifo_words().saturating_sub(rest) / 4) as u32;
+            let back = extra - extra.min(fit);
+            if back > 0 {
+                let keep = self.vif1.held.len() - 4 * back as usize;
+                self.vif1.held.truncate(keep);
+                self.regs.insert(base + MADR, madr.wrapping_add(16 * (qwc - back)));
+                self.regs.insert(base + QWC, back);
+            }
         }
     }
 

@@ -2,8 +2,8 @@
 //! `PRIM_WORDS` words for the shader (see gs.wgsl): its covered area, edge
 //! functions (triangles) or end points (lines), its attributes as planes;
 //! and the registers its pixels need, `REG_WORDS` words that consecutive
-//! primitives mostly share (stored once, see `GpuGs::submit`). The same setup as the software GS's
-//! draw.rs, so that both draw the same pixels.
+//! primitives mostly share (stored once, see `GpuGs::submit`). The same
+//! setup as the software GS's draw.rs, so that both draw the same pixels.
 
 use texel_ps2::gs::{DrawRegs, Vertex};
 
@@ -18,11 +18,12 @@ fn field(v: u64, lo: u32, n: u32) -> u32 {
     ((v >> lo) & ((1u64 << n) - 1)) as u32
 }
 
-/// A primitive ready for the GPU, and what batching needs to know of it.
+/// What batching needs to know of a primitive set up (its record written
+/// where `setup` was told).
 pub struct Prim {
-    pub words: [u32; PRIM_WORDS],
-    /// The registers its pixels need (see gs.wgsl's REG_*).
-    pub regs: [u32; REG_WORDS],
+    /// PRIM as its kind leaves it: its register set is its context's with
+    /// this first (`Context::regs`).
+    pub prim: u32,
     /// Covered area: x0, y0, x1, y1 (end excluded).
     pub bbox: [i32; 4],
     /// Memory it writes (frame and depth buffers) and reads (its texture).
@@ -88,106 +89,121 @@ fn env(r: &DrawRegs) -> Env {
     }
 }
 
-/// The record's registers, and the memory the primitive touches.
-fn registers(
-    words: &mut [u32; REG_WORDS],
-    r: &DrawRegs,
-    prim: u64,
-    clut: u32,
-    y1: i32,
-) -> ([Option<Region>; 2], Option<Region>) {
-    words[0] = prim as u32;
-    words[1] = r.frame as u32;
-    words[2] = (r.frame >> 32) as u32;
-    // ZMSK (bit 32) moves to bit 31, which ZBUF does not use.
-    words[3] = (r.zbuf as u32 & 0x0F00_01FF) | (field(r.zbuf, 32, 1) << 31);
-    words[4] = r.test as u32;
-    words[5] = r.alpha as u32;
-    words[6] = field(r.alpha, 32, 8);
-    words[7] = r.tex0 as u32;
-    words[8] = (r.tex0 >> 32) as u32;
-    words[9] = r.clamp as u32;
-    words[10] = (r.clamp >> 32) as u32;
-    words[11] = r.texa as u32;
-    words[12] = field(r.texa, 32, 8);
-    words[13] = r.fogcol as u32;
-    // Flags: FBA, COLCLAMP; TEX1's MXL, LCM, L, MMAG, MMIN and K, for
-    // filtering and mipmaps.
-    words[14] = field(r.fba, 0, 1)
-        | (field(r.colclamp, 0, 1) << 1)
-        | (field(r.tex1, 2, 3).min(6) << 2)
-        | (field(r.tex1, 0, 1) << 8)
-        | (field(r.tex1, 19, 2) << 9)
-        | (field(r.tex1, 5, 1) << 11)
-        | (field(r.tex1, 6, 3) << 12)
-        | (field(r.tex1, 32, 12) << 16);
-    words[15] = clut;
-    // Mipmap levels 1 to 6: base pointer, and buffer width from bit 14.
-    for (i, miptbp) in [r.miptbp1, r.miptbp2].into_iter().enumerate() {
-        for j in 0..3 {
-            words[16 + 3 * i + j] = field(miptbp, 20 * j as u32, 20);
-        }
+/// What a draw's registers give each primitive drawn with them, worked out
+/// once while they stay the same (see `GpuGs::submit`): the drawing
+/// environment, the record's registers, and the memory touched.
+pub struct Context {
+    e: Env,
+    regs: [u32; REG_WORDS],
+    /// The frame and depth buffers' first word and layout (they end after
+    /// the last row of pages drawn), their width in pages.
+    frame: Option<(u32, u32)>,
+    depth: Option<(u32, u32)>,
+    fbw: u32,
+    reads: Option<Region>,
+}
+
+impl Context {
+    /// The register set's words (PRIM first, as the context's draws set it).
+    pub fn regs(&self) -> &[u32; REG_WORDS] {
+        &self.regs
     }
-    // Frame and depth buffers: whole pages, down to the last row drawn.
-    let rows = (y1.max(1) as u32).div_ceil(32);
-    let fbp = field(r.frame, 0, 9) * 2048;
-    let fbw = field(r.frame, 16, 6).max(1);
-    let zbp = field(r.zbuf, 0, 9) * 2048;
-    let frame = (field(r.frame, 32, 32) != u32::MAX).then_some(Region {
-        start: fbp,
-        end: fbp + fbw * rows * 2048,
-        layout: field(r.frame, 0, 30),
-    });
-    // The depth buffer counts when tested (read) or written.
-    let zte = field(r.test, 16, 1) != 0;
-    let depth = zte.then_some(Region {
-        start: zbp,
-        end: zbp + fbw * rows * 2048,
-        layout: (field(r.zbuf, 0, 9) | field(r.zbuf, 24, 4) << 24) | fbw << 16 | 1 << 31,
-    });
-    let writes = [frame, depth];
-    let reads = (field(prim, 4, 1) != 0).then(|| {
-        let tbp = field(r.tex0, 0, 14) * 64;
-        let bits = match field(r.tex0, 20, 6) {
-            0x02 | 0x0A => 16,
-            0x13 | 0x1B => 8,
-            0x14 | 0x24 | 0x2C => 4,
-            _ => 32,
-        };
-        let w = 1u32 << field(r.tex0, 26, 4).min(10);
-        let h = 1u32 << field(r.tex0, 30, 4).min(10);
-        // Whole pages too: the layouts spread a texture over its pages.
-        let size = |w: u32, h: u32| (w * h * bits / 32).div_ceil(2048).max(1) * 2048;
-        let (mut start, mut end) = (tbp, tbp + size(w, h));
-        // With mipmaps, the levels drawn from too (all the memory from
-        // the lowest to the highest).
-        let mxl = field(r.tex1, 2, 3).min(6);
-        if (2..=5).contains(&field(r.tex1, 6, 3)) && mxl > 0 {
-            for level in 1..=mxl {
-                let miptbp = if level <= 3 { r.miptbp1 } else { r.miptbp2 };
-                let at = field(miptbp, 20 * ((level - 1) % 3), 14) * 64;
-                start = start.min(at);
-                end = end.max(at + size((w >> level).max(1), (h >> level).max(1)));
+
+    pub fn new(r: &DrawRegs, clut: u32) -> Self {
+        let mut words = [0u32; REG_WORDS];
+        let prim = r.prim;
+        words[0] = prim as u32;
+        words[1] = r.frame as u32;
+        words[2] = (r.frame >> 32) as u32;
+        // ZMSK (bit 32) moves to bit 31, which ZBUF does not use.
+        words[3] = (r.zbuf as u32 & 0x0F00_01FF) | (field(r.zbuf, 32, 1) << 31);
+        words[4] = r.test as u32;
+        words[5] = r.alpha as u32;
+        words[6] = field(r.alpha, 32, 8);
+        words[7] = r.tex0 as u32;
+        words[8] = (r.tex0 >> 32) as u32;
+        words[9] = r.clamp as u32;
+        words[10] = (r.clamp >> 32) as u32;
+        words[11] = r.texa as u32;
+        words[12] = field(r.texa, 32, 8);
+        words[13] = r.fogcol as u32;
+        // Flags: FBA, COLCLAMP; TEX1's MXL, LCM, L, MMAG, MMIN and K, for
+        // filtering and mipmaps.
+        words[14] = field(r.fba, 0, 1)
+            | (field(r.colclamp, 0, 1) << 1)
+            | (field(r.tex1, 2, 3).min(6) << 2)
+            | (field(r.tex1, 0, 1) << 8)
+            | (field(r.tex1, 19, 2) << 9)
+            | (field(r.tex1, 5, 1) << 11)
+            | (field(r.tex1, 6, 3) << 12)
+            | (field(r.tex1, 32, 12) << 16);
+        words[15] = clut;
+        // Mipmap levels 1 to 6: base pointer, and buffer width from bit 14.
+        for (i, miptbp) in [r.miptbp1, r.miptbp2].into_iter().enumerate() {
+            for j in 0..3 {
+                words[16 + 3 * i + j] = field(miptbp, 20 * j as u32, 20);
             }
         }
-        Region {
-            start,
-            end,
-            layout: r.tex0 as u32,
+        // Frame and depth buffers: whole pages (down to the last row drawn).
+        let fbw = field(r.frame, 16, 6).max(1);
+        let frame =
+            (field(r.frame, 32, 32) != u32::MAX).then_some((field(r.frame, 0, 9) * 2048, field(r.frame, 0, 30)));
+        // The depth buffer counts when tested (read) or written.
+        let zte = field(r.test, 16, 1) != 0;
+        let depth = zte.then_some((
+            field(r.zbuf, 0, 9) * 2048,
+            (field(r.zbuf, 0, 9) | field(r.zbuf, 24, 4) << 24) | fbw << 16 | 1 << 31,
+        ));
+        let reads = (field(prim, 4, 1) != 0).then(|| {
+            let tbp = field(r.tex0, 0, 14) * 64;
+            let bits = match field(r.tex0, 20, 6) {
+                0x02 | 0x0A => 16,
+                0x13 | 0x1B => 8,
+                0x14 | 0x24 | 0x2C => 4,
+                _ => 32,
+            };
+            let w = 1u32 << field(r.tex0, 26, 4).min(10);
+            let h = 1u32 << field(r.tex0, 30, 4).min(10);
+            // Whole pages too: the layouts spread a texture over its pages.
+            let size = |w: u32, h: u32| (w * h * bits / 32).div_ceil(2048).max(1) * 2048;
+            let (mut start, mut end) = (tbp, tbp + size(w, h));
+            // With mipmaps, the levels drawn from too (all the memory from
+            // the lowest to the highest).
+            let mxl = field(r.tex1, 2, 3).min(6);
+            if (2..=5).contains(&field(r.tex1, 6, 3)) && mxl > 0 {
+                for level in 1..=mxl {
+                    let miptbp = if level <= 3 { r.miptbp1 } else { r.miptbp2 };
+                    let at = field(miptbp, 20 * ((level - 1) % 3), 14) * 64;
+                    start = start.min(at);
+                    end = end.max(at + size((w >> level).max(1), (h >> level).max(1)));
+                }
+            }
+            Region {
+                start,
+                end,
+                layout: r.tex0 as u32,
+            }
+        });
+        Self {
+            e: env(r),
+            regs: words,
+            frame,
+            depth,
+            fbw,
+            reads,
         }
-    });
-    (writes, reads)
+    }
 }
 
 fn put_f(words: &mut [u32; PRIM_WORDS], at: usize, v: f64) {
     words[at] = (v as f32).to_bits();
 }
 
-/// Sets up a draw. `None` when nothing is covered.
-pub fn setup(kind: u32, regs: &DrawRegs, v: &[Vertex], clut: u32) -> Option<Prim> {
-    let e = env(regs);
-    let mut words = [0u32; PRIM_WORDS];
-    let mut prim = regs.prim;
+/// Sets up a draw with its registers' context, its record into `words`
+/// (zeros, for the GPU's list: no copy). `None` when nothing is covered.
+pub fn setup(kind: u32, c: &Context, v: &[Vertex], words: &mut [u32; PRIM_WORDS]) -> Option<Prim> {
+    let e = &c.e;
+    let mut prim = u64::from(c.regs[0]);
     let bbox = match kind {
         0 => {
             let x = (v[0].x as i32 - e.ofx + 8) >> 4;
@@ -196,16 +212,16 @@ pub fn setup(kind: u32, regs: &DrawRegs, v: &[Vertex], clut: u32) -> Option<Prim
             words[0] = KIND_RECT;
             let a = attrs(&v[0]);
             for (k, value) in a.iter().enumerate() {
-                put_f(&mut words, 14 + 3 * k, *value);
+                put_f(words, 14 + 3 * k, *value);
             }
             words[47] = color(&v[0]);
             [x, y, x + 1, y + 1]
         }
-        1 | 2 => line(&e, &v[0], &v[1], &mut words, &mut prim)?,
-        3..=5 => triangle(&e, v, &mut words)?,
+        1 | 2 => line(e, &v[0], &v[1], words, &mut prim)?,
+        3..=5 => triangle(e, v, words)?,
         _ => {
             prim &= !8;
-            sprite(&e, &v[0], &v[1], regs, &mut words)?
+            sprite(e, &v[0], &v[1], words)?
         }
     };
     let bbox = [
@@ -226,7 +242,7 @@ pub fn setup(kind: u32, regs: &DrawRegs, v: &[Vertex], clut: u32) -> Option<Prim
                 let base = f64::from(f32::from_bits(words[at]));
                 let dx = f64::from(f32::from_bits(words[at + 1]));
                 let dy = f64::from(f32::from_bits(words[at + 2]));
-                put_f(&mut words, at, base + dx * f64::from(di) + dy * f64::from(dj));
+                put_f(words, at, base + dx * f64::from(di) + dy * f64::from(dj));
             }
             if words[0] == KIND_TRIANGLE {
                 for k in 0..3 {
@@ -241,18 +257,30 @@ pub fn setup(kind: u32, regs: &DrawRegs, v: &[Vertex], clut: u32) -> Option<Prim
     for (k, b) in bbox.iter().enumerate() {
         words[1 + k] = *b as u32;
     }
-    let mut reg_words = [0u32; REG_WORDS];
-    let (writes, reads) = registers(&mut reg_words, regs, prim, clut, bbox[3]);
+    // PRIM as the kind leaves it (no Gouraud shading for points and
+    // sprites, nor for some lines).
+    let end = c.fbw * (bbox[3].max(1) as u32).div_ceil(32) * 2048;
+    let writes = [
+        c.frame.map(|(start, layout)| Region {
+            start,
+            end: start + end,
+            layout,
+        }),
+        c.depth.map(|(start, layout)| Region {
+            start,
+            end: start + end,
+            layout,
+        }),
+    ];
     Some(Prim {
-        words,
-        regs: reg_words,
+        prim: prim as u32,
         bbox,
         writes,
-        reads,
+        reads: c.reads,
     })
 }
 
-fn sprite(e: &Env, a: &Vertex, b: &Vertex, _regs: &DrawRegs, words: &mut [u32; PRIM_WORDS]) -> Option<[i32; 4]> {
+fn sprite(e: &Env, a: &Vertex, b: &Vertex, words: &mut [u32; PRIM_WORDS]) -> Option<[i32; 4]> {
     let (ax, ay) = (a.x as i32 - e.ofx, a.y as i32 - e.ofy);
     let (bx, by) = (b.x as i32 - e.ofx, b.y as i32 - e.ofy);
     let (x0, x1) = (ax.min(bx), ax.max(bx));

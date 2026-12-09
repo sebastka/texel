@@ -14,7 +14,7 @@ pub mod prims;
 /// For surface targets (a browser's canvas, say).
 pub use wgpu;
 
-use texel_ps2::gs::{Command, Privileged};
+use texel_ps2::gs::{Command, DrawRegs, Privileged};
 use wgpu::util::DeviceExt;
 
 use prims::{PRIM_WORDS, Prim, REG_WORDS, Region};
@@ -225,8 +225,9 @@ impl GpuGs {
         }
     }
 
-    /// Runs commands recorded by the software GS, in order.
-    pub fn submit(&mut self, commands: &[Command]) {
+    /// Runs commands recorded by the software GS, in order, with the
+    /// register sets their draws index (`Gs::draw_sets`).
+    pub fn submit(&mut self, commands: &[Command], draw_sets: &[DrawRegs]) {
         let mut prims = std::mem::take(&mut self.prims);
         let mut sets = std::mem::take(&mut self.sets);
         let mut data = std::mem::take(&mut self.data);
@@ -236,10 +237,29 @@ impl GpuGs {
         data.clear();
         dispatches.clear();
         let mut batch = Batch::default();
+        let mut context: Option<(u32, u32, prims::Context)> = None;
+        let mut last_set: Option<(u32, u32, u32)> = None;
         for command in commands {
             match command {
                 Command::Draw { kind, regs, vertices } => {
-                    let Some(prim) = prims::setup(*kind, regs, vertices, self.clut_slot) else {
+                    // The registers' context, again only when they change.
+                    if context
+                        .as_ref()
+                        .is_none_or(|(r, clut, _)| r != regs || *clut != self.clut_slot)
+                    {
+                        let Some(set) = draw_sets.get(*regs as usize) else {
+                            continue;
+                        };
+                        context = Some((*regs, self.clut_slot, prims::Context::new(set, self.clut_slot)));
+                    }
+                    let Some((_, _, c)) = &context else { continue };
+                    // The record straight into the list (taken back when
+                    // nothing is covered).
+                    let at = prims.len();
+                    prims.resize(at + PRIM_WORDS, 0);
+                    let words = (&mut prims[at..]).try_into().expect("PRIM_WORDS words");
+                    let Some(prim) = prims::setup(*kind, c, vertices, words) else {
+                        prims.truncate(at);
                         continue;
                     };
                     let why = if batch.count == BATCH {
@@ -252,17 +272,22 @@ impl GpuGs {
                         batch.flush(&mut dispatches, &mut data, &mut self.batches);
                     }
                     if batch.count == 0 {
-                        batch.first = (prims.len() / PRIM_WORDS) as u32;
+                        batch.first = (at / PRIM_WORDS) as u32;
                     }
                     // Register sets after the primitives, each stored once
-                    // while consecutive primitives share it; its index above
-                    // the kind's two bits.
-                    if sets.len() < REG_WORDS || sets[sets.len() - REG_WORDS..] != prim.regs {
-                        sets.extend_from_slice(&prim.regs);
+                    // while consecutive primitives share it (compared only
+                    // when the context or PRIM changed); its index above the
+                    // kind's two bits.
+                    let key = (*regs, self.clut_slot, prim.prim);
+                    if last_set != Some(key) {
+                        let mut set = *c.regs();
+                        set[0] = prim.prim;
+                        if sets.len() < REG_WORDS || sets[sets.len() - REG_WORDS..] != set {
+                            sets.extend_from_slice(&set);
+                        }
+                        last_set = Some(key);
                     }
-                    let set = (sets.len() / REG_WORDS - 1) as u32;
-                    prims.push(prim.words[0] | set << 2);
-                    prims.extend_from_slice(&prim.words[1..]);
+                    prims[at] |= ((sets.len() / REG_WORDS - 1) as u32) << 2;
                     batch.add(&prim);
                     self.primitives += 1;
                 }

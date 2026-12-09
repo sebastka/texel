@@ -77,7 +77,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .fold(0, |acc, (_, b)| acc | b);
         ps2.set_pad(0, held, [0x80; 4]);
         ps2.run(FRAME_CYCLES);
-        gpu.submit(&ps2.bus.gs.take_commands());
+        let recorded = ps2.bus.gs.take_commands();
+        gpu.submit(&recorded.commands, &recorded.sets);
         if frame % 60 != 0 {
             continue;
         }

@@ -128,7 +128,8 @@ export class Vu1Link {
     this.records = new Pipe(records);
   }
 
-  /** A batch (its length first). */
+  /** A batch (its length first). `batch` may view the core's memory: it is
+   * copied here at once, and nothing here may call into the core. */
   send(batch: Uint8Array): void {
     const started = performance.now();
     const head = new Uint8Array(4);

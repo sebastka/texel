@@ -24,26 +24,46 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ps2.run(FRAME_CYCLES);
         recorded.push(ps2.bus.gs.take_commands());
     }
-    let draws: usize = recorded.iter().flatten().filter(|c| matches!(c, Command::Draw { .. })).count();
+    let draws: usize = recorded
+        .iter()
+        .flat_map(|r| &r.commands)
+        .filter(|c| matches!(c, Command::Draw { .. }))
+        .count();
     println!("{frames} frames, {draws} draws ({} a frame)", draws / frames);
     for _ in 0..3 {
         let t = std::time::Instant::now();
         let mut kept = 0u64;
-        for c in recorded.iter().flatten() {
-            if let Command::Draw { kind, regs, vertices } = c
-                && let Some(p) = texel_ps2_gpu::prims::setup(*kind, regs, vertices, 0)
-            {
-                kept += u64::from(p.words[1]);
+        let mut changes = 0;
+        for r in &recorded {
+            let mut ctx: Option<(u32, texel_ps2_gpu::prims::Context)> = None;
+            for c in &r.commands {
+                if let Command::Draw { kind, regs, vertices } = c {
+                    if ctx.as_ref().is_none_or(|(i, _)| i != regs) {
+                        ctx = Some((*regs, texel_ps2_gpu::prims::Context::new(r.regs(*regs), 0)));
+                        changes += 1;
+                    }
+                    let mut words = [0u32; texel_ps2_gpu::prims::PRIM_WORDS];
+                    if let Some((_, cx)) = &ctx
+                        && texel_ps2_gpu::prims::setup(*kind, cx, vertices, &mut words).is_some()
+                    {
+                        kept += u64::from(words[1]);
+                    }
+                }
             }
         }
+        println!("  {changes} register changes");
         let s = t.elapsed().as_secs_f64();
         println!("setup: {:.1} ns a draw ({kept})", s * 1e9 / draws as f64);
         let t = std::time::Instant::now();
         for f in &recorded {
-            gpu.submit(f);
+            gpu.submit(&f.commands, &f.sets);
         }
         let s = t.elapsed().as_secs_f64();
-        println!("submit: {:.1} ns a draw, {:.2} ms a frame", s * 1e9 / draws as f64, s * 1e3 / frames as f64);
+        println!(
+            "submit: {:.1} ns a draw, {:.2} ms a frame",
+            s * 1e9 / draws as f64,
+            s * 1e3 / frames as f64
+        );
     }
     Ok(())
 }

@@ -227,7 +227,7 @@ impl Ps2Emulator {
         self.ps2.settle();
         #[cfg(target_arch = "wasm32")]
         if let Some(gpu) = &mut self.gpu {
-            gpu.submit(self.ps2.bus.gs.commands());
+            gpu.submit(self.ps2.bus.gs.commands(), self.ps2.bus.gs.draw_sets());
             self.ps2.bus.gs.clear_commands();
             let core = self.ps2.save_core();
             let read = gpu.read_state();
@@ -325,7 +325,7 @@ impl Ps2Emulator {
         }
         #[cfg(target_arch = "wasm32")]
         if let Some(gpu) = &mut self.gpu {
-            gpu.submit(self.ps2.bus.gs.commands());
+            gpu.submit(self.ps2.bus.gs.commands(), self.ps2.bus.gs.draw_sets());
             self.ps2.bus.gs.clear_commands();
             let (w, h) = texel_ps2_gpu::GpuGs::display_size(&self.ps2.bus.gs.privileged);
             self.size = (w as usize, h as usize);
@@ -443,9 +443,20 @@ struct JsVu1 {
 
 impl texel_ps2::vu1q::Vu1Backend for JsVu1 {
     fn send(&mut self, batch: Vec<u8>) {
-        let batch = js_sys::Uint8Array::from(&batch[..]);
+        // A view of this module's memory where the batch is, not a copy
+        // (an address and a length, as the pictures: no unsafe code):
+        // `Vu1Link.send` copies it into the pipe at once and runs no
+        // WebAssembly meanwhile (its wait for room drains records in
+        // JavaScript), so the memory can neither grow (detaching the view)
+        // nor change under it.
+        let memory: js_sys::WebAssembly::Memory = wasm_bindgen::memory().unchecked_into();
+        let view = js_sys::Uint8Array::new_with_byte_offset_and_length(
+            &memory.buffer(),
+            batch.as_ptr() as usize as u32,
+            batch.len() as u32,
+        );
         self.send
-            .call1(&JsValue::NULL, &batch)
+            .call1(&JsValue::NULL, &view)
             .expect("VU1's worker took no batch");
     }
 

@@ -46,7 +46,8 @@ fn check(mut gs: Gs) {
             return;
         }
     };
-    gpu.submit(&gs.take_commands());
+    let recorded = gs.take_commands();
+    gpu.submit(&recorded.commands, &recorded.sets);
     let vram = gpu.read_vram();
     let differ: Vec<usize> = (0..vram.len()).filter(|&i| vram[i] != gs.mem.words[i]).collect();
     let mut pages: Vec<usize> = differ.iter().map(|i| i / 2048).collect();
@@ -190,7 +191,8 @@ fn a_state_reads_back_and_restores() {
     let tex0 =
         384 | (1 << 14) | (u64::from(psm::T8) << 20) | (4 << 26) | (4 << 30) | (1 << 34) | (1 << 35) | (256 << 37);
     gs.write_reg(reg::TEX0_1, tex0 | (1 << 61));
-    gpu.submit(&gs.take_commands());
+    let recorded = gs.take_commands();
+    gpu.submit(&recorded.commands, &recorded.sets);
     let (vram, clut) = pollster::block_on(gpu.read_state());
     assert!(vram == gs.mem.words[..], "the GS memory differs");
     assert_eq!(clut, gs.clut()[..]);
@@ -205,7 +207,8 @@ fn a_state_reads_back_and_restores() {
     gs.write_reg(reg::XYZ2, xyz(4, 4));
     gs.write_reg(reg::UV, uv(16, 16));
     gs.write_reg(reg::XYZ2, xyz(36, 36));
-    restored.submit(&gs.take_commands());
+    let recorded = gs.take_commands();
+    restored.submit(&recorded.commands, &recorded.sets);
     assert!(
         restored.read_vram() == gs.mem.words[..],
         "the restored GPU draws otherwise"
