@@ -223,20 +223,27 @@ fn name(out: &mut Vec<u8>, s: &str) {
 /// A module of one function, exported as "block", of type `types[0]`,
 /// with `locals` (count, type) groups and `code` as its body (its final
 /// `end` included). It imports `env.memory` and `env.table` (funcref).
-pub fn module(types: &[FuncType], locals: &[(u32, u8)], code: &Code) -> Vec<u8> {
-    encode(types, &[(locals, code)], |_| "block".into())
+/// `label` names the function (the name section: what profilers show).
+pub fn module(types: &[FuncType], locals: &[(u32, u8)], code: &Code, label: &str) -> Vec<u8> {
+    encode(types, &[(locals, code)], |_| "block".into(), label)
 }
 
 /// A module of several functions, all of type 0, exported as `b0`, `b1`
 /// and so on, in order: fewer modules than functions (browsers' costs are
 /// per module, Firefox's growing with how many there are).
-pub fn module_of(types: &[FuncType], funcs: &[(&[(u32, u8)], &Code)]) -> Vec<u8> {
-    encode(types, funcs, |k| format!("b{k}"))
+pub fn module_of(types: &[FuncType], funcs: &[(&[(u32, u8)], &Code)], label: &str) -> Vec<u8> {
+    encode(types, funcs, |k| format!("b{k}"), label)
 }
 
 /// The module: the types, the memory and the table imported from `env`,
-/// the functions (all of type 0) exported by `export`'s names.
-fn encode(types: &[FuncType], funcs: &[(&[(u32, u8)], &Code)], export: impl Fn(usize) -> String) -> Vec<u8> {
+/// the functions (all of type 0) exported by `export`'s names, each named
+/// `label` in the name section.
+fn encode(
+    types: &[FuncType],
+    funcs: &[(&[(u32, u8)], &Code)],
+    export: impl Fn(usize) -> String,
+    label: &str,
+) -> Vec<u8> {
     let mut out = b"\0asm\x01\0\0\0".to_vec();
 
     let mut body = Vec::new();
@@ -291,6 +298,20 @@ fn encode(types: &[FuncType], funcs: &[(&[(u32, u8)], &Code)], export: impl Fn(u
         body.extend_from_slice(&func);
     }
     section(&mut out, 10, &body);
+
+    // The name section (custom): the functions' names (subsection 1).
+    body.clear();
+    name(&mut body, "name");
+    let mut names = Vec::new();
+    uleb(&mut names, funcs.len() as u64);
+    for k in 0..funcs.len() {
+        uleb(&mut names, k as u64);
+        name(&mut names, label);
+    }
+    body.push(1);
+    uleb(&mut body, names.len() as u64);
+    body.extend_from_slice(&names);
+    section(&mut out, 0, &body);
     out
 }
 

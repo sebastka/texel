@@ -1103,7 +1103,7 @@ pub fn batch(blocks: &[&Code]) -> Vec<u8> {
     ];
     let locals: &[(u32, u8)] = &[(2, I32), (1, I64), (11, I32), (31, I32), (1, I32)];
     let funcs: Vec<_> = blocks.iter().map(|&c| (locals, c)).collect();
-    wasm::module_of(&types, &funcs)
+    wasm::module_of(&types, &funcs, "r3000.block")
 }
 
 #[cfg(test)]

@@ -1376,5 +1376,5 @@ pub fn compile(src: &Source, exec: u32, layout: Layout) -> Option<Compiled> {
 /// with their number), not per function.
 pub fn batch(blocks: &[&Compiled]) -> Vec<u8> {
     let funcs: Vec<_> = blocks.iter().map(|c| (&c.locals[..], &c.code)).collect();
-    wasm::module_of(&TYPES, &funcs)
+    wasm::module_of(&TYPES, &funcs, "ee.block")
 }

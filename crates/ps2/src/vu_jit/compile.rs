@@ -381,7 +381,7 @@ pub fn compile(micro: &[u8], start: u32, entries: &[u32], qwords: u32, helper: u
             results: &[],
         },
     ];
-    let module = wasm::module(&types, &[(I32_LOCALS, I32), (V128_LOCALS, V128)], &e.code);
+    let module = wasm::module(&types, &[(I32_LOCALS, I32), (V128_LOCALS, V128)], &e.code, "vu.program");
     let starts = blocks.iter().map(|b| b.start).collect();
     Some(Compiled { module, words, starts })
 }
