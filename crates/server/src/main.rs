@@ -246,13 +246,20 @@ impl Config {
     }
 }
 
+/// The TLS backend (outgoing connections: OpenID Connect, avatars, the
+/// database): aws-lc-rs, with post-quantum key exchange (rustls deprecates
+/// *ring*'s provider for lacking it).
+pub fn tls_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::aws_lc_rs::default_provider()
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let config = Config::parse();
     if config.healthcheck {
         return healthcheck(config.listen).await;
     }
-    let provider = rustls::crypto::ring::default_provider().install_default();
+    let provider = tls_provider().install_default();
     if let Some(note) = &config.create_invite {
         // Only the invitation on the output.
         let db = db::Db::connect(&config.database_url).await?;

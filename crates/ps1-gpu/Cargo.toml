@@ -14,12 +14,12 @@ texel-ps1.workspace = true
 pollster = "1.0.3"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies.wgpu]
-version = "=30.0.2"
+version = "=31.0.1"
 default-features = false
 features = ["wgsl", "std", "vulkan", "metal", "dx12"]
 
 [target.'cfg(target_arch = "wasm32")'.dependencies.wgpu]
-version = "=30.0.2"
+version = "=31.0.1"
 default-features = false
 features = ["wgsl", "std", "webgpu"]
 

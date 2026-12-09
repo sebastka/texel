@@ -958,7 +958,7 @@ pub async fn delete_invite(State(state): State<Arc<AppState>>, _: Admin, Path(id
 /// An HTTP client for tests (with the crypto provider `main` installs).
 #[cfg(test)]
 pub fn test_client() -> reqwest::Client {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::tls_provider().install_default();
     reqwest::Client::new()
 }
 

@@ -8,8 +8,9 @@
 //! with reverb), and save states.
 //!
 //! The GS draws in software (`new`, pictures read with `frame`), or on the
-//! GPU through WebGPU (`withGpu`, pictures shown on the canvas given, with
-//! `present`).
+//! GPU through WebGPU: here (`withGpu`, pictures shown on the canvas given,
+//! with `present`), or in another worker (`setGsWorker`, where a `GsWorker`
+//! draws what each frame recorded).
 
 #[cfg(target_arch = "wasm32")]
 mod jit;
@@ -32,6 +33,74 @@ pub struct Ps2Emulator {
     audio: Vec<i16>,
     #[cfg(target_arch = "wasm32")]
     gpu: Option<texel_ps2_gpu::GpuGs>,
+    /// The GS on the GPU in another worker (`setGsWorker`).
+    #[cfg(target_arch = "wasm32")]
+    gs_worker: Option<GsLink>,
+}
+
+/// The emulation worker's end of a `GsWorker`: `send(bytes)` posts it one
+/// message of the stream (a view of this module's memory: copied at once),
+/// `read()` gives a promise of its GS memory and CLUT, after what was sent.
+#[cfg(target_arch = "wasm32")]
+struct GsLink {
+    send: js_sys::Function,
+    read: js_sys::Function,
+    /// The message being made, kept for its room.
+    out: Vec<u8>,
+}
+
+/// The messages to a `GsWorker`: their first byte.
+#[cfg(target_arch = "wasm32")]
+const GS_FRAME: u8 = 0;
+#[cfg(target_arch = "wasm32")]
+const GS_RESTORE: u8 = 1;
+#[cfg(target_arch = "wasm32")]
+const GS_CLEAR: u8 = 2;
+
+#[cfg(target_arch = "wasm32")]
+impl GsLink {
+    fn send(&self) {
+        // A view, as `JsVu1::send`'s: the JavaScript side copies it before
+        // anything runs here again.
+        let memory: js_sys::WebAssembly::Memory = wasm_bindgen::memory().unchecked_into();
+        let view = js_sys::Uint8Array::new_with_byte_offset_and_length(
+            &memory.buffer(),
+            self.out.as_ptr() as usize as u32,
+            self.out.len() as u32,
+        );
+        self.send
+            .call1(&JsValue::NULL, &view)
+            .expect("the GS worker took no message");
+    }
+
+    /// The frame's drawing: the display's registers, then what the GS
+    /// recorded (cleared).
+    fn frame(&mut self, gs: &mut texel_ps2::gs::Gs) {
+        self.out.clear();
+        self.out.push(GS_FRAME);
+        for r in gs.privileged.regs {
+            self.out.extend_from_slice(&r.to_le_bytes());
+        }
+        texel_ps2::gs::Recording::encode(gs.commands(), gs.draw_sets(), &mut self.out);
+        gs.clear_commands();
+        self.send();
+    }
+
+    /// GS memory and the CLUT, from a state loaded.
+    fn restore(&mut self, gs: &texel_ps2::gs::Gs) {
+        self.out.clear();
+        self.out.push(GS_RESTORE);
+        for w in gs.mem.words.iter().chain(gs.clut()) {
+            self.out.extend_from_slice(&w.to_le_bytes());
+        }
+        self.send();
+    }
+
+    fn clear(&mut self) {
+        self.out.clear();
+        self.out.push(GS_CLEAR);
+        self.send();
+    }
 }
 
 #[wasm_bindgen]
@@ -51,7 +120,28 @@ impl Ps2Emulator {
             audio: Vec::new(),
             #[cfg(target_arch = "wasm32")]
             gpu: None,
+            #[cfg(target_arch = "wasm32")]
+            gs_worker: None,
         })
+    }
+
+    /// Draws on the GPU in another worker from now on (see `GsWorker`):
+    /// `send(bytes)` hands it a message (a Uint8Array viewing this module's
+    /// memory: to copy at once), `read()` returns a promise of its GS memory
+    /// and CLUT (a Uint8Array) once it has drawn what was sent.
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen(js_name = setGsWorker)]
+    pub fn set_gs_worker(&mut self, send: js_sys::Function, read: js_sys::Function) {
+        self.ps2.bus.gs.rendering = texel_ps2::gs::Rendering::Record;
+        self.ps2.bus.gs.clear_commands();
+        let mut link = GsLink {
+            send,
+            read,
+            out: Vec::new(),
+        };
+        // From the machine as it is.
+        link.restore(&self.ps2.bus.gs);
+        self.gs_worker = Some(link);
     }
 
     /// With the GS on the GPU, showing pictures on `canvas` (which must have
@@ -226,6 +316,24 @@ impl Ps2Emulator {
         // VU1's queued work first (its drawing too, to the GPU).
         self.ps2.settle();
         #[cfg(target_arch = "wasm32")]
+        if let Some(link) = &mut self.gs_worker {
+            link.frame(&mut self.ps2.bus.gs);
+            let core = self.ps2.save_core();
+            let read = link.read.call0(&JsValue::NULL);
+            return wasm_bindgen_futures::future_to_promise(async move {
+                let bytes = wasm_bindgen_futures::JsFuture::from(js_sys::Promise::from(read?)).await?;
+                let words: Vec<u32> = js_sys::Uint8Array::from(bytes)
+                    .to_vec()
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|b| u32::from_le_bytes(*b))
+                    .collect();
+                let (vram, clut) = words.split_at(words.len().saturating_sub(256));
+                Ok(js_sys::Uint8Array::from(&Ps2::pack_state(&core, vram, clut)[..]).into())
+            });
+        }
+        #[cfg(target_arch = "wasm32")]
         if let Some(gpu) = &mut self.gpu {
             gpu.submit(self.ps2.bus.gs.commands(), self.ps2.bus.gs.draw_sets());
             self.ps2.bus.gs.clear_commands();
@@ -252,6 +360,11 @@ impl Ps2Emulator {
         #[cfg(target_arch = "wasm32")]
         if let Some(gpu) = &mut self.gpu {
             gpu.restore(&self.ps2.bus.gs.mem.words, self.ps2.bus.gs.clut());
+        }
+        #[cfg(target_arch = "wasm32")]
+        if let Some(link) = &mut self.gs_worker {
+            self.ps2.bus.gs.rendering = texel_ps2::gs::Rendering::Record;
+            link.restore(&self.ps2.bus.gs);
         }
         Ok(())
     }
@@ -308,6 +421,10 @@ impl Ps2Emulator {
         if let Some(gpu) = &mut self.gpu {
             gpu.clear();
         }
+        #[cfg(target_arch = "wasm32")]
+        if let Some(link) = &mut self.gs_worker {
+            link.clear();
+        }
     }
 
     /// Runs a frame's worth of time (1/60 s, or 1/50 s once the game sets
@@ -327,6 +444,13 @@ impl Ps2Emulator {
         if let Some(gpu) = &mut self.gpu {
             gpu.submit(self.ps2.bus.gs.commands(), self.ps2.bus.gs.draw_sets());
             self.ps2.bus.gs.clear_commands();
+            let (w, h) = texel_ps2_gpu::GpuGs::display_size(&self.ps2.bus.gs.privileged);
+            self.size = (w as usize, h as usize);
+            return;
+        }
+        #[cfg(target_arch = "wasm32")]
+        if let Some(link) = &mut self.gs_worker {
+            link.frame(&mut self.ps2.bus.gs);
             let (w, h) = texel_ps2_gpu::GpuGs::display_size(&self.ps2.bus.gs.privileged);
             self.size = (w as usize, h as usize);
             return;
@@ -519,5 +643,98 @@ impl Vu1Worker {
 impl Default for Vu1Worker {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// The GS on the GPU, in a worker of its own (see `Ps2Emulator::setGsWorker`):
+/// draws each frame the emulation worker recorded, and shows the pictures on
+/// its canvas.
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+pub struct GsWorker {
+    gpu: texel_ps2_gpu::GpuGs,
+    /// The display's registers, as the last frame left them.
+    privileged: texel_ps2::gs::Privileged,
+    recording: texel_ps2::gs::Recording,
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+impl GsWorker {
+    /// On the GPU, showing pictures on `canvas` (which must have no context
+    /// yet): fails without WebGPU.
+    pub async fn create(canvas: web_sys::OffscreenCanvas) -> Result<GsWorker, JsError> {
+        let gpu = texel_ps2_gpu::GpuGs::with_surface(texel_ps2_gpu::wgpu::SurfaceTarget::OffscreenCanvas(canvas))
+            .await
+            .map_err(|e| JsError::new(&e))?;
+        Ok(Self {
+            gpu,
+            privileged: Default::default(),
+            recording: Default::default(),
+        })
+    }
+
+    /// A message from the emulation worker (`GsLink`): a frame's drawing,
+    /// GS memory restored, or cleared.
+    pub fn apply(&mut self, message: &[u8]) -> Result<(), JsError> {
+        let bad = || JsError::new("not a message for the GS worker");
+        let (&kind, rest) = message.split_first().ok_or_else(bad)?;
+        match kind {
+            GS_FRAME => {
+                let (regs, recording) = rest.split_at_checked(16 * 8).ok_or_else(bad)?;
+                for (r, b) in self.privileged.regs.iter_mut().zip(regs.as_chunks::<8>().0) {
+                    *r = u64::from_le_bytes(*b);
+                }
+                self.recording.decode(recording).ok_or_else(bad)?;
+                self.gpu.submit(&self.recording.commands, &self.recording.sets);
+            }
+            GS_RESTORE => {
+                let words: Vec<u32> = rest.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect();
+                let (vram, clut) = words.split_at(words.len().saturating_sub(256));
+                self.gpu.restore(vram, clut);
+            }
+            GS_CLEAR => self.gpu.clear(),
+            _ => return Err(bad()),
+        }
+        Ok(())
+    }
+
+    /// Shows the last frame on the canvas, sized `width`×`height` (bilinear
+    /// when `smooth`).
+    pub fn present(&mut self, width: u32, height: u32, smooth: bool) {
+        self.gpu.present(&self.privileged, width, height, smooth);
+    }
+
+    /// GS memory and the CLUT draws use (little-endian words): a promise,
+    /// for a save state.
+    #[wasm_bindgen(js_name = readState)]
+    pub fn read_state(&self) -> js_sys::Promise {
+        let read = self.gpu.read_state();
+        wasm_bindgen_futures::future_to_promise(async move {
+            let (vram, clut) = read.await;
+            let bytes: Vec<u8> = vram.iter().chain(&clut).flat_map(|w| w.to_le_bytes()).collect();
+            Ok(js_sys::Uint8Array::from(&bytes[..]).into())
+        })
+    }
+
+    /// The GPU's name (empty when the browser does not tell).
+    #[wasm_bindgen(getter)]
+    pub fn renderer(&self) -> String {
+        self.gpu.adapter.clone()
+    }
+
+    /// The batches of primitives dispatched and the primitives in them so
+    /// far, and why batches ended (diagnostics, as `Ps2Emulator::gpuStats`).
+    #[wasm_bindgen(getter, js_name = gpuStats)]
+    pub fn gpu_stats(&self) -> Vec<f64> {
+        let e = self.gpu.ended;
+        vec![
+            self.gpu.batches as f64,
+            self.gpu.primitives as f64,
+            e[0] as f64,
+            e[1] as f64,
+            e[2] as f64,
+            e[3] as f64,
+        ]
     }
 }

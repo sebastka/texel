@@ -31,6 +31,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .count();
     println!("{frames} frames, {draws} draws ({} a frame)", draws / frames);
     for _ in 0..3 {
+        // Encoding for the GS worker (Recording::encode), each frame.
+        let t = std::time::Instant::now();
+        let mut bytes = Vec::new();
+        let mut total = 0;
+        for r in &recorded {
+            bytes.clear();
+            texel_ps2::gs::Recording::encode(&r.commands, &r.sets, &mut bytes);
+            total += bytes.len();
+        }
+        let s = t.elapsed().as_secs_f64();
+        println!(
+            "encode: {:.1} ns a draw, {:.2} ms and {:.1} MB a frame",
+            s * 1e9 / draws as f64,
+            s * 1e3 / frames as f64,
+            total as f64 / 1e6 / frames as f64
+        );
         let t = std::time::Instant::now();
         let mut kept = 0u64;
         let mut changes = 0;

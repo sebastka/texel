@@ -31,8 +31,10 @@ multiple-versions = "warn"
 wildcards = "deny"
 # Path dependencies between the (unpublished) workspace crates.
 allow-wildcard-paths = true
-# ring is the rustls provider: no cmake/clang in the build image.
-deny = [{ crate = "aws-lc-rs", reason = "ring is used as the rustls provider" }, { crate = "openssl-sys", reason = "rustls only" }]
+# aws-lc-rs is the rustls provider (post-quantum key exchange; rustls
+# deprecates ring's). ring stays in the tree all the same: quinn-proto
+# (under wtransport) depends on it.
+deny = [{ crate = "openssl-sys", reason = "rustls only" }]
 
 [sources]
 unknown-registry = "deny"

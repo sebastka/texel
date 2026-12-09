@@ -37,6 +37,215 @@ impl Recording {
     pub fn regs(&self, index: u32) -> &DrawRegs {
         &self.sets[index as usize]
     }
+
+    /// Appends `commands` and the register sets their draws index to `out`,
+    /// for a renderer elsewhere (another worker): `decode` reads them back.
+    /// Little-endian: the sets' count and their registers, then each
+    /// command, a tag byte first.
+    pub fn encode(commands: &[Command], sets: &[DrawRegs], out: &mut Vec<u8>) {
+        out.extend_from_slice(&(sets.len() as u32).to_le_bytes());
+        for s in sets {
+            for v in s.words() {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        let u32s = |out: &mut Vec<u8>, vs: &[u32]| {
+            for v in vs {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+        };
+        for c in commands {
+            match c {
+                Command::Draw { kind, regs, vertices } => {
+                    // Made on the stack, appended once (most commands are
+                    // draws: a capacity check a field would show).
+                    let mut b = [0u8; 7 + 3 * VERTEX_BYTES];
+                    b[0] = TAG_DRAW;
+                    b[1] = *kind as u8;
+                    b[2..6].copy_from_slice(&regs.to_le_bytes());
+                    b[6] = vertices.len() as u8;
+                    for (v, to) in vertices.iter().zip(b[7..].as_chunks_mut::<VERTEX_BYTES>().0.iter_mut()) {
+                        to[0..4].copy_from_slice(&v.x.to_le_bytes());
+                        to[4..8].copy_from_slice(&v.y.to_le_bytes());
+                        to[8..12].copy_from_slice(&v.z.to_le_bytes());
+                        to[12] = v.fog;
+                        to[13..17].copy_from_slice(&v.rgba);
+                        to[17..21].copy_from_slice(&v.s.to_bits().to_le_bytes());
+                        to[21..25].copy_from_slice(&v.t.to_bits().to_le_bytes());
+                        to[25..29].copy_from_slice(&v.q.to_bits().to_le_bytes());
+                        to[29..33].copy_from_slice(&v.u.to_le_bytes());
+                        to[33..37].copy_from_slice(&v.v.to_le_bytes());
+                    }
+                    out.extend_from_slice(&b[..7 + vertices.len() * VERTEX_BYTES]);
+                }
+                Command::Pixels {
+                    bp,
+                    bw,
+                    psm,
+                    x,
+                    y,
+                    w,
+                    first,
+                    data,
+                } => {
+                    out.push(TAG_PIXELS);
+                    u32s(out, &[*bp, *bw, *psm, *x, *y, *w, *first, data.len() as u32]);
+                    u32s(out, data);
+                }
+                Command::Copy {
+                    sbp,
+                    sbw,
+                    spsm,
+                    sx,
+                    sy,
+                    dbp,
+                    dbw,
+                    dpsm,
+                    dx,
+                    dy,
+                    w,
+                    h,
+                } => {
+                    out.push(TAG_COPY);
+                    u32s(out, &[*sbp, *sbw, *spsm, *sx, *sy, *dbp, *dbw, *dpsm, *dx, *dy, *w, *h]);
+                }
+                Command::Clut { tex0 } => {
+                    out.push(TAG_CLUT);
+                    out.extend_from_slice(&tex0.to_le_bytes());
+                }
+            }
+        }
+    }
+
+    /// Reads what `encode` wrote into this recording (its lists keep their
+    /// room). `None` when the bytes are not such a recording.
+    pub fn decode(&mut self, bytes: &[u8]) -> Option<()> {
+        self.commands.clear();
+        self.sets.clear();
+        let mut r = Reader(bytes);
+        let n = r.u32()?;
+        for _ in 0..n {
+            let mut w = [0u64; 16];
+            for v in &mut w {
+                *v = r.u64()?;
+            }
+            self.sets.push(DrawRegs::from_words(w));
+        }
+        while !r.0.is_empty() {
+            let c = match r.u8()? {
+                TAG_DRAW => {
+                    let kind = u32::from(r.u8()?);
+                    let regs = r.u32()?;
+                    let n = usize::from(r.u8()?);
+                    if n > 3 {
+                        return None;
+                    }
+                    let mut v = [Vertex::default(); 3];
+                    for v in &mut v[..n] {
+                        v.x = r.u32()?;
+                        v.y = r.u32()?;
+                        v.z = r.u32()?;
+                        v.fog = r.u8()?;
+                        v.rgba = r.take::<4>()?;
+                        v.s = f32::from_bits(r.u32()?);
+                        v.t = f32::from_bits(r.u32()?);
+                        v.q = f32::from_bits(r.u32()?);
+                        v.u = r.u32()?;
+                        v.v = r.u32()?;
+                    }
+                    Command::Draw {
+                        kind,
+                        regs,
+                        vertices: Vertices::new(&v[..n]),
+                    }
+                }
+                TAG_PIXELS => {
+                    let [bp, bw, psm, x, y, w, first, len] = r.u32s::<8>()?;
+                    let len = len as usize;
+                    if r.0.len() < 4 * len {
+                        return None;
+                    }
+                    let data = r.0[..4 * len]
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|b| u32::from_le_bytes(*b))
+                        .collect();
+                    r.0 = &r.0[4 * len..];
+                    Command::Pixels {
+                        bp,
+                        bw,
+                        psm,
+                        x,
+                        y,
+                        w,
+                        first,
+                        data,
+                    }
+                }
+                TAG_COPY => {
+                    let [sbp, sbw, spsm, sx, sy, dbp, dbw, dpsm, dx, dy, w, h] = r.u32s::<12>()?;
+                    Command::Copy {
+                        sbp,
+                        sbw,
+                        spsm,
+                        sx,
+                        sy,
+                        dbp,
+                        dbw,
+                        dpsm,
+                        dx,
+                        dy,
+                        w,
+                        h,
+                    }
+                }
+                TAG_CLUT => Command::Clut { tex0: r.u64()? },
+                _ => return None,
+            };
+            self.commands.push(c);
+        }
+        Some(())
+    }
+}
+
+/// A vertex's bytes in a draw (see `Recording::encode`).
+const VERTEX_BYTES: usize = 37;
+
+const TAG_DRAW: u8 = 0;
+const TAG_PIXELS: u8 = 1;
+const TAG_COPY: u8 = 2;
+const TAG_CLUT: u8 = 3;
+
+/// Reads `Recording::encode`'s bytes.
+struct Reader<'a>(&'a [u8]);
+
+impl Reader<'_> {
+    fn take<const N: usize>(&mut self) -> Option<[u8; N]> {
+        let (head, rest) = self.0.split_first_chunk::<N>()?;
+        self.0 = rest;
+        Some(*head)
+    }
+
+    fn u8(&mut self) -> Option<u8> {
+        Some(self.take::<1>()?[0])
+    }
+
+    fn u32(&mut self) -> Option<u32> {
+        Some(u32::from_le_bytes(self.take()?))
+    }
+
+    fn u64(&mut self) -> Option<u64> {
+        Some(u64::from_le_bytes(self.take()?))
+    }
+
+    fn u32s<const N: usize>(&mut self) -> Option<[u32; N]> {
+        let mut out = [0; N];
+        for v in &mut out {
+            *v = self.u32()?;
+        }
+        Some(out)
+    }
 }
 
 /// The registers a draw depends on, for its context.
@@ -60,6 +269,69 @@ pub struct DrawRegs {
     pub texa: u64,
     pub fogcol: u64,
     pub colclamp: u64,
+}
+
+impl DrawRegs {
+    /// The registers in field order (for `Recording::encode`).
+    fn words(&self) -> [u64; 16] {
+        [
+            self.prim,
+            self.frame,
+            self.zbuf,
+            self.test,
+            self.alpha,
+            self.scissor,
+            self.xyoffset,
+            self.tex0,
+            self.tex1,
+            self.miptbp1,
+            self.miptbp2,
+            self.clamp,
+            self.fba,
+            self.texa,
+            self.fogcol,
+            self.colclamp,
+        ]
+    }
+
+    fn from_words(w: [u64; 16]) -> Self {
+        let [
+            prim,
+            frame,
+            zbuf,
+            test,
+            alpha,
+            scissor,
+            xyoffset,
+            tex0,
+            tex1,
+            miptbp1,
+            miptbp2,
+            clamp,
+            fba,
+            texa,
+            fogcol,
+            colclamp,
+        ] = w;
+        Self {
+            prim,
+            frame,
+            zbuf,
+            test,
+            alpha,
+            scissor,
+            xyoffset,
+            tex0,
+            tex1,
+            miptbp1,
+            miptbp2,
+            clamp,
+            fba,
+            texa,
+            fogcol,
+            colclamp,
+        }
+    }
 }
 
 /// A primitive's vertices (one to three), kept inline: a draw allocates
@@ -263,5 +535,77 @@ impl Gs {
         self.commands.clear();
         self.draw_sets.clear();
         self.sets_current = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What `encode` writes, `decode` reads back the same: every kind of
+    /// command, and the register sets.
+    #[test]
+    fn recordings_round_trip() {
+        let v = |k: u32| Vertex {
+            x: k,
+            y: k + 1,
+            z: 0xFFFF_FF00 + k,
+            fog: k as u8,
+            rgba: [1, 2, 3, k as u8],
+            s: 0.5 * k as f32,
+            t: -1.25,
+            q: f32::from_bits(0x7F7F_FFFF),
+            u: 16 * k,
+            v: 0x3FFF,
+        };
+        let sets = vec![
+            DrawRegs::default(),
+            DrawRegs::from_words(std::array::from_fn(|k| 0x0123_4567_89AB_CDEF ^ k as u64)),
+        ];
+        let commands = vec![
+            Command::Clut { tex0: u64::MAX - 5 },
+            Command::Draw {
+                kind: 4,
+                regs: 1,
+                vertices: Vertices::new(&[v(1), v(2), v(3)]),
+            },
+            Command::Draw {
+                kind: 0,
+                regs: 0,
+                vertices: Vertices::new(&[v(9)]),
+            },
+            Command::Pixels {
+                bp: 1,
+                bw: 2,
+                psm: 0x13,
+                x: 4,
+                y: 5,
+                w: 6,
+                first: 7,
+                data: vec![8, 9, u32::MAX],
+            },
+            Command::Copy {
+                sbp: 1,
+                sbw: 2,
+                spsm: 3,
+                sx: 4,
+                sy: 5,
+                dbp: 6,
+                dbw: 7,
+                dpsm: 8,
+                dx: 9,
+                dy: 10,
+                w: 11,
+                h: 12,
+            },
+        ];
+        let mut bytes = Vec::new();
+        Recording::encode(&commands, &sets, &mut bytes);
+        let mut back = Recording::default();
+        back.decode(&bytes).expect("a recording");
+        assert_eq!(back.commands, commands);
+        assert_eq!(back.sets, sets);
+        // Cut short: refused, not misread.
+        assert!(back.decode(&bytes[..bytes.len() - 1]).is_none());
     }
 }

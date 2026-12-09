@@ -14,7 +14,7 @@ serde-big-array = "0.5.1"
 texel-disc.workspace = true
 
 [dev-dependencies]
-wasmparser = "=0.263.0"
+wasmparser = "=0.264.0"
 
 [lints]
 workspace = true

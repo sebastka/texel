@@ -8,7 +8,9 @@
 //! Every second, the number of GS memory words that differ, and both
 //! displayed frames as PPM in OUT_DIR. With `GPU_ONLY=1`, the GPU alone
 //! renders, for its speed. `PRESS="16:cross"`, `DISC=image.iso`,
-//! `MC1=card.ps2` and `LOAD=state` as for the boot example.
+//! `MC1=card.ps2` and `LOAD=state` as for the boot example. With
+//! `ENCODE=1`, each frame's recording goes through `Recording::encode` and
+//! `decode` first, as it does to the browser's GS worker.
 
 use texel_ps2::Ps2;
 use texel_ps2::bus::{EE_CLOCK, FRAME_CYCLES};
@@ -24,6 +26,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::fs::create_dir_all(dir)?;
     }
     let gpu_only = std::env::var("GPU_ONLY").is_ok();
+    let encode = std::env::var("ENCODE").is_ok();
+    let mut bytes = Vec::new();
+    let mut decoded = texel_ps2::gs::Recording::default();
     let presses: Vec<(f64, u16)> = std::env::var("PRESS")
         .unwrap_or_default()
         .split(',')
@@ -78,7 +83,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ps2.set_pad(0, held, [0x80; 4]);
         ps2.run(FRAME_CYCLES);
         let recorded = ps2.bus.gs.take_commands();
-        gpu.submit(&recorded.commands, &recorded.sets);
+        if encode {
+            bytes.clear();
+            texel_ps2::gs::Recording::encode(&recorded.commands, &recorded.sets, &mut bytes);
+            decoded.decode(&bytes).ok_or("a recording that does not decode")?;
+            gpu.submit(&decoded.commands, &decoded.sets);
+        } else {
+            gpu.submit(&recorded.commands, &recorded.sets);
+        }
         if frame % 60 != 0 {
             continue;
         }

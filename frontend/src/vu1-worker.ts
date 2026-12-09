@@ -20,6 +20,10 @@ scope.onmessage = (e: MessageEvent<ToVu1>) => {
     .then(() => {
       const vu1 = new Vu1Worker();
       if (compiler) vu1.setCompiler(true);
+      // Loaded: the emulation worker may block on the pipe from now on (its
+      // blocking earlier would stall this worker's loading, which goes
+      // through it).
+      scope.postMessage("ready");
       // Blocks this worker for good: it waits on the pipe between batches.
       serve(ops, records, (batch) => vu1.process(batch));
     })

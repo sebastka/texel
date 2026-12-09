@@ -143,7 +143,7 @@ mod tests {
 
     #[tokio::test]
     async fn fetches_images_and_nothing_else() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = crate::tls_provider().install_default();
         let base = serve().await;
         let http = client().unwrap();
         let p = fetch(&http, &format!("{base}/a.png")).await.unwrap();

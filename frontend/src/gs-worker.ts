@@ -1,0 +1,118 @@
+// The PS2's GS on the GPU, in a worker of its own (another core): the
+// emulation worker records what each frame asks the GS to draw and sends it
+// here (Ps2Emulator.setGsWorker, through gs-client.ts), where a GsWorker
+// sets the primitives up, draws them with WebGPU and shows the picture on
+// the canvas. Messages are taken in order, none dropped: a save state's
+// read of GS memory comes after every frame sent before it.
+//
+// Should WebGPU fail here, the canvas stays a plain one: the emulation
+// worker then draws in software and sends its pictures ("paint").
+
+import init, { GsWorker } from "./wasm/texel_web_ps2.js";
+import { type Painter, painter as makePainter } from "./paint";
+
+export type ToGs =
+  | { type: "start"; canvas: OffscreenCanvas }
+  /** A message of `GsLink`'s stream (its first `length` bytes): a frame's
+   * drawing, GS memory restored, or cleared. The buffer goes back after
+   * ("buffer"), to be used again. */
+  | { type: "message"; data: ArrayBuffer; length: number }
+  /** Shows the last frame, the canvas sized so. */
+  | { type: "present"; width: number; height: number; smooth: boolean }
+  /** GS memory and the CLUT wanted (a save state). */
+  | { type: "read"; id: number }
+  /** WebGPU failed here: a picture drawn in software, to paint. */
+  | { type: "paint"; pixels: ArrayBuffer; width: number; height: number; viewport: { width: number; height: number }; smooth: boolean };
+
+export type FromGs =
+  | { type: "ready"; renderer: string }
+  | { type: "failed"; message: string }
+  /** A "present" done (the emulation worker counts them, to wait when this
+   * worker falls behind); the GPU's counts so far. */
+  | { type: "presented"; stats: number[] | null }
+  | { type: "state"; id: number; data: ArrayBuffer | null; message?: string }
+  /** A message's buffer, back for the next. */
+  | { type: "buffer"; data: ArrayBuffer }
+  | { type: "error"; message: string };
+
+const scope = self as unknown as DedicatedWorkerGlobalScope;
+const post = (msg: FromGs, transfer: Transferable[] = []) => scope.postMessage(msg, transfer);
+let gs: GsWorker | null = null;
+let canvas: OffscreenCanvas | null = null;
+let painter: Painter | null = null;
+/** Messages that came while starting, taken once started. */
+let waiting: ToGs[] | null = [];
+
+async function start(msg: Extract<ToGs, { type: "start" }>) {
+  canvas = msg.canvas;
+  await init();
+  try {
+    gs = await GsWorker.create(canvas);
+    post({ type: "ready", renderer: gs.renderer });
+  } catch (err) {
+    painter = makePainter(canvas);
+    post({ type: "failed", message: String(err) });
+  }
+  const queued = waiting ?? [];
+  waiting = null;
+  for (const m of queued) handle(m);
+}
+
+function handle(msg: ToGs) {
+  switch (msg.type) {
+    case "message":
+      try {
+        gs?.apply(new Uint8Array(msg.data, 0, msg.length));
+      } finally {
+        post({ type: "buffer", data: msg.data }, [msg.data]);
+      }
+      break;
+    case "present":
+      if (gs && canvas) {
+        if (canvas.width !== msg.width || canvas.height !== msg.height) {
+          canvas.width = msg.width;
+          canvas.height = msg.height;
+        }
+        gs.present(msg.width, msg.height, msg.smooth);
+      }
+      post({ type: "presented", stats: gs ? Array.from(gs.gpuStats) : null });
+      break;
+    case "read": {
+      const id = msg.id;
+      if (!gs) {
+        post({ type: "state", id, data: null, message: "the GS is not on the GPU" });
+        break;
+      }
+      (gs.readState() as Promise<Uint8Array>)
+        .then((bytes) => {
+          const data = bytes.buffer.byteLength === bytes.byteLength ? (bytes.buffer as ArrayBuffer) : (bytes.slice().buffer as ArrayBuffer);
+          post({ type: "state", id, data }, [data]);
+        })
+        .catch((err: unknown) => post({ type: "state", id, data: null, message: String(err) }));
+      break;
+    }
+    case "paint":
+      painter?.paint(new Uint8ClampedArray(msg.pixels), msg.width, msg.height, msg.viewport, msg.smooth, undefined);
+      post({ type: "presented", stats: null });
+      break;
+    case "start":
+      break;
+  }
+}
+
+scope.onmessage = (e: MessageEvent<ToGs>) => {
+  const msg = e.data;
+  try {
+    if (msg.type === "start") {
+      start(msg).catch((err: unknown) => post({ type: "error", message: String(err) }));
+      return;
+    }
+    if (waiting) {
+      waiting.push(msg);
+      return;
+    }
+    handle(msg);
+  } catch (err) {
+    post({ type: "error", message: String(err) });
+  }
+};

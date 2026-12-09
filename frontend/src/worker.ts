@@ -7,6 +7,8 @@ import type { Ps2Emulator } from "./wasm/texel_web_ps2.js";
 import { RING_FRAMES, Ring } from "./audio";
 import type { FromDrawer, ToDrawer } from "./draw-worker";
 import { OPS_BYTES, Pipe, RECORDS_BYTES, Vu1Link } from "./vu1-pipe";
+import { GsClient } from "./gs-client";
+import type { ToGs } from "./gs-worker";
 import type { ToVu1 } from "./vu1-worker";
 import { type Painter, painter as makePainter } from "./paint";
 import { Session } from "./netplay";
@@ -28,6 +30,11 @@ let emu: Emulator | null = null;
  * frames go to the canvas through WebGPU. */
 let gpu: { present(width: number, height: number, smooth: boolean, hidden: number): void; readonly renderer: string | undefined } | null =
   null;
+/** The PS2's GS on the GPU in a worker of its own (gs-worker.ts), which has
+ * the canvas; or that worker, WebGPU having failed there, painting the
+ * pictures drawn here in software. */
+let gsClient: GsClient | null = null;
+let gsPaint: Worker | null = null;
 /** What is compiled to WebAssembly (the PS2's EE and VUs, the PlayStation's
  * CPU), for the player's status; null: all interpreted. */
 let compiled: string | null = null;
@@ -233,13 +240,18 @@ function gpuFailed(e: unknown): null {
 
 /** VU1 in a worker of its own (vu1-worker.ts), where there are cores to
  * spare: it runs while the EE goes on. Needs SharedArrayBuffer (the page is
- * cross-origin isolated). */
-function startVu1Worker(ps2emu: Ps2Emulator) {
+ * cross-origin isolated). Handed over once that worker has loaded: this one
+ * then blocks on the pipe at syncs, and a nested worker's loading goes
+ * through its parent (blocked, it would never finish). */
+async function startVu1Worker(ps2emu: Ps2Emulator) {
   if (!globalThis.crossOriginIsolated || navigator.hardwareConcurrency < 4) return;
   const ops = Pipe.create(OPS_BYTES);
   const records = Pipe.create(RECORDS_BYTES);
   const worker = new Worker(new URL("./vu1-worker.ts", import.meta.url), { type: "module" });
+  const loaded = new Promise<void>((resolve) => (worker.onmessage = () => resolve()));
   worker.postMessage({ ops, records, compiler: compiled !== null } satisfies ToVu1);
+  await loaded;
+  worker.onmessage = null;
   const link = new Vu1Link(ops, records);
   ps2emu.setVu1Worker(
     (batch: Uint8Array) => link.send(batch),
@@ -258,9 +270,30 @@ async function start(msg: StartMessage) {
     // Its own module, with the PlayStation's interface where they overlap.
     const ps2 = await import("./wasm/texel_web_ps2.js");
     await ps2.default();
-    const onGpu: Ps2Emulator | null = msg.webgpu && (await webgpu()) ? await ps2.Ps2Emulator.withGpu(bios, msg.canvas).catch(gpuFailed) : null;
-    gpu = onGpu;
+    // The GS on the GPU: in a worker of its own where there are cores to
+    // spare (setting primitives up and drawing them take a sixth of the
+    // emulation worker's time), else here.
+    let onGpu: Ps2Emulator | null = null;
+    if (msg.webgpu && (await webgpu())) {
+      if (navigator.hardwareConcurrency >= 4) {
+        try {
+          gsClient = await GsClient.start(msg.canvas);
+        } catch (e) {
+          gsPaint = (e as { worker?: Worker }).worker ?? null;
+          gpuFailed(e);
+        }
+      } else onGpu = await ps2.Ps2Emulator.withGpu(bios, msg.canvas).catch(gpuFailed);
+    }
+    const client = gsClient;
+    gpu = onGpu ?? (client ? { present: (w: number, h: number, s: boolean) => client.present(w, h, s), renderer: client.renderer } : null);
     const ps2emu = onGpu ?? new ps2.Ps2Emulator(bios);
+    if (client) {
+      ps2emu.setGsWorker(
+        (bytes: Uint8Array) => client.send(bytes),
+        () => client.read(),
+      );
+      client.onError = (message) => post({ type: "error", message: `drawing: ${message}` });
+    }
     // The EE's code compiled to WebAssembly as it runs; interpreted if this
     // browser will not make modules.
     try {
@@ -270,7 +303,7 @@ async function start(msg: StartMessage) {
     } catch (e) {
       console.warn("The EE's and VUs' compilers are not available, interpreting:", e);
     }
-    startVu1Worker(ps2emu);
+    await startVu1Worker(ps2emu);
     emu = ps2emu as unknown as Emulator;
     gameId = null;
     if (msg.gameId) {
@@ -331,8 +364,9 @@ async function start(msg: StartMessage) {
     drawer.onmessage = (e: MessageEvent<FromDrawer>) => fromDrawer(e.data);
     drawer.postMessage({ type: "start", canvas } satisfies ToDrawer, [canvas]);
     emu.setDrawingElsewhere(true);
-  } else if (!gpu) {
-    // On the GPU, the canvas is WebGPU's: no 2D context.
+  } else if (!gpu && !gsPaint) {
+    // On the GPU, the canvas is WebGPU's: no 2D context. (With the GS
+    // worker, it is that worker's.)
     painter = makePainter(canvas);
   }
   smooth = msg.smooth;
@@ -454,6 +488,8 @@ function tick() {
 function advance(): boolean {
   if (net?.lockstep) return net.step();
   if (net?.waiting) return false;
+  // The GS worker behind: its frames shown first (it would pile up work).
+  if (gsClient?.behind) return false;
   for (const port of [0, 1]) {
     const a = local.axes[port]!;
     emu?.setButtons(port, local.buttons[port]!);
@@ -502,6 +538,17 @@ function runFrame() {
  * from a worker).
  */
 function draw() {
+  // The GS worker sizes its canvas itself.
+  if (gsClient) {
+    gsClient.present(viewport.width, viewport.height, smooth);
+    return;
+  }
+  if (gsPaint && emu) {
+    const pixels = emu.frame() as Uint8ClampedArray<ArrayBuffer>;
+    const m: ToGs = { type: "paint", pixels: pixels.buffer, width: emu.frameWidth, height: emu.frameHeight, viewport, smooth };
+    gsPaint.postMessage(m, [pixels.buffer]);
+    return;
+  }
   if (gpu && canvas) {
     if (canvas.width !== viewport.width || canvas.height !== viewport.height) {
       canvas.width = viewport.width;
