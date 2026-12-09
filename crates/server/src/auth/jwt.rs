@@ -1,10 +1,10 @@
 //! ID tokens: their signature checked with the provider's keys (JWKS), with
-//! `ring` (the TLS provider already), and their claims. Asymmetric
+//! `aws-lc-rs` (the TLS provider already), and their claims. Asymmetric
 //! algorithms only: never `none` or HMAC.
 
+use aws_lc_rs::signature::{self, RsaPublicKeyComponents, UnparsedPublicKey};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use aws_lc_rs::signature::{self, RsaPublicKeyComponents, UnparsedPublicKey};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
