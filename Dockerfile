@@ -4,7 +4,7 @@
 # to date.
 
 # --- Rust: the server (static binary) and the WebAssembly core ------------
-FROM docker.io/library/rust:1.100.0-alpine3.24@sha256:8d0e82abfdf9a38071e07cabc5afba4ddbe077631a80e4e742a760c38beadc33 AS rust
+FROM docker.io/library/rust:1.100.1-alpine3.24@sha256:18f976945a72e7862f00f6aa3b3c96e4abb0db4316dbb098498b0eb1b936c915 AS rust
 
 RUN apk add --no-cache binaryen \
  && rustup target add wasm32-unknown-unknown
@@ -33,7 +33,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     done
 
 # --- The web app -----------------------------------------------------------
-FROM docker.io/library/node:26.13.1-alpine3.24@sha256:6bd9ab43c0ec0190ca7b2d193906cb8b7edf6e7f4afa43ddeccd6452710bffb5 AS web
+FROM docker.io/library/node:26.14.0-alpine3.24@sha256:0b8e30cad39525bc7475b098af04fae90f37a981945a51bc129288087ec9129f AS web
 
 WORKDIR /src/frontend
 COPY frontend/package.json frontend/pnpm-lock.yaml ./
