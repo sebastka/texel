@@ -27,11 +27,47 @@ pub(crate) fn waits_for_q(lower: u32) -> bool {
 /// A VF register and its lanes (x = 8, y = 4, z = 2, w = 1).
 pub(crate) type VfUse = (usize, u8);
 
+/// A few `VfUse`s, kept inline: a pair reads at most four registers and
+/// writes at most two (no allocation in the interpreter's every step).
+#[derive(Clone, Copy)]
+pub(crate) struct VfUses<const N: usize> {
+    items: [VfUse; N],
+    len: usize,
+}
+
+impl<const N: usize> VfUses<N> {
+    fn new() -> Self {
+        Self {
+            items: [(0, 0); N],
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, u: VfUse) {
+        self.items[self.len] = u;
+        self.len += 1;
+    }
+
+    fn extend<const M: usize>(&mut self, uses: [VfUse; M]) {
+        for u in uses {
+            self.push(u);
+        }
+    }
+}
+
+impl<const N: usize> std::ops::Deref for VfUses<N> {
+    type Target = [VfUse];
+
+    fn deref(&self) -> &[VfUse] {
+        &self.items[..self.len]
+    }
+}
+
 /// The VF registers and lanes (x = 8, y = 4, z = 2, w = 1) an instruction
 /// pair reads and writes: (reads, writes). `lower` is None after an I bit.
-pub(crate) fn vf_use(upper: u32, lower: Option<u32>) -> (Vec<VfUse>, Vec<VfUse>) {
-    let mut reads = Vec::with_capacity(4);
-    let mut writes = Vec::with_capacity(2);
+pub(crate) fn vf_use(upper: u32, lower: Option<u32>) -> (VfUses<4>, VfUses<2>) {
+    let mut reads = VfUses::new();
+    let mut writes = VfUses::new();
     let dest = ((upper >> 21) & 15) as u8;
     let (ft, fs, fd) = (
         ((upper >> 16) & 31) as usize,
@@ -649,7 +685,7 @@ impl Vu {
     fn stall(&mut self, upper: u32, lower: u32) {
         let (reads, writes) = vf_use(upper, (upper & (1 << 31) == 0).then_some(lower));
         let mut stall = 0i32;
-        for &(r, m) in &reads {
+        for &(r, m) in reads.iter() {
             if r != 0 && self.vf_mask[r] & u32::from(m) != 0 {
                 stall = stall.max(self.vf_ready[r].wrapping_sub(self.cycle) as i32);
             }
@@ -666,7 +702,7 @@ impl Vu {
             }
             self.cycle = self.cycle.wrapping_add(stall as u32);
         }
-        for &(r, m) in &writes {
+        for &(r, m) in writes.iter() {
             if r != 0 {
                 self.vf_ready[r] = self.cycle.wrapping_add(VF_LATENCY);
                 self.vf_mask[r] = u32::from(m);

@@ -7,8 +7,8 @@
 //!
 //! Every second, the number of GS memory words that differ, and both
 //! displayed frames as PPM in OUT_DIR. With `GPU_ONLY=1`, the GPU alone
-//! renders, for its speed. `PRESS="16:cross"`, `DISC=image.iso` and
-//! `MC1=card.ps2` as for the boot example.
+//! renders, for its speed. `PRESS="16:cross"`, `DISC=image.iso`,
+//! `MC1=card.ps2` and `LOAD=state` as for the boot example.
 
 use texel_ps2::Ps2;
 use texel_ps2::bus::{EE_CLOCK, FRAME_CYCLES};
@@ -58,6 +58,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(path) = &card {
         let image = std::fs::read(path).ok();
         ps2.bus.iop.sio2.cards[0] = Some(Box::new(texel_ps2::memcard::MemoryCard::new(image.as_deref())));
+    }
+    // LOAD=state: from a save state (the disc still from DISC), its GS
+    // memory in both renderers.
+    if let Ok(path) = std::env::var("LOAD") {
+        ps2.load_state(&std::fs::read(&path)?)?;
+        gpu.restore(&ps2.bus.gs.mem.words, ps2.bus.gs.clut());
+        println!("Loaded {path}");
     }
     let frames = (seconds * 60.0) as u64;
     let started = std::time::Instant::now();

@@ -845,7 +845,7 @@ impl Emitter {
         let ready = field(offset_of!(Vu, vf_ready));
         let masks = field(offset_of!(Vu, vf_mask));
         let cycle = field(offset_of!(Vu, cycle));
-        let reads: Vec<_> = reads.into_iter().filter(|&(r, _)| r != 0).collect();
+        let reads: Vec<_> = reads.iter().copied().filter(|&(r, _)| r != 0).collect();
         if !reads.is_empty() {
             self.code.i32_const(0).local_set(T1);
             for &(r, m) in &reads {
@@ -890,7 +890,7 @@ impl Emitter {
             self.code.op(op::END);
         }
         let vu = self.vu;
-        for (r, m) in writes.into_iter().filter(|&(r, _)| r != 0) {
+        for (r, m) in writes.iter().copied().filter(|&(r, _)| r != 0) {
             let r = r as u32;
             self.store_i32(ready + 4 * r, |c| {
                 c.local_get(vu).mem(op::I32_LOAD, 2, cycle).i32_const(4).op(op::I32_ADD);
