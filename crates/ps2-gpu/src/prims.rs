@@ -101,7 +101,29 @@ pub struct Context {
     depth: Option<(u32, u32)>,
     fbw: u32,
     reads: Option<Region>,
+    /// The texture, for primitives that read what they draw (`feedback`).
+    tex: Option<Texture>,
 }
+
+/// What `feedback` needs of a context's texture.
+struct Texture {
+    /// The memory it can be read from (all mipmap levels; whole pages along
+    /// its buffer's width: see `texture_span`).
+    span: (u32, u32),
+    /// The frame buffer's own layout (base, width, format): its texels are
+    /// the frame's pixels.
+    is_frame: bool,
+    w: f32,
+    h: f32,
+    /// Bilinear filtering (a texel's neighbours read too), and wrapping
+    /// (REPEAT, REGION_REPEAT: coordinates past the size read elsewhere).
+    linear: bool,
+    wraps: bool,
+}
+
+/// PRIM's bit the GPU reads as "textures from the snapshot of GS memory
+/// taken before the batch" (PRIM uses bits 0 to 10).
+pub const PRIM_SNAPSHOT: u32 = 1 << 31;
 
 impl Context {
     /// The register set's words (PRIM first, as the context's draws set it).
@@ -184,6 +206,46 @@ impl Context {
                 layout: r.tex0 as u32,
             }
         });
+        let tex = (field(prim, 4, 1) != 0).then(|| {
+            let bits = match field(r.tex0, 20, 6) {
+                0x02 | 0x0A => 16,
+                0x13 | 0x1B => 8,
+                0x14 | 0x24 | 0x2C => 4,
+                _ => 32,
+            };
+            let (w, h) = (
+                1u32 << field(r.tex0, 26, 4).min(10),
+                1u32 << field(r.tex0, 30, 4).min(10),
+            );
+            let mut span = texture_span(field(r.tex0, 0, 14), field(r.tex0, 14, 6), bits, w, h);
+            let mxl = field(r.tex1, 2, 3).min(6);
+            if (2..=5).contains(&field(r.tex1, 6, 3)) && mxl > 0 {
+                for level in 1..=mxl {
+                    let miptbp = if level <= 3 { r.miptbp1 } else { r.miptbp2 };
+                    let at = 20 * ((level - 1) % 3);
+                    let (s, e) = texture_span(
+                        field(miptbp, at, 14),
+                        field(miptbp, at + 14, 6),
+                        bits,
+                        (w >> level).max(1),
+                        (h >> level).max(1),
+                    );
+                    span = (span.0.min(s), span.1.max(e));
+                }
+            }
+            // TBP in blocks of 64 words, FBP in pages; widths in 64 pixels.
+            let is_frame = field(r.tex0, 0, 14) * 64 == field(r.frame, 0, 9) * 2048
+                && field(r.tex0, 14, 6) == field(r.frame, 16, 6)
+                && field(r.tex0, 20, 6) == field(r.frame, 24, 6);
+            Texture {
+                span,
+                is_frame,
+                w: w as f32,
+                h: h as f32,
+                linear: field(r.tex1, 5, 1) != 0 || matches!(field(r.tex1, 6, 3), 1 | 3 | 5),
+                wraps: matches!(field(r.clamp, 0, 2), 0 | 3) || matches!(field(r.clamp, 2, 2), 0 | 3),
+            }
+        });
         Self {
             e: env(r),
             regs: words,
@@ -191,6 +253,7 @@ impl Context {
             depth,
             fbw,
             reads,
+            tex,
         }
     }
 }
@@ -272,12 +335,105 @@ pub fn setup(kind: u32, c: &Context, v: &[Vertex], words: &mut [u32; PRIM_WORDS]
             layout,
         }),
     ];
+    let mut prim = prim as u32;
+    if feedback(c, kind, v, bbox, &writes) {
+        prim |= PRIM_SNAPSHOT;
+    }
     Some(Prim {
-        prim: prim as u32,
+        prim,
         bbox,
         writes,
         reads: c.reads,
     })
+}
+
+/// Whether a primitive reads, as its texture, memory it draws into itself
+/// in a way the GPU cannot do in order: its pixels run in parallel, where
+/// the GS draws them one after the other, so a pixel would read its
+/// neighbours' old or new values by chance. Such a primitive reads a
+/// snapshot of GS memory taken before its batch (as PCSX2's hardware
+/// renderer draws from a copy of its render target then). Not when its
+/// texture is its own frame buffer and it samples outside the area it
+/// draws, or only the pixel it draws (a sprite copying the frame 1:1,
+/// unfiltered: each pixel is one thread, reading before writing).
+fn feedback(c: &Context, kind: u32, v: &[Vertex], bbox: [i32; 4], writes: &[Option<Region>; 2]) -> bool {
+    let Some(t) = &c.tex else {
+        return false;
+    };
+    let (start, end) = t.span;
+    if !writes.iter().flatten().any(|w| w.start < end && start < w.end) {
+        return false;
+    }
+    // Through another layout (or the depth buffer): no cheaper test.
+    let depth = writes[1].is_some_and(|w| w.start < end && start < w.end);
+    if !t.is_frame || depth {
+        return true;
+    }
+    // The texels sampled, from the vertices' coordinates (their extremes
+    // are at the vertices, perspective or not), and the pixels drawn.
+    let fst = c.regs[0] & 0x100 != 0;
+    let texel = |k: &Vertex| -> Option<(f32, f32)> {
+        if fst {
+            Some((k.u as f32 / 16.0, k.v as f32 / 16.0))
+        } else if k.q != 0.0 {
+            Some((k.s / k.q * t.w, k.t / k.q * t.h))
+        } else {
+            None
+        }
+    };
+    let Some(texels) = v.iter().map(texel).collect::<Option<Vec<_>>>() else {
+        return true;
+    };
+    let pad = if t.linear { 1.0 } else { 0.0 };
+    let (mut u0, mut v0, mut u1, mut v1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    for &(u, vv) in &texels {
+        (u0, v0, u1, v1) = (
+            u0.min(u - pad),
+            v0.min(vv - pad),
+            u1.max(u + 1.0 + pad),
+            v1.max(vv + 1.0 + pad),
+        );
+    }
+    if t.wraps && (u0 < 0.0 || v0 < 0.0 || u1 > t.w || v1 > t.h) {
+        return true;
+    }
+    // Sampled outside the area drawn.
+    if u1 <= bbox[0] as f32 || u0 >= bbox[2] as f32 || v1 <= bbox[1] as f32 || v0 >= bbox[3] as f32 {
+        return false;
+    }
+    // A sprite sampling the pixel it draws: each corner's texel within a
+    // texel of its pixel.
+    if kind == 6 && !t.linear {
+        let one_to_one = v.iter().zip(&texels).all(|(k, &(u, vv))| {
+            let x = (k.x as i32 - c.e.ofx) as f32 / 16.0;
+            let y = (k.y as i32 - c.e.ofy) as f32 / 16.0;
+            (u - x).abs() < 1.0 && (vv - y).abs() < 1.0
+        });
+        if one_to_one {
+            return false;
+        }
+    }
+    true
+}
+
+/// The GS memory (words, end excluded) a texture can be read from: its
+/// base `tbp` (blocks of 64 words), buffer width `tbw` (64 pixels), bits a
+/// texel, size. Whole pages: a row of pages is the buffer's width, so a
+/// narrow texture in a wide buffer reaches far past width × height. One
+/// page more for a base within a page.
+fn texture_span(tbp: u32, tbw: u32, bits: u32, w: u32, h: u32) -> (u32, u32) {
+    // Pages: 64×32 texels at 32 bits, 64×64 at 16, 128×64 at 8, 128×128 at 4.
+    let (pw, ph) = match bits {
+        32 => (64, 32),
+        16 => (64, 64),
+        8 => (128, 64),
+        _ => (128, 128),
+    };
+    let per_row = (tbw.max(1) * 64).div_ceil(pw);
+    let pages = (h.div_ceil(ph) - 1) * per_row + w.div_ceil(pw) + 1;
+    let least = (w * h * bits / 32).div_ceil(2048).max(1) + 1;
+    let start = (tbp * 64) & !2047;
+    (start, start + pages.max(least) * 2048)
 }
 
 fn sprite(e: &Env, a: &Vertex, b: &Vertex, words: &mut [u32; PRIM_WORDS]) -> Option<[i32; 4]> {

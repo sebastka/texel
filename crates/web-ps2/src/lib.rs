@@ -624,9 +624,17 @@ impl Vu1Worker {
         Ok(())
     }
 
-    /// Runs a batch: what it recorded.
-    pub fn process(&mut self, batch: &[u8]) -> Vec<u8> {
-        self.engine.process(batch)
+    /// Runs a batch: what it recorded, as a view of this module's memory
+    /// (no copy: `serve` copies it into the pipe at once, running nothing
+    /// here meanwhile; valid until the next batch).
+    pub fn process(&mut self, batch: &[u8]) -> js_sys::Uint8Array {
+        let records = self.engine.process_in_place(batch);
+        let memory: js_sys::WebAssembly::Memory = wasm_bindgen::memory().unchecked_into();
+        js_sys::Uint8Array::new_with_byte_offset_and_length(
+            &memory.buffer(),
+            records.as_ptr() as usize as u32,
+            records.len() as u32,
+        )
     }
 
     /// What the compiler did, for diagnostics.

@@ -29,6 +29,10 @@ const Z16S: u32 = 0x3Au;
 @group(0) @binding(3) var<storage, read_write> cluts: array<u32>;
 @group(0) @binding(4) var<storage, read> data: array<u32>;
 @group(0) @binding(5) var<storage, read_write> screen: array<u32>;
+// GS memory as the batch began (see prims.rs's `feedback`): what textures
+// are read from while `from_snapshot`.
+@group(0) @binding(6) var<storage, read_write> snap: array<u32>;
+var<private> from_snapshot: bool = false;
 
 struct Job {
     // Draw: first primitive, count, origin of the dispatch's area; where
@@ -151,7 +155,9 @@ fn mem_read(psm: u32, bp: u32, bw: u32, x: u32, y: u32) -> u32 {
         }
         default: { mask = 0u; }
     }
-    return (atomicLoad(&vram[word]) >> shift) & mask;
+    var v: u32;
+    if (from_snapshot) { v = snap[word]; } else { v = atomicLoad(&vram[word]); }
+    return (v >> shift) & mask;
 }
 
 /// Writes `bits` of a word (the others are other pixels').
@@ -342,7 +348,10 @@ fn texel(p: u32, level: u32, uu: i32, vv: i32) -> vec4<u32> {
     }
     let u = wrap(wms, uu, i32(w), minu, maxu);
     let v = wrap(wmt, vv, i32(h), minv, maxv);
+    // A primitive reading what it draws: from the snapshot (PRIM bit 31).
+    from_snapshot = (rw(p, REG_PRIM) >> 31u) != 0u;
     let raw = mem_read(psm, tbp, tbw, u32(u), u32(v));
+    from_snapshot = false;
     let texa = rw(p, REG_TEXA);
     var c: u32;
     // A depth buffer read as a texture reads as the colour format of its
@@ -662,6 +671,15 @@ fn copy(@builtin(global_invocation_id) id: vec3<u32>) {
 // four words (slot, the slot it starts from, TEX0 low, high). An invocation
 // per entry: entry i of a slot depends on entry i of the one before only, so
 // each invocation runs the loads in order on its own entry.
+// The snapshot: job.a = (first word, count), 64 a group along x, rows of
+// 65535 groups.
+@compute @workgroup_size(64)
+fn snapshot(@builtin(global_invocation_id) id: vec3<u32>) {
+    let i = id.x + id.y * 65535u * 64u;
+    if (i >= job.a.y) { return; }
+    snap[job.a.x + i] = atomicLoad(&vram[job.a.x + i]);
+}
+
 @compute @workgroup_size(64)
 fn clut(@builtin(global_invocation_id) id: vec3<u32>) {
     let i = id.x;

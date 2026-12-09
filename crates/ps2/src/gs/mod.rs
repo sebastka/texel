@@ -556,6 +556,54 @@ impl Gs {
     }
 
     /// 64 bits of a host to local transfer.
+    /// An IMAGE quadword from the GIF: its two halves to HWREG. Recording
+    /// only (the GPU draws), with all its pixels within the transfer: in one
+    /// go, the transfer's registers read once and the pixels appended to
+    /// the recorded upload together.
+    pub fn write_image(&mut self, q: u128) {
+        if self.transfer.active
+            && self.transfer_log.is_none()
+            && self.reg_log.is_none()
+            && !self.rendering.software()
+            && self.rendering.records()
+        {
+            let (dbp, dbw, dpsm, dx, dy, w, h) = self.transfer_target();
+            let bpp = bits(dpsm);
+            let n = 128 / bpp;
+            let t = &self.transfer;
+            if w > 0
+                && h > 0
+                && matches!(bpp, 4 | 8 | 16 | 32)
+                && !(bpp == 32 && (dpsm == psm::CT24 || dpsm == psm::Z24))
+                && (h - t.y) * w - t.x >= n
+            {
+                let mask = if bpp == 32 {
+                    u128::from(u32::MAX)
+                } else {
+                    (1u128 << bpp) - 1
+                };
+                let mut pixels = [0u32; 32];
+                for (k, p) in pixels[..n as usize].iter_mut().enumerate() {
+                    *p = ((q >> (bpp as usize * k)) & mask) as u32;
+                }
+                let index = t.y * w + t.x;
+                self.record_pixels((dbp, dbw, dpsm, dx, dy, w), index, pixels[..n as usize].iter().copied());
+                let t = &mut self.transfer;
+                t.x += n;
+                while t.x >= w {
+                    t.x -= w;
+                    t.y += 1;
+                }
+                if t.y >= h {
+                    t.active = false;
+                }
+                return;
+            }
+        }
+        self.write_reg(reg::HWREG, q as u64);
+        self.write_reg(reg::HWREG, (q >> 64) as u64);
+    }
+
     fn hwreg(&mut self, data: u64) {
         if !self.transfer.active {
             return;

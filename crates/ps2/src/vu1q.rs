@@ -276,6 +276,10 @@ pub struct Vu1Engine {
     /// DIRECTs done here).
     vif: Vif,
     words: Vec<u32>,
+    /// The last batch's records (`process_in_place`), swapped with the
+    /// GIF's stream each batch: both keep their room (a stream grown from
+    /// nothing each batch copies itself over and over).
+    records: Vec<u8>,
 }
 
 impl Default for Vu1Engine {
@@ -288,6 +292,7 @@ impl Default for Vu1Engine {
             gs: Gs::default(),
             vif: Vif::new(1),
             words: Vec::new(),
+            records: Vec::new(),
         }
     }
 }
@@ -295,6 +300,17 @@ impl Default for Vu1Engine {
 impl Vu1Engine {
     /// Runs a batch: what it recorded.
     pub fn process(&mut self, batch: &[u8]) -> Vec<u8> {
+        self.process_in_place(batch).to_vec()
+    }
+
+    /// Runs a batch: what it recorded, valid until the next batch.
+    pub fn process_in_place(&mut self, batch: &[u8]) -> &[u8] {
+        self.records.clear();
+        if let Some(c) = self.gif.capture.as_mut() {
+            c.run = None;
+            // The stream starts on the buffer the last records were in.
+            std::mem::swap(&mut c.buf, &mut self.records);
+        }
         execute(
             batch,
             &mut self.vu,
@@ -303,7 +319,11 @@ impl Vu1Engine {
             &mut self.vif,
             &mut self.words,
         );
-        self.gif.capture.as_mut().map(Stream::take).unwrap_or_default()
+        if let Some(c) = self.gif.capture.as_mut() {
+            c.run = None;
+            std::mem::swap(&mut c.buf, &mut self.records);
+        }
+        &self.records
     }
 }
 

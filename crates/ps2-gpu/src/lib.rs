@@ -40,6 +40,8 @@ enum Kernel {
     Pixels,
     Copy,
     Clut,
+    /// GS memory copied to the snapshot (see `prims::feedback`).
+    Snapshot,
 }
 
 struct Dispatch {
@@ -57,9 +59,13 @@ pub struct GpuGs {
     copy: wgpu::ComputePipeline,
     clut: wgpu::ComputePipeline,
     display: wgpu::ComputePipeline,
+    snapshot: wgpu::ComputePipeline,
     vram: wgpu::Buffer,
     cluts: wgpu::Buffer,
     screen: wgpu::Buffer,
+    /// GS memory as a batch began, for the primitives that read what they
+    /// draw (`prims::PRIM_SNAPSHOT`).
+    snap: wgpu::Buffer,
     /// The CLUT slot draws use now.
     clut_slot: u32,
     /// Batches and primitives submitted, for diagnostics.
@@ -172,6 +178,7 @@ impl GpuGs {
                 storage(3, false),
                 storage(4, true),
                 storage(5, false),
+                storage(6, false),
             ],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -204,9 +211,11 @@ impl GpuGs {
             copy: pipeline("copy"),
             clut: pipeline("clut"),
             display: pipeline("display"),
+            snapshot: pipeline("snapshot"),
             vram: buffer("vram", VRAM_WORDS * 4, copyable),
             cluts: buffer("cluts", u64::from(CLUT_SLOTS) * 256 * 4, copyable),
             screen: buffer("screen", 1024 * 1024 * 4, copyable),
+            snap: buffer("snap", VRAM_WORDS * 4, wgpu::BufferUsages::STORAGE),
             layout,
             device,
             queue,
@@ -406,6 +415,7 @@ impl GpuGs {
                     Kernel::Pixels => &self.pixels,
                     Kernel::Copy => &self.copy,
                     Kernel::Clut => &self.clut,
+                    Kernel::Snapshot => &self.snapshot,
                 });
                 pass.set_bind_group(0, &bind, &[(k as u64 * JOB_STRIDE) as u32]);
                 pass.dispatch_workgroups(d.groups.0.max(1), d.groups.1.max(1), 1);
@@ -467,6 +477,10 @@ impl GpuGs {
                 wgpu::BindGroupEntry {
                     binding: 5,
                     resource: self.screen.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: self.snap.as_entire_binding(),
                 },
             ],
         })
@@ -704,6 +718,8 @@ struct Batch {
     reads: Vec<Region>,
     /// CLUT loads before its draw: slot, the slot it starts from, TEX0.
     cluts: Vec<[u32; 4]>,
+    /// A primitive reads the snapshot: GS memory copied before the draw.
+    snapshot: bool,
 }
 
 impl Batch {
@@ -736,6 +752,7 @@ impl Batch {
 
     fn add(&mut self, p: &Prim) {
         self.count += 1;
+        self.snapshot |= p.prim & prims::PRIM_SNAPSHOT != 0;
         self.area = Some(match self.area {
             None => p.bbox,
             Some(a) => [
@@ -760,6 +777,19 @@ impl Batch {
     /// Dispatches the batch: its CLUT loads (in one dispatch), then its
     /// draw.
     fn flush(&mut self, dispatches: &mut Vec<Dispatch>, data: &mut Vec<u32>, batches: &mut u64) {
+        // The snapshot is GS memory as the batch begins: as before its
+        // primitives that read it (none reads what one before it in the
+        // batch writes: see `conflicts`).
+        if self.snapshot && self.count > 0 {
+            let mut job = Job::default();
+            job.words[..2].copy_from_slice(&[0, VRAM_WORDS as u32]);
+            let groups = (VRAM_WORDS as u32).div_ceil(64);
+            dispatches.push(Dispatch {
+                kernel: Kernel::Snapshot,
+                job,
+                groups: (groups.min(65535), groups.div_ceil(65535)),
+            });
+        }
         if !self.cluts.is_empty() {
             let mut job = Job::default();
             job.words[..2].copy_from_slice(&[data.len() as u32, self.cluts.len() as u32]);

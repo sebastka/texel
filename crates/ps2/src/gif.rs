@@ -114,8 +114,7 @@ impl Gif {
             _ => {
                 // IMAGE: transfer data.
                 p.nloop -= 1;
-                gs.write_reg(reg::HWREG, qword as u64);
-                gs.write_reg(reg::HWREG, (qword >> 64) as u64);
+                gs.write_image(qword);
             }
         }
     }

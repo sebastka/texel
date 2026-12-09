@@ -11,6 +11,7 @@
 //! `MC1=card.ps2` and `LOAD=state` as for the boot example. With
 //! `ENCODE=1`, each frame's recording goes through `Recording::encode` and
 //! `decode` first, as it does to the browser's GS worker.
+//! With `GPU_ONLY=1` and `HASH=1`, a hash of GS memory every second.
 
 use texel_ps2::Ps2;
 use texel_ps2::bus::{EE_CLOCK, FRAME_CYCLES};
@@ -104,6 +105,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 gpu.batches,
                 gpu.primitives
             );
+            // HASH=1: a hash of GS memory (runs from the same start must
+            // give the same ones: the renderer's determinism).
+            if std::env::var_os("HASH").is_some() {
+                let h = gpu.read_vram().iter().fold(0xCBF2_9CE4_8422_2325u64, |h, w| {
+                    (h ^ u64::from(*w)).wrapping_mul(0x0100_0000_01B3)
+                });
+                println!("      GS memory {h:016x}");
+            }
         } else {
             let vram = gpu.read_vram();
             let differ = vram
