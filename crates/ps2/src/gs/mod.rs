@@ -251,6 +251,32 @@ impl Gs {
     // --- General registers (through the GIF) --------------------------------
 
     pub fn write_reg(&mut self, addr: u8, data: u64) {
+        if self.reg_log.is_some() {
+            self.log_reg(addr, data);
+        }
+        // The per-vertex registers first, most of the writes (games send
+        // each vertex's): drawing's other registers stay as they are.
+        match addr {
+            reg::RGBAQ => {
+                self.regs[addr as usize] = data;
+                self.q = f32::from_bits((data >> 32) as u32);
+            }
+            reg::ST | reg::UV => {
+                self.regs[addr as usize] = data;
+            }
+            reg::XYZ2 | reg::XYZF2 | reg::XYZ3 | reg::XYZF3 => {
+                self.regs[addr as usize] = data;
+                let with_fog = addr == reg::XYZF2 || addr == reg::XYZF3;
+                let kick = addr == reg::XYZ2 || addr == reg::XYZF2;
+                self.vertex(data, with_fog, kick);
+            }
+            _ => self.write_other(addr, data),
+        }
+    }
+
+    /// Diagnostics: the values written to the register `reg_log` watches.
+    #[cold]
+    fn log_reg(&mut self, addr: u8, data: u64) {
         if let Some((r, seen)) = &mut self.reg_log
             && *r == addr
             && seen.len() < 4096
@@ -260,20 +286,18 @@ impl Gs {
                 None => seen.push((data, 1)),
             }
         }
+    }
+
+    /// The registers other than the per-vertex ones.
+    #[inline(never)]
+    fn write_other(&mut self, addr: u8, data: u64) {
         let a = addr as usize;
         // Registers drawing depends on: a new register set for the next
         // draw (the per-vertex ones and the others drawing does not read
         // leave it).
         if !matches!(
             addr,
-            reg::RGBAQ
-                | reg::ST
-                | reg::UV
-                | reg::XYZ2
-                | reg::XYZF2
-                | reg::XYZ3
-                | reg::XYZF3
-                | reg::FOG
+            reg::FOG
                 | reg::HWREG
                 | reg::BITBLTBUF
                 | reg::TRXPOS
@@ -289,16 +313,6 @@ impl Gs {
             reg::PRIM => {
                 self.regs[a] = data;
                 self.vertices.clear();
-            }
-            reg::RGBAQ => {
-                self.regs[a] = data;
-                self.q = f32::from_bits((data >> 32) as u32);
-            }
-            reg::XYZ2 | reg::XYZF2 | reg::XYZ3 | reg::XYZF3 => {
-                self.regs[a] = data;
-                let with_fog = addr == reg::XYZF2 || addr == reg::XYZF3;
-                let kick = addr == reg::XYZ2 || addr == reg::XYZF2;
-                self.vertex(data, with_fog, kick);
             }
             reg::TEX0_1 | reg::TEX0_2 => {
                 self.regs[a] = data;

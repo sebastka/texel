@@ -200,7 +200,10 @@ impl Gif {
     /// A PACKED register write.
     fn packed(&mut self, desc: u8, q: u128, gs: &mut Gs) {
         let w = |k: u32| ((q >> (32 * k)) as u32) as u64;
-        if matches!(desc, 4 | 5) && self.find == Some(((w(0) & 0xFFFF) as u32, (w(1) & 0xFFFF) as u32)) {
+        if self.find.is_some()
+            && matches!(desc, 4 | 5)
+            && self.find == Some(((w(0) & 0xFFFF) as u32, (w(1) & 0xFFFF) as u32))
+        {
             self.found.push(self.path);
         }
         match desc {

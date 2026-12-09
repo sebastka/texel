@@ -72,9 +72,15 @@ pub struct Vertices {
 
 impl Vertices {
     pub fn new(from: &[Vertex]) -> Self {
-        let mut v = [Vertex::default(); 3];
         let n = from.len().min(3);
-        v[..n].copy_from_slice(&from[..n]);
+        if n == 0 {
+            return Self {
+                v: [Vertex::default(); 3],
+                n: 0,
+            };
+        }
+        // The unused ones repeat the first (not filled, then overwritten).
+        let v = std::array::from_fn(|k| from[if k < n { k } else { 0 }]);
         Self { v, n: n as u8 }
     }
 }
