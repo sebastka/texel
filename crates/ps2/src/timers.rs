@@ -50,6 +50,12 @@ impl Timer {
             let step = left.min(to_compare).min(to_overflow);
             self.count += step as u32;
             left -= step;
+            let overflowed = self.count >= 0x1_0000;
+            if overflowed {
+                self.count = 0;
+            }
+            // Wrapping to zero reaches a compare value of zero (the kernel's
+            // alarms aim there to know when the count wrapped).
             if self.count == self.compare {
                 if self.mode & 0x100 != 0 && self.mode & 0x400 == 0 {
                     self.mode |= 0x400;
@@ -60,12 +66,9 @@ impl Timer {
                     self.count = 0;
                 }
             }
-            if self.count >= 0x1_0000 {
-                self.count = 0;
-                if self.mode & 0x200 != 0 && self.mode & 0x800 == 0 {
-                    self.mode |= 0x800;
-                    irq = true;
-                }
+            if overflowed && self.mode & 0x200 != 0 && self.mode & 0x800 == 0 {
+                self.mode |= 0x800;
+                irq = true;
             }
             if step == 0 {
                 break;
@@ -151,6 +154,26 @@ mod tests {
         // Written 1: cleared.
         timers.write(0x10, 0x80 | 0x40 | 0x100 | 0x400);
         assert_eq!(timers.read(0x10) & 0x400, 0);
+    }
+
+    /// A compare value of zero is reached when the count wraps: the BIOS's
+    /// alarms (on timer 3, counting horizontal blanks) aim there when the
+    /// next alarm is past the wrap. Pimp My Ride's memory card check slept
+    /// forever without it.
+    #[test]
+    fn wrapping_reaches_a_compare_value_of_zero() {
+        let mut timers = Timers::default();
+        let mut intc = Intc::default();
+        timers.write(0x1800, 0xFF60);
+        timers.write(0x1820, 0);
+        // Enabled, horizontal blanks, compare interrupt.
+        timers.write(0x1810, 0x80 | 3 | 0x100);
+        timers.advance(0, 0x9F, &mut intc);
+        assert_eq!(intc.stat, 0);
+        timers.advance(0, 1, &mut intc);
+        assert_eq!(timers.read(0x1800), 0);
+        assert_eq!(intc.stat, 1 << 12);
+        assert_ne!(timers.read(0x1810) & 0x400, 0);
     }
 
     #[test]
