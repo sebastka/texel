@@ -141,6 +141,10 @@ pub type SyscallLog = BTreeMap<(u32, u32), (u64, u32, u64, u32)>;
 
 const TRACE_LEN: usize = 64;
 
+/// VU0 instructions a paused program runs each time the EE touches COP2
+/// (and each slice of the machine's run: `Ps2::run`).
+pub const VU0_SLICE: u64 = 256;
+
 impl Default for Ee {
     fn default() -> Self {
         Self::new()
@@ -982,6 +986,14 @@ impl Ee {
     // --- COP2 (VU0 macro mode) -------------------------------------------------
 
     fn cop2_op(&mut self, i: u32, rs: u32, rt: u32, rd: u32, bus: &mut Bus) {
+        // VU0 running (a paused program): macro instructions, and moves
+        // with their interlock bit, wait for it to end; others let it go
+        // on a little, so an EE polling a VI register sees it move.
+        if bus.vu0.busy() {
+            let wait = rs & 0x10 != 0 || (matches!(rs, 0x01 | 0x02 | 0x05 | 0x06) && i & 1 != 0);
+            let budget = if wait { crate::vu::MAX_STEPS } else { VU0_SLICE };
+            bus.vu0.resume(budget, &mut bus.gif, &mut bus.gs);
+        }
         if rs & 0x10 != 0 {
             return self.vu0_macro(i, bus);
         }
@@ -1018,9 +1030,10 @@ impl Ee {
                     _ => bus.vu0.set_control(rd, v),
                 }
             }
-            // BC2F, BC2T...: VU0 is never busy (its programs run at once).
+            // BC2F, BC2T...: on VU0 running (a program paused; most run
+            // at once).
             0x08 => {
-                let taken = rt & 1 == 0;
+                let taken = (rt & 1 != 0) == bus.vu0.busy();
                 self.cond_branch(taken, sext16(i as u16) as u32, rt & 2 != 0);
             }
             _ => self.unimplemented("COP2 ?"),

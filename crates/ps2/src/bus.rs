@@ -1196,6 +1196,28 @@ impl Bus {
         tag
     }
 
+    /// The scratchpad's outgoing channel (8) in chain mode: a destination
+    /// chain, its tags read from the scratchpad (at SADR, which moves past
+    /// them), each giving the memory address (MADR) and count of the data
+    /// after it. CNTS and CNT go on, END (or any other ID) ends, as does
+    /// a tag asking for an interrupt with TIE set. Vice City's animations
+    /// come back from the scratchpad so: their tags went in ahead of their
+    /// data (TTE), REF ones the game turns into CNT ones there.
+    fn spr_dest_tag(&mut self) -> u128 {
+        let base = CHANNELS[8].0;
+        let chcr = self.reg(base);
+        let sadr = self.reg(base + 0x80);
+        let tag = self.read128(SCRATCHPAD + (sadr & 0x3FF0));
+        self.regs.insert(base + 0x80, sadr.wrapping_add(16) & 0x3FF0);
+        let lo = tag as u64;
+        let id = (lo >> 28) & 7;
+        self.regs.insert(base, (chcr & 0xFFFF) | ((lo as u32) & 0xFFFF_0000));
+        self.chain_end[8] = !matches!(id, 0 | 1) || (lo >> 31 & 1 != 0 && chcr & CHCR_TIE != 0);
+        self.regs.insert(base + MADR, ((lo >> 32) & 0xFFFF_FFF0) as u32);
+        self.regs.insert(base + QWC, (lo & 0xFFFF) as u32);
+        tag
+    }
+
     /// The memory FIFO's drain, when on (D_CTRL's MFD: VIF1 or the GIF):
     /// the scratchpad's channel (8) fills a ring buffer in memory, which
     /// the drain's source chain reads, its tags and their data wrapping in
@@ -1279,7 +1301,7 @@ impl Bus {
                 return;
             }
             let chcr = self.reg(base);
-            let chain = (chcr >> 2) & 3 == 1 && ch != 8;
+            let chain = (chcr >> 2) & 3 == 1;
             let qwc = self.qwc(base);
             if qwc == 0 {
                 if !chain || self.chain_end[ch as usize] {
@@ -1293,7 +1315,11 @@ impl Bus {
                     self.d_stat |= 1 << 14;
                     return;
                 }
-                let tag = self.chain_tag(ch);
+                let tag = if ch == 8 {
+                    self.spr_dest_tag()
+                } else {
+                    self.chain_tag(ch)
+                };
                 if chcr & CHCR_TTE != 0 && ch <= 1 {
                     let words = [(tag >> 64) as u32, (tag >> 96) as u32];
                     self.dma_sink(ch, &words, 0);
@@ -1647,6 +1673,34 @@ mod tests {
             assert_eq!(got, want, "CHCR {chcr:08X}");
             assert_eq!(bus.read32(to_spr) & CHCR_STR, 0);
         }
+    }
+
+    /// The scratchpad's outgoing channel in chain mode follows the tags
+    /// in the scratchpad: CNT ones go on with the tag after their data,
+    /// and END stops (Vice City's cutscene animations).
+    #[test]
+    fn a_destination_chain_follows_the_scratchpads_tags() {
+        let from_spr = CHANNELS[8].0;
+        let mut bus = Bus::new(&[]);
+        bus.write32(D_CTRL, 1);
+        // CNT of two to 0x1000, CNT of one to 0x3000, END.
+        bus.write128(SCRATCHPAD, 0x1000 << 32 | 1 << 28 | 2);
+        bus.write128(SCRATCHPAD + 0x10, 0xA);
+        bus.write128(SCRATCHPAD + 0x20, 0xB);
+        bus.write128(SCRATCHPAD + 0x30, 0x3000 << 32 | 1 << 28 | 1);
+        bus.write128(SCRATCHPAD + 0x40, 0xC);
+        bus.write128(SCRATCHPAD + 0x50, 7 << 28);
+        bus.write128(SCRATCHPAD + 0x60, 0xD);
+        bus.write32(from_spr + QWC, 0);
+        bus.write32(from_spr + 0x80, 0);
+        bus.write32(from_spr, 0x104);
+        assert_eq!(
+            [bus.read128(0x1000), bus.read128(0x1010), bus.read128(0x3000)],
+            [0xA, 0xB, 0xC]
+        );
+        assert_eq!(bus.read128(0x3010), 0);
+        assert_eq!(bus.read32(from_spr) & CHCR_STR, 0);
+        assert_eq!(bus.read32(from_spr + 0x80), 0x60);
     }
 
     /// VIF1's MSKPATH3 shows in GIF_STAT (M3P), as games wait for it;

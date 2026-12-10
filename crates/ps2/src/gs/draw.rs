@@ -570,7 +570,10 @@ impl Gs {
             // Texture sizes are powers of two.
             0 => c & (size - 1),
             1 => c.clamp(0, size - 1),
-            2 => c.clamp(min, max),
+            // REGION_CLAMP: with its minimum above its maximum (GTA
+            // Liberty City Stories), the maximum wins, as in the GPU's
+            // shader (WGSL's clamp) and PCSX2.
+            2 => c.max(min).min(max),
             _ => (c & min) | max,
         }
     }

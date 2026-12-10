@@ -87,10 +87,11 @@ fn osd_config(zone: u8) -> u32 {
 /// Save states: this tag, the format's version, then the rest (`State`).
 /// Format 3 adds the controllers' pressure masks after the machine (see
 /// `save_core`), format 4 the USB controller and the system configuration
-/// after a fast boot (`Ee::osd_config`) after them; older formats load with
-/// the masks off, the controller as reset, and no configuration.
+/// after a fast boot (`Ee::osd_config`) after them, format 5 VU0's paused
+/// program after those (`Vu::paused`); older formats load with the masks
+/// off, the controller as reset, no configuration, and VU0 idle.
 const STATE_MAGIC: &[u8; 8] = b"TEXELPS2";
-const STATE_VERSION: u32 = 4;
+const STATE_VERSION: u32 = 5;
 
 #[derive(serde::Serialize)]
 struct StateRef<'a> {
@@ -169,6 +170,7 @@ impl Ps2 {
         }
         core = postcard::to_extend(&(&self.bus.iop.usb, self.ee.osd_config), core)
             .expect("serialising to memory cannot fail");
+        core = postcard::to_extend(&self.bus.vu0.paused, core).expect("serialising to memory cannot fail");
         core.extend_from_slice(&fnv1a(&self.bus.bios).to_le_bytes());
         core
     }
@@ -216,9 +218,14 @@ impl Ps2 {
         }
         // Format 4: the USB controller.
         if let Some(extra) = rest.get(8..).filter(|r| !r.is_empty()) {
-            let (usb, osd): (usb::Ohci, Option<u32>) = postcard::from_bytes(extra).map_err(|e| e.to_string())?;
+            let ((usb, osd), more): ((usb::Ohci, Option<u32>), _) =
+                postcard::take_from_bytes(extra).map_err(|e| e.to_string())?;
             new.bus.iop.usb = usb;
             new.ee.osd_config = osd;
+            // Format 5: VU0's paused program.
+            if !more.is_empty() {
+                new.bus.vu0.paused = postcard::from_bytes(more).map_err(|e| e.to_string())?;
+            }
         }
         if state.gs_memory.len() != new.bus.gs.mem.words.len() {
             return Err("the GS memory has the wrong size".into());
@@ -368,6 +375,11 @@ impl Ps2 {
                 self.ee.check_interrupts(int0, int1);
             }
             self.run_ee(left);
+            // VU0 running (a paused program) goes on beside the EE.
+            if self.bus.vu0.busy() {
+                let bus = &mut self.bus;
+                bus.vu0.resume(ee::VU0_SLICE, &mut bus.gif, &mut bus.gs);
+            }
             self.iop_budget += (SLICE / iop::IOP_CLOCK_DIVIDER) as i64;
             let mut first = true;
             if let Some(p) = &mut self.iop_printf {
@@ -484,6 +496,32 @@ mod tests {
         other.load_state(&v2).unwrap();
         assert_eq!(other.bus.iop.sio2.pads[0].mask, dualshock2::ANALOG_MASK);
         assert!(other.bus.iop.sio2.pads[0].analog);
+    }
+
+    /// VU0's paused program comes back with the state (format 5); a state
+    /// of format 4 (without it) loads with VU0 idle.
+    #[test]
+    fn states_keep_vu0_paused() {
+        let mut ps2 = Ps2::new(&counting_bios());
+        ps2.bus.vu0.paused = Some((4_000_000, true));
+        let state = ps2.save_state();
+        let mut other = Ps2::new(&counting_bios());
+        other.load_state(&state).unwrap();
+        assert_eq!(other.bus.vu0.paused, Some((4_000_000, true)));
+        assert!(other.bus.vu0.busy());
+
+        // Format 4: up to the system configuration.
+        let mut core = postcard::to_stdvec(&ps2).unwrap();
+        for pad in &ps2.bus.iop.sio2.pads {
+            core.extend_from_slice(&pad.mask.to_le_bytes());
+        }
+        core = postcard::to_extend(&(&ps2.bus.iop.usb, ps2.ee.osd_config), core).unwrap();
+        core.extend_from_slice(&fnv1a(&ps2.bus.bios).to_le_bytes());
+        let mut v4 = Ps2::pack_state(&core, &ps2.bus.gs.mem.words, ps2.bus.gs.clut());
+        v4[8..12].copy_from_slice(&4u32.to_le_bytes());
+        let mut other = Ps2::new(&counting_bios());
+        other.load_state(&v4).unwrap();
+        assert!(!other.bus.vu0.busy());
     }
 
     /// A console whose EE runs EELOAD, with its boot target and the test

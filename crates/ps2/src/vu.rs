@@ -418,6 +418,17 @@ pub struct Vu {
     #[serde(skip)]
     pub(crate) vf_mask: [u32; 32],
     branch: Option<u32>,
+    /// VU0: a program not ended after `MAX_STEPS` instructions, paused
+    /// (its instructions so far, whether its E bit was seen) rather than
+    /// stopped: it may be waiting for the EE, which goes on with it as it
+    /// touches COP2 (`resume`). Rayman 3's EE and VU0 pass a token back
+    /// and forth through VI registers. Saved after the machine (state
+    /// format 5), so older states load.
+    #[serde(skip)]
+    pub(crate) paused: Option<(u64, bool)>,
+    /// Quadwords the running program sent the GIF (XGKICK).
+    #[serde(skip)]
+    kicked: u64,
     /// Instructions run, and runs stopped for running too long (no end),
     /// for diagnostics.
     pub steps: u64,
@@ -467,6 +478,10 @@ pub struct Kick {
     pub mem: Vec<[u32; 4]>,
 }
 
+/// Quadwords a microprogram's run may send the GIF (16 MB; VU1's memory
+/// holds 1,024): past them, its XGKICKs send nothing.
+const KICK_LIMIT: u64 = 1 << 20;
+
 /// Instructions a microprogram may run (one that never ends is stopped).
 pub const MAX_STEPS: u64 = 4_000_000;
 
@@ -500,6 +515,8 @@ impl Vu {
             vf_ready: [0; 32],
             vf_mask: [0; 32],
             branch: None,
+            paused: None,
+            kicked: 0,
             steps: 0,
             runaways: 0,
             start: 0,
@@ -580,8 +597,18 @@ impl Vu {
     /// Runs the microprogram at `pc` (in 64-bit units) until its end:
     /// compiled, when it is (and no diagnostics are on).
     pub fn run(&mut self, pc: u32, gif: &mut Gif, gs: &mut Gs) {
+        // A paused program ends first (as VCALLMS waits for VU0); one that
+        // still does not is stopped.
+        if self.paused.is_some() {
+            self.resume(MAX_STEPS, gif, gs);
+            if self.paused.take().is_some() {
+                self.runaways += 1;
+                self.finish();
+            }
+        }
         self.pc = pc & self.wrap();
         self.start = self.pc;
+        self.kicked = 0;
         self.trace.clear();
         self.trace_snapshot.clear();
         if self.trace_from == Some(self.start)
@@ -601,20 +628,30 @@ impl Vu {
             self.jit = Some(jit);
             match ran {
                 // Ended: as the interpreter ends.
-                Some(crate::vu_jit::Ran::Ended) => return self.finish(u64::from(self.run_n)),
+                Some(crate::vu_jit::Ran::Ended) => return self.finish(),
                 // Stopped at pc, for the interpreter to go on.
                 Some(crate::vu_jit::Ran::Stopped) => n = u64::from(self.run_n),
                 None => {}
             }
         }
-        self.interpret(n, gif, gs);
+        self.interpret(n, false, MAX_STEPS, gif, gs);
     }
 
-    /// Q's last value lands, and a program that never ended counts.
-    fn finish(&mut self, n: u64) {
-        if n >= MAX_STEPS {
-            self.runaways += 1;
+    /// VU0's paused program goes on, for `budget` instructions at most
+    /// (`MAX_STEPS`: to its end, as an instruction waiting for VU0 does).
+    pub fn resume(&mut self, budget: u64, gif: &mut Gif, gs: &mut Gs) {
+        if let Some((n, ending)) = self.paused.take() {
+            self.interpret(n, ending, n.saturating_add(budget), gif, gs);
         }
+    }
+
+    /// Whether a program is paused (VU0 running, for the EE).
+    pub fn busy(&self) -> bool {
+        self.paused.is_some()
+    }
+
+    /// Q's last value lands, and P's.
+    fn finish(&mut self) {
         if self.pending_q.left != 0 {
             self.q = self.pending_q.value;
             self.pending_q = PendingQ::default();
@@ -633,11 +670,13 @@ impl Vu {
         }
     }
 
-    /// Runs the current program from pc, its instruction `n`, to its end.
-    fn interpret(&mut self, mut n: u64, gif: &mut Gif, gs: &mut Gs) {
+    /// Runs the current program from pc, its instruction `n` (`ending`:
+    /// its E bit seen), to its end, or to instruction `limit`: VU0's then
+    /// pauses, VU1's is stopped.
+    fn interpret(&mut self, mut n: u64, mut ending: bool, limit: u64, gif: &mut Gif, gs: &mut Gs) {
         let wrap = self.wrap();
-        let mut ending = false;
-        while n < MAX_STEPS {
+        let mut ended = false;
+        while n < limit {
             let at = self.pc as usize * 8;
             let word = u64::from_le_bytes(self.micro[at..at + 8].try_into().unwrap_or_default());
             let upper = (word >> 32) as u32;
@@ -669,6 +708,7 @@ impl Vu {
                 self.pc = target & wrap;
             }
             if ending {
+                ended = true;
                 break;
             }
             // E bit: the next instruction is the last.
@@ -677,7 +717,18 @@ impl Vu {
             }
             n += 1;
         }
-        self.finish(n);
+        if !ended {
+            if self.is_vu0() {
+                self.paused = Some((n, ending));
+                return;
+            }
+            self.runaways += 1;
+        }
+        self.finish();
+    }
+
+    fn is_vu0(&self) -> bool {
+        self.index == 0
     }
 
     /// Stalls on the VF registers the pair reads that are not written yet
@@ -1163,9 +1214,13 @@ impl Vu {
             0x68 => self.set_vi(it, self.top),
             0x69 => self.set_vi(it, self.itop),
             0x6C => {
-                if let Some((gif, gs)) = out {
+                // A run that kicked more than KICK_LIMIT quadwords loops on
+                // data it should not have (Vice City Stories, ours wrong):
+                // its packets are dropped, rather than recorded to no end.
+                if let Some((gif, gs)) = out.filter(|_| self.kicked < KICK_LIMIT) {
                     let addr = u32::from(self.vi[is]);
                     let n = gif.kick_path1(self, addr, gs);
+                    self.kicked += u64::from(n);
                     if self.kicks.is_some() {
                         let packet = (0..n).map(|k| self.read_q(addr + k)).collect();
                         let kick = Kick {
@@ -1240,6 +1295,8 @@ impl Vu {
             22 => self.q,
             24 => 0x0C0C,
             26 => self.pc,
+            // VPU_STAT: VU0 running (its program paused).
+            29 => u32::from(self.busy()),
             _ => 0,
         }
     }
