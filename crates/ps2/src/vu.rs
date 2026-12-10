@@ -18,6 +18,22 @@ use crate::gs::Gs;
 /// be read without stalling.
 const VF_LATENCY: u32 = 4;
 
+/// Whether a conditional branch right after the lower instruction reads
+/// the VI register it writes as written (the others' results a branch
+/// right after does not see yet, `Vu::vi_before`): a flag check (FSAND...
+/// FCGET), made for branching on; or an integer load (ILW, ILWR), whose
+/// result comes four cycles later, the branch stalling for it.
+pub(crate) fn branch_sees_result(lower: u32) -> bool {
+    let special = lower >> 25 == 0x40 && lower & 0x3C == 0x3C;
+    matches!(lower >> 25, 0x04 | 0x10 | 0x12..=0x14 | 0x16..=0x18 | 0x1A..=0x1C)
+        || special && (lower & 3) | ((lower >> 4) & 0x7C) == 0x3E
+}
+
+/// Whether the lower instruction is a conditional branch (IBEQ... IBGEZ).
+pub(crate) fn is_cond_branch(lower: u32) -> bool {
+    matches!(lower >> 25, 0x28 | 0x29 | 0x2C..=0x2F)
+}
+
 /// Whether a lower instruction waits for Q: WAITQ, and DIV, SQRT and
 /// RSQRT, which wait for the division under way.
 pub(crate) fn waits_for_q(lower: u32) -> bool {
@@ -418,6 +434,13 @@ pub struct Vu {
     #[serde(skip)]
     pub(crate) vf_mask: [u32; 32],
     branch: Option<u32>,
+    /// The VI register the last instruction wrote, and its value before:
+    /// a conditional branch right after it still reads that one (the
+    /// hardware's pipeline: "a one-instruction slot is necessary between a
+    /// branch condition setting instruction and a condition branching
+    /// instruction"), flag checks and integer loads excepted (`branch_sees_result`).
+    #[serde(skip)]
+    vi_before: Option<(usize, u16)>,
     /// VU0: a program not ended after `MAX_STEPS` instructions, paused
     /// (its instructions so far, whether its E bit was seen) rather than
     /// stopped: it may be waiting for the EE, which goes on with it as it
@@ -515,6 +538,7 @@ impl Vu {
             vf_ready: [0; 32],
             vf_mask: [0; 32],
             branch: None,
+            vi_before: None,
             paused: None,
             kicked: 0,
             steps: 0,
@@ -617,6 +641,7 @@ impl Vu {
             self.trace_snapshot = (from..to).map(|q| self.read_q(q)).collect();
         }
         self.branch = None;
+        self.vi_before = None;
         // The flags as they stand when the program starts.
         self.flag_history = [self.flags(); 4];
         let mut n = 0;
@@ -630,7 +655,10 @@ impl Vu {
                 // Ended: as the interpreter ends.
                 Some(crate::vu_jit::Ran::Ended) => return self.finish(),
                 // Stopped at pc, for the interpreter to go on.
-                Some(crate::vu_jit::Ran::Stopped) => n = u64::from(self.run_n),
+                Some(crate::vu_jit::Ran::Stopped) => {
+                    n = u64::from(self.run_n);
+                    self.vi_before = None;
+                }
                 None => {}
             }
         }
@@ -696,8 +724,15 @@ impl Vu {
             if upper & (1 << 31) != 0 {
                 // I bit: the lower word is the I register's new value.
                 self.i = lower;
+                self.vi_before = None;
             } else {
+                let before = self.vi;
                 self.lower(lower, gif, gs);
+                self.vi_before = if self.vi == before || branch_sees_result(lower) {
+                    None
+                } else {
+                    (1..16).find(|&r| self.vi[r] != before[r]).map(|r| (r, before[r]))
+                };
             }
             if let Some(c) = commit {
                 self.commit(c);
@@ -1057,8 +1092,13 @@ impl Vu {
                 self.branch = Some(to);
             }
             0x28..=0x2F => {
-                let a = self.vi[it] as i16;
-                let b = self.vi[is] as i16;
+                // Those the instruction before saw (see `vi_before`).
+                let old = |r: usize| match self.vi_before {
+                    Some((w, v)) if w == r => v,
+                    _ => self.vi[r],
+                };
+                let a = old(it) as i16;
+                let b = old(is) as i16;
                 let taken = match op {
                     0x28 => a == b,
                     0x29 => a != b,
@@ -1528,5 +1568,47 @@ mod tests {
         assert_eq!(vu.vi[1], 0);
         assert_eq!(vu.vi[2], 6);
         assert_eq!(f32::from_bits(vu.q), 0.25);
+    }
+
+    /// A conditional branch right after the instruction setting its
+    /// register reads the value before it (the manual's one-instruction
+    /// slot); after a flag check or an integer load, the new one. Vice City
+    /// Stories' renderer ends its vertex loop on `LQI (vi2++)` then `IBNE
+    /// vi1, vi2`; MX vs. ATV Untamed's tests a count on `ILW` then `IBGTZ`.
+    #[test]
+    fn a_branch_right_after_its_register_is_set_sees_the_old_value() {
+        let iaddiu = |it: u32, is: u32, imm: u32| (0x08 << 25) | (it << 16) | (is << 11) | imm;
+        let ibne = |it: u32, is: u32, off: i32| (0x29 << 25) | (it << 16) | (is << 11) | (off as u32 & 0x7FF);
+        // FCOR vi1, 0xFFFFFF: vi1 = 1 (every clip bit set, with the mask).
+        let fcor = (0x13 << 25) | 0xFF_FFFF;
+        // vi2 = 7 when the branch to 4 is not taken.
+        let prog = |set: u32, gap: bool| {
+            let mut p = vec![(NOP, set)];
+            if gap {
+                p.push((NOP, LNOP));
+            }
+            p.extend([
+                (NOP, ibne(1, 0, 2)),
+                (NOP, LNOP),
+                (NOP, iaddiu(2, 0, 7)),
+                (NOP | E, LNOP),
+                (NOP, LNOP),
+            ]);
+            p.extend([(NOP | E, LNOP), (NOP, LNOP)]);
+            p
+        };
+        // Right after: vi1 still 0, not taken.
+        let vu = run(&prog(iaddiu(1, 0, 1), false), |_| {});
+        assert_eq!((vu.vi[1], vu.vi[2]), (1, 7));
+        // An instruction between: taken.
+        let vu = run(&prog(iaddiu(1, 0, 1), true), |_| {});
+        assert_eq!((vu.vi[1], vu.vi[2]), (1, 0));
+        // Right after a flag check: taken.
+        let vu = run(&prog(fcor, false), |_| {});
+        assert_eq!((vu.vi[1], vu.vi[2]), (1, 0));
+        // Right after ILW.x vi1, 0(vi0) (loading 1): taken.
+        let ilw = (0x04 << 25) | (8 << 21) | (1 << 16);
+        let vu = run(&prog(ilw, false), |vu| vu.write_q(0, [1, 0, 0, 0], 0xF));
+        assert_eq!((vu.vi[1], vu.vi[2]), (1, 0));
     }
 }

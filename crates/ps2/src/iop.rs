@@ -229,6 +229,18 @@ pub struct Dma {
     /// the last one.
     pub sif0_words: u32,
     pub sif0_end: bool,
+    /// SIF0: words of padding after the block's data, to make up its last
+    /// quadword; the last whole quadword into the FIFO, which the padding
+    /// repeats; the quadword being filled, and how many words it has.
+    /// Saved after the machine (state format 6, see `Dma::sif0_padding`).
+    #[serde(skip)]
+    pub sif0_pad: u32,
+    #[serde(skip)]
+    pub sif0_last: [u32; 4],
+    #[serde(skip)]
+    pub sif0_part: [u32; 4],
+    #[serde(skip)]
+    pub sif0_fill: u32,
     pub sif1_words: u32,
     pub sif1_end: bool,
     /// Transfers under way: channel, IOP cycles left.
@@ -247,6 +259,19 @@ pub struct Dma {
     /// start).
     #[serde(skip)]
     pub cdvd_log: std::collections::VecDeque<(u32, usize, u32)>,
+}
+
+/// SIF0's padding state, as save states keep it (format 6).
+pub type Sif0Padding = (u32, [u32; 4], [u32; 4], u32);
+
+impl Dma {
+    pub fn sif0_padding(&self) -> Sif0Padding {
+        (self.sif0_pad, self.sif0_last, self.sif0_part, self.sif0_fill)
+    }
+
+    pub fn set_sif0_padding(&mut self, (pad, last, part, fill): Sif0Padding) {
+        (self.sif0_pad, self.sif0_last, self.sif0_part, self.sif0_fill) = (pad, last, part, fill & 3);
+    }
 }
 
 /// IOP cycles per word of SPU2 DMA (PCSX2 has 24 per halfword).
@@ -863,11 +888,24 @@ impl IopBus {
 
     /// SIF0 (channel 9): IOP memory into the FIFO, by chain of tags in IOP
     /// memory. Each tag is 16 bytes: the IOP tag (address and flags, word
-    /// count), then the EE's DMA tag, which goes into the FIFO first.
+    /// count), then the EE's DMA tag, which goes into the FIFO first, as a
+    /// whole quadword with the next IOP tag. The EE takes whole quadwords:
+    /// a block whose words don't make some up repeats, after its data, the
+    /// words in the same places of the last whole quadword (a PS2 test that
+    /// PCSX2 records: after one word, the EE tag's address and the next IOP
+    /// tag). Some games keep variables next to a one-word reply buffer and
+    /// need those (True Crime: Streets of LA's stream flag, D130).
     /// Returns whether anything moved.
     pub fn pump_sif0(&mut self) -> bool {
         let mut moved = false;
         while self.dma.ch[9][2] & CHCR_BUSY != 0 && self.sif.sif0.len() < FIFO_WORDS {
+            if self.dma.sif0_words == 0 && self.dma.sif0_pad > 0 {
+                let w = self.dma.sif0_last[self.dma.sif0_fill as usize & 3];
+                self.dma.sif0_pad -= 1;
+                self.push_sif0(w);
+                moved = true;
+                continue;
+            }
             if self.dma.sif0_words == 0 {
                 if self.dma.sif0_end {
                     self.dma.sif0_end = false;
@@ -894,27 +932,42 @@ impl IopBus {
                 for k in 0..4 {
                     let w = self.ram_word(tadr + 8 + 4 * k);
                     self.sif.sif0.push_back(w);
+                    self.dma.sif0_last[k as usize] = w;
                 }
+                self.dma.sif0_fill = 0;
                 if words <= 16 {
                     let p: Vec<u32> = (0..words).map(|k| self.ram_word((tag & 0xFF_FFFF) + 4 * k)).collect();
                     self.sif.log_packet("IOP->EE", p);
                 }
                 self.dma.ch[9][3] = tadr.wrapping_add(16);
                 self.dma.ch[9][0] = tag & 0x00FF_FFFF;
-                self.dma.sif0_words = (words + 3) & !3;
+                self.dma.sif0_words = words & 0xF_FFFF;
+                self.dma.sif0_pad = self.dma.sif0_words.wrapping_neg() & 3;
                 self.dma.sif0_end = tag & 0xC000_0000 != 0;
                 moved = true;
                 continue;
             }
             let madr = self.dma.ch[9][0];
             let w = self.ram_word(madr);
-            self.sif.sif0.push_back(w);
-            self.sif.sif0_words += 1;
+            self.push_sif0(w);
             self.dma.ch[9][0] = madr.wrapping_add(4);
             self.dma.sif0_words -= 1;
             moved = true;
         }
         moved
+    }
+
+    /// A word of a SIF0 block into the FIFO (see `pump_sif0`).
+    fn push_sif0(&mut self, w: u32) {
+        self.sif.sif0.push_back(w);
+        self.sif.sif0_words += 1;
+        let d = &mut self.dma;
+        d.sif0_part[d.sif0_fill as usize & 3] = w;
+        d.sif0_fill += 1;
+        if d.sif0_fill == 4 {
+            d.sif0_last = d.sif0_part;
+            d.sif0_fill = 0;
+        }
     }
 
     /// SIF1 (channel 10): the FIFO into IOP memory. Each block starts with
@@ -1139,19 +1192,27 @@ mod tests {
     #[test]
     fn sif0_chain_and_sif1_blocks() {
         let mut bus = IopBus::new(&[]);
-        // SIF0: one tag at 0x1000, ending, with 2 words at 0x2000.
+        // SIF0: one tag at 0x1000, ending, with 2 words at 0x2000; the
+        // quadword's last two come from the tag's (the next IOP tag's).
         bus.store32(0x1000, 0x8000_2000);
         bus.store32(0x1004, 2);
         bus.store32(0x1008, 0xAAAA_0001);
+        bus.store32(0x100C, 0x0050_0000);
+        bus.store32(0x1010, 0x3333);
+        bus.store32(0x1014, 0x4444);
         bus.store32(0x2000, 0x11);
         bus.store32(0x2004, 0x22);
+        bus.store32(0x2008, 0x99);
         bus.dma.dicr = (1 << 23) | (1 << 16);
         bus.dma.dicr2 = 1 << (16 + 2);
         bus.store32(0xBF80_152C, 0x1000);
         bus.store32(0xBF80_1528, CHCR_BUSY);
         assert!(bus.pump_sif0());
         let words: Vec<u32> = bus.sif.sif0.drain(..).collect();
-        assert_eq!(words, [0xAAAA_0001, 0, 0, 0, 0x11, 0x22, 0, 0]);
+        assert_eq!(
+            words,
+            [0xAAAA_0001, 0x0050_0000, 0x3333, 0x4444, 0x11, 0x22, 0x3333, 0x4444]
+        );
         bus.pump_sif0();
         assert_eq!(bus.dma.ch[9][2] & CHCR_BUSY, 0);
         assert_eq!(bus.intc.stat, 1 << irq::DMA);

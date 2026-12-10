@@ -276,6 +276,7 @@ pub fn compile(micro: &[u8], start: u32, entries: &[u32], qwords: u32, helper: u
         helper,
         wrap,
         qmask: qwords.max(1) - 1,
+        cond_early: false,
     };
     let mut words = Vec::new();
     let n = blocks.len() as u32;
@@ -319,9 +320,22 @@ pub fn compile(micro: &[u8], start: u32, entries: &[u32], qwords: u32, helper: u
             End::Stop(at) => Some(at),
             _ => None,
         };
-        for _ in 0..b.len {
+        for k in 0..b.len {
             let w = word_at(micro, pc);
             words.push((pc, w));
+            // A conditional branch next reads the VI registers as they are
+            // before this instruction (unless `branch_sees_result`), `Vu::vi_before`:
+            // its condition now.
+            let after = word_at(micro, (pc + 1) & wrap);
+            let upper = (w >> 32) as u32;
+            if k + 1 < b.len
+                && (after >> 32) as u32 & (1 << 31) == 0
+                && crate::vu::is_cond_branch(after as u32)
+                && (upper & (1 << 31) != 0 || !crate::vu::branch_sees_result(w as u32))
+            {
+                e.branch_cond(after as u32);
+                e.cond_early = true;
+            }
             e.instruction(pc, w);
             pc = (pc + 1) & wrap;
         }
@@ -419,6 +433,7 @@ pub(crate) fn macro_upper(code: &mut Code, instr: u32, vu: u32) -> bool {
         helper: 0,
         wrap: 0,
         qmask: 0,
+        cond_early: false,
     };
     if let Some((reg, mask, flags)) = e.upper(instr) {
         e.commit(reg, mask, flags);
@@ -435,6 +450,9 @@ struct Emitter {
     wrap: u32,
     /// Data addresses wrap at the data memory's size (in quadwords).
     qmask: u32,
+    /// The next instruction's branch condition is in COND already
+    /// (computed before the instruction ahead of it, `Vu::vi_before`).
+    cond_early: bool,
 }
 
 /// How an upper instruction's result is computed.
@@ -1279,6 +1297,31 @@ impl Emitter {
         (0..4).find(|k| mask & (8 >> k) != 0).unwrap_or(0)
     }
 
+    /// A conditional branch's condition, in COND.
+    fn branch_cond(&mut self, instr: u32) {
+        let op_ = instr >> 25;
+        let it = ((instr >> 16) & 15) as usize;
+        let is = ((instr >> 11) & 15) as usize;
+        match op_ {
+            0x28 | 0x29 => {
+                self.load_vi_signed(it);
+                self.load_vi_signed(is);
+                self.code.op(if op_ == 0x28 { op::I32_EQ } else { op::I32_NE });
+            }
+            _ => {
+                self.load_vi_signed(is);
+                self.code.i32_const(0);
+                self.code.op(match op_ {
+                    0x2C => op::I32_LT_S,
+                    0x2D => op::I32_GT_S,
+                    0x2E => op::I32_LE_S,
+                    _ => op::I32_GE_S,
+                });
+            }
+        }
+        self.code.local_set(COND);
+    }
+
     fn lower(&mut self, instr: u32, pc: u32) {
         let op_ = instr >> 25;
         let mask = (instr >> 21) & 0xF;
@@ -1423,23 +1466,10 @@ impl Emitter {
                     e.code.i32_const(next.wrapping_add(1) as i32);
                 });
             }
-            0x28 | 0x29 => {
-                self.load_vi_signed(it);
-                self.load_vi_signed(is);
-                self.code
-                    .op(if op_ == 0x28 { op::I32_EQ } else { op::I32_NE })
-                    .local_set(COND);
-            }
-            0x2C..=0x2F => {
-                self.load_vi_signed(is);
-                self.code.i32_const(0);
-                self.code.op(match op_ {
-                    0x2C => op::I32_LT_S,
-                    0x2D => op::I32_GT_S,
-                    0x2E => op::I32_LE_S,
-                    _ => op::I32_GE_S,
-                });
-                self.code.local_set(COND);
+            0x28 | 0x29 | 0x2C..=0x2F => {
+                if !std::mem::take(&mut self.cond_early) {
+                    self.branch_cond(instr);
+                }
             }
             0x40 => self.lower_special(instr, pc),
             _ => {}

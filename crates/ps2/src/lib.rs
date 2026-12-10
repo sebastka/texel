@@ -88,10 +88,12 @@ fn osd_config(zone: u8) -> u32 {
 /// Format 3 adds the controllers' pressure masks after the machine (see
 /// `save_core`), format 4 the USB controller and the system configuration
 /// after a fast boot (`Ee::osd_config`) after them, format 5 VU0's paused
-/// program after those (`Vu::paused`); older formats load with the masks
-/// off, the controller as reset, no configuration, and VU0 idle.
+/// program after those (`Vu::paused`), format 6 SIF0's padding (D130,
+/// `iop::Dma::sif0_padding`) after that; older formats load with the masks
+/// off, the controller as reset, no configuration, VU0 idle, and no padding
+/// under way.
 const STATE_MAGIC: &[u8; 8] = b"TEXELPS2";
-const STATE_VERSION: u32 = 5;
+const STATE_VERSION: u32 = 6;
 
 #[derive(serde::Serialize)]
 struct StateRef<'a> {
@@ -171,6 +173,7 @@ impl Ps2 {
         core = postcard::to_extend(&(&self.bus.iop.usb, self.ee.osd_config), core)
             .expect("serialising to memory cannot fail");
         core = postcard::to_extend(&self.bus.vu0.paused, core).expect("serialising to memory cannot fail");
+        core = postcard::to_extend(&self.bus.iop.dma.sif0_padding(), core).expect("serialising to memory cannot fail");
         core.extend_from_slice(&fnv1a(&self.bus.bios).to_le_bytes());
         core
     }
@@ -224,7 +227,13 @@ impl Ps2 {
             new.ee.osd_config = osd;
             // Format 5: VU0's paused program.
             if !more.is_empty() {
-                new.bus.vu0.paused = postcard::from_bytes(more).map_err(|e| e.to_string())?;
+                let (paused, more) = postcard::take_from_bytes(more).map_err(|e| e.to_string())?;
+                new.bus.vu0.paused = paused;
+                // Format 6: SIF0's padding.
+                if !more.is_empty() {
+                    let padding = postcard::from_bytes(more).map_err(|e| e.to_string())?;
+                    new.bus.iop.dma.set_sif0_padding(padding);
+                }
             }
         }
         if state.gs_memory.len() != new.bus.gs.mem.words.len() {
@@ -522,6 +531,33 @@ mod tests {
         let mut other = Ps2::new(&counting_bios());
         other.load_state(&v4).unwrap();
         assert!(!other.bus.vu0.busy());
+    }
+
+    /// SIF0's padding under way comes back with the state (format 6); a
+    /// state of format 5 (without it) loads with none.
+    #[test]
+    fn states_keep_sif0_padding() {
+        let mut ps2 = Ps2::new(&counting_bios());
+        let padding = (3, [1, 2, 3, 4], [5, 0, 0, 0], 1);
+        ps2.bus.iop.dma.set_sif0_padding(padding);
+        let state = ps2.save_state();
+        let mut other = Ps2::new(&counting_bios());
+        other.load_state(&state).unwrap();
+        assert_eq!(other.bus.iop.dma.sif0_padding(), padding);
+
+        // Format 5: up to VU0's paused program.
+        let mut core = postcard::to_stdvec(&ps2).unwrap();
+        for pad in &ps2.bus.iop.sio2.pads {
+            core.extend_from_slice(&pad.mask.to_le_bytes());
+        }
+        core = postcard::to_extend(&(&ps2.bus.iop.usb, ps2.ee.osd_config), core).unwrap();
+        core = postcard::to_extend(&ps2.bus.vu0.paused, core).unwrap();
+        core.extend_from_slice(&fnv1a(&ps2.bus.bios).to_le_bytes());
+        let mut v5 = Ps2::pack_state(&core, &ps2.bus.gs.mem.words, ps2.bus.gs.clut());
+        v5[8..12].copy_from_slice(&5u32.to_le_bytes());
+        let mut other = Ps2::new(&counting_bios());
+        other.load_state(&v5).unwrap();
+        assert_eq!(other.bus.iop.dma.sif0_padding(), (0, [0; 4], [0; 4], 0));
     }
 
     /// A console whose EE runs EELOAD, with its boot target and the test
