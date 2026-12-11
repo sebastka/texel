@@ -405,10 +405,14 @@ pub struct Vu {
     pub status: u32,
     pub clip: u32,
     /// The flags (MAC, status, clip) after each of the last four
-    /// instructions of a microprogram: they become visible to the flag
-    /// instructions four instructions after the one that set them (by
-    /// slot: instruction n reads slot n % 4, then writes it).
+    /// instructions of a microprogram (instruction n's in slot n % 4): they
+    /// become visible to the flag instructions four cycles after the one
+    /// that set them, stalls counted (PCSX2's microVU alike), so four
+    /// instructions later, or sooner after a stall (`visible_flags`).
     pub flag_history: [Flags; 4],
+    /// The cycle (`cycle`) each slot's flags are visible from.
+    #[serde(skip)]
+    pub(crate) flag_ready: [u32; 4],
     /// The flags the current instruction sees.
     seen: Flags,
     pub micro: Box<[u8]>,
@@ -526,6 +530,7 @@ impl Vu {
             status: 0,
             clip: 0,
             flag_history: [Flags::default(); 4],
+            flag_ready: [0; 4],
             seen: Flags::default(),
             micro: vec![0; micro].into_boxed_slice(),
             data: vec![0; data].into_boxed_slice(),
@@ -644,6 +649,7 @@ impl Vu {
         self.vi_before = None;
         // The flags as they stand when the program starts.
         self.flag_history = [self.flags(); 4];
+        self.flag_ready = [self.cycle; 4];
         let mut n = 0;
         if self.trace_from.is_none()
             && self.kicks.is_none()
@@ -698,6 +704,20 @@ impl Vu {
         }
     }
 
+    /// The slot of the flags instruction `n` sees (its stalls counted in
+    /// `cycle`): the latest of the last three instructions' that is ready,
+    /// else the one four instructions before (always ready by now).
+    fn visible_flags(&self, n: u64) -> usize {
+        let mut slot = (n % 4) as usize;
+        for j in 1..4 {
+            let k = ((n + j) % 4) as usize;
+            if self.flag_ready[k].wrapping_sub(self.cycle) as i32 <= 0 {
+                slot = k;
+            }
+        }
+        slot
+    }
+
     /// Runs the current program from pc, its instruction `n` (`ending`:
     /// its E bit seen), to its end, or to instruction `limit`: VU0's then
     /// pauses, VU1's is stopped.
@@ -719,7 +739,7 @@ impl Vu {
             if upper & (1 << 31) == 0 && waits_for_q(lower) {
                 self.stall_for_q();
             }
-            self.seen = self.flag_history[(n % 4) as usize];
+            self.seen = self.flag_history[self.visible_flags(n)];
             let commit = self.upper(upper);
             if upper & (1 << 31) != 0 {
                 // I bit: the lower word is the I register's new value.
@@ -738,6 +758,7 @@ impl Vu {
                 self.commit(c);
             }
             self.flag_history[(n % 4) as usize] = self.flags();
+            self.flag_ready[(n % 4) as usize] = self.cycle.wrapping_add(4);
             self.steps += 1;
             if let Some(target) = branch {
                 self.pc = target & wrap;
@@ -1064,14 +1085,15 @@ impl Vu {
             0x12 => self.set_vi(1, u16::from(self.seen.clip & instr & 0xFF_FFFF != 0)),
             0x13 => self.set_vi(1, u16::from((self.seen.clip | instr) & 0xFF_FFFF == 0xFF_FFFF)),
             0x1C => self.set_vi(it, (self.seen.clip & 0xFFF) as u16),
-            // Status flag tests (12 bits) and setting (the sticky ones).
+            // Status flag tests (12 bits) and setting (the sticky ones):
+            // FSEQ gives 1 or 0, FSAND and FSOR the flags themselves.
             0x14..=0x17 => {
                 let imm12 = (instr & 0x7FF) | ((instr >> 10) & 0x800);
                 let st = self.seen.status & 0xFFF;
                 match op {
                     0x14 => self.set_vi(it, u16::from(st == imm12)),
                     0x15 => self.status = (self.status & 0x3F) | (imm12 & 0xFC0),
-                    0x16 => self.set_vi(it, u16::from(st & imm12 != 0)),
+                    0x16 => self.set_vi(it, (st & imm12) as u16),
                     _ => self.set_vi(it, (st | imm12) as u16),
                 }
             }
@@ -1436,6 +1458,64 @@ mod tests {
         let vu = run(&[(add, sq), (NOP, LNOP)], |vu| vu.vf[1] = f([1.0; 4]));
         assert_eq!(vu.read_q(0), f([1.0; 4]));
         assert_eq!(vu.vf[1], f([2.0; 4]));
+    }
+
+    /// FSAND gives the status flag's bits under its mask, not 1 or 0 (VU
+    /// manual; PCSX2 alike): Midnight Club 3's garage ORs FSAND's sign bit
+    /// (2) into each vertex's word to sort front and back faces, and with
+    /// 1 there half its triangles went to the wrong pass.
+    #[test]
+    fn fsand_gives_the_flags_under_its_mask() {
+        // SUB.x vf3, vf1, vf2 (negative: S and its sticky SS), three NOPs
+        // for the flag to land, then FSAND vi3, 0x82 and FSEQ vi4, 0x82.
+        let sub = (0x8 << 21) | (2 << 16) | (1 << 11) | (3 << 6) | 0x2C;
+        let fsand = (0x16 << 25) | (3 << 16) | 0x82;
+        let fseq = (0x14 << 25) | (4 << 16) | 0x82;
+        let vu = run(
+            &[
+                (sub, LNOP),
+                (NOP, LNOP),
+                (NOP, LNOP),
+                (NOP, LNOP),
+                (NOP, fsand),
+                (NOP | E, fseq),
+                (NOP, LNOP),
+            ],
+            |vu| {
+                vu.vf[1] = f([1.0, 0.0, 0.0, 0.0]);
+                vu.vf[2] = f([2.0, 0.0, 0.0, 0.0]);
+            },
+        );
+        assert_eq!(vu.vi[3], 0x82);
+        assert_eq!(vu.vi[4], 1);
+    }
+
+    /// Flags become visible four cycles after the instruction that set
+    /// them, stalls counted (PCSX2's microVU): after a stall, sooner than
+    /// four instructions.
+    #[test]
+    fn flags_are_visible_four_cycles_later() {
+        // SUB.x vf3, vf1, vf2 (negative: S); ADD.x vf4, vf3, vf3 (reads
+        // vf3: stalls three cycles); FSAND vi3, 0x2 two instructions after
+        // the SUB, four cycles after it.
+        let sub = (0x8 << 21) | (2 << 16) | (1 << 11) | (3 << 6) | 0x2C;
+        let add = (0x8 << 21) | (3 << 16) | (3 << 11) | (4 << 6) | 0x28;
+        let fsand = (0x16 << 25) | (3 << 16) | 0x2;
+        let prog = |stall: bool| {
+            vec![
+                (sub, LNOP),
+                (if stall { add } else { NOP }, LNOP),
+                (NOP | E, fsand),
+                (NOP, LNOP),
+            ]
+        };
+        let setup = |vu: &mut Vu| {
+            vu.vf[1] = f([1.0, 0.0, 0.0, 0.0]);
+            vu.vf[2] = f([2.0, 0.0, 0.0, 0.0]);
+        };
+        assert_eq!(run(&prog(true), setup).vi[3], 0x2);
+        // Without the stall, two cycles: not yet.
+        assert_eq!(run(&prog(false), setup).vi[3], 0);
     }
 
     /// An instruction reading a VF register an FMAC wrote less than four

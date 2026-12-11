@@ -93,7 +93,7 @@ fn osd_config(zone: u8) -> u32 {
 /// off, the controller as reset, no configuration, VU0 idle, and no padding
 /// under way.
 const STATE_MAGIC: &[u8; 8] = b"TEXELPS2";
-const STATE_VERSION: u32 = 6;
+const STATE_VERSION: u32 = 7;
 
 #[derive(serde::Serialize)]
 struct StateRef<'a> {
@@ -174,6 +174,8 @@ impl Ps2 {
             .expect("serialising to memory cannot fail");
         core = postcard::to_extend(&self.bus.vu0.paused, core).expect("serialising to memory cannot fail");
         core = postcard::to_extend(&self.bus.iop.dma.sif0_padding(), core).expect("serialising to memory cannot fail");
+        core = postcard::to_extend(&(self.bus.vif0.qpos, self.bus.vif1.qpos), core)
+            .expect("serialising to memory cannot fail");
         core.extend_from_slice(&fnv1a(&self.bus.bios).to_le_bytes());
         core
     }
@@ -231,8 +233,14 @@ impl Ps2 {
                 new.bus.vu0.paused = paused;
                 // Format 6: SIF0's padding.
                 if !more.is_empty() {
-                    let padding = postcard::from_bytes(more).map_err(|e| e.to_string())?;
+                    let (padding, more) = postcard::take_from_bytes(more).map_err(|e| e.to_string())?;
                     new.bus.iop.dma.set_sif0_padding(padding);
+                    // Format 7: the VIFs' places in their quadwords.
+                    if !more.is_empty() {
+                        let (vif0, vif1) = postcard::from_bytes(more).map_err(|e| e.to_string())?;
+                        new.bus.vif0.qpos = vif0;
+                        new.bus.vif1.qpos = vif1;
+                    }
                 }
             }
         }

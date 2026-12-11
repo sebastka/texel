@@ -48,6 +48,8 @@ mod op {
     pub const REPORT: u8 = 9;
     /// VIF1's words, for the engine's VIF1: u32 n, n u32s.
     pub const VIF: u8 = 10;
+    /// VIF1's place in its quadword of input (`Vif::qpos`): u8.
+    pub const QPOS: u8 = 11;
 }
 
 /// Records, what comes back.
@@ -221,6 +223,7 @@ fn execute(ops: &[u8], vu: &mut Vu, gif: &mut Gif, gs: &mut Gs, vif: &mut Vif, w
                 vif.mask_irq = true;
                 vif.write(words, &mut d);
             }
+            op::QPOS => vif.qpos = r.u8(),
             op::REPORT => {
                 let state = postcard::to_stdvec(&*d.vu).expect("serialising to memory cannot fail");
                 if let Some(c) = d.gif.capture.as_mut() {
@@ -563,8 +566,26 @@ impl Vu1Queue {
             self.since = self.now;
         }
         self.ops.sized(op::LOAD, &state);
+        self.ops.tag(op::QPOS);
+        self.ops.put(&[vif.qpos]);
         self.behind = false;
         self.end();
+    }
+
+    /// A DMA tag's VIF words come next, the second half of its quadword:
+    /// VIF1's place there (`Vif::qpos`), here and in the engine's VIF1.
+    /// (Behind words held by a stall: left as it is.)
+    pub fn vif1_tag(&mut self, vif: &mut Vif) {
+        if !vif.held.is_empty() || vif.qpos == 2 {
+            return;
+        }
+        vif.qpos = 2;
+        if self.backend.is_some() {
+            self.begin();
+            self.ops.tag(op::QPOS);
+            self.ops.put(&[2]);
+            self.end();
+        }
     }
 
     /// The EE side wrote VU1's memory (`at`: in its window, micro memory

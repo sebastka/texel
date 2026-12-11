@@ -1321,6 +1321,12 @@ impl Bus {
                     self.chain_tag(ch)
                 };
                 if chcr & CHCR_TTE != 0 && ch <= 1 {
+                    // The tag's second half (`Vif::qpos`).
+                    if ch == 1 {
+                        self.vu1q.vif1_tag(&mut self.vif1);
+                    } else if self.vif0.held.is_empty() {
+                        self.vif0.qpos = 2;
+                    }
                     let words = [(tag >> 64) as u32, (tag >> 96) as u32];
                     self.dma_sink(ch, &words, 0);
                 } else if chcr & CHCR_TTE != 0 && ch == 9 {

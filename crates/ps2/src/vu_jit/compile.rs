@@ -826,7 +826,8 @@ impl Emitter {
         if let Some((reg, mask, flags)) = commit {
             self.commit(reg, mask, flags);
         }
-        // The flags, for the flag instructions four later: slot n % 4.
+        // The flags, for the flag instructions four cycles later: slot
+        // n % 4, and the cycle they are ready at (`Vu::flag_ready`).
         let size = std::mem::size_of::<Flags>() as i32;
         self.code
             .local_get(N)
@@ -845,6 +846,11 @@ impl Emitter {
             self.load_vu_i32(field(from));
             self.code.mem(op::I32_STORE, 2, history + field(f));
         }
+        self.code.local_get(N).i32_const(3).op(op::I32_AND).i32_const(4).op(op::I32_MUL);
+        self.code.local_get(self.vu).op(op::I32_ADD);
+        self.load_vu_i32(field(offset_of!(Vu, cycle)));
+        self.code.i32_const(4).op(op::I32_ADD);
+        self.code.mem(op::I32_STORE, 2, field(offset_of!(Vu, flag_ready)));
         self.code.local_get(N).i32_const(1).op(op::I32_ADD).local_set(N);
     }
 
@@ -1425,7 +1431,7 @@ impl Emitter {
                     }
                     0x16 => self.set_vi(it, |e| {
                         st(e);
-                        e.code.i32_const(imm12).op(op::I32_AND).i32_const(0).op(op::I32_NE);
+                        e.code.i32_const(imm12).op(op::I32_AND);
                     }),
                     _ => self.set_vi(it, |e| {
                         st(e);
@@ -1476,16 +1482,30 @@ impl Emitter {
         }
     }
 
-    /// The flag word (at offset `f` in `Flags`) this instruction sees: slot
-    /// n % 4 of the history.
+    /// The flag word (at offset `f` in `Flags`) this instruction sees, as
+    /// `Vu::visible_flags` picks its slot: n % 4, or the latest of the next
+    /// three ready by `cycle`.
     fn seen(&mut self, f: usize) {
         let size = std::mem::size_of::<Flags>() as i32;
-        self.code
-            .local_get(N)
-            .i32_const(3)
-            .op(op::I32_AND)
-            .i32_const(size)
-            .op(op::I32_MUL);
+        self.code.local_get(N).i32_const(3).op(op::I32_AND);
+        for j in 1..4 {
+            // [slot] -> [slot, k, not ready] -> select: slot if not ready.
+            self.code.local_get(N).i32_const(j).op(op::I32_ADD).i32_const(3).op(op::I32_AND);
+            self.code
+                .local_get(N)
+                .i32_const(j)
+                .op(op::I32_ADD)
+                .i32_const(3)
+                .op(op::I32_AND)
+                .i32_const(4)
+                .op(op::I32_MUL);
+            self.code.local_get(self.vu).op(op::I32_ADD);
+            self.code.mem(op::I32_LOAD, 2, field(offset_of!(Vu, flag_ready)));
+            self.load_vu_i32(field(offset_of!(Vu, cycle)));
+            self.code.op(op::I32_SUB).i32_const(0).op(op::I32_GT_S);
+            self.code.op(op::SELECT);
+        }
+        self.code.i32_const(size).op(op::I32_MUL);
         self.code.local_get(self.vu).op(op::I32_ADD);
         self.code.mem(op::I32_LOAD, 2, field(offset_of!(Vu, flag_history) + f));
     }

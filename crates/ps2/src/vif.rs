@@ -154,6 +154,10 @@ pub struct Vif {
     /// (`write`), for path 3 to go first (see `VuSink::stops_for_path3`).
     #[serde(skip)]
     pub path3_released: bool,
+    /// The next word's place in its quadword (0 to 3): V3's w depends on
+    /// it. Saved apart (state format 7).
+    #[serde(skip)]
+    pub qpos: u8,
     /// Diagnostics: VU memory's quadwords to watch (from, to), and what
     /// wrote there: UNPACKs, their vectors, programs started.
     #[serde(skip)]
@@ -197,6 +201,7 @@ impl Vif {
             calls: 0,
             mask_path3: false,
             path3_released: false,
+            qpos: 0,
             watch: None,
             watched: Vec::new(),
             dma_source: 0,
@@ -213,11 +218,13 @@ impl Vif {
                 let n = self.unpack_words(&words[i..], vu);
                 if n > 0 {
                     i += n;
+                    self.qpos = ((usize::from(self.qpos) + n) % 4) as u8;
                     self.check_stall();
                     continue;
                 }
             }
             self.word(words[i], vu);
+            self.qpos = (self.qpos + 1) % 4;
             i += 1;
             self.check_stall();
         }
@@ -254,6 +261,7 @@ impl Vif {
         self.held.clear();
         self.mrk = false;
         self.pending = Pending::None;
+        self.qpos = 0;
         self.buffer.clear();
         self.bytes.clear();
     }
@@ -510,18 +518,30 @@ impl Vif {
     }
 
     fn unpack_word(&mut self, w: u32, vu: &mut impl VuSink) {
-        self.bytes.extend_from_slice(&w.to_le_bytes());
         let (elements, bits) = self.format();
         let vector_bytes = if bits == 5 { 2 } else { (elements * bits / 8) as usize };
+        let v3 = elements == 3 && bits != 5;
+        let next_bytes = vector_bytes / 3;
+        // The last V3 vector, waiting for its w (`v3_waits`): this word is
+        // the next code, its first element the w.
+        let last = v3 && self.bytes.len() >= vector_bytes && self.needs_data() && self.data_vectors_left() == 1;
+        self.bytes.extend_from_slice(&w.to_le_bytes());
+        // Where this word ends in its quadword (`qpos`), in bytes.
+        let word_end = usize::from(self.qpos) * 4 + 4;
         while self.vectors_left() > 0 && self.needs_data() && self.bytes.len() >= vector_bytes {
+            // The buffer ends with this word: the vector starts that far back.
+            let ends_quadword = (word_end + 32 - self.bytes.len() % 16 + vector_bytes).is_multiple_of(16);
+            if v3 && !ends_quadword && !last && self.bytes.len() < vector_bytes + next_bytes && self.v3_waits() {
+                break;
+            }
             // At most 16 bytes (V4-32).
             let mut data = [0u8; 16];
             data[..vector_bytes].copy_from_slice(&self.bytes[..vector_bytes]);
             self.bytes.drain(..vector_bytes);
-            // V3's w: the next element, when in the word already read
-            // (read, not used up).
-            let next_bytes = vector_bytes / 3;
-            let has_next = elements == 3 && bits != 5 && self.bytes.len() >= next_bytes;
+            // V3's w, as in `unpack_run`: 0 when the vector ends its
+            // quadword of input, else the next element (read, not used up).
+            let zero_w = v3 && ends_quadword;
+            let has_next = v3 && !zero_w && self.bytes.len() >= next_bytes;
             if has_next {
                 data[vector_bytes..vector_bytes + next_bytes].copy_from_slice(&self.bytes[..next_bytes]);
             }
@@ -551,7 +571,7 @@ impl Vif {
                     }
                 }
             };
-            let next = has_next.then(|| get(3));
+            let next = if zero_w { Some(0) } else { has_next.then(|| get(3)) };
             self.write_vector(lanes(elements, get, next), vu);
             // Filling vectors after this one, if any.
             self.unpack_fill(vu);
@@ -560,7 +580,29 @@ impl Vif {
             // The rest of the last word is padding.
             self.bytes.clear();
             self.pending = Pending::None;
+            if last {
+                // The word was the next code's.
+                self.command(w, vu);
+            }
         }
+    }
+
+    /// Whether a V3 vector whose w is the next word's first element waits
+    /// for it (the bulk path reads it there): not the last one of an
+    /// UNPACK with its IRQ bit, which must stall before the next code
+    /// (its w left as it is).
+    fn v3_waits(&self) -> bool {
+        !(self.stall_next && self.data_vectors_left() == 1)
+    }
+
+    /// The vectors still to come that take input (`needs_data`).
+    fn data_vectors_left(&self) -> u32 {
+        let n = self.vectors_left();
+        if self.wl <= self.cl {
+            return n;
+        }
+        let wl = self.wl.max(1);
+        (0..n).filter(|k| (self.written + k) % wl < self.cl).count() as u32
     }
 
     /// `unpack_words`' vectors, of `BITS`-bit elements: the bytes used.
@@ -597,12 +639,19 @@ impl Vif {
             if at + size > total {
                 break;
             }
-            // V3's w: the next element, if in the word already read (as
-            // `unpack_word` sees it).
+            // V3's w: the next element, or 0 when the vector ends its
+            // quadword of input (PCSX2's rule for V3-16, which it tested
+            // on the console; ps2autotests' V3-32 wants a w written).
             let end = at + size;
-            let next =
-                (elements == 3 && !end.is_multiple_of(4) && end + size / 3 <= end.next_multiple_of(4).min(total))
-                    .then(|| get(at, 3));
+            let next = match elements {
+                3 if (usize::from(self.qpos) * 4 + end).is_multiple_of(16) => Some(0),
+                // Before a stall: from the word read only, as word by word.
+                3 if !self.v3_waits() => (!end.is_multiple_of(4) && end + size / 3 <= total).then(|| get(at, 3)),
+                3 if end + size / 3 <= total => Some(get(at, 3)),
+                // The next word not here yet: word by word from here.
+                3 => break,
+                _ => None,
+            };
             self.write_vector(lanes(elements, |k| get(at, k), next), vu);
             at += size;
         }
@@ -751,8 +800,8 @@ mod tests {
             // The stream, made against the word-by-word VIF.
             let mut stream = Vec::new();
             let mut push = |w: u32, vif: &mut Vif, vu: &mut Vu, stream: &mut Vec<u32>| {
-                vif.word(
-                    w,
+                vif.write(
+                    &[w],
                     &mut Direct {
                         vu,
                         gif: &mut gif,
@@ -864,6 +913,25 @@ mod tests {
         feed(&mut vif, &mut vu, &[0x6205_0000]);
         assert_eq!(vif.read_reg(0).map(|stat| stat & 3), Some(1));
         assert_eq!(vif.read_reg(0x60), Some(5));
+    }
+
+    /// V3's w: the next element, or 0 when the vector ends its quadword
+    /// of input (ps2autotests' dma/vif/unpack; PCSX2's V3-16 rule).
+    #[test]
+    fn v3_w_is_the_next_element_within_the_quadword() {
+        let mut vif = Vif::new(1);
+        let mut vu = Vu::new(1);
+        vu.write_q(0, [9; 4], 0xF);
+        vu.write_q(1, [9; 4], 0xF);
+        vu.write_q(2, [9; 4], 0xF);
+        // STCYCL 4,4; UNPACK V3-32, 1 vector at 0 (words 2-4): w is word 5.
+        feed(&mut vif, &mut vu, &[0x0100_0404, 0x6801_0000, 1, 2, 3, 7, 0, 0]);
+        assert_eq!(vu.read_q(0), [1, 2, 3, 7]);
+        // NOP; UNPACK V3-32, 2 vectors at 1 (words 2-4, 5-7): the second
+        // ends the quadword, w 0.
+        feed(&mut vif, &mut vu, &[0, 0x6802_0001, 1, 2, 3, 4, 5, 6]);
+        assert_eq!(vu.read_q(1), [1, 2, 3, 4]);
+        assert_eq!(vu.read_q(2), [4, 5, 6, 0]);
     }
 
     #[test]

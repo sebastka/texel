@@ -28,11 +28,11 @@ mod drive {
     pub const SEEKING: u8 = 0x12;
 }
 
-/// The IOP's clock, and the drive's read speeds (bytes per second): 24x CD,
-/// 4x DVD.
+/// The IOP's clock, and the drive's sectors per second at 1x, at the
+/// outer edge: CD and DVD.
 const IOP_CLOCK: u64 = 36_864_000;
-const CD_SPEED: u64 = 24 * 153_600;
-const DVD_SPEED: u64 = 4 * 1_382_400;
+const CD_SECTORS_PER_SECOND: u64 = 75;
+const DVD_SECTORS_PER_SECOND: u64 = 675;
 
 /// IOP cycles in `ms` milliseconds.
 const fn ms(ms: u64) -> u64 {
@@ -425,17 +425,45 @@ impl Cdvd {
         u32::from_le_bytes(std::array::from_fn(|k| self.n_params.get(at + k).copied().unwrap_or(0)))
     }
 
-    /// IOP cycles to read one block of `size` bytes.
-    fn block_time(&self, size: usize) -> u64 {
-        let speed = match self.disc.as_ref().map(|d| d.kind) {
-            Some(DiscKind::Dvd) => DVD_SPEED,
-            _ => CD_SPEED,
+    /// IOP cycles to read the sector at `lsn`, at the speed the command
+    /// under way asks for (its tenth parameter byte: bit 7 CAV, else CLV;
+    /// bits 0-2 the speed, 0 the drive's fastest). As PCSX2 models the
+    /// drive: at a constant angular velocity, 40% of the speed at the
+    /// centre to all of it at the edge; at a constant linear velocity, at
+    /// most 1.6x on DVDs and 10.3x on CDs.
+    fn sector_time(&self, lsn: u32) -> u64 {
+        let dvd = matches!(self.disc.as_ref().map(|d| d.kind), Some(DiscKind::Dvd));
+        let spindle = match self.n_params.get(9).copied().unwrap_or(0) {
+            s if s & 0x3F != 0 => s,
+            s => s & 0x80 | if dvd { 3 } else { 5 },
         };
-        IOP_CLOCK * size as u64 / speed
+        let speed: u64 = match (spindle & 7, dvd) {
+            (1, _) => 1,
+            (2, _) => 2,
+            (4, false) => 12,
+            (5, false) => 24,
+            (_, true) => 4,
+            _ => 24,
+        };
+        let per_second = if dvd { DVD_SECTORS_PER_SECOND } else { CD_SECTORS_PER_SECOND };
+        if spindle & 0x80 != 0 {
+            // Each layer of a DVD starts at the centre.
+            let (sectors, start) = match self.disc.as_ref().and_then(|d| d.layer1) {
+                Some(layer1) if dvd && lsn >= layer1 => (2_298_496, layer1),
+                _ if dvd => (2_298_496, 0),
+                _ => (360_000, 0),
+            };
+            let out = u64::from(lsn - start).min(sectors);
+            let permille = 400 + 600 * out / sectors;
+            IOP_CLOCK * 1000 / (per_second * speed * permille)
+        } else {
+            let tenths = (speed * 10).min(if dvd { 16 } else { 103 });
+            IOP_CLOCK * 10 / (per_second * tenths)
+        }
     }
 
     /// IOP cycles to move to `lsn` (spinning up first if stopped).
-    fn seek_time(&self, lsn: u32, block: usize) -> u64 {
+    fn seek_time(&self, lsn: u32) -> u64 {
         if self.drive == drive::STOPPED {
             return ms(333);
         }
@@ -443,16 +471,16 @@ impl Cdvd {
         let delta = lsn.abs_diff(self.lsn);
         let (contiguous, fast) = if dvd { (16, 14_764) } else { (8, 4_371) };
         // ps2tek gives about 30 ms for a short seek and 100 ms for a long
-        // one (an emulator's estimates); seeks here take half that. With the
-        // full figures, Jak and Daxter's sound driver (OVERLORD) loses a race
-        // against the EE's first request: its main thread must collect a
-        // message from its loader thread before that request arrives.
+        // one (PCSX2's estimates). They were halved while every read ran
+        // at the drive's top speed: Jak and Daxter's sound driver
+        // (OVERLORD) then lost a race against the EE's first request. With
+        // the speeds the reads ask for (`sector_time`), it no longer does.
         if delta < contiguous {
-            self.block_time(block) * u64::from(delta)
+            self.sector_time(lsn) * u64::from(delta)
         } else if delta < fast {
-            ms(15)
+            ms(30)
         } else {
-            ms(50)
+            ms(100)
         }
     }
 
@@ -476,7 +504,7 @@ impl Cdvd {
         match self.n_command {
             // Standby: to sector 0, spinning, paused.
             0x02 if has_disc => {
-                wait = self.seek_time(0, DATA_SECTOR_SIZE).max(64);
+                wait = self.seek_time(0).max(64);
                 self.lsn = 0;
                 self.set_drive(drive::SEEKING);
             }
@@ -489,7 +517,7 @@ impl Cdvd {
             // Seek.
             0x05 if has_disc => {
                 let lsn = self.n_word(0);
-                wait = self.seek_time(lsn, DATA_SECTOR_SIZE).max(64);
+                wait = self.seek_time(lsn).max(64);
                 self.lsn = lsn;
                 self.set_drive(drive::SEEKING);
             }
@@ -507,13 +535,13 @@ impl Cdvd {
                 };
                 let lsn = self.n_word(0);
                 let count = self.n_word(4);
-                let seek = self.seek_time(lsn, block);
+                let seek = self.seek_time(lsn);
                 self.lsn = lsn;
                 self.read = Some(Read {
                     lsn,
                     left: count,
                     block,
-                    wait: seek + self.block_time(block),
+                    wait: seek + self.sector_time(lsn),
                 });
                 self.set_drive(drive::READING);
                 self.busy = Some(u64::MAX);
@@ -636,7 +664,7 @@ impl Cdvd {
                 r.lsn += 1;
                 r.left -= 1;
                 self.lsn = r.lsn;
-                r.wait = if r.left > 0 { self.block_time(r.block) } else { 0 };
+                r.wait = if r.left > 0 { self.sector_time(r.lsn) } else { 0 };
             }
             // The read ends once DMA has taken every block: the drive's
             // buffer cannot get ahead of it (a driver reading in chunks,
@@ -792,6 +820,26 @@ impl Cdvd {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_speed_follows_the_spindle_byte() {
+        // A CD (no disc: the CD's speeds), 75 sectors a second at 1x.
+        let mut c = Cdvd::default();
+        let time = |c: &mut Cdvd, spindle: u8, lsn: u32| {
+            c.n_params = vec![0; 11];
+            c.n_params[9] = spindle;
+            c.sector_time(lsn)
+        };
+        // Constant linear velocity: 2x anywhere; the fastest, 24x, is
+        // held to 10.3x.
+        assert_eq!(time(&mut c, 0x02, 0), IOP_CLOCK / 150);
+        assert_eq!(time(&mut c, 0x02, 300_000), IOP_CLOCK / 150);
+        assert_eq!(time(&mut c, 0x00, 0), IOP_CLOCK * 10 / (75 * 103));
+        // Constant angular velocity at 24x: 40% of it at the centre, all
+        // of it at the edge.
+        assert_eq!(time(&mut c, 0x80, 0), IOP_CLOCK * 1000 / (75 * 24 * 400));
+        assert_eq!(time(&mut c, 0x85, 360_000), IOP_CLOCK / (75 * 24));
+    }
 
     #[test]
     fn mechacon_version_and_clock() {
