@@ -93,7 +93,7 @@ fn osd_config(zone: u8) -> u32 {
 /// off, the controller as reset, no configuration, VU0 idle, and no padding
 /// under way.
 const STATE_MAGIC: &[u8; 8] = b"TEXELPS2";
-const STATE_VERSION: u32 = 7;
+const STATE_VERSION: u32 = 8;
 
 #[derive(serde::Serialize)]
 struct StateRef<'a> {
@@ -176,6 +176,9 @@ impl Ps2 {
         core = postcard::to_extend(&self.bus.iop.dma.sif0_padding(), core).expect("serialising to memory cannot fail");
         core = postcard::to_extend(&(self.bus.vif0.qpos, self.bus.vif1.qpos), core)
             .expect("serialising to memory cannot fail");
+        let cdvd = &self.bus.iop.cdvd;
+        core = postcard::to_extend(&(cdvd.spindle, cdvd.ahead, cdvd.ahead_in, cdvd.rotation), core)
+            .expect("serialising to memory cannot fail");
         core.extend_from_slice(&fnv1a(&self.bus.bios).to_le_bytes());
         core
     }
@@ -214,6 +217,7 @@ impl Ps2 {
             return Err("saved with another BIOS".into());
         }
         let (mut new, rest): (Ps2, _) = postcard::take_from_bytes(&state.core).map_err(|e| e.to_string())?;
+        let mut format8 = false;
         // Format 3: the controllers' pressure masks.
         for (k, pad) in new.bus.iop.sio2.pads.iter_mut().enumerate() {
             let mask = rest.get(4 * k..4 * k + 4).map_or(dualshock2::ANALOG_MASK, |b| {
@@ -237,9 +241,17 @@ impl Ps2 {
                     new.bus.iop.dma.set_sif0_padding(padding);
                     // Format 7: the VIFs' places in their quadwords.
                     if !more.is_empty() {
-                        let (vif0, vif1) = postcard::from_bytes(more).map_err(|e| e.to_string())?;
+                        let ((vif0, vif1), more) = postcard::take_from_bytes(more).map_err(|e| e.to_string())?;
                         new.bus.vif0.qpos = vif0;
                         new.bus.vif1.qpos = vif1;
+                        // Format 8: the drive's spindle control and
+                        // read-ahead.
+                        if !more.is_empty() {
+                            let cdvd = &mut new.bus.iop.cdvd;
+                            (cdvd.spindle, cdvd.ahead, cdvd.ahead_in, cdvd.rotation) =
+                                postcard::from_bytes(more).map_err(|e| e.to_string())?;
+                            format8 = true;
+                        }
                     }
                 }
             }
@@ -249,6 +261,9 @@ impl Ps2 {
         }
         new.bus.gs.mem.words.copy_from_slice(&state.gs_memory);
         new.bus.gs.set_clut(&state.clut);
+        if !format8 {
+            new.bus.iop.cdvd.after_old_state();
+        }
         new.bus.transplant(&mut self.bus);
         new.iop_printf = self.iop_printf.take();
         *self = new;

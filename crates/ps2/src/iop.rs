@@ -255,6 +255,13 @@ pub struct Dma {
     /// from before moved them all at the start.
     #[serde(skip)]
     pub adma_left: [u32; 2],
+    /// Reads from sound memory under way (channels 4 and 7): IOP address,
+    /// sound memory halfword, bytes. Their data moves when they finish, as
+    /// PCSX2 has it (GTA: Vice City's sound driver reads the cores' output
+    /// over and over, waiting for its first two samples to change). Not
+    /// saved: a read under way then moves nothing.
+    #[serde(skip)]
+    pub spu2_reads: [Option<(usize, u32, usize)>; 2],
     /// The last CDVD transfers, for diagnostics: (MADR, bytes, BCR at the
     /// start).
     #[serde(skip)]
@@ -491,10 +498,16 @@ impl IopBus {
                 continue;
             }
             self.dma.pending.swap_remove(k);
-            match ch {
-                4 => self.spu2.dma_done(0),
-                7 => self.spu2.dma_done(1),
-                _ => {}
+            if ch == 4 || ch == 7 {
+                let core = usize::from(ch == 7);
+                if let Some((madr, start, len)) = self.dma.spu2_reads[core].take() {
+                    let data = self.spu2.dma_read_data(start, len);
+                    for (k, b) in data.into_iter().enumerate() {
+                        self.ram[(madr + k) & (IOP_RAM_SIZE - 1)] = b;
+                    }
+                    self.wrote_ram(madr, len);
+                }
+                self.spu2.dma_done(core);
             }
             self.dma.complete(ch, &mut self.intc);
         }
@@ -687,6 +700,7 @@ impl IopBus {
                 self.dma.pending.retain(|&(c, _)| c != ch);
                 self.dma.adma[usize::from(ch == 7)] = false;
                 self.dma.adma_left[usize::from(ch == 7)] = 0;
+                self.dma.spu2_reads[usize::from(ch == 7)] = None;
                 self.spu2.dma_stopped(usize::from(ch == 7));
             }
             if start && (ch == 9 || ch == 10) {
@@ -794,11 +808,8 @@ impl IopBus {
             log.push((0xFD, madr as u32, bcr, ch as u32, kind));
         }
         if self.spu2.dma_reads(core) {
-            let data = self.spu2.dma_read(core, len);
-            for (k, b) in data.into_iter().enumerate() {
-                self.ram[at(k)] = b;
-            }
-            self.wrote_ram(madr, len);
+            let start = self.spu2.dma_read(core, len);
+            self.dma.spu2_reads[core] = Some((madr, start, len));
         } else if self.spu2.auto_dma(core) {
             self.dma.adma[core] = true;
             self.dma.adma_left[core] = len as u32;

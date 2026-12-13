@@ -846,7 +846,12 @@ impl Emitter {
             self.load_vu_i32(field(from));
             self.code.mem(op::I32_STORE, 2, history + field(f));
         }
-        self.code.local_get(N).i32_const(3).op(op::I32_AND).i32_const(4).op(op::I32_MUL);
+        self.code
+            .local_get(N)
+            .i32_const(3)
+            .op(op::I32_AND)
+            .i32_const(4)
+            .op(op::I32_MUL);
         self.code.local_get(self.vu).op(op::I32_ADD);
         self.load_vu_i32(field(offset_of!(Vu, cycle)));
         self.code.i32_const(4).op(op::I32_ADD);
@@ -1490,7 +1495,12 @@ impl Emitter {
         self.code.local_get(N).i32_const(3).op(op::I32_AND);
         for j in 1..4 {
             // [slot] -> [slot, k, not ready] -> select: slot if not ready.
-            self.code.local_get(N).i32_const(j).op(op::I32_ADD).i32_const(3).op(op::I32_AND);
+            self.code
+                .local_get(N)
+                .i32_const(j)
+                .op(op::I32_ADD)
+                .i32_const(3)
+                .op(op::I32_AND);
             self.code
                 .local_get(N)
                 .i32_const(j)

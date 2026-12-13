@@ -33,6 +33,12 @@ mod drive {
 const IOP_CLOCK: u64 = 36_864_000;
 const CD_SECTORS_PER_SECOND: u64 = 75;
 const DVD_SECTORS_PER_SECOND: u64 = 675;
+/// The spindle's rotations per minute at 1x, at the centre (PCSX2's
+/// figures), CD and DVD.
+const CD_RPM: u64 = 497;
+const DVD_RPM: u64 = 1515;
+/// The sectors the drive reads ahead into its buffer.
+const READ_AHEAD: u32 = 16;
 
 /// IOP cycles in `ms` milliseconds.
 const fn ms(ms: u64) -> u64 {
@@ -213,8 +219,25 @@ pub struct Cdvd {
     /// command 05h).
     drive: u8,
     sticky: u8,
-    /// The read position.
+    /// The read position: the next sector a read gets.
     lsn: u32,
+    /// The last read's spindle control (its tenth parameter byte, 0 for
+    /// the fastest): CAV (bit 7) or CLV, and the speed (bits 0-2), until
+    /// the next read.
+    #[serde(skip)]
+    pub(crate) spindle: u8,
+    /// Read-ahead: the sectors from `lsn` on already in the drive's
+    /// buffer, and the cycles until the next one is (None: not reading
+    /// ahead). The drive goes on reading after a read until its buffer is
+    /// full, as PCSX2 has it.
+    #[serde(skip)]
+    pub(crate) ahead: u32,
+    #[serde(skip)]
+    pub(crate) ahead_in: Option<u64>,
+    /// One rotation of the disc, in cycles, as of the last seek: a change
+    /// from CAV to CLV takes the time to change speed.
+    #[serde(skip)]
+    pub(crate) rotation: u64,
     /// An N command under way: cycles until it completes (reads complete
     /// when their last sector is read).
     busy: Option<u64>,
@@ -284,6 +307,10 @@ impl Cdvd {
             drive: drive::STOPPED,
             sticky: drive::STOPPED,
             lsn: 0,
+            spindle: 0,
+            ahead: 0,
+            ahead_in: None,
+            rotation: 0,
             busy: None,
             read: None,
             error: 0,
@@ -335,6 +362,7 @@ impl Cdvd {
             0x07 => {
                 if self.busy.take().is_some() {
                     self.read = None;
+                    self.cancel_read_ahead();
                     self.drive = drive::PAUSED;
                     self.intr_stat |= INTR_COMMAND_COMPLETE;
                     return true;
@@ -413,6 +441,24 @@ impl Cdvd {
         self.read = None;
         self.drive = drive::STOPPED;
         self.lsn = 0;
+        self.cancel_read_ahead();
+    }
+
+    /// The buffer emptied, the drive no longer reading ahead.
+    fn cancel_read_ahead(&mut self) {
+        self.ahead = 0;
+        self.ahead_in = None;
+    }
+
+    /// A state saved before the read-ahead (format 7 and older): a read
+    /// under way gets its next sector when it was due.
+    pub fn after_old_state(&mut self) {
+        if let Some(r) = &mut self.read
+            && r.left > 0
+        {
+            self.ahead_in = Some(r.wait.max(1));
+            r.wait = 0;
+        }
     }
 
     fn set_drive(&mut self, status: u8) {
@@ -425,19 +471,18 @@ impl Cdvd {
         u32::from_le_bytes(std::array::from_fn(|k| self.n_params.get(at + k).copied().unwrap_or(0)))
     }
 
-    /// IOP cycles to read the sector at `lsn`, at the speed the command
-    /// under way asks for (its tenth parameter byte: bit 7 CAV, else CLV;
-    /// bits 0-2 the speed, 0 the drive's fastest). As PCSX2 models the
-    /// drive: at a constant angular velocity, 40% of the speed at the
-    /// centre to all of it at the edge; at a constant linear velocity, at
-    /// most 1.6x on DVDs and 10.3x on CDs.
-    fn sector_time(&self, lsn: u32) -> u64 {
-        let dvd = matches!(self.disc.as_ref().map(|d| d.kind), Some(DiscKind::Dvd));
-        let spindle = match self.n_params.get(9).copied().unwrap_or(0) {
+    fn dvd(&self) -> bool {
+        matches!(self.disc.as_ref().map(|d| d.kind), Some(DiscKind::Dvd))
+    }
+
+    /// The spindle control in force: CAV or not, and the speed (1x, 2x...).
+    fn speed(&self) -> (bool, u64) {
+        let dvd = self.dvd();
+        let spindle = match self.spindle {
             s if s & 0x3F != 0 => s,
             s => s & 0x80 | if dvd { 3 } else { 5 },
         };
-        let speed: u64 = match (spindle & 7, dvd) {
+        let speed = match (spindle & 7, dvd) {
             (1, _) => 1,
             (2, _) => 2,
             (4, false) => 12,
@@ -445,43 +490,136 @@ impl Cdvd {
             (_, true) => 4,
             _ => 24,
         };
-        let per_second = if dvd { DVD_SECTORS_PER_SECOND } else { CD_SECTORS_PER_SECOND };
-        if spindle & 0x80 != 0 {
-            // Each layer of a DVD starts at the centre.
-            let (sectors, start) = match self.disc.as_ref().and_then(|d| d.layer1) {
-                Some(layer1) if dvd && lsn >= layer1 => (2_298_496, layer1),
-                _ if dvd => (2_298_496, 0),
-                _ => (360_000, 0),
-            };
-            let out = u64::from(lsn - start).min(sectors);
+        (spindle & 0x80 != 0, speed)
+    }
+
+    /// How far out `lsn` is, in sectors, of how many (each layer of a DVD
+    /// starts at the centre).
+    fn radius(&self, lsn: u32) -> (u64, u64) {
+        let (sectors, start) = match self.disc.as_ref().and_then(|d| d.layer1) {
+            Some(layer1) if self.dvd() && lsn >= layer1 => (2_298_496, layer1),
+            _ if self.dvd() => (2_298_496, 0),
+            _ => (360_000, 0),
+        };
+        (u64::from(lsn.saturating_sub(start)).min(sectors), sectors)
+    }
+
+    /// IOP cycles to read the sector at `lsn`, at the speed the last read
+    /// asked for (`spindle`). As PCSX2 models the drive: at a constant
+    /// angular velocity, 40% of the speed at the centre to all of it at
+    /// the edge; at a constant linear velocity, at most 1.6x on DVDs and
+    /// 10.3x on CDs.
+    fn sector_time(&self, lsn: u32) -> u64 {
+        let (cav, speed) = self.speed();
+        let per_second = if self.dvd() {
+            DVD_SECTORS_PER_SECOND
+        } else {
+            CD_SECTORS_PER_SECOND
+        };
+        if cav {
+            let (out, sectors) = self.radius(lsn);
             let permille = 400 + 600 * out / sectors;
             IOP_CLOCK * 1000 / (per_second * speed * permille)
         } else {
-            let tenths = (speed * 10).min(if dvd { 16 } else { 103 });
+            let tenths = (speed * 10).min(if self.dvd() { 16 } else { 103 });
             IOP_CLOCK * 10 / (per_second * tenths)
         }
     }
 
-    /// IOP cycles to move to `lsn` (spinning up first if stopped).
-    fn seek_time(&self, lsn: u32) -> u64 {
-        if self.drive == drive::STOPPED {
-            return ms(333);
-        }
-        let dvd = matches!(self.disc.as_ref().map(|d| d.kind), Some(DiscKind::Dvd));
-        let delta = lsn.abs_diff(self.lsn);
-        let (contiguous, fast) = if dvd { (16, 14_764) } else { (8, 4_371) };
-        // ps2tek gives about 30 ms for a short seek and 100 ms for a long
-        // one (PCSX2's estimates). They were halved while every read ran
-        // at the drive's top speed: Jak and Daxter's sound driver
-        // (OVERLORD) then lost a race against the EE's first request. With
-        // the speeds the reads ask for (`sector_time`), it no longer does.
-        if delta < contiguous {
-            self.sector_time(lsn) * u64::from(delta)
-        } else if delta < fast {
-            ms(30)
+    /// IOP cycles a rotation of the disc takes at `lsn` (PCSX2's model): at
+    /// a constant angular velocity, the speed's; at a constant linear
+    /// one, faster at the centre (1.4 times) than at the edge (0.8).
+    fn rotation_time(&self, lsn: u32) -> u64 {
+        let (cav, speed) = self.speed();
+        let rpm = if self.dvd() { DVD_RPM } else { CD_RPM };
+        if cav {
+            IOP_CLOCK * 60 / (rpm * speed)
         } else {
-            ms(100)
+            let tenths = (speed * 10).min(if self.dvd() { 16 } else { 103 });
+            let (out, sectors) = self.radius(lsn);
+            let permille = 1400 - 600 * out / sectors;
+            IOP_CLOCK * 60 * 10 * 1000 / (rpm * tenths * permille)
         }
+    }
+
+    /// IOP cycles DMA takes for a block of `block` bytes, after the drive
+    /// has it.
+    fn dma_time(block: usize) -> u64 {
+        (block as u64 / 4) * 12
+    }
+
+    /// Moves to `lsn` for a read of `block`-byte blocks (`None`: a seek, a
+    /// standby), as PCSX2's `cdvdStartSeek`: spinning up first if stopped;
+    /// a seek, fast or full, if far, the read-ahead starting over there;
+    /// else on from the sectors already read ahead (or just read), or half a rotation
+    /// (on average) and a sector away. `to_clv`: the read changes from CAV
+    /// to CLV, the spindle changing speed first. Returns the cycles until
+    /// the read's first sector can go to DMA (or the seek is done).
+    fn start_seek(&mut self, lsn: u32, block: Option<usize>, to_clv: bool) -> u64 {
+        let old_rotation = self.rotation;
+        self.rotation = self.rotation_time(lsn);
+        let sector = self.sector_time(lsn);
+        let dma = block.map_or(0, Self::dma_time);
+        let mut change = 0;
+        if self.drive != drive::STOPPED && to_clv && old_rotation > 0 {
+            // About 333 ms for a full spin up: 0.055 ms per rpm.
+            let rpm = |rotation: u64| IOP_CLOCK * 60 / rotation;
+            let delta = rpm(self.rotation).abs_diff(rpm(old_rotation));
+            change = IOP_CLOCK * 55 * delta / 1_000_000;
+            self.cancel_read_ahead();
+        }
+        let delta = lsn.abs_diff(self.lsn);
+        let (contiguous, fast) = if self.dvd() { (16, 14_764) } else { (8, 4_371) };
+        if self.drive == drive::STOPPED {
+            self.lsn = lsn;
+            self.ahead = 0;
+            self.ahead_in = Some(ms(333) + sector);
+            return ms(333) + if block.is_some() { sector + dma } else { 0 };
+        }
+        if delta >= contiguous {
+            let seek = change + if delta >= fast { ms(100) } else { ms(30) };
+            self.lsn = lsn;
+            self.ahead = 0;
+            self.ahead_in = Some(seek);
+            return seek + dma;
+        }
+        // Close by: on from the buffer, if it has the sector.
+        let mut skip = delta;
+        if block.is_some() {
+            if delta == 0 && self.ahead > 0 {
+                return change + dma;
+            }
+            if delta == 0
+                && let Some(t) = self.ahead_in
+            {
+                return change + t + dma;
+            }
+            // As PCSX2 has it, by distance: a sector a little behind
+            // counts as buffered too (the drive's buffer keeps the sectors
+            // it has just read; Vice City reads back a sector or a few).
+            if delta < self.ahead {
+                self.ahead -= delta;
+            } else {
+                self.cancel_read_ahead();
+            }
+            skip = skip.max(1);
+        }
+        self.lsn = lsn;
+        if skip > 0 && self.ahead == 0 || block.is_none() {
+            // Not in the buffer: half a rotation on average to the
+            // sector, then reading it.
+            let latency = self.rotation / 2;
+            self.cancel_read_ahead();
+            self.ahead_in = Some(change + latency + sector);
+            return change + latency + if block.is_some() { sector + dma } else { 0 };
+        }
+        // In the buffer: the drive reads on if it had stopped (full).
+        let mut wait = change;
+        if self.ahead_in.is_none() {
+            wait += sector;
+            self.ahead_in = Some(wait);
+        }
+        wait + dma
     }
 
     /// Starts N command `n_command` with `n_params`.
@@ -504,21 +642,26 @@ impl Cdvd {
         match self.n_command {
             // Standby: to sector 0, spinning, paused.
             0x02 if has_disc => {
-                wait = self.seek_time(0).max(64);
-                self.lsn = 0;
+                wait = self.start_seek(0, None, false).max(64);
                 self.set_drive(drive::SEEKING);
             }
             // Stop.
             0x03 => {
                 wait = ms(166);
                 self.lsn = 0;
+                self.cancel_read_ahead();
                 self.set_drive(drive::STOPPED);
+            }
+            // Pause: the buffer starts over.
+            0x04 if has_disc => {
+                self.ahead = 0;
+                self.ahead_in = Some(self.sector_time(self.lsn));
+                self.set_drive(drive::PAUSED);
             }
             // Seek.
             0x05 if has_disc => {
                 let lsn = self.n_word(0);
-                wait = self.seek_time(lsn).max(64);
-                self.lsn = lsn;
+                wait = self.start_seek(lsn, None, false).max(64);
                 self.set_drive(drive::SEEKING);
             }
             // ReadCd: blocks of 2048 bytes (byte 10: 1, 2328; 2, 2340);
@@ -535,13 +678,15 @@ impl Cdvd {
                 };
                 let lsn = self.n_word(0);
                 let count = self.n_word(4);
-                let seek = self.seek_time(lsn);
-                self.lsn = lsn;
+                let old = self.spindle;
+                self.spindle = self.n_params.get(9).copied().unwrap_or(0);
+                let to_clv = old & 0x80 != 0 && self.spindle & 0x80 == 0;
+                let wait = self.start_seek(lsn, Some(block), to_clv);
                 self.read = Some(Read {
                     lsn,
                     left: count,
                     block,
-                    wait: seek + self.sector_time(lsn),
+                    wait,
                 });
                 self.set_drive(drive::READING);
                 self.busy = Some(u64::MAX);
@@ -653,19 +798,59 @@ impl Cdvd {
     /// read go to `blocks`. Returns whether the IOP should get a CDVD
     /// interrupt.
     pub fn advance(&mut self, cycles: u64) -> bool {
+        let mut left = cycles;
+        loop {
+            // The read's next sector, when the buffer has it and DMA is
+            // done with the last.
+            if let Some(r) = &mut self.read
+                && r.left > 0
+                && r.wait == 0
+                && self.ahead > 0
+            {
+                let (lsn, size) = (r.lsn, r.block);
+                r.lsn += 1;
+                r.left -= 1;
+                r.wait = Self::dma_time(size);
+                let block = self.read_block(lsn, size);
+                self.blocks.push_back(block);
+                self.ahead -= 1;
+                self.lsn = lsn + 1;
+                if self.ahead_in.is_none() {
+                    self.ahead_in = Some(self.sector_time(self.lsn + self.ahead));
+                }
+                continue;
+            }
+            if left == 0 {
+                break;
+            }
+            // On to the next event: a sector read ahead, DMA done.
+            let mut step = left;
+            if let Some(t) = self.ahead_in {
+                step = step.min(t);
+            }
+            if let Some(r) = &self.read
+                && r.left > 0
+                && r.wait > 0
+            {
+                step = step.min(r.wait);
+            }
+            left -= step;
+            if let Some(r) = &mut self.read {
+                r.wait = r.wait.saturating_sub(step);
+            }
+            if let Some(t) = self.ahead_in {
+                if t > step {
+                    self.ahead_in = Some(t - step);
+                } else {
+                    self.ahead += 1;
+                    self.ahead_in = (self.ahead < READ_AHEAD).then(|| self.sector_time(self.lsn + self.ahead).max(1));
+                }
+            }
+        }
         let Some(wait) = self.busy else {
             return false;
         };
-        if let Some(mut r) = self.read {
-            r.wait = r.wait.saturating_sub(cycles);
-            while r.wait == 0 && r.left > 0 {
-                let block = self.read_block(r.lsn, r.block);
-                self.blocks.push_back(block);
-                r.lsn += 1;
-                r.left -= 1;
-                self.lsn = r.lsn;
-                r.wait = if r.left > 0 { self.sector_time(r.lsn) } else { 0 };
-            }
+        if let Some(r) = self.read {
             // The read ends once DMA has taken every block: the drive's
             // buffer cannot get ahead of it (a driver reading in chunks,
             // its DMA set up again after each, sees the end otherwise
@@ -826,8 +1011,7 @@ mod tests {
         // A CD (no disc: the CD's speeds), 75 sectors a second at 1x.
         let mut c = Cdvd::default();
         let time = |c: &mut Cdvd, spindle: u8, lsn: u32| {
-            c.n_params = vec![0; 11];
-            c.n_params[9] = spindle;
+            c.spindle = spindle;
             c.sector_time(lsn)
         };
         // Constant linear velocity: 2x anywhere; the fastest, 24x, is
@@ -944,6 +1128,55 @@ mod tests {
         assert_eq!(b[0].len(), 2064);
         assert_eq!(b[0][..4], [0x20, 0x03, 0x00, 0x05]);
         assert_eq!(b[2][12], 7);
+    }
+
+    /// The drive reads ahead (PCSX2's model): after a read it fills a
+    /// buffer of 16 sectors, which the next read on from there takes at
+    /// once; a read further away seeks, and one close by but not buffered
+    /// waits half a rotation and a sector.
+    #[test]
+    fn the_drive_reads_ahead() {
+        let mut c = Cdvd::default();
+        c.insert(Some(disc(100_000, DiscKind::Dvd)));
+        // ReadDvd of `n` sectors from `lsn` at CLV 2x (held to 1.6x); the
+        // cycles until it completes, DMA taking the blocks at once.
+        let read = |c: &mut Cdvd, lsn: u32, n: u8| -> u64 {
+            for b in lsn.to_le_bytes().into_iter().chain([n, 0, 0, 0, 0, 2, 0]) {
+                c.write(0x05, b);
+            }
+            c.write(0x04, 0x08);
+            let mut t = 0;
+            loop {
+                t += 100;
+                let done = c.advance(100);
+                c.blocks.clear();
+                if done {
+                    c.write(0x08, 0xFF);
+                    return t;
+                }
+                assert!(t < ms(1000), "the read never ends");
+            }
+        };
+        let sector = IOP_CLOCK * 10 / (675 * 16);
+        let dma = 2064 / 4 * 12;
+        // Spinning up first.
+        assert!(read(&mut c, 5, 3) > ms(333));
+        // Idle: the buffer fills.
+        c.advance(ms(100));
+        assert_eq!((c.ahead, c.ahead_in), (16, None));
+        // On from there: at DMA's pace.
+        let t = read(&mut c, 8, 3);
+        assert!(t <= 3 * dma + 200, "{t}");
+        // A few sectors on: still buffered.
+        let t = read(&mut c, 13, 1);
+        assert!(t <= dma + 200, "{t}");
+        // Far: a fast seek (30 ms), then reading on from there.
+        let t = read(&mut c, 1000, 1);
+        assert!((ms(30)..ms(30) + 2 * dma).contains(&t), "{t}");
+        // Back a little: not buffered, half a rotation then the sector.
+        let half = c.rotation_time(995) / 2;
+        let t = read(&mut c, 995, 1);
+        assert!((half + sector..half + sector + dma + 200).contains(&t), "{t}");
     }
 
     /// A dual-layer DVD (both layers in its image): the table of contents

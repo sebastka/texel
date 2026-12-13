@@ -508,19 +508,25 @@ impl Spu2 {
         self.cores[core].transfer = (start + halves) & ADDR_MASK;
     }
 
-    /// Manual DMA: `len` bytes from sound memory at the transfer address.
-    pub fn dma_read(&mut self, core: usize, len: usize) -> Vec<u8> {
+    /// Manual DMA: a read of `len` bytes from sound memory starts at the
+    /// transfer address, which moves past them; returns where it reads
+    /// from (`dma_read_data` gives them when the transfer finishes).
+    pub fn dma_read(&mut self, core: usize, len: usize) -> u32 {
         let start = self.cores[core].transfer;
         let halves = len as u32 / 2;
-        let out = (0..halves)
+        self.check_irq(start, halves);
+        self.cores[core].transfer = (start + halves) & ADDR_MASK;
+        start
+    }
+
+    /// `len` bytes of sound memory from halfword `start`.
+    pub fn dma_read_data(&self, start: u32, len: usize) -> Vec<u8> {
+        (0..len as u32 / 2)
             .flat_map(|k| {
                 let at = 2 * ((start + k) & ADDR_MASK) as usize;
                 [self.ram[at], self.ram[at + 1]]
             })
-            .collect();
-        self.check_irq(start, halves);
-        self.cores[core].transfer = (start + halves) & ADDR_MASK;
-        out
+            .collect()
     }
 
     /// Auto-DMA: blocks of 1024 bytes (256 left samples, then 256 right),
