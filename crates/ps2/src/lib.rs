@@ -183,6 +183,37 @@ impl Ps2 {
         core
     }
 
+    /// The GIF's and the GS's state but the GS's memory and CLUT, for
+    /// a GS elsewhere (`Gif::set_forward`): `with_gs_state` and
+    /// `read_gs_state` take it.
+    pub fn gs_state(gif: &gif::Gif, gs: &gs::Gs) -> Vec<u8> {
+        postcard::to_stdvec(&(gif, gs)).expect("serialising to memory cannot fail")
+    }
+
+    /// The GIF and GS from `gs_state` (a GS that records, for the GPU).
+    pub fn read_gs_state(bytes: &[u8]) -> Result<(gif::Gif, gs::Gs), String> {
+        let (gif, mut gs): (gif::Gif, gs::Gs) = postcard::from_bytes(bytes).map_err(|e| e.to_string())?;
+        gs.rendering = gs::Rendering::Record;
+        Ok((gif, gs))
+    }
+
+    /// `save_core`'s state with the GIF and the GS drawing as a GS elsewhere
+    /// left them (`gs_state`: the privileged registers, and the interrupt,
+    /// are this side's).
+    pub fn with_gs_state(core: &[u8], gs_state: &[u8]) -> Result<Vec<u8>, String> {
+        let (body, hash) = core.split_at(core.len() - 8);
+        let (mut ps2, rest): (Ps2, _) = postcard::take_from_bytes(body).map_err(|e| e.to_string())?;
+        let (gif, mut gs) = Self::read_gs_state(gs_state)?;
+        gs.privileged = std::mem::take(&mut ps2.bus.gs.privileged);
+        gs.irq = ps2.bus.gs.irq;
+        ps2.bus.gif = gif;
+        ps2.bus.gs = gs;
+        let mut out = postcard::to_stdvec(&ps2).map_err(|e| e.to_string())?;
+        out.extend_from_slice(rest);
+        out.extend_from_slice(hash);
+        Ok(out)
+    }
+
     /// A state from `save_core`'s and the GS memory and CLUT.
     pub fn pack_state(core: &[u8], gs_memory: &[u32], clut: &[u32]) -> Vec<u8> {
         let (core, hash) = core.split_at(core.len() - 8);

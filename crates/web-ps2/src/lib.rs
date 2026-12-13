@@ -40,7 +40,9 @@ pub struct Ps2Emulator {
 
 /// The emulation worker's end of a `GsWorker`: `send(bytes)` posts it one
 /// message of the stream (a view of this module's memory: copied at once),
-/// `read()` gives a promise of its GS memory and CLUT, after what was sent.
+/// `read()` gives a promise of its GIF's and GS's state, after what was
+/// sent (`GsWorker::read_state`). The GIF here forwards what it receives
+/// (`Gif::set_forward`): the GS worker's GIF and GS do the work.
 #[cfg(target_arch = "wasm32")]
 struct GsLink {
     send: js_sys::Function,
@@ -56,6 +58,29 @@ const GS_FRAME: u8 = 0;
 const GS_RESTORE: u8 = 1;
 #[cfg(target_arch = "wasm32")]
 const GS_CLEAR: u8 = 2;
+
+/// A GIF's and GS's state, as `GS_RESTORE` and `GsWorker::read_state` carry
+/// it: the length of `Ps2::gs_state`'s bytes (u32), those, GS memory and the
+/// CLUT (little-endian words).
+#[cfg(target_arch = "wasm32")]
+fn gs_state_message(gif: &texel_ps2::gif::Gif, gs: &texel_ps2::gs::Gs, out: &mut Vec<u8>) {
+    let state = Ps2::gs_state(gif, gs);
+    out.extend_from_slice(&(state.len() as u32).to_le_bytes());
+    out.extend_from_slice(&state);
+    for w in gs.mem.words.iter().chain(gs.clut()) {
+        out.extend_from_slice(&w.to_le_bytes());
+    }
+}
+
+/// `gs_state_message`'s parts: the state's bytes, GS memory, the CLUT.
+#[cfg(target_arch = "wasm32")]
+fn split_gs_state(bytes: &[u8]) -> Option<(&[u8], Vec<u32>, Vec<u32>)> {
+    let (n, rest) = bytes.split_first_chunk::<4>()?;
+    let (state, rest) = rest.split_at_checked(u32::from_le_bytes(*n) as usize)?;
+    let words: Vec<u32> = rest.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect();
+    let (vram, clut) = words.split_at(words.len().checked_sub(256)?);
+    Some((state, vram.to_vec(), clut.to_vec()))
+}
 
 #[cfg(target_arch = "wasm32")]
 impl GsLink {
@@ -73,26 +98,24 @@ impl GsLink {
             .expect("the GS worker took no message");
     }
 
-    /// The frame's drawing: the display's registers, then what the GS
-    /// recorded (cleared).
-    fn frame(&mut self, gs: &mut texel_ps2::gs::Gs) {
+    /// The frame: the display's registers, then what the GIF received
+    /// (taken).
+    fn frame(&mut self, gif: &mut texel_ps2::gif::Gif, gs: &texel_ps2::gs::Gs) {
         self.out.clear();
         self.out.push(GS_FRAME);
         for r in gs.privileged.regs {
             self.out.extend_from_slice(&r.to_le_bytes());
         }
-        texel_ps2::gs::Recording::encode(gs.commands(), gs.draw_sets(), &mut self.out);
-        gs.clear_commands();
+        gif.forward_to(&mut self.out);
         self.send();
     }
 
-    /// GS memory and the CLUT, from a state loaded.
-    fn restore(&mut self, gs: &texel_ps2::gs::Gs) {
+    /// The GIF's and GS's state (`gs_state_message`), from a state loaded
+    /// or the machine as it is.
+    fn restore(&mut self, gif: &texel_ps2::gif::Gif, gs: &texel_ps2::gs::Gs) {
         self.out.clear();
         self.out.push(GS_RESTORE);
-        for w in gs.mem.words.iter().chain(gs.clut()) {
-            self.out.extend_from_slice(&w.to_le_bytes());
-        }
+        gs_state_message(gif, gs, &mut self.out);
         self.send();
     }
 
@@ -134,13 +157,14 @@ impl Ps2Emulator {
     pub fn set_gs_worker(&mut self, send: js_sys::Function, read: js_sys::Function) {
         self.ps2.bus.gs.rendering = texel_ps2::gs::Rendering::Record;
         self.ps2.bus.gs.clear_commands();
+        self.ps2.bus.gif.set_forward(true);
         let mut link = GsLink {
             send,
             read,
             out: Vec::new(),
         };
         // From the machine as it is.
-        link.restore(&self.ps2.bus.gs);
+        link.restore(&self.ps2.bus.gif, &self.ps2.bus.gs);
         self.gs_worker = Some(link);
     }
 
@@ -272,6 +296,28 @@ impl Ps2Emulator {
         format!("{h:016x}")
     }
 
+    /// Diagnostics, VU1 here (no VU1 worker): each compiled VU1 run is run
+    /// again interpreted, on a copy (`Vu::shadow`).
+    #[wasm_bindgen(js_name = setVuShadow)]
+    pub fn set_vu_shadow(&mut self, on: bool) {
+        self.ps2.bus.vu1.shadow = on.then(Vec::new);
+    }
+
+    /// What the shadow found: one line per run that ended apart.
+    #[wasm_bindgen(js_name = vuShadowReport)]
+    pub fn vu_shadow_report(&self) -> String {
+        let found = self.ps2.bus.vu1.shadow.as_deref().unwrap_or_default();
+        found.iter().map(|(d, _)| d.as_str()).collect::<Vec<_>>().join("\n")
+    }
+
+    /// The VU as the shadow's `n`th finding started (`Vu::snapshot`), for
+    /// `vuReplay`.
+    #[wasm_bindgen(js_name = vuShadowCase)]
+    pub fn vu_shadow_case(&self, n: usize) -> Option<Vec<u8>> {
+        let found = self.ps2.bus.vu1.shadow.as_deref()?;
+        found.get(n).map(|(_, b)| b.clone())
+    }
+
     /// VU1 instructions run since the start (diagnostics).
     #[wasm_bindgen(js_name = vu1Steps)]
     pub fn vu1_steps(&self) -> f64 {
@@ -317,20 +363,16 @@ impl Ps2Emulator {
         self.ps2.settle();
         #[cfg(target_arch = "wasm32")]
         if let Some(link) = &mut self.gs_worker {
-            link.frame(&mut self.ps2.bus.gs);
+            link.frame(&mut self.ps2.bus.gif, &self.ps2.bus.gs);
             let core = self.ps2.save_core();
             let read = link.read.call0(&JsValue::NULL);
             return wasm_bindgen_futures::future_to_promise(async move {
                 let bytes = wasm_bindgen_futures::JsFuture::from(js_sys::Promise::from(read?)).await?;
-                let words: Vec<u32> = js_sys::Uint8Array::from(bytes)
-                    .to_vec()
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|b| u32::from_le_bytes(*b))
-                    .collect();
-                let (vram, clut) = words.split_at(words.len().saturating_sub(256));
-                Ok(js_sys::Uint8Array::from(&Ps2::pack_state(&core, vram, clut)[..]).into())
+                let bytes = js_sys::Uint8Array::from(bytes).to_vec();
+                let (state, vram, clut) =
+                    split_gs_state(&bytes).ok_or_else(|| JsError::new("a bad state from the GS worker"))?;
+                let core = Ps2::with_gs_state(&core, state).map_err(|e| JsError::new(&e))?;
+                Ok(js_sys::Uint8Array::from(&Ps2::pack_state(&core, &vram, &clut)[..]).into())
             });
         }
         #[cfg(target_arch = "wasm32")]
@@ -364,7 +406,7 @@ impl Ps2Emulator {
         #[cfg(target_arch = "wasm32")]
         if let Some(link) = &mut self.gs_worker {
             self.ps2.bus.gs.rendering = texel_ps2::gs::Rendering::Record;
-            link.restore(&self.ps2.bus.gs);
+            link.restore(&self.ps2.bus.gif, &self.ps2.bus.gs);
         }
         Ok(())
     }
@@ -415,6 +457,8 @@ impl Ps2Emulator {
             let _ = self.ps2.insert_disc(d.medium, true);
         }
         self.ps2.bus.gs.rendering = rendering;
+        #[cfg(target_arch = "wasm32")]
+        self.ps2.bus.gif.set_forward(self.gs_worker.is_some());
         // Fresh blocks for the fresh memory.
         let _ = self.set_compiler(self.compiler);
         #[cfg(target_arch = "wasm32")]
@@ -450,7 +494,7 @@ impl Ps2Emulator {
         }
         #[cfg(target_arch = "wasm32")]
         if let Some(link) = &mut self.gs_worker {
-            link.frame(&mut self.ps2.bus.gs);
+            link.frame(&mut self.ps2.bus.gif, &self.ps2.bus.gs);
             let (w, h) = texel_ps2_gpu::GpuGs::display_size(&self.ps2.bus.gs.privileged);
             self.size = (w as usize, h as usize);
             return;
@@ -663,7 +707,10 @@ pub struct GsWorker {
     gpu: texel_ps2_gpu::GpuGs,
     /// The display's registers, as the last frame left them.
     privileged: texel_ps2::gs::Privileged,
-    recording: texel_ps2::gs::Recording,
+    /// What the emulation worker's GIF received goes to these (the GS
+    /// recording for the GPU).
+    gif: texel_ps2::gif::Gif,
+    gs: texel_ps2::gs::Gs,
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -678,30 +725,45 @@ impl GsWorker {
         Ok(Self {
             gpu,
             privileged: Default::default(),
-            recording: Default::default(),
+            gif: Default::default(),
+            gs: Self::recording_gs(),
         })
     }
 
-    /// A message from the emulation worker (`GsLink`): a frame's drawing,
-    /// GS memory restored, or cleared.
+    fn recording_gs() -> texel_ps2::gs::Gs {
+        let mut gs = texel_ps2::gs::Gs::default();
+        gs.rendering = Rendering::Record;
+        gs
+    }
+
+    /// A message from the emulation worker (`GsLink`): a frame's GIF data,
+    /// the GIF's and GS's state restored, or cleared.
     pub fn apply(&mut self, message: &[u8]) -> Result<(), JsError> {
         let bad = || JsError::new("not a message for the GS worker");
         let (&kind, rest) = message.split_first().ok_or_else(bad)?;
         match kind {
             GS_FRAME => {
-                let (regs, recording) = rest.split_at_checked(16 * 8).ok_or_else(bad)?;
+                let (regs, stream) = rest.split_at_checked(16 * 8).ok_or_else(bad)?;
                 for (r, b) in self.privileged.regs.iter_mut().zip(regs.as_chunks::<8>().0) {
                     *r = u64::from_le_bytes(*b);
                 }
-                self.recording.decode(recording).ok_or_else(bad)?;
-                self.gpu.submit(&self.recording.commands, &self.recording.sets);
+                texel_ps2::vu1q::replay_forwarded(stream, &mut self.gif, &mut self.gs).map_err(|e| JsError::new(&e))?;
+                self.gpu.submit(self.gs.commands(), self.gs.draw_sets());
+                self.gs.clear_commands();
             }
             GS_RESTORE => {
-                let words: Vec<u32> = rest.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect();
-                let (vram, clut) = words.split_at(words.len().saturating_sub(256));
-                self.gpu.restore(vram, clut);
+                let (state, vram, clut) = split_gs_state(rest).ok_or_else(bad)?;
+                let (gif, mut gs) = Ps2::read_gs_state(state).map_err(|e| JsError::new(&e))?;
+                gs.set_clut(&clut);
+                self.gif = gif;
+                self.gs = gs;
+                self.gpu.restore(&vram, &clut);
             }
-            GS_CLEAR => self.gpu.clear(),
+            GS_CLEAR => {
+                self.gif = Default::default();
+                self.gs = Self::recording_gs();
+                self.gpu.clear();
+            }
             _ => return Err(bad()),
         }
         Ok(())
@@ -713,14 +775,20 @@ impl GsWorker {
         self.gpu.present(&self.privileged, width, height, smooth);
     }
 
-    /// GS memory and the CLUT draws use (little-endian words): a promise,
-    /// for a save state.
+    /// The GIF's and GS's state, GS memory and the CLUT draws use
+    /// (`gs_state_message`): a promise, for a save state.
     #[wasm_bindgen(js_name = readState)]
     pub fn read_state(&self) -> js_sys::Promise {
         let read = self.gpu.read_state();
+        let state = Ps2::gs_state(&self.gif, &self.gs);
         wasm_bindgen_futures::future_to_promise(async move {
             let (vram, clut) = read.await;
-            let bytes: Vec<u8> = vram.iter().chain(&clut).flat_map(|w| w.to_le_bytes()).collect();
+            let mut bytes = Vec::with_capacity(4 + state.len() + 4 * (vram.len() + clut.len()));
+            bytes.extend_from_slice(&(state.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(&state);
+            for w in vram.iter().chain(&clut) {
+                bytes.extend_from_slice(&w.to_le_bytes());
+            }
             Ok(js_sys::Uint8Array::from(&bytes[..]).into())
         })
     }
@@ -745,4 +813,128 @@ impl GsWorker {
             e[3] as f64,
         ]
     }
+}
+
+/// Checks the VU compiler against the interpreter on `count` random
+/// programs and states (`vu_jit::fuzz`, from `seed`): each run interpreted,
+/// and compiled; returns how many differed, then the first differences.
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen(js_name = vuFuzz)]
+pub fn vu_fuzz(seed: u32, count: u32) -> Result<String, JsError> {
+    let mut gif = texel_ps2::gif::Gif::default();
+    let mut gs = texel_ps2::gs::Gs::default();
+    let (mut failed, mut compiled) = (0, 0);
+    let mut report = String::new();
+    for k in 0..count {
+        let s = u64::from(seed) << 32 | u64::from(k);
+        let (d, ran) = vu_fuzz_run(s, &[], &mut gif, &mut gs)?;
+        compiled += u32::from(ran);
+        if let Some(d) = d {
+            failed += 1;
+            if failed <= 5 {
+                report += &format!("case {seed} {k}: {d}\n");
+            }
+        }
+    }
+    Ok(format!(
+        "{failed} of {count} differ ({compiled} ran compiled)\n{report}"
+    ))
+}
+
+/// A VU from `Vu::snapshot` run from `pc`, interpreted and compiled, with
+/// its micro memory's instruction pairs at `nops` made NOPs: what differs,
+/// or nothing.
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen(js_name = vuReplay)]
+pub fn vu_replay(snapshot: &[u8], pc: u32, nops: Vec<u32>) -> Result<String, JsError> {
+    use texel_ps2::vu::Vu;
+    use texel_ps2::vu_jit::{VuJit, fuzz};
+    let make = || -> Result<Vu, JsError> {
+        let mut vu = Vu::from_snapshot(snapshot).map_err(|e| JsError::new(&e))?;
+        for &k in &nops {
+            let at = 8 * k as usize;
+            if at + 8 <= vu.micro.len() {
+                let e = u32::from_le_bytes(vu.micro[at + 4..at + 8].try_into().expect("4 bytes")) & (1 << 30);
+                vu.micro[at..at + 4].copy_from_slice(&0x8000_033Cu32.to_le_bytes());
+                vu.micro[at + 4..at + 8].copy_from_slice(&(0x2FF | e).to_le_bytes());
+            }
+        }
+        Ok(vu)
+    };
+    let mut gif = texel_ps2::gif::Gif::default();
+    let mut gs = texel_ps2::gs::Gs::default();
+    let mut interpreted = make()?;
+    interpreted.run(pc, &mut gif, &mut gs);
+    let backend = jit::WebBackend::new().map_err(|_| JsError::new("no compiler"))?;
+    let mut warm = make()?;
+    warm.jit = Some(Box::new(VuJit::new(Box::new(backend))));
+    warm.run(pc, &mut gif, &mut gs);
+    let mut again = make()?;
+    again.jit = warm.jit.take();
+    again.run(pc, &mut gif, &mut gs);
+    let mut vu = make()?;
+    vu.jit = again.jit.take();
+    vu.run(pc, &mut gif, &mut gs);
+    Ok(fuzz::diff(&interpreted, &vu).unwrap_or_default())
+}
+
+/// One case of `vuFuzz` (`seed`, its number `k`), the instruction pairs at
+/// `nops` made NOPs: what differs and the program, or nothing.
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen(js_name = vuFuzzCase)]
+pub fn vu_fuzz_case(seed: u32, k: u32, nops: Vec<u32>, warm: u32) -> Result<String, JsError> {
+    let mut gif = texel_ps2::gif::Gif::default();
+    let mut gs = texel_ps2::gs::Gs::default();
+    // The cases before it first, as `vuFuzz` runs them (should it matter).
+    for j in k.saturating_sub(warm)..k {
+        vu_fuzz_run(u64::from(seed) << 32 | u64::from(j), &[], &mut gif, &mut gs)?;
+    }
+    let s = u64::from(seed) << 32 | u64::from(k);
+    let (d, _) = vu_fuzz_run(s, &nops, &mut gif, &mut gs)?;
+    Ok(d.map(|d| {
+        let words: Vec<String> = texel_ps2::vu_jit::fuzz::program(&texel_ps2::vu_jit::fuzz::case_without(s, &nops))
+            .iter()
+            .map(|(u, l)| format!("{u:08X}:{l:08X}"))
+            .collect();
+        format!("{d}\nprogram {}", words.join(" "))
+    })
+    .unwrap_or_default())
+}
+
+/// Runs case `s` interpreted and compiled: what differs, and whether it ran
+/// compiled.
+#[cfg(target_arch = "wasm32")]
+fn vu_fuzz_run(
+    s: u64,
+    nops: &[u32],
+    gif: &mut texel_ps2::gif::Gif,
+    gs: &mut texel_ps2::gs::Gs,
+) -> Result<(Option<String>, bool), JsError> {
+    use texel_ps2::vu_jit::{VuJit, fuzz};
+    let mut interpreted = fuzz::case_without(s, nops);
+    interpreted.run(0, gif, gs);
+    if fuzz::twice(s) {
+        interpreted.run(0, gif, gs);
+    }
+    // A program is compiled the second time it runs, and runs compiled
+    // from the third: twice on copies first.
+    let backend = jit::WebBackend::new().map_err(|_| JsError::new("no compiler"))?;
+    let mut warm = fuzz::case_without(s, nops);
+    warm.jit = Some(Box::new(VuJit::new(Box::new(backend))));
+    warm.run(0, gif, gs);
+    let mut again = fuzz::case_without(s, nops);
+    again.jit = warm.jit.take();
+    again.run(0, gif, gs);
+    let mut vu = fuzz::case_without(s, nops);
+    vu.jit = again.jit.take();
+    vu.run(0, gif, gs);
+    if fuzz::twice(s) {
+        vu.run(0, gif, gs);
+    }
+    let ran = vu.jit.as_ref().is_some_and(|j| j.stats.runs > 0);
+    let stats = vu.jit.as_ref().map(|j| j.stats);
+    Ok((
+        fuzz::diff(&interpreted, &vu).map(|d| format!("{d}; compiler {stats:?}")),
+        ran,
+    ))
 }

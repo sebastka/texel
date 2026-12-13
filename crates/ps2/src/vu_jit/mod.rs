@@ -10,6 +10,7 @@
 //! instruction by instruction, and leave it the rare cases.
 
 mod compile;
+pub mod fuzz;
 #[cfg(test)]
 mod tests;
 

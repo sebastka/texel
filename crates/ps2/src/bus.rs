@@ -249,6 +249,7 @@ impl Bus {
         self.code_lines = vec![0; RAM_SIZE / CODE_LINE / 64].into_boxed_slice();
         self.iop.transplant(&mut old.iop);
         self.gs.rendering = old.gs.rendering;
+        self.gif.set_forward(old.gif.forwards());
         // VU1 (elsewhere, or here) goes on from the new state.
         let backend = old.vu1q.take_backend();
         self.vu1q.set_backend(backend, &self.vu1, &self.gif, &self.vif1);

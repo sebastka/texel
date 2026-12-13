@@ -95,6 +95,24 @@ const VY: u32 = 16;
 const VZ: u32 = 17;
 const VUP: u32 = 18;
 const V128_LOCALS: u32 = 6;
+/// The VI register the last instruction wrote (0: none) and its value
+/// before (`Vu::vi_before`), across blocks: for a block starting with a
+/// conditional branch, and for the interpreter when the program stops.
+const VB_R: u32 = 19;
+const VB_V: u32 = 20;
+/// The cycle count (`Vu::cycle`) where the block's static count starts
+/// (see `Pipe`), and Q's pending result when the compiler does not know it:
+/// whether one is pending, the cycle it lands at.
+const CYC: u32 = 21;
+const QP: u32 = 22;
+const XQ: u32 = 23;
+/// MAC and status as the block's upper instructions leave them, kept here
+/// until something can see them (`flush_flags`): the last instruction's
+/// flags (MAC's, the lanes written), and all of theirs since (ORed, for
+/// status's sticky bits).
+const LASTF: u32 = 24;
+const ACCF: u32 = 25;
+const PROGRAM_I32_LOCALS: u32 = 7;
 
 /// The helper's type index (see `VuBackend::helper_index`).
 const HELPER_TYPE: u32 = 1;
@@ -277,14 +295,25 @@ pub fn compile(micro: &[u8], start: u32, entries: &[u32], qwords: u32, helper: u
         wrap,
         qmask: qwords.max(1) - 1,
         cond_early: false,
+        pipe: Pipe::new(true),
+        at: 0,
+        history: true,
+        flags_pending: false,
     };
     let mut words = Vec::new();
     let n = blocks.len() as u32;
     let index: BTreeMap<u32, u32> = blocks.iter().enumerate().map(|(k, b)| (b.start, k as u32)).collect();
+    let vi_before = field(offset_of!(Vu, vi_before));
 
-    // PC = start, N = 0; the dispatch loop.
+    // PC = start, N = 0; the cycle count and Q's pending result in locals;
+    // the dispatch loop.
     e.code.i32_const(start as i32).local_set(PC);
     e.code.i32_const(0).local_set(N);
+    e.load_vu_i32(field(offset_of!(Vu, cycle)));
+    e.code.local_set(CYC);
+    e.load_vu_i32(field(offset_of!(Vu, pending_q) + offset_of!(PendingQ, left)));
+    e.code.local_tee(T0).i32_const(0).op(op::I32_NE).local_set(QP);
+    e.code.local_get(CYC).local_get(T0).op(op::I32_ADD).local_set(XQ);
     e.code.op(LOOP).op(0x40);
     e.code.block(); // the stop
     for _ in 0..n {
@@ -303,6 +332,8 @@ pub fn compile(micro: &[u8], start: u32, entries: &[u32], qwords: u32, helper: u
         // From here: depth 0 is the next block's label, n-1-k the stop,
         // n-k the dispatch loop.
         let (stop, dispatch) = (n - 1 - k, n - k);
+        // Nothing known of the pipeline from before the block.
+        e.pipe = Pipe::new(true);
         // Too many instructions for the program's budget: the
         // interpreter's (which ends it where it should).
         e.code
@@ -320,14 +351,43 @@ pub fn compile(micro: &[u8], start: u32, entries: &[u32], qwords: u32, helper: u
             End::Stop(at) => Some(at),
             _ => None,
         };
+        // The flags of the instructions a flag instruction may read (the
+        // four before it), and of the block's last four (read after it).
+        let reads_flags = |at: u32| {
+            let w = word_at(micro, at & wrap);
+            (w >> 32) as u32 & (1 << 31) == 0
+                && matches!(w as u32 >> 25, 0x10 | 0x12..=0x14 | 0x16..=0x18 | 0x1A..=0x1C)
+        };
         for k in 0..b.len {
             let w = word_at(micro, pc);
             words.push((pc, w));
+            e.at = k;
+            e.history = k + 4 >= b.len || (1..=4).any(|j| k + j < b.len && reads_flags(pc + j));
+            let (upper, lower) = ((w >> 32) as u32, w as u32);
+            let ibit = upper & (1 << 31) != 0;
+            // A conditional branch first: the VI register the instruction
+            // before (in another block) wrote, as it was.
+            if k == 0 && !ibit && crate::vu::is_cond_branch(lower) {
+                e.branch_cond_before(lower);
+                e.cond_early = true;
+            }
+            // The last instruction: what it writes, for the next block.
+            if k + 1 == b.len {
+                match crate::vu::vi_written(lower).filter(|_| !ibit) {
+                    Some(r) => {
+                        e.load_vi(r);
+                        e.code.local_set(VB_V);
+                        e.code.i32_const(r as i32).local_set(VB_R);
+                    }
+                    None => {
+                        e.code.i32_const(0).local_set(VB_R);
+                    }
+                }
+            }
             // A conditional branch next reads the VI registers as they are
             // before this instruction (unless `branch_sees_result`), `Vu::vi_before`:
             // its condition now.
             let after = word_at(micro, (pc + 1) & wrap);
-            let upper = (w >> 32) as u32;
             if k + 1 < b.len
                 && (after >> 32) as u32 & (1 << 31) == 0
                 && crate::vu::is_cond_branch(after as u32)
@@ -339,6 +399,12 @@ pub fn compile(micro: &[u8], start: u32, entries: &[u32], qwords: u32, helper: u
             e.instruction(pc, w);
             pc = (pc + 1) & wrap;
         }
+        e.flush_flags();
+        e.rebase();
+        if b.len != 0 {
+            e.code.local_get(N).i32_const(b.len as i32).op(op::I32_ADD).local_set(N);
+        }
+        e.at = 0;
         match b.end {
             End::Goto(t) => {
                 e.code.i32_const(t as i32).local_set(PC).br(dispatch);
@@ -360,6 +426,7 @@ pub fn compile(micro: &[u8], start: u32, entries: &[u32], qwords: u32, helper: u
                 e.code.local_set(PC).br(dispatch);
             }
             End::Done(after) => {
+                e.pipeline_out();
                 e.store_i32(field(offset_of!(Vu, pc)), |c| {
                     c.i32_const(after as i32);
                 });
@@ -375,8 +442,15 @@ pub fn compile(micro: &[u8], start: u32, entries: &[u32], qwords: u32, helper: u
     }
     e.code.op(op::END);
     // The stop: the interpreter goes on from PC.
+    e.pipeline_out();
     e.store_i32(field(offset_of!(Vu, pc)), |c| {
         c.local_get(PC);
+    });
+    e.store_i32(vi_before + field(offset_of!(crate::vu::ViBefore, reg)), |c| {
+        c.local_get(VB_R);
+    });
+    e.store_i32(vi_before + field(offset_of!(crate::vu::ViBefore, value)), |c| {
+        c.local_get(VB_V);
     });
     e.store_i32(field(offset_of!(Vu, run_n)), |c| {
         c.local_get(N);
@@ -395,7 +469,12 @@ pub fn compile(micro: &[u8], start: u32, entries: &[u32], qwords: u32, helper: u
             results: &[],
         },
     ];
-    let module = wasm::module(&types, &[(I32_LOCALS, I32), (V128_LOCALS, V128)], &e.code, "vu.program");
+    let module = wasm::module(
+        &types,
+        &[(I32_LOCALS, I32), (V128_LOCALS, V128), (PROGRAM_I32_LOCALS, I32)],
+        &e.code,
+        "vu.program",
+    );
     let starts = blocks.iter().map(|b| b.start).collect();
     Some(Compiled { module, words, starts })
 }
@@ -434,6 +513,10 @@ pub(crate) fn macro_upper(code: &mut Code, instr: u32, vu: u32) -> bool {
         wrap: 0,
         qmask: 0,
         cond_early: false,
+        pipe: Pipe::new(false),
+        at: 0,
+        history: true,
+        flags_pending: false,
     };
     if let Some((reg, mask, flags)) = e.upper(instr) {
         e.commit(reg, mask, flags);
@@ -453,6 +536,55 @@ struct Emitter {
     /// The next instruction's branch condition is in COND already
     /// (computed before the instruction ahead of it, `Vu::vi_before`).
     cond_early: bool,
+    pipe: Pipe,
+    /// The instruction's place in its block (the instructions run, `N`,
+    /// are counted at the block's end), and whether its flags go to
+    /// `Vu::flag_history` (where something may read them: see `compile`).
+    at: u32,
+    history: bool,
+    /// LASTF and ACCF hold flags not in `Vu::mac` and `status` yet.
+    flags_pending: bool,
+}
+
+/// Q's pending result (`Vu::pending_q`), as the compiler knows it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QState {
+    /// In the locals: QP (one pending), XQ (the cycle it lands at).
+    Locals,
+    /// None pending.
+    None,
+    /// Landing at CYC + this.
+    At(u32),
+}
+
+/// The pipeline's timing as the compiler works it out, within a block (in
+/// programs; not in macro mode): the cycle count is CYC plus a number of
+/// cycles known here, the VF results the block wrote are ready at known
+/// cycles, and so may Q's be. Where a stall's length depends on what ran
+/// before the block (results written in its last three cycles, Q's
+/// division), it is worked out at run time, and the count starts again
+/// from there (`rebase`).
+struct Pipe {
+    on: bool,
+    /// The cycle (after CYC) the current instruction runs at: `Vu::cycle`
+    /// while it runs, stalls counted; before it, the cycle it starts at.
+    now: u32,
+    /// The VF results written since CYC was set: the cycle (after CYC)
+    /// they are ready at, their lanes. The others' are in `Vu::vf_ready`
+    /// and `vf_mask`, ready by CYC + 3 at the latest.
+    known: [Option<(u32, u8)>; 32],
+    q: QState,
+}
+
+impl Pipe {
+    fn new(on: bool) -> Self {
+        Self {
+            on,
+            now: 0,
+            known: [None; 32],
+            q: QState::Locals,
+        }
+    }
 }
 
 /// How an upper instruction's result is computed.
@@ -680,6 +812,7 @@ impl Emitter {
                 &mut self.code
             }
             Src::Q => {
+                self.land_q();
                 self.operand_scalar(field(offset_of!(Vu, q)));
                 &mut self.code
             }
@@ -764,7 +897,19 @@ impl Emitter {
                 e.code.local_get(VUP);
             }),
         }
-        if flags {
+        if flags && self.pipe.on {
+            // Kept for `flush_flags`.
+            self.code
+                .local_get(FLAGS)
+                .i32_const((mask * 0x1111) as i32)
+                .op(op::I32_AND)
+                .local_tee(LASTF);
+            if self.flags_pending {
+                self.code.local_get(ACCF).op(op::I32_OR);
+            }
+            self.code.local_set(ACCF);
+            self.flags_pending = true;
+        } else if flags {
             // MAC: the lanes written only; status: its four bits, sticky
             // ones too.
             self.code
@@ -801,13 +946,55 @@ impl Emitter {
         }
     }
 
+    /// Status's four bits for MAC's flags on the stack: any zero, any sign
+    /// << 1, any underflow << 2, any overflow << 3.
+    fn any_flags(&mut self, local: u32) {
+        self.code
+            .local_get(local)
+            .i32_const(0xF)
+            .op(op::I32_AND)
+            .i32_const(0)
+            .op(op::I32_NE);
+        for (k, bits) in [(1, 0xF0), (2, 0xF00), (3, 0xF000)] {
+            self.code
+                .local_get(local)
+                .i32_const(bits)
+                .op(op::I32_AND)
+                .i32_const(0)
+                .op(op::I32_NE);
+            self.code.i32_const(k).op(op::I32_SHL).op(op::I32_OR);
+        }
+    }
+
+    /// The flags kept in LASTF and ACCF (`commit`) into `Vu::mac` and
+    /// `status`: before what reads or writes them, and at the block's end.
+    fn flush_flags(&mut self) {
+        if !self.flags_pending {
+            return;
+        }
+        self.flags_pending = false;
+        self.store_i32(field(offset_of!(Vu, mac)), |c| {
+            c.local_get(LASTF);
+        });
+        let status = field(offset_of!(Vu, status));
+        self.code.local_get(self.vu);
+        self.load_vu_i32(status);
+        self.code.i32_const(0xFF0).op(op::I32_AND);
+        self.any_flags(LASTF);
+        self.code.op(op::I32_OR);
+        self.any_flags(ACCF);
+        self.code.i32_const(6).op(op::I32_SHL).op(op::I32_OR);
+        self.code.mem(op::I32_STORE, 2, status);
+    }
+
     /// One instruction pair, at `pc`.
     fn instruction(&mut self, pc: u32, word: u64) {
         let upper = (word >> 32) as u32;
         let lower = word as u32;
-        // Stalls on VF registers not written yet, then Q's latency.
-        self.stall(upper, lower);
-        self.tick_q();
+        // Stalls on VF registers not written yet (Q's latency going on:
+        // it lands when it is read, see `land_q`).
+        let issue = self.stall(upper, lower);
+        self.pipe.now = issue + 1;
         // A pair whose lower instruction waits for Q stalls whole: the
         // upper one reads it (`Vu::stall_for_q`).
         if upper & (1 << 31) == 0 && crate::vu::waits_for_q(lower) {
@@ -828,13 +1015,26 @@ impl Emitter {
         }
         // The flags, for the flag instructions four cycles later: slot
         // n % 4, and the cycle they are ready at (`Vu::flag_ready`).
+        if self.history {
+            self.history_out();
+        }
+    }
+
+    /// The instruction's number (`N` as it stands before it).
+    fn n_now(&mut self) {
+        self.code.local_get(N);
+        if self.at != 0 {
+            self.code.i32_const(self.at as i32).op(op::I32_ADD);
+        }
+    }
+
+    /// The flags as they stand into `Vu::flag_history`'s slot n % 4, and the
+    /// cycle they are ready at into `flag_ready`'s.
+    fn history_out(&mut self) {
+        self.flush_flags();
         let size = std::mem::size_of::<Flags>() as i32;
-        self.code
-            .local_get(N)
-            .i32_const(3)
-            .op(op::I32_AND)
-            .i32_const(size)
-            .op(op::I32_MUL);
+        self.n_now();
+        self.code.i32_const(3).op(op::I32_AND).i32_const(size).op(op::I32_MUL);
         self.code.local_get(self.vu).op(op::I32_ADD).local_set(T0);
         let history = field(offset_of!(Vu, flag_history));
         for (f, from) in [
@@ -846,17 +1046,11 @@ impl Emitter {
             self.load_vu_i32(field(from));
             self.code.mem(op::I32_STORE, 2, history + field(f));
         }
-        self.code
-            .local_get(N)
-            .i32_const(3)
-            .op(op::I32_AND)
-            .i32_const(4)
-            .op(op::I32_MUL);
+        self.n_now();
+        self.code.i32_const(3).op(op::I32_AND).i32_const(4).op(op::I32_MUL);
         self.code.local_get(self.vu).op(op::I32_ADD);
-        self.load_vu_i32(field(offset_of!(Vu, cycle)));
-        self.code.i32_const(4).op(op::I32_ADD);
+        self.cyc_plus(self.pipe.now + 4);
         self.code.mem(op::I32_STORE, 2, field(offset_of!(Vu, flag_ready)));
-        self.code.local_get(N).i32_const(1).op(op::I32_ADD).local_set(N);
     }
 
     fn pending(&self) -> (u32, u32) {
@@ -866,23 +1060,47 @@ impl Emitter {
         )
     }
 
+    /// CYC + k.
+    fn cyc_plus(&mut self, k: u32) {
+        self.code.local_get(CYC);
+        if k != 0 {
+            self.code.i32_const(k as i32).op(op::I32_ADD);
+        }
+    }
+
     /// The interpreter's `Vu::stall`: the cycles to wait for the VF
-    /// registers the pair reads (in T1), Q's latency going on meanwhile,
-    /// then the registers it writes noted, the cycle counted.
-    fn stall(&mut self, upper: u32, lower: u32) {
+    /// registers the pair reads, then the registers it writes noted.
+    /// Returns the cycle it issues at (after CYC). Known here unless it
+    /// reads, in its block's first three cycles, a register written before.
+    fn stall(&mut self, upper: u32, lower: u32) -> u32 {
         let (reads, writes) = crate::vu::vf_use(upper, (upper & (1 << 31) == 0).then_some(lower));
-        let ready = field(offset_of!(Vu, vf_ready));
-        let masks = field(offset_of!(Vu, vf_mask));
-        let cycle = field(offset_of!(Vu, cycle));
-        let reads: Vec<_> = reads.iter().copied().filter(|&(r, _)| r != 0).collect();
-        if !reads.is_empty() {
-            self.code.i32_const(0).local_set(T1);
-            for &(r, m) in &reads {
-                let r = r as u32;
+        let start = self.pipe.now;
+        let mut known = 0;
+        let mut before = Vec::new();
+        for &(r, m) in reads.iter().filter(|&&(r, _)| r != 0) {
+            match self.pipe.known[r] {
+                Some((ready, lanes)) => {
+                    if lanes & m != 0 {
+                        known = known.max(ready.saturating_sub(start));
+                    }
+                }
+                None if start < 3 => before.push((r as u32, m)),
+                None => {}
+            }
+        }
+        let issue = if before.is_empty() {
+            start + known
+        } else {
+            // The longest wait, in T1 (`Vu::vf_ready` against the cycle it
+            // starts at); the count starts again where it issues.
+            let ready = field(offset_of!(Vu, vf_ready));
+            let masks = field(offset_of!(Vu, vf_mask));
+            self.code.i32_const(known as i32).local_set(T1);
+            for (r, m) in before {
                 self.load_vu_i32(masks + 4 * r);
                 self.code.i32_const(i32::from(m)).op(op::I32_AND).if_();
                 self.load_vu_i32(ready + 4 * r);
-                self.load_vu_i32(cycle);
+                self.cyc_plus(start);
                 self.code
                     .op(op::I32_SUB)
                     .local_tee(T0)
@@ -892,100 +1110,151 @@ impl Emitter {
                 self.code.local_get(T0).local_set(T1);
                 self.code.op(op::END).op(op::END);
             }
-            // A stall: Q lands if it was due by then, else comes closer.
-            let (value, left) = self.pending();
-            let vu = self.vu;
-            self.code.local_get(T1).i32_const(0).op(op::I32_GT_S).if_();
-            self.load_vu_i32(left);
-            self.code.local_tee(T0).if_();
-            self.code.local_get(T1).local_get(T0).op(op::I32_GE_U).if_();
-            self.store_i32(field(offset_of!(Vu, q)), |c| {
-                c.local_get(vu).mem(op::I32_LOAD, 2, value);
-            });
-            self.store_i32(left, |c| {
-                c.i32_const(0);
-            });
-            self.code.op(op::ELSE);
-            self.store_i32(left, |c| {
-                c.local_get(T0).local_get(T1).op(op::I32_SUB);
-            });
-            self.code.op(op::END).op(op::END);
-            self.store_i32(cycle, |c| {
-                c.local_get(vu)
-                    .mem(op::I32_LOAD, 2, cycle)
-                    .local_get(T1)
-                    .op(op::I32_ADD);
-            });
-            self.code.op(op::END);
+            self.pipe.now = start;
+            self.rebase();
+            self.code.local_get(CYC).local_get(T1).op(op::I32_ADD).local_set(CYC);
+            0
+        };
+        for &(r, m) in writes.iter().filter(|&&(r, _)| r != 0) {
+            self.pipe.known[r] = Some((issue + crate::vu::VF_LATENCY, m));
         }
-        let vu = self.vu;
-        for (r, m) in writes.iter().copied().filter(|&(r, _)| r != 0) {
-            let r = r as u32;
-            self.store_i32(ready + 4 * r, |c| {
-                c.local_get(vu).mem(op::I32_LOAD, 2, cycle).i32_const(4).op(op::I32_ADD);
-            });
-            self.store_i32(masks + 4 * r, |c| {
-                c.i32_const(i32::from(m));
-            });
-        }
-        self.store_i32(cycle, |c| {
-            c.local_get(vu).mem(op::I32_LOAD, 2, cycle).i32_const(1).op(op::I32_ADD);
-        });
+        issue
     }
 
-    /// Q's pending value comes one instruction closer (lands at 1).
-    fn tick_q(&mut self) {
-        let (value, left) = self.pending();
+    /// The results known here go to `Vu::vf_ready` and `vf_mask`, Q's to
+    /// the locals; then CYC moves to the current cycle (`now` 0). Where the
+    /// count can no longer be known (a stall worked out at run time), and
+    /// at the block's end.
+    fn rebase(&mut self) {
+        let ready = field(offset_of!(Vu, vf_ready));
+        let masks = field(offset_of!(Vu, vf_mask));
+        for r in 1..32 {
+            if let Some((at, m)) = self.pipe.known[r].take() {
+                let r = r as u32;
+                self.code.local_get(self.vu);
+                self.cyc_plus(at);
+                self.code.mem(op::I32_STORE, 2, ready + 4 * r);
+                self.store_i32(masks + 4 * r, |c| {
+                    c.i32_const(i32::from(m));
+                });
+            }
+        }
+        match self.pipe.q {
+            QState::At(x) => {
+                self.code.i32_const(1).local_set(QP);
+                self.cyc_plus(x);
+                self.code.local_set(XQ);
+            }
+            QState::None => {
+                self.code.i32_const(0).local_set(QP);
+            }
+            QState::Locals => {}
+        }
+        self.pipe.q = QState::Locals;
+        if self.pipe.now != 0 {
+            self.cyc_plus(self.pipe.now);
+            self.code.local_set(CYC);
+            self.pipe.now = 0;
+        }
+    }
+
+    /// Q's pending result lands: Q takes it.
+    fn land_q_now(&mut self) {
+        let (value, _) = self.pending();
         let vu = self.vu;
-        self.load_vu_i32(left);
-        self.code.local_tee(T0).if_();
-        self.code.local_get(T0).i32_const(1).op(op::I32_EQ).if_();
         self.store_i32(field(offset_of!(Vu, q)), |c| {
             c.local_get(vu).mem(op::I32_LOAD, 2, value);
         });
+    }
+
+    /// Before Q is read: its pending result lands if due by now (the
+    /// interpreter lands it on its cycle, `Vu::tick`; nothing reads Q in
+    /// between).
+    fn land_q(&mut self) {
+        if !self.pipe.on {
+            return;
+        }
+        match self.pipe.q {
+            QState::None => {}
+            QState::At(x) => {
+                if x <= self.pipe.now {
+                    self.land_q_now();
+                    self.pipe.q = QState::None;
+                }
+            }
+            QState::Locals => {
+                self.code.local_get(QP);
+                self.code.local_get(XQ);
+                self.cyc_plus(self.pipe.now);
+                self.code.op(op::I32_SUB).i32_const(0).op(op::I32_LE_S);
+                self.code.op(op::I32_AND).if_();
+                self.land_q_now();
+                self.code.i32_const(0).local_set(QP);
+                self.code.op(op::END);
+            }
+        }
+    }
+
+    /// The interpreter's `Vu::stall_for_q`: Q's pending result lands, the
+    /// cycles it had left counted.
+    fn stall_for_q(&mut self) {
+        match self.pipe.q {
+            QState::None => {}
+            QState::At(x) => {
+                self.pipe.now = self.pipe.now.max(x);
+                self.land_q_now();
+            }
+            QState::Locals => {
+                self.rebase();
+                self.code.local_get(QP).if_();
+                self.code
+                    .local_get(XQ)
+                    .local_get(CYC)
+                    .op(op::I32_SUB)
+                    .i32_const(0)
+                    .op(op::I32_GT_S)
+                    .if_();
+                self.code.local_get(XQ).local_set(CYC);
+                self.code.op(op::END);
+                self.land_q_now();
+                self.code.i32_const(0).local_set(QP);
+                self.code.op(op::END);
+            }
+        }
+        self.pipe.q = QState::None;
+    }
+
+    /// WAITQ: Q's pending result lands now (`stall_for_q` has landed it).
+    fn wait_q(&mut self) {
+        self.stall_for_q();
+    }
+
+    /// At the program's end or stop (CYC and Q's locals as `rebase` left
+    /// them): the cycle count and Q's pending result for the interpreter.
+    fn pipeline_out(&mut self) {
+        let (_, left) = self.pending();
+        self.store_i32(field(offset_of!(Vu, cycle)), |c| {
+            c.local_get(CYC);
+        });
+        self.code.local_get(QP).if_();
+        self.code
+            .local_get(XQ)
+            .local_get(CYC)
+            .op(op::I32_SUB)
+            .local_tee(T0)
+            .i32_const(0)
+            .op(op::I32_LE_S)
+            .if_();
+        self.land_q_now();
         self.store_i32(left, |c| {
             c.i32_const(0);
         });
         self.code.op(op::ELSE);
         self.store_i32(left, |c| {
-            c.local_get(T0).i32_const(1).op(op::I32_SUB);
-        });
-        self.code.op(op::END).op(op::END);
-    }
-
-    /// The interpreter's `Vu::stall_for_q`: Q's pending value lands, the
-    /// cycles it had left counted.
-    fn stall_for_q(&mut self) {
-        let (value, left) = self.pending();
-        let cycle = field(offset_of!(Vu, cycle));
-        let vu = self.vu;
-        self.load_vu_i32(left);
-        self.code.if_();
-        self.store_i32(cycle, |c| {
-            c.local_get(vu)
-                .mem(op::I32_LOAD, 2, cycle)
-                .local_get(vu)
-                .mem(op::I32_LOAD, 2, left)
-                .op(op::I32_ADD);
-        });
-        self.store_i32(field(offset_of!(Vu, q)), |c| {
-            c.local_get(vu).mem(op::I32_LOAD, 2, value);
-        });
-        self.store_i32(left, |c| {
-            c.i32_const(0);
+            c.local_get(T0);
         });
         self.code.op(op::END);
-    }
-
-    /// WAITQ: Q's pending value lands now.
-    fn wait_q(&mut self) {
-        let (value, left) = self.pending();
-        let vu = self.vu;
-        self.load_vu_i32(left);
-        self.code.if_();
-        self.store_i32(field(offset_of!(Vu, q)), |c| {
-            c.local_get(vu).mem(op::I32_LOAD, 2, value);
-        });
+        self.code.op(op::ELSE);
         self.store_i32(left, |c| {
             c.i32_const(0);
         });
@@ -1080,6 +1349,7 @@ impl Emitter {
                 self.simd(simd::I32X4_SPLAT);
             }
             Src::Q => {
+                self.land_q();
                 self.load_vu_i32(field(offset_of!(Vu, q)));
                 self.simd(simd::I32X4_SPLAT);
             }
@@ -1309,6 +1579,47 @@ impl Emitter {
     }
 
     /// A conditional branch's condition, in COND.
+    /// A conditional branch's condition into COND, reading the VI register
+    /// the instruction before wrote (VB_R) as it was (VB_V).
+    fn branch_cond_before(&mut self, instr: u32) {
+        let op_ = instr >> 25;
+        let it = ((instr >> 16) & 15) as usize;
+        let is = ((instr >> 11) & 15) as usize;
+        // select: VB_V (sign-extended) if VB_R is r, else VI r.
+        let old = |e: &mut Self, r: usize| {
+            if r != 0 {
+                e.code
+                    .local_get(VB_V)
+                    .i32_const(16)
+                    .op(op::I32_SHL)
+                    .i32_const(16)
+                    .op(op::I32_SHR_S);
+            }
+            e.load_vi_signed(r);
+            if r != 0 {
+                e.code.local_get(VB_R).i32_const(r as i32).op(op::I32_EQ).op(op::SELECT);
+            }
+        };
+        match op_ {
+            0x28 | 0x29 => {
+                old(self, it);
+                old(self, is);
+                self.code.op(if op_ == 0x28 { op::I32_EQ } else { op::I32_NE });
+            }
+            _ => {
+                old(self, is);
+                self.code.i32_const(0);
+                self.code.op(match op_ {
+                    0x2C => op::I32_LT_S,
+                    0x2D => op::I32_GT_S,
+                    0x2E => op::I32_LE_S,
+                    _ => op::I32_GE_S,
+                });
+            }
+        }
+        self.code.local_set(COND);
+    }
+
     fn branch_cond(&mut self, instr: u32) {
         let op_ = instr >> 25;
         let it = ((instr >> 16) & 15) as usize;
@@ -1424,6 +1735,7 @@ impl Emitter {
                         e.code.i32_const(imm12).op(op::I32_EQ);
                     }),
                     0x15 => {
+                        self.flush_flags();
                         let status = field(offset_of!(Vu, status));
                         let vu = self.vu;
                         self.store_i32(status, |c| {
@@ -1492,18 +1804,24 @@ impl Emitter {
     /// three ready by `cycle`.
     fn seen(&mut self, f: usize) {
         let size = std::mem::size_of::<Flags>() as i32;
-        self.code.local_get(N).i32_const(3).op(op::I32_AND);
+        let at = self.at as i32;
+        self.code
+            .local_get(N)
+            .i32_const(at)
+            .op(op::I32_ADD)
+            .i32_const(3)
+            .op(op::I32_AND);
         for j in 1..4 {
             // [slot] -> [slot, k, not ready] -> select: slot if not ready.
             self.code
                 .local_get(N)
-                .i32_const(j)
+                .i32_const(at + j)
                 .op(op::I32_ADD)
                 .i32_const(3)
                 .op(op::I32_AND);
             self.code
                 .local_get(N)
-                .i32_const(j)
+                .i32_const(at + j)
                 .op(op::I32_ADD)
                 .i32_const(3)
                 .op(op::I32_AND)
@@ -1511,7 +1829,7 @@ impl Emitter {
                 .op(op::I32_MUL);
             self.code.local_get(self.vu).op(op::I32_ADD);
             self.code.mem(op::I32_LOAD, 2, field(offset_of!(Vu, flag_ready)));
-            self.load_vu_i32(field(offset_of!(Vu, cycle)));
+            self.cyc_plus(self.pipe.now);
             self.code.op(op::I32_SUB).i32_const(0).op(op::I32_GT_S);
             self.code.op(op::SELECT);
         }
@@ -1649,7 +1967,14 @@ impl Emitter {
 
     /// The interpreter runs the lower instruction (its pc as it has it).
     fn helper(&mut self, instr: u32, pc: u32) {
+        self.flush_flags();
         let next = pc.wrapping_add(1) & self.wrap;
+        // The cycle it runs at (P's latency counts from it).
+        let now = self.pipe.now;
+        let vu = self.vu;
+        self.code.local_get(vu);
+        self.cyc_plus(now);
+        self.code.mem(op::I32_STORE, 2, field(offset_of!(Vu, cycle)));
         self.code.local_get(self.vu).local_get(GIF).local_get(GS);
         self.code.i32_const(instr as i32).i32_const(next as i32);
         self.code.i32_const(self.helper as i32).call_indirect(HELPER_TYPE);
@@ -1737,8 +2062,7 @@ impl Emitter {
             }
         }
         let latency = if op_ == 0x3A { 13 } else { 7 };
-        self.store_i32(left, |c| {
-            c.i32_const(latency);
-        });
+        self.pipe.q = QState::At(self.pipe.now + latency);
+        let _ = left;
     }
 }

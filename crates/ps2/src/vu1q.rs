@@ -139,6 +139,13 @@ impl Stream {
         self.put(bytes);
     }
 
+    /// Its bytes added to `out`; emptied (keeping its room).
+    pub(crate) fn drain_into(&mut self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.buf);
+        self.buf.clear();
+        self.run = None;
+    }
+
     pub(crate) fn kick_end(&mut self) {
         self.tag(rec::KICK_END);
     }
@@ -244,9 +251,7 @@ fn replay(records: &[u8], vu: &mut Vu, gif: &mut Gif, gs: &mut Gs) {
             rec::PATH => {
                 let path = r.u8() as usize;
                 let n = r.u32() as usize;
-                for q in r.bytes(16 * n).as_chunks::<16>().0 {
-                    gif.write(path, u128::from_le_bytes(*q), gs);
-                }
+                gif.write_bytes(path, r.bytes(16 * n), gs);
             }
             rec::KICK_END => gif.end_kick(),
             rec::STATE => {
@@ -256,6 +261,26 @@ fn replay(records: &[u8], vu: &mut Vu, gif: &mut Gif, gs: &mut Gs) {
             t => panic!("VU1 queue: unknown record {t}"),
         }
     }
+}
+
+/// What a GIF forwarded (`Gif::forward_to`), to this GIF and GS.
+pub fn replay_forwarded(records: &[u8], gif: &mut Gif, gs: &mut Gs) -> Result<(), String> {
+    let mut r = Reader(records);
+    while !r.0.is_empty() {
+        match r.u8() {
+            rec::PATH if r.0.len() >= 5 => {
+                let path = r.u8() as usize;
+                let n = r.u32() as usize;
+                if path > 2 || r.0.len() < 16 * n {
+                    return Err("a truncated GIF stream".into());
+                }
+                gif.write_bytes(path, r.bytes(16 * n), gs);
+            }
+            rec::KICK_END => gif.end_kick(),
+            t => return Err(format!("not a GIF stream (record {t})")),
+        }
+    }
+    Ok(())
 }
 
 /// VU1 elsewhere: runs the batches it is given, in order, while the EE
@@ -559,6 +584,7 @@ impl Vu1Queue {
             let capture = self.gif.capture.take();
             self.gif = gif.clone();
             self.gif.capture = capture;
+            self.gif.set_forward(false);
             return;
         }
         let state = postcard::to_stdvec(&(vu, gif, vif)).expect("serialising to memory cannot fail");

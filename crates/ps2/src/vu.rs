@@ -16,7 +16,7 @@ use crate::gs::Gs;
 
 /// Cycles until an FMAC's result (or a lower instruction's VF write) can
 /// be read without stalling.
-const VF_LATENCY: u32 = 4;
+pub(crate) const VF_LATENCY: u32 = 4;
 
 /// Whether a conditional branch right after the lower instruction reads
 /// the VI register it writes as written (the others' results a branch
@@ -27,6 +27,39 @@ pub(crate) fn branch_sees_result(lower: u32) -> bool {
     let special = lower >> 25 == 0x40 && lower & 0x3C == 0x3C;
     matches!(lower >> 25, 0x04 | 0x10 | 0x12..=0x14 | 0x16..=0x18 | 0x1A..=0x1C)
         || special && (lower & 3) | ((lower >> 4) & 0x7C) == 0x3E
+}
+
+/// The VI register (not VI0) a lower instruction writes whose old value a
+/// conditional branch right after still reads (`Vu::vi_before`): none for
+/// those `branch_sees_result`.
+pub(crate) fn vi_written(lower: u32) -> Option<usize> {
+    let it = ((lower >> 16) & 15) as usize;
+    let is = ((lower >> 11) & 15) as usize;
+    let id = ((lower >> 6) & 15) as usize;
+    let r = match lower >> 25 {
+        0x08 | 0x09 | 0x21 | 0x25 => it,
+        0x40 if lower & 0x3C == 0x3C => match (lower & 3) | ((lower >> 4) & 0x7C) {
+            0x34 | 0x36 => is,
+            0x35 | 0x37 | 0x3C | 0x68 | 0x69 => it,
+            _ => 0,
+        },
+        0x40 => match lower & 0x3F {
+            0x30 | 0x31 | 0x34 | 0x35 => id,
+            0x32 => it,
+            _ => 0,
+        },
+        _ => 0,
+    };
+    (r != 0).then_some(r)
+}
+
+/// The VI register the last instruction wrote (0: none) and its value
+/// before (see `Vu::vi_before`).
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub(crate) struct ViBefore {
+    pub reg: u32,
+    pub value: u32,
 }
 
 /// Whether the lower instruction is a conditional branch (IBEQ... IBGEZ).
@@ -413,7 +446,8 @@ pub struct Vu {
     /// The cycle (`cycle`) each slot's flags are visible from.
     #[serde(skip)]
     pub(crate) flag_ready: [u32; 4],
-    /// The flags the current instruction sees.
+    /// The flags the current instruction sees (the interpreter's; cleared
+    /// when a program ends: see `finish`).
     seen: Flags,
     pub micro: Box<[u8]>,
     pub data: Box<[u8]>,
@@ -443,8 +477,9 @@ pub struct Vu {
     /// hardware's pipeline: "a one-instruction slot is necessary between a
     /// branch condition setting instruction and a condition branching
     /// instruction"), flag checks and integer loads excepted (`branch_sees_result`).
+    /// Compiled programs stopped for the interpreter leave it as they ran.
     #[serde(skip)]
-    vi_before: Option<(usize, u16)>,
+    pub(crate) vi_before: ViBefore,
     /// VU0: a program not ended after `MAX_STEPS` instructions, paused
     /// (its instructions so far, whether its E bit was seen) rather than
     /// stopped: it may be waiting for the EE, which goes on with it as it
@@ -487,6 +522,11 @@ pub struct Vu {
     /// after one.
     #[serde(skip)]
     pub micro_gen: u64,
+    /// Diagnostics, when set: each compiled run is run again interpreted, on
+    /// a copy (`snapshot`), and the first runs where the two end apart are
+    /// kept here: what differs, and the copy as it started.
+    #[serde(skip)]
+    pub shadow: Option<Vec<(String, Vec<u8>)>>,
 }
 
 /// A packet VU1 sent the GIF: where its program started and kicked it,
@@ -543,7 +583,7 @@ impl Vu {
             vf_ready: [0; 32],
             vf_mask: [0; 32],
             branch: None,
-            vi_before: None,
+            vi_before: ViBefore::default(),
             paused: None,
             kicked: 0,
             steps: 0,
@@ -557,6 +597,7 @@ impl Vu {
             jit: None,
             run_n: 0,
             micro_gen: 0,
+            shadow: None,
         }
     }
 
@@ -626,6 +667,59 @@ impl Vu {
     /// Runs the microprogram at `pc` (in 64-bit units) until its end:
     /// compiled, when it is (and no diagnostics are on).
     pub fn run(&mut self, pc: u32, gif: &mut Gif, gs: &mut Gs) {
+        let Some(mut found) = self.shadow.take() else {
+            return self.run_here(pc, gif, gs);
+        };
+        if self.jit.is_none() || found.len() >= 8 {
+            self.run_here(pc, gif, gs);
+            self.shadow = Some(found);
+            return;
+        }
+        // The copy, its XGKICKs recorded only.
+        let start = self.snapshot();
+        let mut twin = Self::from_snapshot(&start).expect("a snapshot just made");
+        let mut twin_gif = gif.clone();
+        twin_gif.set_forward(false);
+        twin_gif.capture = Some(crate::vu1q::Stream::default());
+        self.run_here(pc, gif, gs);
+        twin.run_here(pc, &mut twin_gif, gs);
+        if let Some(d) = crate::vu_jit::fuzz::diff(&twin, self) {
+            found.push((format!("from {pc:#x}: {d}"), start));
+        }
+        self.shadow = Some(found);
+    }
+
+    /// The VU's state, its pipeline's included (which save states leave
+    /// out), for `from_snapshot`.
+    pub fn snapshot(&self) -> Vec<u8> {
+        let extra = (
+            self.flag_ready,
+            self.pending_p,
+            self.cycle,
+            self.vf_ready,
+            self.vf_mask,
+            (self.vi_before.reg, self.vi_before.value),
+            self.runaways,
+        );
+        postcard::to_stdvec(&(self, extra)).expect("serialising to memory cannot fail")
+    }
+
+    /// A VU from `snapshot` (with no compiler).
+    pub fn from_snapshot(bytes: &[u8]) -> Result<Self, String> {
+        type Extra = ([u32; 4], Option<(u32, u32)>, u32, [u32; 32], [u32; 32], (u32, u32), u64);
+        let (mut vu, extra): (Self, Extra) = postcard::from_bytes(bytes).map_err(|e| e.to_string())?;
+        let (flag_ready, pending_p, cycle, vf_ready, vf_mask, (reg, value), runaways) = extra;
+        vu.flag_ready = flag_ready;
+        vu.pending_p = pending_p;
+        vu.cycle = cycle;
+        vu.vf_ready = vf_ready;
+        vu.vf_mask = vf_mask;
+        vu.vi_before = ViBefore { reg, value };
+        vu.runaways = runaways;
+        Ok(vu)
+    }
+
+    fn run_here(&mut self, pc: u32, gif: &mut Gif, gs: &mut Gs) {
         // A paused program ends first (as VCALLMS waits for VU0); one that
         // still does not is stopped.
         if self.paused.is_some() {
@@ -646,7 +740,7 @@ impl Vu {
             self.trace_snapshot = (from..to).map(|q| self.read_q(q)).collect();
         }
         self.branch = None;
-        self.vi_before = None;
+        self.vi_before = ViBefore::default();
         // The flags as they stand when the program starts.
         self.flag_history = [self.flags(); 4];
         self.flag_ready = [self.cycle; 4];
@@ -660,10 +754,10 @@ impl Vu {
             match ran {
                 // Ended: as the interpreter ends.
                 Some(crate::vu_jit::Ran::Ended) => return self.finish(),
-                // Stopped at pc, for the interpreter to go on.
+                // Stopped at pc, for the interpreter to go on (`vi_before`
+                // as the compiled code left it).
                 Some(crate::vu_jit::Ran::Stopped) => {
                     n = u64::from(self.run_n);
-                    self.vi_before = None;
                 }
                 None => {}
             }
@@ -686,6 +780,10 @@ impl Vu {
 
     /// Q's last value lands, and P's.
     fn finish(&mut self) {
+        // What the last instruction saw: the interpreter's alone (compiled
+        // code never sets it), not kept, so that states do not depend on
+        // which of the two ran (it is saved).
+        self.seen = Flags::default();
         if self.pending_q.left != 0 {
             self.q = self.pending_q.value;
             self.pending_q = PendingQ::default();
@@ -744,14 +842,19 @@ impl Vu {
             if upper & (1 << 31) != 0 {
                 // I bit: the lower word is the I register's new value.
                 self.i = lower;
-                self.vi_before = None;
+                self.vi_before = ViBefore::default();
             } else {
                 let before = self.vi;
                 self.lower(lower, gif, gs);
                 self.vi_before = if self.vi == before || branch_sees_result(lower) {
-                    None
+                    ViBefore::default()
                 } else {
-                    (1..16).find(|&r| self.vi[r] != before[r]).map(|r| (r, before[r]))
+                    (1..16)
+                        .find(|&r| self.vi[r] != before[r])
+                        .map_or(ViBefore::default(), |r| ViBefore {
+                            reg: r as u32,
+                            value: u32::from(before[r]),
+                        })
                 };
             }
             if let Some(c) = commit {
@@ -1115,9 +1218,12 @@ impl Vu {
             }
             0x28..=0x2F => {
                 // Those the instruction before saw (see `vi_before`).
-                let old = |r: usize| match self.vi_before {
-                    Some((w, v)) if w == r => v,
-                    _ => self.vi[r],
+                let old = |r: usize| {
+                    if r != 0 && self.vi_before.reg == r as u32 {
+                        self.vi_before.value as u16
+                    } else {
+                        self.vi[r]
+                    }
                 };
                 let a = old(it) as i16;
                 let b = old(is) as i16;

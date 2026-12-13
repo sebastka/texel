@@ -49,6 +49,12 @@ pub struct Gif {
     /// packet ends).
     #[serde(skip)]
     pub(crate) capture: Option<crate::vu1q::Stream>,
+    /// When the GS is elsewhere (`set_forward`): the quadwords received and
+    /// the XGKICKs' ends, for its GIF (`forward_to`); this one only follows
+    /// the packets (for the paths' arbitration) and does the GS's SIGNAL,
+    /// FINISH and LABEL (for the EE).
+    #[serde(skip)]
+    forward: Option<crate::vu1q::Stream>,
 }
 
 impl Gif {
@@ -62,10 +68,92 @@ impl Gif {
         self.paths[path].nloop == 0 && self.paths[path].eop
     }
 
+    /// Whether the GS is elsewhere: see `forward`. Starting, or stopping,
+    /// drops what was kept.
+    pub fn set_forward(&mut self, on: bool) {
+        self.forward = on.then(crate::vu1q::Stream::default);
+    }
+
+    pub fn forwards(&self) -> bool {
+        self.forward.is_some()
+    }
+
+    /// What this GIF received since the last call (see `forward`), added to
+    /// `out`, for `replay_forwarded` elsewhere.
+    pub fn forward_to(&mut self, out: &mut Vec<u8>) {
+        if let Some(f) = self.forward.as_mut() {
+            f.drain_into(out);
+        }
+    }
+
+    /// Quadwords on a path, as bytes (from VU1's engine).
+    pub(crate) fn write_bytes(&mut self, path: usize, bytes: &[u8], gs: &mut Gs) {
+        let Some(f) = self.forward.as_mut() else {
+            for q in bytes.as_chunks::<16>().0 {
+                self.write(path, u128::from_le_bytes(*q), gs);
+            }
+            return;
+        };
+        f.path_bytes(path, bytes);
+        let qwords = bytes.as_chunks::<16>().0;
+        self.path = path;
+        self.qwords[path] += qwords.len() as u64;
+        let mut k = 0;
+        while k < qwords.len() {
+            let p = &mut self.paths[path];
+            if p.nloop != 0 && p.format >= 2 {
+                // IMAGE data, passed whole.
+                let n = (p.nloop as usize).min(qwords.len() - k);
+                p.nloop -= n as u32;
+                k += n;
+                continue;
+            }
+            self.follow(path, u128::from_le_bytes(qwords[k]), gs);
+            k += 1;
+        }
+    }
+
+    /// The GS elsewhere: a quadword's place in its packet, and the GS's
+    /// registers the EE sees (SIGNAL, FINISH, LABEL: A+D only).
+    fn follow(&mut self, path: usize, qword: u128, gs: &mut Gs) {
+        let p = &mut self.paths[path];
+        if p.nloop == 0 {
+            self.packets[path] += 1;
+            Self::tag(p, qword);
+            return;
+        }
+        match p.format {
+            0 => {
+                let desc = ((p.regs >> (4 * p.index)) & 15) as u8;
+                Self::advance(p);
+                if desc == 0xE {
+                    let r = (qword >> 64) as u8;
+                    if matches!(r, reg::SIGNAL | reg::FINISH | reg::LABEL) {
+                        gs.write_reg(r, qword as u64);
+                    }
+                }
+            }
+            1 => {
+                for _ in 0..2 {
+                    if p.nloop == 0 {
+                        break;
+                    }
+                    Self::advance(p);
+                }
+            }
+            _ => p.nloop -= 1,
+        }
+    }
+
     /// One quadword on a path (0, 1, 2 for paths 1, 2, 3).
     pub fn write(&mut self, path: usize, qword: u128, gs: &mut Gs) {
         self.path = path;
         self.qwords[path] += 1;
+        if let Some(f) = self.forward.as_mut() {
+            f.path(path, qword);
+            self.follow(path, qword, gs);
+            return;
+        }
         if let Some(c) = self.capture.as_mut() {
             c.path(path, qword);
             Self::skip(&mut self.paths[path], qword);
@@ -186,6 +274,9 @@ impl Gif {
     /// An XGKICK's packet has ended: path 1 starts afresh.
     pub fn end_kick(&mut self) {
         self.paths[0] = Path::default();
+        if let Some(f) = self.forward.as_mut() {
+            f.kick_end();
+        }
     }
 
     fn advance(p: &mut Path) {
