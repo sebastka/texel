@@ -74,6 +74,105 @@ mod simd {
     pub const I32X4_MAX_S: u32 = 0xB8;
 }
 
+/// What rd gets, for an MMI instruction compiled: from rs and rt (an
+/// operation, or a shuffle of rt's and rs's lanes), or rt shifted by sa.
+pub(super) enum MmiOp {
+    Binary(u32),
+    Nor,
+    /// `i8x16.shuffle`'s lanes: 0 to 15 rt's bytes, 16 to 31 rs's.
+    Shuffle([u8; 16]),
+    Shift(u32),
+}
+
+/// The MMI instructions with an exact SIMD equivalent (lanes added,
+/// compared, interleaved, packed, shifted, reordered...), by function and
+/// sa; None for the others (the 32-bit saturating ones, PABS, HI and
+/// LO's).
+pub(super) fn mmi_op(funct: u32, sa: u32) -> Option<MmiOp> {
+    use MmiOp::{Binary, Shift, Shuffle};
+    Some(match (funct, sa) {
+        (0x08, 0x00) => Binary(simd::I32X4_ADD),
+        (0x08, 0x01) => Binary(simd::I32X4_SUB),
+        (0x08, 0x02) => Binary(simd::I32X4_GT_S),
+        (0x08, 0x03) => Binary(simd::I32X4_MAX_S),
+        (0x08, 0x04) => Binary(simd::I16X8_ADD),
+        (0x08, 0x05) => Binary(simd::I16X8_SUB),
+        (0x08, 0x06) => Binary(simd::I16X8_GT_S),
+        (0x08, 0x07) => Binary(simd::I16X8_MAX_S),
+        (0x08, 0x08) => Binary(simd::I8X16_ADD),
+        (0x08, 0x09) => Binary(simd::I8X16_SUB),
+        (0x08, 0x0A) => Binary(simd::I8X16_GT_S),
+        (0x08, 0x12) => Shuffle(interleave(4, false)),
+        (0x08, 0x13) => Shuffle(pack(4)),
+        (0x08, 0x14) => Binary(simd::I16X8_ADD_SAT_S),
+        (0x08, 0x15) => Binary(simd::I16X8_SUB_SAT_S),
+        (0x08, 0x16) => Shuffle(interleave(2, false)),
+        (0x08, 0x17) => Shuffle(pack(2)),
+        (0x08, 0x18) => Binary(simd::I8X16_ADD_SAT_S),
+        (0x08, 0x19) => Binary(simd::I8X16_SUB_SAT_S),
+        (0x08, 0x1A) => Shuffle(interleave(1, false)),
+        (0x08, 0x1B) => Shuffle(pack(1)),
+        (0x28, 0x02) => Binary(simd::I32X4_EQ),
+        (0x28, 0x03) => Binary(simd::I32X4_MIN_S),
+        (0x28, 0x06) => Binary(simd::I16X8_EQ),
+        (0x28, 0x07) => Binary(simd::I16X8_MIN_S),
+        (0x28, 0x0A) => Binary(simd::I8X16_EQ),
+        (0x28, 0x12) => Shuffle(interleave(4, true)),
+        (0x28, 0x14) => Binary(simd::I16X8_ADD_SAT_U),
+        (0x28, 0x15) => Binary(simd::I16X8_SUB_SAT_U),
+        (0x28, 0x16) => Shuffle(interleave(2, true)),
+        (0x28, 0x18) => Binary(simd::I8X16_ADD_SAT_U),
+        (0x28, 0x19) => Binary(simd::I8X16_SUB_SAT_U),
+        (0x28, 0x1A) => Shuffle(interleave(1, true)),
+        // PCPYLD: rt's lower doubleword, then rs's.
+        (0x09, 0x0E) => Shuffle(lanes(8, [(0, 0), (1, 0)])),
+        (0x09, 0x12) => Binary(simd::AND),
+        (0x09, 0x13) => Binary(simd::XOR),
+        // PCPYUD: rs's upper doubleword, then rt's.
+        (0x29, 0x0E) => Shuffle(lanes(8, [(1, 1), (0, 1)])),
+        (0x29, 0x12) => Binary(simd::OR),
+        (0x29, 0x13) => MmiOp::Nor,
+        (0x34, _) => Shift(simd::I16X8_SHL),
+        (0x36, _) => Shift(simd::I16X8_SHR_U),
+        (0x37, _) => Shift(simd::I16X8_SHR_S),
+        (0x3C, _) => Shift(simd::I32X4_SHL),
+        (0x3E, _) => Shift(simd::I32X4_SHR_U),
+        (0x3F, _) => Shift(simd::I32X4_SHR_S),
+        // PINTH: rt's lower halves with rs's upper ones; PEXEH, PREVH,
+        // PEXEW, PROT3W: rt's lanes reordered.
+        (0x09, 0x0A) => Shuffle(lanes(
+            2,
+            [(0, 0), (1, 4), (0, 1), (1, 5), (0, 2), (1, 6), (0, 3), (1, 7)],
+        )),
+        (0x09, 0x1A) => Shuffle(lanes(
+            2,
+            [(0, 2), (0, 1), (0, 0), (0, 3), (0, 6), (0, 5), (0, 4), (0, 7)],
+        )),
+        (0x09, 0x1B) => Shuffle(lanes(
+            2,
+            [(0, 3), (0, 2), (0, 1), (0, 0), (0, 7), (0, 6), (0, 5), (0, 4)],
+        )),
+        (0x09, 0x1E) => Shuffle(lanes(4, [(0, 2), (0, 1), (0, 0), (0, 3)])),
+        (0x09, 0x1F) => Shuffle(lanes(4, [(0, 1), (0, 2), (0, 0), (0, 3)])),
+        // PINTEH: the even halves of rt and rs, interleaved; PEXCH,
+        // PCPYH, PEXCW: rt's lanes reordered.
+        (0x29, 0x0A) => Shuffle(lanes(
+            2,
+            [(0, 0), (1, 0), (0, 2), (1, 2), (0, 4), (1, 4), (0, 6), (1, 6)],
+        )),
+        (0x29, 0x1A) => Shuffle(lanes(
+            2,
+            [(0, 0), (0, 2), (0, 1), (0, 3), (0, 4), (0, 6), (0, 5), (0, 7)],
+        )),
+        (0x29, 0x1B) => Shuffle(lanes(
+            2,
+            [(0, 0), (0, 0), (0, 0), (0, 0), (0, 4), (0, 4), (0, 4), (0, 4)],
+        )),
+        (0x29, 0x1E) => Shuffle(lanes(4, [(0, 0), (0, 2), (0, 1), (0, 3)])),
+        _ => return None,
+    })
+}
+
 /// An `i8x16.shuffle` of rt (first) and rs: lane k of the result (of
 /// `size` bytes) is lane `lane` of rt (`src` 0) or rs (1).
 fn lanes<const N: usize>(size: usize, map: [(u8, u8); N]) -> [u8; 16] {
@@ -617,73 +716,17 @@ impl Gen {
         wasm::uleb(&mut self.code.bytes, u64::from(gpr(r)));
     }
 
-    /// Compiles the MMI instructions with an exact SIMD equivalent (lanes
-    /// added, compared, interleaved, packed, shifted...); false for the
-    /// others (the 32-bit saturating ones, PABS, HI and LO's).
+    /// Compiles the MMI instructions with an exact SIMD equivalent
+    /// (`mmi_op`); false for the others.
     fn mmi(&mut self, i: u32) -> bool {
         let rs = (i >> 21) & 31;
         let rt = (i >> 16) & 31;
         let rd = (i >> 11) & 31;
         let sa = (i >> 6) & 31;
-        // What rd gets: from rs and rt (an operation, or a shuffle of rt's
-        // and rs's lanes), or rt shifted by sa.
-        enum Op {
-            Binary(u32),
-            Nor,
-            Shuffle([u8; 16]),
-            Shift(u32),
-        }
-        use Op::{Binary, Shift, Shuffle};
-        let op = match (i & 0x3F, sa) {
-            (0x08, 0x00) => Binary(simd::I32X4_ADD),
-            (0x08, 0x01) => Binary(simd::I32X4_SUB),
-            (0x08, 0x02) => Binary(simd::I32X4_GT_S),
-            (0x08, 0x03) => Binary(simd::I32X4_MAX_S),
-            (0x08, 0x04) => Binary(simd::I16X8_ADD),
-            (0x08, 0x05) => Binary(simd::I16X8_SUB),
-            (0x08, 0x06) => Binary(simd::I16X8_GT_S),
-            (0x08, 0x07) => Binary(simd::I16X8_MAX_S),
-            (0x08, 0x08) => Binary(simd::I8X16_ADD),
-            (0x08, 0x09) => Binary(simd::I8X16_SUB),
-            (0x08, 0x0A) => Binary(simd::I8X16_GT_S),
-            (0x08, 0x12) => Shuffle(interleave(4, false)),
-            (0x08, 0x13) => Shuffle(pack(4)),
-            (0x08, 0x14) => Binary(simd::I16X8_ADD_SAT_S),
-            (0x08, 0x15) => Binary(simd::I16X8_SUB_SAT_S),
-            (0x08, 0x16) => Shuffle(interleave(2, false)),
-            (0x08, 0x17) => Shuffle(pack(2)),
-            (0x08, 0x18) => Binary(simd::I8X16_ADD_SAT_S),
-            (0x08, 0x19) => Binary(simd::I8X16_SUB_SAT_S),
-            (0x08, 0x1A) => Shuffle(interleave(1, false)),
-            (0x08, 0x1B) => Shuffle(pack(1)),
-            (0x28, 0x02) => Binary(simd::I32X4_EQ),
-            (0x28, 0x03) => Binary(simd::I32X4_MIN_S),
-            (0x28, 0x06) => Binary(simd::I16X8_EQ),
-            (0x28, 0x07) => Binary(simd::I16X8_MIN_S),
-            (0x28, 0x0A) => Binary(simd::I8X16_EQ),
-            (0x28, 0x12) => Shuffle(interleave(4, true)),
-            (0x28, 0x14) => Binary(simd::I16X8_ADD_SAT_U),
-            (0x28, 0x15) => Binary(simd::I16X8_SUB_SAT_U),
-            (0x28, 0x16) => Shuffle(interleave(2, true)),
-            (0x28, 0x18) => Binary(simd::I8X16_ADD_SAT_U),
-            (0x28, 0x19) => Binary(simd::I8X16_SUB_SAT_U),
-            (0x28, 0x1A) => Shuffle(interleave(1, true)),
-            // PCPYLD: rt's lower doubleword, then rs's.
-            (0x09, 0x0E) => Shuffle(lanes(8, [(0, 0), (1, 0)])),
-            (0x09, 0x12) => Binary(simd::AND),
-            (0x09, 0x13) => Binary(simd::XOR),
-            // PCPYUD: rs's upper doubleword, then rt's.
-            (0x29, 0x0E) => Shuffle(lanes(8, [(1, 1), (0, 1)])),
-            (0x29, 0x12) => Binary(simd::OR),
-            (0x29, 0x13) => Op::Nor,
-            (0x34, _) => Shift(simd::I16X8_SHL),
-            (0x36, _) => Shift(simd::I16X8_SHR_U),
-            (0x37, _) => Shift(simd::I16X8_SHR_S),
-            (0x3C, _) => Shift(simd::I32X4_SHL),
-            (0x3E, _) => Shift(simd::I32X4_SHR_U),
-            (0x3F, _) => Shift(simd::I32X4_SHR_S),
-            _ => return false,
+        let Some(op) = mmi_op(i & 0x3F, sa) else {
+            return false;
         };
+        use MmiOp::{Binary, Shift, Shuffle};
         if rd == 0 {
             return true;
         }
@@ -694,7 +737,7 @@ impl Gen {
                 self.get128(rt);
                 self.simd(o);
             }
-            Op::Nor => {
+            MmiOp::Nor => {
                 self.get128(rs);
                 self.get128(rt);
                 self.simd(simd::OR);

@@ -151,6 +151,13 @@ fn mmi_instructions() {
         words.push(mmi(0x09, sa));
         words.push(mmi(0x29, sa));
     }
+    // PINTH, PEXEH, PREVH, PEXEW, PROT3W; PINTEH, PEXCH, PCPYH, PEXCW.
+    for sa in [0x0A, 0x1A, 0x1B, 0x1E, 0x1F] {
+        words.push(mmi(0x09, sa));
+    }
+    for sa in [0x0A, 0x1A, 0x1B, 0x1E] {
+        words.push(mmi(0x29, sa));
+    }
     for funct in [0x34, 0x36, 0x37, 0x3C, 0x3E, 0x3F] {
         words.push(mmi(funct, 7));
     }
@@ -236,4 +243,41 @@ fn idle_loops_stay_with_the_interpreter() {
     // Not an idle loop: compiled.
     let c = compiled(vec![0, 0, beq_back, 0]);
     assert_eq!(c.words, 4);
+}
+
+/// The MMI shuffles compiled (`mmi_op`) do what the interpreter does, on
+/// random registers.
+#[test]
+fn mmi_shuffles_are_the_interpreters() {
+    use super::compile::{MmiOp, mmi_op};
+    use crate::bus::Bus;
+    use crate::ee::Ee;
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    let mut rand = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        u128::from(seed) << 64 | u128::from(seed.rotate_left(17))
+    };
+    let mut bus = Bus::new(&[]);
+    let mut shuffles = 0;
+    for funct in [0x08, 0x09, 0x28, 0x29] {
+        for sa in 0..32 {
+            let Some(MmiOp::Shuffle(map)) = mmi_op(funct, sa) else {
+                continue;
+            };
+            shuffles += 1;
+            for _ in 0..20 {
+                let mut ee = Ee::new();
+                let (s, t) = (rand(), rand());
+                ee.gpr[5] = s;
+                ee.gpr[6] = t;
+                ee.execute((0x1C << 26) | r(5, 6, 4, sa, funct), &mut bus);
+                let both: Vec<u8> = t.to_le_bytes().into_iter().chain(s.to_le_bytes()).collect();
+                let want = u128::from_le_bytes(map.map(|k| both[k as usize]));
+                assert_eq!(ee.gpr[4], want, "funct {funct:#x} sa {sa:#x}: {:#034x} {:#034x}", s, t);
+            }
+        }
+    }
+    assert_eq!(shuffles, 20);
 }

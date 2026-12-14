@@ -463,6 +463,77 @@ mod tests {
         }
     }
 
+    /// Path 3's quadwords in chunks (`write_bytes`, DMA in bulk) do what
+    /// they do one by one: here, and forwarded to a GS elsewhere.
+    #[test]
+    fn bytes_are_quadwords() {
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut rand = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        for round in 0..50 {
+            // Packets: PACKED (A+D to SIGNAL, FINISH, LABEL and others among
+            // them), REGLIST, IMAGE.
+            let mut q = Vec::new();
+            for _ in 0..12 {
+                let nloop = rand(6) as u128;
+                let format = rand(3) as u128;
+                let nreg = rand(4) as u128 + 1;
+                let regs = (0..nreg).fold(0u128, |a, k| {
+                    a | u128::from([0xE, 0xE, 0x1, 0x5][rand(4) as usize] as u8) << (4 * k)
+                });
+                q.push(nloop | (rand(2) as u128) << 15 | format << 58 | nreg << 60 | regs << 64);
+                let words = match format {
+                    0 => nloop * nreg,
+                    1 => (nloop * nreg).div_ceil(2),
+                    _ => nloop,
+                };
+                for _ in 0..words {
+                    let r = [reg::SIGNAL, reg::FINISH, reg::LABEL, reg::RGBAQ][rand(4) as usize];
+                    q.push(u128::from(rand(u64::MAX)) | u128::from(r) << 64 | u128::from(rand(u64::MAX)) << 72);
+                }
+            }
+            let bytes: Vec<u8> = q.iter().flat_map(|q| q.to_le_bytes()).collect();
+            for forward in [false, true] {
+                let (mut one, mut bulk) = (Gif::default(), Gif::default());
+                one.set_forward(forward);
+                bulk.set_forward(forward);
+                let (mut one_gs, mut bulk_gs) = (Gs::default(), Gs::default());
+                for &x in &q {
+                    one.write(2, x, &mut one_gs);
+                }
+                let mut at = 0;
+                while at < q.len() {
+                    let n = (rand(9) as usize + 1).min(q.len() - at);
+                    bulk.write_bytes(2, &bytes[16 * at..16 * (at + n)], &mut bulk_gs);
+                    at += n;
+                }
+                let state = |g: &Gif, gs: &Gs| (postcard::to_allocvec(g).unwrap(), postcard::to_allocvec(gs).unwrap());
+                assert!(
+                    state(&one, &one_gs) == state(&bulk, &bulk_gs),
+                    "round {round}, forward {forward}: differs"
+                );
+                if forward {
+                    // The GS elsewhere gets the same.
+                    let replay = |g: &mut Gif| {
+                        let mut records = Vec::new();
+                        g.forward_to(&mut records);
+                        let (mut gif, mut gs) = (Gif::default(), Gs::default());
+                        crate::vu1q::replay_forwarded(&records, &mut gif, &mut gs, &mut |_, _| Ok(Vec::new())).unwrap();
+                        state(&gif, &gs)
+                    };
+                    assert!(
+                        replay(&mut one) == replay(&mut bulk),
+                        "round {round}: forwarded differs"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn packed_sprite() {
         let mut gs = Gs::default();
