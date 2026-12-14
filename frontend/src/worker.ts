@@ -6,7 +6,7 @@ import init, { Emulator } from "./wasm/texel_web.js";
 import type { Ps2Emulator } from "./wasm/texel_web_ps2.js";
 import { RING_FRAMES, Ring } from "./audio";
 import type { FromDrawer, ToDrawer } from "./draw-worker";
-import { OPS_BYTES, Pipe, RECORDS_BYTES, Vu1Link } from "./vu1-pipe";
+import { GS_DATA_BYTES, OPS_BYTES, Pipe, RECORDS_BYTES, Vu1Link } from "./vu1-pipe";
 import { GsClient } from "./gs-client";
 import type { ToGs } from "./gs-worker";
 import type { ToVu1 } from "./vu1-worker";
@@ -247,15 +247,19 @@ async function startVu1Worker(ps2emu: Ps2Emulator) {
   if (!globalThis.crossOriginIsolated || navigator.hardwareConcurrency < 4) return;
   const ops = Pipe.create(OPS_BYTES);
   const records = Pipe.create(RECORDS_BYTES);
+  // With the GS in a worker, VU1's GIF data goes there directly.
+  const gsData = gsClient ? Pipe.create(GS_DATA_BYTES) : undefined;
   const worker = new Worker(new URL("./vu1-worker.ts", import.meta.url), { type: "module" });
   const loaded = new Promise<void>((resolve) => (worker.onmessage = () => resolve()));
-  worker.postMessage({ ops, records, compiler: compiled !== null } satisfies ToVu1);
+  worker.postMessage({ ops, records, compiler: compiled !== null, gsData } satisfies ToVu1);
   await loaded;
   worker.onmessage = null;
+  if (gsData) gsClient?.attachVu1(gsData);
   const link = new Vu1Link(ops, records);
   ps2emu.setVu1Worker(
     (batch: Uint8Array) => link.send(batch),
     () => link.wait(),
+    gsData !== undefined,
   );
 }
 

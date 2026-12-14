@@ -222,13 +222,22 @@ impl Ps2Emulator {
     /// Runs VU1 in another worker from now on: `send(batch)` hands it a
     /// batch of operations (a Uint8Array), `wait()` waits for those sent
     /// to have run and returns what they recorded (see `vu1-pipe.ts`).
+    /// `direct`: VU1's worker sends its GIF data to the GS worker itself
+    /// (`Vu1Worker::setSplit`), which needs one (`setGsWorker` first).
     #[wasm_bindgen(js_name = setVu1Worker)]
-    pub fn set_vu1_worker(&mut self, send: js_sys::Function, wait: js_sys::Function) {
+    pub fn set_vu1_worker(&mut self, send: js_sys::Function, wait: js_sys::Function, direct: Option<bool>) {
         self.ps2.settle();
         let b = &mut self.ps2.bus;
         b.vu1q.take_backend();
-        b.vu1q
-            .set_backend(Some(Box::new(JsVu1 { send, wait })), &b.vu1, &b.gif, &b.vif1);
+        let direct = direct.unwrap_or(false) && b.gif.forwards();
+        let backend = JsVu1 {
+            send,
+            wait,
+            direct,
+            sent: 0,
+            given: 0,
+        };
+        b.vu1q.set_backend(Some(Box::new(backend)), &b.vu1, &b.gif, &b.vif1);
     }
 
     /// What the VUs' compiler did, for diagnostics.
@@ -607,6 +616,12 @@ impl Ps2Emulator {
 struct JsVu1 {
     send: js_sys::Function,
     wait: js_sys::Function,
+    /// VU1's worker sends its GIF data to the GS worker itself: the
+    /// records say where it goes (`rec::VU1`), from the batches sent and
+    /// those whose records were given (counted from 1).
+    direct: bool,
+    sent: u32,
+    given: u32,
 }
 
 impl texel_ps2::vu1q::Vu1Backend for JsVu1 {
@@ -626,6 +641,7 @@ impl texel_ps2::vu1q::Vu1Backend for JsVu1 {
         self.send
             .call1(&JsValue::NULL, &view)
             .expect("VU1's worker took no batch");
+        self.sent = self.sent.wrapping_add(1);
     }
 
     fn wait(&mut self) -> Vec<u8> {
@@ -633,8 +649,29 @@ impl texel_ps2::vu1q::Vu1Backend for JsVu1 {
         // A Uint8Array already (`Vu1Link.wait`): copied once, into this
         // module's memory (`Uint8Array::new` would copy it in JavaScript
         // first).
-        records.unchecked_into::<js_sys::Uint8Array>().to_vec()
+        let mut records = records.unchecked_into::<js_sys::Uint8Array>().to_vec();
+        if self.direct && self.sent != self.given {
+            texel_ps2::vu1q::mark_vu1(&mut records, self.given.wrapping_add(1), self.sent);
+            self.given = self.sent;
+        }
+        records
     }
+
+    fn dropped(&mut self) {
+        self.given = self.sent;
+    }
+}
+
+/// A view of this module's memory where `bytes` are (an address and a
+/// length, no unsafe code): valid while no WebAssembly runs (which could
+/// grow the memory, detaching it, or change the bytes).
+fn memory_view(bytes: &[u8]) -> js_sys::Uint8Array {
+    let memory: js_sys::WebAssembly::Memory = wasm_bindgen::memory().unchecked_into();
+    js_sys::Uint8Array::new_with_byte_offset_and_length(
+        &memory.buffer(),
+        bytes.as_ptr() as usize as u32,
+        bytes.len() as u32,
+    )
 }
 
 /// VU1 for another worker (see `Ps2Emulator::setVu1Worker`): runs the
@@ -673,12 +710,21 @@ impl Vu1Worker {
     /// here meanwhile; valid until the next batch).
     pub fn process(&mut self, batch: &[u8]) -> js_sys::Uint8Array {
         let records = self.engine.process_in_place(batch);
-        let memory: js_sys::WebAssembly::Memory = wasm_bindgen::memory().unchecked_into();
-        js_sys::Uint8Array::new_with_byte_offset_and_length(
-            &memory.buffer(),
-            records.as_ptr() as usize as u32,
-            records.len() as u32,
-        )
+        memory_view(records)
+    }
+
+    /// The GIF data goes to the GS worker directly (`gsData`), not with the
+    /// records (see `Ps2Emulator::setVu1Worker`'s `direct`).
+    #[wasm_bindgen(js_name = setSplit)]
+    pub fn set_split(&mut self, on: bool) {
+        self.engine.set_split(on);
+    }
+
+    /// The last batch's GIF data (`setSplit`), as `process` gives its
+    /// records: a view, valid until the next batch.
+    #[wasm_bindgen(js_name = gsData)]
+    pub fn gs_data(&self) -> js_sys::Uint8Array {
+        memory_view(self.engine.gs_data())
     }
 
     /// What the compiler did, for diagnostics.
@@ -711,11 +757,22 @@ pub struct GsWorker {
     /// recording for the GPU).
     gif: texel_ps2::gif::Gif,
     gs: texel_ps2::gs::Gs,
+    /// Gives the GIF data of VU1's worker's batches `first` to `upto`
+    /// (`setVu1Source`).
+    vu1: Option<js_sys::Function>,
 }
 
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen]
 impl GsWorker {
+    /// Where VU1's GIF data comes from when VU1's worker sends it here:
+    /// `(first, upto) => Uint8Array`, the data of its batches `first` to
+    /// `upto` (see `vu1q::rec::VU1`).
+    #[wasm_bindgen(js_name = setVu1Source)]
+    pub fn set_vu1_source(&mut self, source: js_sys::Function) {
+        self.vu1 = Some(source);
+    }
+
     /// On the GPU, showing pictures on `canvas` (which must have no context
     /// yet): fails without WebGPU.
     pub async fn create(canvas: web_sys::OffscreenCanvas) -> Result<GsWorker, JsError> {
@@ -727,6 +784,7 @@ impl GsWorker {
             privileged: Default::default(),
             gif: Default::default(),
             gs: Self::recording_gs(),
+            vu1: None,
         })
     }
 
@@ -747,7 +805,16 @@ impl GsWorker {
                 for (r, b) in self.privileged.regs.iter_mut().zip(regs.as_chunks::<8>().0) {
                     *r = u64::from_le_bytes(*b);
                 }
-                texel_ps2::vu1q::replay_forwarded(stream, &mut self.gif, &mut self.gs).map_err(|e| JsError::new(&e))?;
+                let source = &self.vu1;
+                let mut vu1 = |first: u32, upto: u32| -> Result<Vec<u8>, String> {
+                    let f = source.as_ref().ok_or("VU1's data, from nowhere")?;
+                    let data = f
+                        .call2(&JsValue::NULL, &first.into(), &upto.into())
+                        .map_err(|e| format!("VU1's data: {e:?}"))?;
+                    Ok(data.unchecked_into::<js_sys::Uint8Array>().to_vec())
+                };
+                texel_ps2::vu1q::replay_forwarded(stream, &mut self.gif, &mut self.gs, &mut vu1)
+                    .map_err(|e| JsError::new(&e))?;
                 self.gpu.submit(self.gs.commands(), self.gs.draw_sets());
                 self.gs.clear_commands();
             }

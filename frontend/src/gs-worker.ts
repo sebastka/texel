@@ -10,6 +10,7 @@
 
 import init, { GsWorker } from "./wasm/texel_web_ps2.js";
 import { type Painter, painter as makePainter } from "./paint";
+import { Vu1Data } from "./vu1-pipe";
 
 export type ToGs =
   | { type: "start"; canvas: OffscreenCanvas }
@@ -21,6 +22,9 @@ export type ToGs =
   | { type: "present"; width: number; height: number; smooth: boolean }
   /** GS memory and the CLUT wanted (a save state). */
   | { type: "read"; id: number }
+  /** VU1's worker sends its GIF data here directly, through this pipe
+   * (vu1-pipe.ts's `Vu1Data`). */
+  | { type: "vu1"; data: SharedArrayBuffer }
   /** WebGPU failed here: a picture drawn in software, to paint. */
   | { type: "paint"; pixels: ArrayBuffer; width: number; height: number; viewport: { width: number; height: number }; smooth: boolean };
 
@@ -40,6 +44,7 @@ const post = (msg: FromGs, transfer: Transferable[] = []) => scope.postMessage(m
 let gs: GsWorker | null = null;
 let canvas: OffscreenCanvas | null = null;
 let painter: Painter | null = null;
+let vu1Data: Vu1Data | null = null;
 /** Messages that came while starting, taken once started. */
 let waiting: ToGs[] | null = [];
 
@@ -59,7 +64,15 @@ async function start(msg: Extract<ToGs, { type: "start" }>) {
 }
 
 function handle(msg: ToGs) {
+  // VU1's data out of its pipe, so that VU1's worker never waits for room.
+  vu1Data?.drain();
   switch (msg.type) {
+    case "vu1": {
+      const data = new Vu1Data(msg.data);
+      vu1Data = data;
+      gs?.setVu1Source((first: number, upto: number) => data.take(first, upto));
+      break;
+    }
     case "message":
       try {
         gs?.apply(new Uint8Array(msg.data, 0, msg.length));

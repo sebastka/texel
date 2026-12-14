@@ -107,9 +107,12 @@ export class Pipe {
   }
 }
 
-/** Pipe sizes: batches are about 64 KiB; records can be ten times that. */
+/** Pipe sizes: batches are about 64 KiB; records can be ten times that.
+ * VU1's GIF data, when it goes to the GS worker directly, waits there for
+ * the frame that places it (up to a few frames' worth). */
 export const OPS_BYTES = 4 << 20;
 export const RECORDS_BYTES = 16 << 20;
+export const GS_DATA_BYTES = 64 << 20;
 
 /** The emulation worker's end: the core's `setVu1Worker(send, wait)`. */
 export class Vu1Link {
@@ -191,11 +194,88 @@ export class Vu1Link {
   }
 }
 
+/** The GS worker's end of VU1's GIF data, when VU1's worker sends it there
+ * directly (`serve`'s `gsData`): each batch's, numbered from 1, in order. */
+export class Vu1Data {
+  private readonly pipe: Pipe;
+  /** Bytes taken from the pipe, not handed over yet: whole batches
+   * (number, length, data) and the start of the next. */
+  private buf = new Uint8Array(1 << 20);
+  private len = 0;
+  /** The last batch handed over (or dropped). */
+  private last = 0;
+
+  constructor(buffer: SharedArrayBuffer) {
+    this.pipe = new Pipe(buffer);
+  }
+
+  /** Takes what is in the pipe, waiting for nothing (so that VU1's worker
+   * never waits for room while this one waits for a frame). */
+  drain(): void {
+    for (;;) {
+      const used = this.pipe.used();
+      if (used === 0) return;
+      if (this.buf.length - this.len < used) {
+        const bigger = new Uint8Array(Math.max(this.buf.length * 2, this.len + used));
+        bigger.set(this.buf.subarray(0, this.len));
+        this.buf = bigger;
+      }
+      this.len += this.pipe.take(this.buf.subarray(this.len));
+    }
+  }
+
+  /** The data of batches `first` to `upto`, those before `first` dropped;
+   * waits for them (VU1's worker sent them before the emulation worker
+   * could place them). */
+  take(first: number, upto: number): Uint8Array {
+    const parts: Uint8Array[] = [];
+    let size = 0;
+    let at = 0;
+    while (this.last < upto) {
+      const view = new DataView(this.buf.buffer, this.buf.byteOffset);
+      if (this.len - at >= 8 && this.len - at >= 8 + view.getUint32(at + 4, true)) {
+        const n = view.getUint32(at, true);
+        const length = view.getUint32(at + 4, true);
+        if (n >= first) {
+          parts.push(this.buf.slice(at + 8, at + 8 + length));
+          size += length;
+        }
+        this.last = n;
+        at += 8 + length;
+        continue;
+      }
+      const seen = this.pipe.signal();
+      const before = this.len;
+      this.drain();
+      if (this.len === before) this.pipe.waitSignal(seen);
+    }
+    this.buf.copyWithin(0, at, this.len);
+    this.len -= at;
+    const out = new Uint8Array(size);
+    let off = 0;
+    for (const p of parts) {
+      out.set(p, off);
+      off += p.length;
+    }
+    return out;
+  }
+}
+
 /** VU1's worker's end: runs batches as they come, forever (until one
- * fails: the emulation worker's wait throws then). */
-export function serve(ops: SharedArrayBuffer, records: SharedArrayBuffer, process: (batch: Uint8Array) => Uint8Array): never {
+ * fails: the emulation worker's wait throws then). With `gsData`, each
+ * batch's GIF data goes to the GS worker through that pipe (see `Vu1Data`)
+ * before its records go back. */
+export function serve(
+  ops: SharedArrayBuffer,
+  records: SharedArrayBuffer,
+  process: (batch: Uint8Array) => Uint8Array,
+  gsData?: { pipe: SharedArrayBuffer; last: () => Uint8Array },
+): never {
   const input = new Pipe(ops);
   const output = new Pipe(records);
+  const toGs = gsData ? new Pipe(gsData.pipe) : null;
+  const gsHead = new Uint8Array(8);
+  let batches = 0;
   const head = new Uint8Array(4);
   let busy = 0;
   try {
@@ -205,6 +285,16 @@ export function serve(ops: SharedArrayBuffer, records: SharedArrayBuffer, proces
       input.read(batch);
       const started = performance.now();
       const out = process(batch);
+      if (toGs && gsData) {
+        // A view of VU1's worker's memory: written before anything runs
+        // there again.
+        const data = gsData.last();
+        batches++;
+        new DataView(gsHead.buffer).setUint32(0, batches, true);
+        new DataView(gsHead.buffer).setUint32(4, data.length, true);
+        toGs.write(gsHead);
+        toGs.write(data);
+      }
       busy += performance.now() - started;
       Atomics.store(output.h, BUSY, Math.round(busy));
       output.write(out);

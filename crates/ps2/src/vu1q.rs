@@ -60,6 +60,14 @@ mod rec {
     pub const KICK_END: u8 = 2;
     /// VU1's state: u32 n, n bytes (postcard).
     pub const STATE: u8 = 3;
+    /// The GS's SIGNAL, FINISH or LABEL written by VU1's GIF data, when
+    /// that data goes to the GS directly (`Vu1Engine::set_split`): u8
+    /// register, u64 value.
+    pub const REG: u8 = 4;
+    /// In a forwarded stream: the GIF data of VU1's engine's batches
+    /// `first` to `upto` (u32 each, counted from 1) goes here; batches
+    /// before `first` are dropped (their records were).
+    pub const VU1: u8 = 5;
 }
 
 /// A byte stream of tagged entries, consecutive ones of a kind merged.
@@ -150,6 +158,18 @@ impl Stream {
         self.tag(rec::KICK_END);
     }
 
+    pub(crate) fn reg(&mut self, r: u8, v: u64) {
+        self.tag(rec::REG);
+        self.buf.push(r);
+        self.put(&v.to_le_bytes());
+    }
+
+    pub(crate) fn vu1(&mut self, first: u32, upto: u32) {
+        self.tag(rec::VU1);
+        self.put(&first.to_le_bytes());
+        self.put(&upto.to_le_bytes());
+    }
+
     fn sized(&mut self, tag: u8, bytes: &[u8]) {
         self.tag(tag);
         self.put(&(bytes.len() as u32).to_le_bytes());
@@ -174,6 +194,9 @@ impl<'a> Reader<'a> {
     }
     fn u32(&mut self) -> u32 {
         u32::from_le_bytes(self.bytes(4).try_into().expect("4 bytes"))
+    }
+    fn u64(&mut self) -> u64 {
+        u64::from_le_bytes(self.bytes(8).try_into().expect("8 bytes"))
     }
 }
 
@@ -258,16 +281,47 @@ fn replay(records: &[u8], vu: &mut Vu, gif: &mut Gif, gs: &mut Gs) {
                 let n = r.u32() as usize;
                 install(vu, postcard::from_bytes(r.bytes(n)).expect("a state from the engine"));
             }
+            rec::REG => {
+                let reg = r.u8();
+                gs.write_reg(reg, r.u64());
+            }
+            rec::VU1 => {
+                let first = r.u32();
+                gif.forward_vu1(first, r.u32());
+            }
             t => panic!("VU1 queue: unknown record {t}"),
         }
     }
 }
 
-/// What a GIF forwarded (`Gif::forward_to`), to this GIF and GS.
-pub fn replay_forwarded(records: &[u8], gif: &mut Gif, gs: &mut Gs) -> Result<(), String> {
+/// Adds to `records` (an engine's, split: see `Vu1Engine::set_split`)
+/// where the GIF data of its batches `first` to `upto` goes.
+pub fn mark_vu1(records: &mut Vec<u8>, first: u32, upto: u32) {
+    let mut s = Stream {
+        buf: std::mem::take(records),
+        run: None,
+    };
+    s.vu1(first, upto);
+    *records = s.buf;
+}
+
+/// What a GIF forwarded (`Gif::forward_to`), to this GIF and GS; `vu1`
+/// gives the GIF data of VU1's engine's batches `first` to `upto` (see
+/// `rec::VU1`), records of paths and packet ends.
+pub fn replay_forwarded(
+    records: &[u8],
+    gif: &mut Gif,
+    gs: &mut Gs,
+    vu1: &mut dyn FnMut(u32, u32) -> Result<Vec<u8>, String>,
+) -> Result<(), String> {
     let mut r = Reader(records);
     while !r.0.is_empty() {
         match r.u8() {
+            rec::VU1 if r.0.len() >= 8 => {
+                let first = r.u32();
+                let data = vu1(first, r.u32())?;
+                replay_forwarded(&data, gif, gs, &mut |_, _| Err("VU1's data within VU1's data".into()))?;
+            }
             rec::PATH if r.0.len() >= 5 => {
                 let path = r.u8() as usize;
                 let n = r.u32() as usize;
@@ -291,6 +345,9 @@ pub trait Vu1Backend {
     /// Waits for the batches sent to have run: what they recorded, in
     /// order.
     fn wait(&mut self) -> Vec<u8>;
+
+    /// What the last `wait` gave was dropped (a state loaded).
+    fn dropped(&mut self) {}
 }
 
 /// VU1, run apart from the machine (in a thread or worker of its own): its
@@ -308,6 +365,20 @@ pub struct Vu1Engine {
     /// GIF's stream each batch: both keep their room (a stream grown from
     /// nothing each batch copies itself over and over).
     records: Vec<u8>,
+    /// When set (`set_split`): the batches' GIF data goes to the GS
+    /// directly (`gs_data`), the records keeping the rest.
+    split: Option<Split>,
+}
+
+/// A batch's records, split: the GIF data, for the GS; the rest (VU1's
+/// state, the GS registers the EE side sees), for the EE side.
+#[derive(Default)]
+struct Split {
+    gs: Vec<u8>,
+    rest: Stream,
+    /// The records are all GIF data (no state in them): they are the GS's,
+    /// not copied into `gs`.
+    whole: bool,
 }
 
 impl Default for Vu1Engine {
@@ -321,6 +392,7 @@ impl Default for Vu1Engine {
             vif: Vif::new(1),
             words: Vec::new(),
             records: Vec::new(),
+            split: None,
         }
     }
 }
@@ -331,8 +403,38 @@ impl Vu1Engine {
         self.process_in_place(batch).to_vec()
     }
 
+    /// From now on, the GIF data recorded goes apart (`gs_data`): to the
+    /// GS directly, which `rec::VU1` records in the EE side's GIF stream
+    /// (`Gif::forward_vu1`) place; the records keep VU1's state and the GS's
+    /// SIGNAL, FINISH and LABEL writes (`rec::REG`), which the EE side's GS
+    /// needs.
+    pub fn set_split(&mut self, on: bool) {
+        self.split = on.then(Split::default);
+    }
+
+    /// The GIF data of the last batch (`set_split`), valid until the next.
+    pub fn gs_data(&self) -> &[u8] {
+        match &self.split {
+            Some(s) if s.whole => &self.records,
+            Some(s) => &s.gs,
+            None => &[],
+        }
+    }
+
     /// Runs a batch: what it recorded, valid until the next batch.
     pub fn process_in_place(&mut self, batch: &[u8]) -> &[u8] {
+        // The packets as they stand, followed through the data (a state
+        // loaded first: as it has them).
+        let follower = self.split.is_some().then(|| match batch.first() {
+            Some(&op::LOAD) => {
+                let mut r = Reader(&batch[1..]);
+                let n = r.u32() as usize;
+                postcard::from_bytes::<(Vu, Gif, Vif)>(r.bytes(n))
+                    .map(|(_, g, _)| g.follower())
+                    .unwrap_or_default()
+            }
+            _ => self.gif.follower(),
+        });
         self.records.clear();
         if let Some(c) = self.gif.capture.as_mut() {
             c.run = None;
@@ -350,6 +452,43 @@ impl Vu1Engine {
         if let Some(c) = self.gif.capture.as_mut() {
             c.run = None;
             std::mem::swap(&mut c.buf, &mut self.records);
+        }
+        if let (Some(split), Some(mut follower)) = (self.split.as_mut(), follower) {
+            split.gs.clear();
+            split.rest.buf.clear();
+            split.rest.run = None;
+            split.whole = true;
+            let mut r = Reader(&self.records);
+            while !r.0.is_empty() {
+                let at = r.0;
+                let done = self.records.len() - at.len();
+                match r.u8() {
+                    rec::PATH => {
+                        let path = r.u8() as usize;
+                        let n = r.u32() as usize;
+                        let data = r.bytes(16 * n);
+                        follower.scan(path, data, &mut split.rest);
+                    }
+                    rec::KICK_END => follower.end_kick(),
+                    rec::STATE => {
+                        let n = r.u32() as usize;
+                        r.bytes(n);
+                        split.rest.put(&at[..at.len() - r.0.len()]);
+                        split.rest.run = None;
+                        if split.whole {
+                            // The GIF data before it, copied after all.
+                            split.whole = false;
+                            split.gs.extend_from_slice(&self.records[..done]);
+                        }
+                        continue;
+                    }
+                    t => panic!("VU1 engine: unknown record {t}"),
+                }
+                if !split.whole {
+                    split.gs.extend_from_slice(&at[..at.len() - r.0.len()]);
+                }
+            }
+            return &split.rest.buf;
         }
         &self.records
     }
@@ -571,6 +710,7 @@ impl Vu1Queue {
         let mut b = self.backend.take()?;
         if self.sent {
             b.wait();
+            b.dropped();
         }
         self.ops.take();
         self.sent = false;
@@ -868,6 +1008,99 @@ mod tests {
             runs.push((vu.data.to_vec(), bytes(&vu), bytes(&gif), bytes(&gs), bytes(&vif)));
         }
         assert!(runs[0].0[0x400..0x700].iter().any(|&b| b != 0), "the unpacks wrote");
+        assert_eq!(runs[0], runs[1]);
+    }
+
+    /// Batches' GIF data, by number.
+    type Data = std::rc::Rc<std::cell::RefCell<Vec<(u32, Vec<u8>)>>>;
+
+    /// An engine run here, its GIF data kept apart when split (as VU1's
+    /// worker sends it to the GS worker), numbered from 1.
+    struct Local {
+        engine: Vu1Engine,
+        records: Vec<u8>,
+        data: Data,
+        split: bool,
+        sent: u32,
+        given: u32,
+    }
+
+    impl Vu1Backend for Local {
+        fn send(&mut self, batch: Vec<u8>) {
+            let records = self.engine.process_in_place(&batch).to_vec();
+            self.records.extend(records);
+            self.sent += 1;
+            if self.split {
+                self.data.borrow_mut().push((self.sent, self.engine.gs_data().to_vec()));
+            }
+        }
+
+        fn wait(&mut self) -> Vec<u8> {
+            let mut records = std::mem::take(&mut self.records);
+            if self.split && self.sent != self.given {
+                mark_vu1(&mut records, self.given + 1, self.sent);
+                self.given = self.sent;
+            }
+            records
+        }
+    }
+
+    /// With the GS elsewhere, VU1's GIF data going there directly (split)
+    /// leaves both GSs as when it goes through the EE side's GIF: the EE
+    /// side's sees the same FINISH writes, the other the same data.
+    #[test]
+    fn split_matches_forwarded() {
+        let words = stream();
+        let mut runs = Vec::new();
+        for split in [false, true] {
+            let (mut vu, mut gif, mut gs, mut vif) = (Vu::new(1), Gif::default(), Gs::default(), Vif::new(1));
+            gif.set_forward(true);
+            let data = Data::default();
+            let mut engine = Vu1Engine::default();
+            engine.set_split(split);
+            let backend = Local {
+                engine,
+                records: Vec::new(),
+                data: std::rc::Rc::clone(&data),
+                split,
+                sent: 0,
+                given: 0,
+            };
+            let mut q = Vu1Queue::default();
+            q.set_backend(Some(Box::new(backend)), &vu, &gif, &vif);
+            let (mut far_gif, mut far_gs) = (Gif::default(), Gs::default());
+            let forward = |gif: &mut Gif, far_gif: &mut Gif, far_gs: &mut Gs| {
+                let mut stream = Vec::new();
+                gif.forward_to(&mut stream);
+                let data: &std::cell::RefCell<Vec<(u32, Vec<u8>)>> = &data;
+                replay_forwarded(&stream, far_gif, far_gs, &mut |first, upto| {
+                    let mut out = Vec::new();
+                    data.borrow_mut().retain(|(n, d)| {
+                        if (first..=upto).contains(n) {
+                            out.extend_from_slice(d);
+                        }
+                        *n > upto
+                    });
+                    Ok(out)
+                })
+                .unwrap();
+            };
+            for part in words.chunks(7) {
+                q.vif1(&mut vif, &mut vu, part);
+            }
+            q.feed(&mut vu).start_at(0);
+            q.run(&mut vu, &mut gif, &mut gs, Why::VBlank);
+            forward(&mut gif, &mut far_gif, &mut far_gs);
+            for part in words.chunks(5) {
+                q.vif1(&mut vif, &mut vu, part);
+            }
+            q.run(&mut vu, &mut gif, &mut gs, Why::Save);
+            forward(&mut gif, &mut far_gif, &mut far_gs);
+            assert_eq!(far_gif.qwords[0], 12, "each program kicked its two packets");
+            assert_eq!(far_gif.qwords[1], 4);
+            assert!(data.borrow().is_empty(), "all the data placed");
+            runs.push((bytes(&gs), bytes(&far_gif), bytes(&far_gs)));
+        }
         assert_eq!(runs[0], runs[1]);
     }
 }

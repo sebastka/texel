@@ -95,6 +95,25 @@ impl Gif {
             return;
         };
         f.path_bytes(path, bytes);
+        self.follow_bytes(path, bytes, &mut |r, v| gs.write_reg(r, v));
+    }
+
+    /// A copy following the same packets, sending nothing (see `scan`).
+    pub(crate) fn follower(&self) -> Gif {
+        Gif {
+            paths: self.paths,
+            ..Gif::default()
+        }
+    }
+
+    /// Follows quadwords on a path, as bytes, as `write_bytes` does, the
+    /// GS's SIGNAL, FINISH and LABEL writes found going to `out` as `REG`
+    /// records (`vu1q`): VU1's engine, its data going to the GS directly.
+    pub(crate) fn scan(&mut self, path: usize, bytes: &[u8], out: &mut crate::vu1q::Stream) {
+        self.follow_bytes(path, bytes, &mut |r, v| out.reg(r, v));
+    }
+
+    fn follow_bytes(&mut self, path: usize, bytes: &[u8], ad: &mut impl FnMut(u8, u64)) {
         let qwords = bytes.as_chunks::<16>().0;
         self.path = path;
         self.qwords[path] += qwords.len() as u64;
@@ -108,14 +127,14 @@ impl Gif {
                 k += n;
                 continue;
             }
-            self.follow(path, u128::from_le_bytes(qwords[k]), gs);
+            self.follow(path, u128::from_le_bytes(qwords[k]), ad);
             k += 1;
         }
     }
 
     /// The GS elsewhere: a quadword's place in its packet, and the GS's
     /// registers the EE sees (SIGNAL, FINISH, LABEL: A+D only).
-    fn follow(&mut self, path: usize, qword: u128, gs: &mut Gs) {
+    fn follow(&mut self, path: usize, qword: u128, ad: &mut impl FnMut(u8, u64)) {
         let p = &mut self.paths[path];
         if p.nloop == 0 {
             self.packets[path] += 1;
@@ -129,7 +148,7 @@ impl Gif {
                 if desc == 0xE {
                     let r = (qword >> 64) as u8;
                     if matches!(r, reg::SIGNAL | reg::FINISH | reg::LABEL) {
-                        gs.write_reg(r, qword as u64);
+                        ad(r, qword as u64);
                     }
                 }
             }
@@ -151,7 +170,7 @@ impl Gif {
         self.qwords[path] += 1;
         if let Some(f) = self.forward.as_mut() {
             f.path(path, qword);
-            self.follow(path, qword, gs);
+            self.follow(path, qword, &mut |r, v| gs.write_reg(r, v));
             return;
         }
         if let Some(c) = self.capture.as_mut() {
@@ -269,6 +288,14 @@ impl Gif {
             }
         }
         n.min(limit)
+    }
+
+    /// VU1's GIF data up to its engine's batch `upto` (from `first`) goes
+    /// to the GS here (see `vu1q::rec::VU1`), when it is elsewhere.
+    pub(crate) fn forward_vu1(&mut self, first: u32, upto: u32) {
+        if let Some(f) = self.forward.as_mut() {
+            f.vu1(first, upto);
+        }
     }
 
     /// An XGKICK's packet has ended: path 1 starts afresh.

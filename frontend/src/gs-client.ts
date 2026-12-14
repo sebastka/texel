@@ -58,6 +58,12 @@ export class GsClient {
     this.worker.postMessage({ type: "message", data, length: bytes.length } satisfies ToGs, [data]);
   }
 
+  /** VU1's worker sends its GIF data to the GS worker directly, through
+   * this pipe (vu1-pipe.ts's `Vu1Data`): before any frame that places it. */
+  attachVu1(data: SharedArrayBuffer) {
+    this.worker.postMessage({ type: "vu1", data } satisfies ToGs);
+  }
+
   /** GS memory and the CLUT, after everything sent so far. */
   read(): Promise<Uint8Array> {
     const id = this.nextRead++;
