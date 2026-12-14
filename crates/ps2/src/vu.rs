@@ -262,11 +262,11 @@ fn mul(a: f32, b: f32) -> f32 {
 /// past the largest. The sums match the console exactly; the rest mostly,
 /// the series to a few units (the unit's own precision).
 fn efu(op: u32, v: [u32; 4], e: u32) -> Option<u32> {
-    use crate::ee::fpu::{from_f64, nearest, to_f64};
+    use crate::ee::fpu::{cut, from_f64, nearest, to_f64};
     let x = v.map(to_f64);
     let e = to_f64(e);
-    let rz = |a: f64| to_f64(from_f64(a));
-    let rn = |a: f64| to_f64(from_f64(nearest(a)));
+    let rz = cut;
+    let rn = |a: f64| cut(nearest(a));
     let max = |sign_of: f64| {
         if sign_of.is_sign_negative() {
             0xFFFF_FFFF
@@ -619,6 +619,16 @@ impl Vu {
     pub fn write_lane(&mut self, qaddr: u32, k: usize, v: u32) {
         let at = ((qaddr % self.qwords()) * 16) as usize + 4 * k;
         self.data[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    }
+
+    /// A whole data quadword (wrapped).
+    pub fn write_vec(&mut self, qaddr: u32, v: [u32; 4]) {
+        let at = ((qaddr % self.qwords()) * 16) as usize;
+        let mut b = [0u8; 16];
+        for (k, w) in v.iter().enumerate() {
+            b[4 * k..4 * k + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        self.data[at..at + 16].copy_from_slice(&b);
     }
 
     pub fn write_q(&mut self, qaddr: u32, v: [u32; 4], mask: u32) {

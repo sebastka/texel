@@ -64,6 +64,18 @@ pub fn from_f64(v: f64) -> u32 {
     }
 }
 
+/// `to_f64(from_f64(v))`: an f64 cut to the PS2's precision and range.
+/// Within the range only the mantissa's low 29 bits go.
+#[inline]
+pub fn cut(v: f64) -> f64 {
+    let bits = v.to_bits();
+    if (897..=1151).contains(&((bits >> 52) & 0x7FF)) {
+        f64::from_bits(bits & !0x1FFF_FFFF)
+    } else {
+        to_f64(from_f64(v))
+    }
+}
+
 /// An f64 rounded to the PS2's precision, to nearest (ties to even): DIV,
 /// SQRT and RSQRT round so, the rest toward zero (`from_f64` then cuts
 /// what is left).
@@ -163,7 +175,7 @@ impl Ee {
                 *fcr31 = (*fcr31 & !U) | O | SO;
                 return from_f64(p) ^ if sub { 0x8000_0000 } else { 0 };
             }
-            let p = to_f64(from_f64(p));
+            let p = cut(p);
             arith(fcr31, if sub { acc - p } else { acc + p })
         };
         match funct {
@@ -199,7 +211,7 @@ impl Ee {
                 if t < 0.0 {
                     f.fcr31 |= I | SI;
                 }
-                let r = to_f64(from_f64(nearest(t.abs().sqrt())));
+                let r = cut(nearest(t.abs().sqrt()));
                 f.fpr[fd] = if r == 0.0 {
                     f.fcr31 |= D | SD;
                     (sb & 0x8000_0000) | 0x7FFF_FFFF
@@ -239,6 +251,32 @@ impl Ee {
                 f.fcr31 = (f.fcr31 & !C) | if cond { C } else { 0 };
             }
             _ => self.unimplemented("COP1.S ?"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cut_is_the_round_trip() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..200_000 {
+            let r = next();
+            // Every exponent, the edges of the PS2's range most of all.
+            let exp = match r % 4 {
+                0 => (r >> 8) & 0x7FF,
+                _ => 894 + (r >> 8) % 8 + 254 * ((r >> 16) & 1),
+            };
+            let v = f64::from_bits((r & (1 << 63)) | exp << 52 | (next() & 0xF_FFFF_FFFF_FFFF));
+            assert_eq!(cut(v).to_bits(), to_f64(from_f64(v)).to_bits(), "{:#x}", v.to_bits());
         }
     }
 }

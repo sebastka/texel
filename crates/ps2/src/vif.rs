@@ -21,6 +21,10 @@ use crate::vu::Vu;
 pub trait VuSink {
     /// Sets the lanes given (x first) of data quadword `qaddr` (wrapped).
     fn write_lanes(&mut self, qaddr: u32, lanes: [Option<u32>; 4]);
+    /// Sets the whole of data quadword `qaddr` (wrapped).
+    fn write_vec(&mut self, qaddr: u32, v: [u32; 4]) {
+        self.write_lanes(qaddr, v.map(Some));
+    }
     /// Micro memory's word at byte `at` (wrapped).
     fn write_micro(&mut self, at: u32, word: u32);
     fn micro_len(&self) -> u32;
@@ -29,8 +33,8 @@ pub trait VuSink {
     fn start(&mut self, pc: Option<u32>, itop: u16, top: Option<u16>);
     /// A DIRECT quadword, to the GIF's path 2.
     fn direct(&mut self, q: u128);
-    /// Whether UNPACK's values are wanted (else the VIF only counts its
-    /// vectors: another VIF writes them).
+    /// Whether UNPACK's values, MPG's and DIRECT's words are wanted (else
+    /// the VIF only counts them: another VIF takes them).
     fn values(&self) -> bool {
         true
     }
@@ -56,6 +60,10 @@ impl VuSink for Direct<'_> {
                 self.vu.write_lane(qaddr, k, *v);
             }
         }
+    }
+
+    fn write_vec(&mut self, qaddr: u32, v: [u32; 4]) {
+        self.vu.write_vec(qaddr, v);
     }
 
     fn write_micro(&mut self, at: u32, word: u32) {
@@ -213,6 +221,15 @@ impl Vif {
     pub fn write(&mut self, words: &[u32], vu: &mut impl VuSink) -> usize {
         let mut i = 0;
         while i < words.len() && !self.stalled && !self.path3_released {
+            // MPG's and DIRECT's data, in one go (DIRECT's in whole
+            // quadwords).
+            let bulk = self.bulk(&words[i..], vu);
+            if bulk > 0 {
+                i += bulk;
+                self.qpos = ((usize::from(self.qpos) + bulk) % 4) as u8;
+                self.check_stall();
+                continue;
+            }
             // UNPACK's data, vectors at a time, from the words themselves.
             if matches!(self.pending, Pending::Unpack(_)) && self.bytes.is_empty() {
                 let n = self.unpack_words(&words[i..], vu);
@@ -272,12 +289,16 @@ impl Vif {
     /// for the next vector, or padding after the last vector).
     fn unpack_words(&mut self, words: &[u32], vu: &mut impl VuSink) -> usize {
         let (elements, bits) = self.format();
+        // The undefined 4-bit formats: word by word.
+        if bits == 4 {
+            return 0;
+        }
         let at = if !vu.values() && self.mode != 2 {
             // The vectors counted only.
             let size = if bits == 5 { 2 } else { (elements * bits / 8) as usize };
             self.unpack_skip(words.len() * 4, size)
         } else {
-            // V4-5, rare (and the undefined 4-bit formats): word by word.
+            // V4-5, rare: word by word.
             if !matches!(bits, 8 | 16 | 32) {
                 return 0;
             }
@@ -297,6 +318,52 @@ impl Vif {
             self.bytes.extend((at..used * 4).map(byte));
         }
         used
+    }
+
+    /// MPG's or DIRECT's words, as many as `words` has (DIRECT's whole
+    /// quadwords): the words used.
+    fn bulk(&mut self, words: &[u32], vu: &mut impl VuSink) -> usize {
+        match self.pending {
+            Pending::Mpg(left, at) => {
+                let k = (left as usize).min(words.len());
+                if k == 0 {
+                    return 0;
+                }
+                let len = vu.micro_len();
+                if vu.values() {
+                    for (j, &w) in words[..k].iter().enumerate() {
+                        vu.write_micro((at + 4 * j as u32) % len, w);
+                    }
+                }
+                // As word by word: the address wrapped before each word.
+                let last = (at + 4 * (k as u32 - 1)) % len;
+                self.pending = if left as usize > k {
+                    Pending::Mpg(left - k as u32, last + 4)
+                } else {
+                    Pending::None
+                };
+                k
+            }
+            Pending::Direct(left) if self.buffer.is_empty() => {
+                let k = (left as usize).min(words.len()) & !3;
+                if k == 0 {
+                    return 0;
+                }
+                if vu.values() {
+                    for q in words[..k].as_chunks::<4>().0 {
+                        let q = q.iter().rev().fold(0u128, |a, &x| a << 32 | u128::from(x));
+                        vu.direct(q);
+                    }
+                }
+                self.pending = if left as usize > k {
+                    Pending::Direct(left - k as u32)
+                } else {
+                    Pending::None
+                };
+                k
+            }
+            _ => 0,
+        }
     }
 
     fn word(&mut self, w: u32, vu: &mut impl VuSink) {
@@ -631,6 +698,22 @@ impl Vif {
         };
         let total = words.len() * 4;
         let mut at = 0;
+        // The usual case: whole vectors, one after the other (no mask, no
+        // row, no filling, not V3, whose w depends on what follows).
+        let plain = (self.code >> 24) & 0x10 == 0 && self.mode == 0 && self.wl == self.cl && self.watch.is_none();
+        if plain && elements != 3 {
+            let n = (self.vectors_left() as usize).min(total / size);
+            for _ in 0..n {
+                let dest = self.addr + self.written;
+                let v = lanes(elements, |k| get(at, k), None).map(|l| l.unwrap_or(0));
+                vu.write_vec(dest, v);
+                self.written += 1;
+                at += size;
+            }
+            if let Pending::Unpack(left) = self.pending {
+                self.pending = Pending::Unpack(left - n as u32);
+            }
+        }
         while self.vectors_left() > 0 {
             if !self.needs_data() {
                 self.write_vector([None; 4], vu);
@@ -662,6 +745,15 @@ impl Vif {
     /// they use (`size` a vector).
     fn unpack_skip(&mut self, total: usize, size: usize) -> usize {
         let mut at = 0;
+        // No filling: every vector takes input, counted in one go.
+        if self.wl <= self.cl
+            && let Pending::Unpack(n) = self.pending
+        {
+            let k = n.min((total / size) as u32);
+            self.written += k;
+            self.pending = Pending::Unpack(n - k);
+            at = k as usize * size;
+        }
         while let Pending::Unpack(n) = self.pending
             && n > 0
         {
@@ -782,6 +874,22 @@ mod tests {
         )
     }
 
+    /// A VIF counting vectors only (VU1 elsewhere).
+    struct Count;
+
+    impl VuSink for Count {
+        fn write_lanes(&mut self, _: u32, _: [Option<u32>; 4]) {}
+        fn write_micro(&mut self, _: u32, _: u32) {}
+        fn micro_len(&self) -> u32 {
+            0x4000
+        }
+        fn start(&mut self, _: Option<u32>, _: u16, _: Option<u16>) {}
+        fn direct(&mut self, _: u128) {}
+        fn values(&self) -> bool {
+            false
+        }
+    }
+
     /// UNPACKs fed in chunks (vectors at a time, `unpack_words`) do what
     /// they do word by word (`word`): random formats, cycles, modes, masks.
     #[test]
@@ -799,20 +907,26 @@ mod tests {
             let (mut gif, mut gs) = (Gif::default(), Gs::default());
             // The stream, made against the word-by-word VIF.
             let mut stream = Vec::new();
+            // Word by word (`write`'s slow path, never its bulk ones).
             let mut push = |w: u32, vif: &mut Vif, vu: &mut Vu, stream: &mut Vec<u32>| {
-                vif.write(
-                    &[w],
-                    &mut Direct {
+                if !vif.stalled && !vif.path3_released {
+                    let mut d = Direct {
                         vu,
                         gif: &mut gif,
                         gs: &mut gs,
-                    },
-                );
+                    };
+                    vif.word(w, &mut d);
+                    vif.qpos = (vif.qpos + 1) % 4;
+                    vif.check_stall();
+                }
                 stream.push(w);
             };
             for _ in 0..30 {
-                let cmd = match rand(6) {
+                let cmd = match rand(8) {
                     0 => 0x0100_0000 | (rand(4) + 1) << 8 | (rand(4) + 1),
+                    // MPG (to the end of micro memory, wrapping), DIRECT.
+                    6 => 0x4A00_0000 | (rand(8) + 1) << 16 | (0x7F8 + rand(8)),
+                    7 => 0x5000_0000 | (rand(3) + 1),
                     1 => 0x0500_0000 | rand(3),
                     2 => 0x2000_0000,
                     3 => 0x3000_0000 | rand(2) << 24,
@@ -828,13 +942,20 @@ mod tests {
                     push(rand(u32::MAX), &mut slow, &mut slow_vu, &mut stream);
                 }
             }
-            // The same stream in random chunks.
+            // The same stream in random chunks, and to a VIF counting only.
+            let mut counted = Vif::new(1);
             let mut at = 0;
             while at < stream.len() {
                 let n = (rand(12) as usize + 1).min(stream.len() - at);
                 feed(&mut fast, &mut fast_vu, &stream[at..at + n]);
+                counted.write(&stream[at..at + n], &mut Count);
                 at += n;
             }
+            assert_eq!(
+                postcard::to_allocvec(&slow).unwrap(),
+                postcard::to_allocvec(&counted).unwrap(),
+                "round {round}: the counting VIF's state differs"
+            );
             if let Some(q) =
                 (0..slow_vu.data.len() / 16).find(|&q| slow_vu.read_q(q as u32) != fast_vu.read_q(q as u32))
             {
@@ -845,6 +966,7 @@ mod tests {
                     &stream[..stream.len().min(80)]
                 );
             }
+            assert_eq!(slow_vu.micro, fast_vu.micro, "round {round}: micro memory differs");
             assert_eq!(
                 postcard::to_allocvec(&slow).unwrap(),
                 postcard::to_allocvec(&fast).unwrap(),
