@@ -165,6 +165,14 @@ Two netplay features are being tried out, off until an administrator turns them 
 - [DECISIONS.md](DECISIONS.md): the design decisions, and why.
 - [docs/ps1-bios.md](docs/ps1-bios.md): the PlayStation's BIOS versions, which to use, and their checksums.
 
+## Sources of inspiration
+
+Texel's emulators are written from the consoles' documentation and from tests against them, and other emulators were studied for ideas and hardware facts (no code is taken from them):
+
+- [PCSX2](https://github.com/PCSX2/pcsx2): the reference for how the PlayStation 2 behaves, game by game, and how to emulate it.
+- [TabStationToo](https://github.com/TabStationToo/TabStationToo): PCSX2 compiled to WebAssembly, for how to make a PlayStation 2 fast in a browser.
+- [ps2-web-recomp](https://github.com/snuri00/ps2-web-recomp): PlayStation 2 games recompiled ahead of time to WebAssembly, for what the browser can reach and how its renderer batches work for the GPU.
+
 ## License
 
 Texel is under the [MIT License](LICENSE). It downloads but does not include the open-source BIOSes (OpenBIOS and OpenPS2BIOS, MIT as well); BIOS images and games dumped from consoles and discs are not covered: they remain their publishers'.

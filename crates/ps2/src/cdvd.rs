@@ -385,7 +385,7 @@ impl Cdvd {
     /// The drive's state, for diagnostics.
     pub fn state(&self) -> String {
         format!(
-            "drive {:02X} sticky {:02X} lsn {} busy {:?} read {:?} error {} I_STAT {:02X} blocks waiting {}",
+            "drive {:02X} sticky {:02X} lsn {} busy {:?} read {:?} error {} I_STAT {:02X} blocks waiting {} ahead {} in {:?}",
             self.drive,
             self.sticky,
             self.lsn,
@@ -393,7 +393,9 @@ impl Cdvd {
             self.read,
             self.error,
             self.intr_stat,
-            self.blocks.len()
+            self.blocks.len(),
+            self.ahead,
+            self.ahead_in
         )
     }
 
@@ -442,6 +444,11 @@ impl Cdvd {
         self.drive = drive::STOPPED;
         self.lsn = 0;
         self.cancel_read_ahead();
+    }
+
+    /// The disc's sectors (where its lead-out starts).
+    fn end(&self) -> Option<u32> {
+        self.disc.as_ref().map(|d| d.medium.layout.lead_out())
     }
 
     /// The buffer emptied, the drive no longer reading ahead.
@@ -678,6 +685,14 @@ impl Cdvd {
                 };
                 let lsn = self.n_word(0);
                 let count = self.n_word(4);
+                // From past the disc's end: refused (PCSX2's error 0x30
+                // rather than 0x20, a bad sector: Silent Hill 2's trailer
+                // fades out on it there), after a rotation.
+                if self.end().is_some_and(|end| lsn >= end) {
+                    self.error = 0x30;
+                    self.busy = Some(self.rotation.max(64));
+                    return;
+                }
                 let old = self.spindle;
                 self.spindle = self.n_params.get(9).copied().unwrap_or(0);
                 let to_clv = old & 0x80 != 0 && self.spindle & 0x80 == 0;
@@ -802,6 +817,22 @@ impl Cdvd {
         loop {
             // The read's next sector, when the buffer has it and DMA is
             // done with the last.
+            // A read reaching the disc's end stops there, with PCSX2's
+            // error 0x32 (the outermost track reached): R-Type Final's
+            // movies read on past the end of their file, the disc's last.
+            if let Some(r) = self.read
+                && r.left > 0
+                && r.wait == 0
+                && self.end().is_some_and(|end| r.lsn >= end)
+            {
+                self.read = None;
+                self.busy = None;
+                self.error = 0x32;
+                self.set_drive(drive::PAUSED);
+                self.cancel_read_ahead();
+                self.intr_stat |= INTR_COMMAND_COMPLETE;
+                return true;
+            }
             if let Some(r) = &mut self.read
                 && r.left > 0
                 && r.wait == 0
