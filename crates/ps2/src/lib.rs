@@ -72,6 +72,19 @@ pub struct Ps2 {
     #[serde(skip)]
     pub iop_jit: Option<Box<texel_ps1::jit::Jit<iop::IopBus>>>,
     slices: u64,
+    /// The IOP's count of time (see `IopClock`), when it runs here.
+    #[serde(skip)]
+    iop_clock: IopClock,
+    /// Its last epoch's reply, when it runs here.
+    #[serde(skip)]
+    iop_reply: Option<sif::ToEe>,
+    /// The host's input, for the IOP's side's next epoch.
+    #[serde(skip)]
+    input: Vec<sif::Input>,
+    /// The controllers as the IOP's side last told: analog, and the
+    /// motors' speeds (small, large).
+    #[serde(skip)]
+    pub pads: [(bool, (u8, u8)); 2],
 }
 
 /// The system configuration (`GetOsdConfigParam`'s word) of a console of
@@ -93,7 +106,7 @@ fn osd_config(zone: u8) -> u32 {
 /// off, the controller as reset, no configuration, VU0 idle, and no padding
 /// under way.
 const STATE_MAGIC: &[u8; 8] = b"TEXELPS2";
-const STATE_VERSION: u32 = 8;
+const STATE_VERSION: u32 = 9;
 
 #[derive(serde::Serialize)]
 struct StateRef<'a> {
@@ -146,6 +159,10 @@ impl Ps2 {
             iop_printf: None,
             iop_jit: None,
             slices: 0,
+            iop_clock: IopClock::default(),
+            iop_reply: None,
+            input: Vec::new(),
+            pads: Default::default(),
         }
     }
 
@@ -179,6 +196,7 @@ impl Ps2 {
         let cdvd = &self.bus.iop.cdvd;
         core = postcard::to_extend(&(cdvd.spindle, cdvd.ahead, cdvd.ahead_in, cdvd.rotation), core)
             .expect("serialising to memory cannot fail");
+        core = postcard::to_extend(&self.bus.iop.dma.sif0_held, core).expect("serialising to memory cannot fail");
         core.extend_from_slice(&fnv1a(&self.bus.bios).to_le_bytes());
         core
     }
@@ -248,6 +266,10 @@ impl Ps2 {
             return Err("saved with another BIOS".into());
         }
         let (mut new, rest): (Ps2, _) = postcard::take_from_bytes(&state.core).map_err(|e| e.to_string())?;
+        // Not saved (the PlayStation's CPU's default): the IOP's BIOS reads
+        // it when it starts, and an IOP reset after the load would take the
+        // IOP for a PlayStation.
+        new.iop.prid = iop::IOP_PRID;
         let mut format8 = false;
         // Format 3: the controllers' pressure masks.
         for (k, pad) in new.bus.iop.sio2.pads.iter_mut().enumerate() {
@@ -279,9 +301,15 @@ impl Ps2 {
                         // read-ahead.
                         if !more.is_empty() {
                             let cdvd = &mut new.bus.iop.cdvd;
-                            (cdvd.spindle, cdvd.ahead, cdvd.ahead_in, cdvd.rotation) =
-                                postcard::from_bytes(more).map_err(|e| e.to_string())?;
+                            let rest;
+                            ((cdvd.spindle, cdvd.ahead, cdvd.ahead_in, cdvd.rotation), rest) =
+                                postcard::take_from_bytes(more).map_err(|e| e.to_string())?;
+                            let more = rest;
                             format8 = true;
+                            // Format 9: SIF0's end held (`IopBus::pump_sif0`).
+                            if !more.is_empty() {
+                                new.bus.iop.dma.sif0_held = postcard::from_bytes(more).map_err(|e| e.to_string())?;
+                            }
                         }
                     }
                 }
@@ -311,13 +339,7 @@ impl Ps2 {
         if !cnf.ps2 {
             return Err(format!("not a PlayStation 2 disc (it boots {})", cnf.boot));
         }
-        let dvd = medium
-            .layout
-            .tracks
-            .first()
-            .is_some_and(|t| t.mode == texel_disc::TrackMode::Mode1Cooked);
-        let kind = if dvd { cdvd::DiscKind::Dvd } else { cdvd::DiscKind::Cd };
-        self.bus.iop.cdvd.insert(Some(cdvd::Inserted::new(medium, kind)));
+        self.bus.iop.cdvd.insert(Some(inserted(medium)));
         self.boot = fast_boot.then(|| cnf.boot.clone());
         Ok(cnf)
     }
@@ -380,10 +402,9 @@ impl Ps2 {
     /// (`texel_ps1::button`), and the sticks (left X, left Y, right X,
     /// right Y).
     pub fn set_pad(&mut self, port: usize, buttons: u16, axes: [u8; 4]) {
-        if let Some(pad) = self.bus.iop.sio2.pads.get_mut(port) {
-            pad.buttons = buttons;
-            pad.axes = axes;
-        }
+        let port = port as u8;
+        self.input(sif::Input::Buttons(port, buttons));
+        self.input(sif::Input::Axes(port, axes));
     }
 
     /// Runs one instruction of a compiled IOP block through the interpreter
@@ -396,20 +417,6 @@ impl Ps2 {
         1 | (u32::from(stop) << 31)
     }
 
-    /// Whether the IOP spins in an idle loop: a jump to itself, with a NOP
-    /// in its delay slot (the IOP kernel's idle thread), which only an
-    /// interrupt leaves.
-    fn iop_idle(&mut self) -> bool {
-        let pc = self.iop.pc;
-        let jump = if self.iop.in_delay_slot() {
-            pc.wrapping_sub(4)
-        } else {
-            pc
-        };
-        let to_itself = 0x0800_0000 | ((jump & 0x0FFF_FFFF) >> 2);
-        self.bus.iop.fetch(jump) == to_itself && self.bus.iop.fetch(jump.wrapping_add(4)) == 0
-    }
-
     /// The EE, for `cycles` (only time passes in its idle loop).
     fn run_ee(&mut self, cycles: u64) {
         if self.ee.idling() {
@@ -419,86 +426,457 @@ impl Ps2 {
         }
     }
 
-    /// Runs about `cycles` EE cycles.
+    /// Runs about `cycles` EE cycles: by epochs of up to `sif::EPOCH`
+    /// slices, the IOP's then the EE's (or both at once, the IOP's side in
+    /// another thread: `iop_link`), which see each other's side of the SIF
+    /// only between epochs (`sif::ToIop`, `sif::ToEe`). Their only other
+    /// link is time, which each counts.
     pub fn run(&mut self, cycles: u64) {
         let end = self.ee.cycles + cycles;
+        if self.bus.iop_link.is_none() {
+            self.bus.sif.resume(&mut self.bus.iop.sif);
+            self.iop_clock = IopClock::from(&self.bus);
+        }
         while self.ee.cycles < end {
-            let mut left = SLICE;
-            if self.bus.intc.fresh != 0 {
-                // A vertical blank's interrupt, taken right after the next
-                // read of INTC_STAT (or a few cycles): code polling it sees
-                // the source, then the interrupt is taken, before the code
-                // can do anything else (acknowledge it itself, say).
-                self.ee.intc_watch = true;
-                self.run_ee(INTC_LATENCY);
-                self.ee.intc_watch = false;
-                left -= INTC_LATENCY;
-                self.bus.intc.fresh = 0;
-                let (int0, int1) = (self.bus.intc.line(), self.bus.dmac_line());
-                self.ee.check_interrupts(int0, int1);
+            let slices = (end - self.ee.cycles).div_ceil(SLICE).min(sif::EPOCH as u64) as u32;
+            let input = std::mem::take(&mut self.input);
+            let msg = self.bus.sif.give(slices, self.bus.timing(), input);
+            self.iop_send(&msg);
+            for k in 0..slices {
+                self.bus.sif.now = k;
+                self.ee_slice();
             }
-            self.run_ee(left);
-            // VU0 running (a paused program) goes on beside the EE.
-            if self.bus.vu0.busy() {
-                let bus = &mut self.bus;
-                bus.vu0.resume(ee::VU0_SLICE, &mut bus.gif, &mut bus.gs);
-            }
-            self.iop_budget += (SLICE / iop::IOP_CLOCK_DIVIDER) as i64;
-            let mut first = true;
-            if let Some(p) = &mut self.iop_printf {
-                self.slices += 1;
-                if self.slices.is_multiple_of(20_000) {
-                    p.scan(&self.bus.iop.ram);
-                }
-            }
-            if let Some(p) = &mut self.iop_printf {
-                p.now = self.slices;
-            }
-            while self.iop_budget > 0 {
-                // Compiled blocks, after the slice's first step (which may
-                // take an interrupt and find the idle loop): the rest of the
-                // budget, at most, as the steps below would run it (one
-                // after the other: nothing else runs between steps).
-                if !first
-                    && self.iop_printf.is_none()
-                    && let Some(jit) = &mut self.iop_jit
-                {
-                    self.bus.iop.pending = 0;
-                    self.bus.iop.deadline = self.iop_budget.min(i64::from(u32::MAX)) as u32;
-                    if jit.run_chained(&mut self.iop, &mut self.bus.iop, |_| true) {
-                        let n = self.bus.iop.pending;
-                        self.iop_ran += u64::from(n);
-                        self.iop_budget -= i64::from(n);
-                        continue;
-                    }
-                }
-                self.bus.iop.pc = self.iop.pc;
-                if let Some(p) = &mut self.iop_printf {
-                    p.check(&mut self.iop, &self.bus.iop.ram);
-                }
-                // A cycle an instruction: the PlayStation's memory waits
-                // (`Cpu::step`'s count) would make the IOP about four times
-                // slower in its kernel's interrupt paths, and starve its
-                // low-priority threads under heavy RPC traffic (Jak X's
-                // ISO thread behind DBCMAN's pad server; see D103).
-                self.iop.step(&mut self.bus.iop);
-                self.iop_ran += 1;
-                self.iop_budget -= 1;
-                // After a first step (which takes a pending interrupt), the
-                // idle loop's time passes without running it.
-                if first && self.iop_idle() {
-                    self.iop_budget = self.iop_budget.min(0);
-                }
-                first = false;
-            }
-            self.bus.pump_sif();
-            self.bus.advance(SLICE);
-            if self.boot.is_some() {
-                self.fast_boot();
-            }
+            let reply = self.iop_receive();
+            self.bus.sif.take(reply);
+        }
+        // The last epoch's exchange, for the IOP's side.
+        let input = std::mem::take(&mut self.input);
+        let msg = self.bus.sif.give(0, self.bus.timing(), input);
+        self.iop_send(&msg);
+        self.iop_receive();
+        if self.bus.iop_link.is_none() {
+            self.bus.set_iop_remainder(self.iop_clock.remainder);
+            self.bus.sif.settle(&mut self.bus.iop.sif);
+        }
+    }
+
+    /// The host's input for a controller, from the next epoch on.
+    pub fn input(&mut self, input: sif::Input) {
+        self.input.push(input);
+    }
+
+    /// The IOP's side's epoch: run now, here, or started in its thread.
+    fn iop_send(&mut self, msg: &sif::ToIop) {
+        if let Some(link) = &mut self.bus.iop_link {
+            link.send(msg);
+            return;
+        }
+        let mut side = IopSide {
+            cpu: &mut self.iop,
+            bus: &mut self.bus.iop,
+            budget: &mut self.iop_budget,
+            clock: &mut self.iop_clock,
+            jit: &mut self.iop_jit,
+            printf: &mut self.iop_printf,
+            ran: &mut self.iop_ran,
+            slices: &mut self.slices,
+        };
+        self.iop_reply = Some(side.epoch(msg));
+    }
+
+    /// What the IOP's side's epoch sends back (waiting for it).
+    fn iop_receive(&mut self) -> sif::ToEe {
+        let reply = match &mut self.bus.iop_link {
+            Some(link) => link.receive(),
+            None => self.iop_reply.take().unwrap_or_default(),
+        };
+        self.pads = reply.pads;
+        reply
+    }
+
+    /// A slice of the EE's (with VU0, the DMA, the timers and the video
+    /// timing).
+    fn ee_slice(&mut self) {
+        let mut left = SLICE;
+        if self.bus.intc.fresh != 0 {
+            // A vertical blank's interrupt, taken right after the next
+            // read of INTC_STAT (or a few cycles): code polling it sees
+            // the source, then the interrupt is taken, before the code
+            // can do anything else (acknowledge it itself, say).
+            self.ee.intc_watch = true;
+            self.run_ee(INTC_LATENCY);
+            self.ee.intc_watch = false;
+            left -= INTC_LATENCY;
+            self.bus.intc.fresh = 0;
             let (int0, int1) = (self.bus.intc.line(), self.bus.dmac_line());
             self.ee.check_interrupts(int0, int1);
         }
+        self.run_ee(left);
+        // VU0 running (a paused program) goes on beside the EE.
+        if self.bus.vu0.busy() {
+            let bus = &mut self.bus;
+            bus.vu0.resume(ee::VU0_SLICE, &mut bus.gif, &mut bus.gs);
+        }
+        self.bus.pump_sif();
+        self.bus.advance(SLICE);
+        if self.boot.is_some() {
+            self.fast_boot();
+        }
+        let (int0, int1) = (self.bus.intc.line(), self.bus.dmac_line());
+        self.ee.check_interrupts(int0, int1);
+    }
+}
+
+/// The other end of `Bus::iop_link`: the IOP's side (`IopSide`) in
+/// another thread, sent each epoch's message and sending one back.
+pub trait IopLink {
+    fn send(&mut self, msg: &sif::ToIop);
+    /// The reply to the last message sent, waiting for it.
+    fn receive(&mut self) -> sif::ToEe;
+    /// The EE reaching into the IOP's side (`IopSide::access`), once the
+    /// epoch under way there is done (the reply kept for `receive`).
+    fn access(&mut self, access: sif::Access) -> u128;
+}
+
+/// The IOP's side, owned: to run apart from the machine (`Ps2::split_iop`).
+pub struct IopMachine {
+    pub cpu: Cpu,
+    pub bus: iop::IopBus,
+    pub budget: i64,
+    pub clock: IopClock,
+    pub jit: Option<Box<texel_ps1::jit::Jit<iop::IopBus>>>,
+    pub ran: u64,
+    printf: Option<iop_printf::IopPrintf>,
+    slices: u64,
+}
+
+/// The IOP's side apart, run in turn (each epoch as its message comes,
+/// before the EE's), its messages serialised as between threads: for
+/// checking that the machine runs so as it does in one piece.
+pub struct Loopback {
+    pub machine: std::rc::Rc<std::cell::RefCell<IopMachine>>,
+    reply: Vec<u8>,
+}
+
+impl Loopback {
+    pub fn new(machine: std::rc::Rc<std::cell::RefCell<IopMachine>>) -> Self {
+        Self {
+            machine,
+            reply: Vec::new(),
+        }
+    }
+}
+
+impl IopLink for Loopback {
+    fn send(&mut self, msg: &sif::ToIop) {
+        let msg: sif::ToIop = postcard::from_bytes(&postcard::to_stdvec(msg).unwrap()).unwrap();
+        let reply = self.machine.borrow_mut().side().epoch(&msg);
+        self.reply = postcard::to_stdvec(&reply).unwrap();
+    }
+
+    fn receive(&mut self) -> sif::ToEe {
+        postcard::from_bytes(&self.reply).unwrap()
+    }
+
+    fn access(&mut self, access: sif::Access) -> u128 {
+        self.machine.borrow_mut().side().access(access)
+    }
+}
+
+/// A disc for the drive: an image of 2048-byte sectors is taken for a DVD,
+/// others for a CD.
+fn inserted(medium: cdvd::Medium) -> cdvd::Inserted {
+    let dvd = medium
+        .layout
+        .tracks
+        .first()
+        .is_some_and(|t| t.mode == texel_disc::TrackMode::Mode1Cooked);
+    let kind = if dvd { cdvd::DiscKind::Dvd } else { cdvd::DiscKind::Cd };
+    cdvd::Inserted::new(medium, kind)
+}
+
+/// `IopMachine::to_bytes`'s: its clock and count of instructions, beside the
+/// save state of a machine around it.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct IopEnvelope {
+    clock: IopClock,
+    ran: u64,
+    state: Vec<u8>,
+}
+
+impl IopMachine {
+    /// The IOP's side as bytes, to take up in another thread or worker
+    /// (`from_bytes`): a save state of a machine around it (so all a save
+    /// state keeps of the IOP, in its format), with its clock. Its disc,
+    /// memory cards, compiler and console output stay here.
+    pub fn to_bytes(self, bios: &[u8]) -> (Vec<u8>, IopMachine) {
+        let (clock, ran) = (self.clock, self.ran);
+        let mut carrier = Ps2::new(bios);
+        carrier.join_iop(self);
+        let state = carrier.save_state();
+        let mut machine = carrier.split_iop();
+        machine.clock = clock;
+        let bytes = postcard::to_stdvec(&IopEnvelope { clock, ran, state }).expect("serialisable");
+        (bytes, machine)
+    }
+
+    /// The IOP's side from `to_bytes`; `host` puts what stays with the
+    /// host (the disc, memory cards) on its bus first.
+    pub fn from_bytes(bios: &[u8], bytes: &[u8], host: impl FnOnce(&mut iop::IopBus)) -> Result<IopMachine, String> {
+        let envelope: IopEnvelope = postcard::from_bytes(bytes).map_err(|e| e.to_string())?;
+        let mut carrier = Ps2::new(bios);
+        host(&mut carrier.bus.iop);
+        carrier.load_state(&envelope.state)?;
+        let mut machine = carrier.split_iop();
+        machine.clock = envelope.clock;
+        machine.ran = envelope.ran;
+        Ok(machine)
+    }
+
+    /// The disc the machine was split with, in the drive again (where it
+    /// runs: `to_bytes` leaves it with the host), as it was: no change
+    /// the drive would see.
+    pub fn put_disc(&mut self, medium: cdvd::Medium) {
+        self.bus.cdvd.disc = Some(inserted(medium));
+    }
+
+    pub fn side(&mut self) -> IopSide<'_> {
+        IopSide {
+            cpu: &mut self.cpu,
+            bus: &mut self.bus,
+            budget: &mut self.budget,
+            clock: &mut self.clock,
+            jit: &mut self.jit,
+            printf: &mut self.printf,
+            ran: &mut self.ran,
+            slices: &mut self.slices,
+        }
+    }
+}
+
+impl Ps2 {
+    /// The IOP's side, taken out to run apart (reached through
+    /// `Bus::iop_link`, to set), between runs.
+    pub fn split_iop(&mut self) -> IopMachine {
+        self.bus.sif.resume(&mut self.bus.iop.sif);
+        let machine = IopMachine {
+            cpu: std::mem::replace(&mut self.iop, Cpu::new()),
+            bus: std::mem::replace(&mut self.bus.iop, iop::IopBus::new(&[])),
+            budget: self.iop_budget,
+            clock: IopClock::from(&self.bus),
+            jit: self.iop_jit.take(),
+            ran: self.iop_ran,
+            printf: self.iop_printf.take(),
+            slices: self.slices,
+        };
+        // What the EE's side still reads there: the console's region.
+        self.bus.iop.cdvd.region = machine.bus.cdvd.region.clone();
+        machine
+    }
+
+    /// The IOP's side back (as `split_iop` took it), between runs.
+    pub fn join_iop(&mut self, machine: IopMachine) {
+        self.bus.iop_link = None;
+        self.iop = machine.cpu;
+        self.bus.iop = machine.bus;
+        self.iop_budget = machine.budget;
+        self.bus.set_iop_remainder(machine.clock.remainder);
+        self.iop_jit = machine.jit;
+        self.iop_ran = machine.ran;
+        self.iop_printf = machine.printf;
+        self.slices = machine.slices;
+        self.bus.sif.settle(&mut self.bus.iop.sif);
+    }
+}
+
+/// The IOP's side of the machine: its CPU, its bus (with the SIF's IOP
+/// side, the CDVD, the SPU2, the controllers and memory cards), the time
+/// it is owed and its own count of time. Runs an epoch at a time
+/// (`epoch`): in the machine's loop, or in a thread of its own.
+pub struct IopSide<'a> {
+    pub cpu: &'a mut Cpu,
+    pub bus: &'a mut iop::IopBus,
+    /// IOP cycles owed: the IOP runs an eighth as fast as the EE.
+    pub budget: &'a mut i64,
+    pub clock: &'a mut IopClock,
+    pub jit: &'a mut Option<Box<texel_ps1::jit::Jit<iop::IopBus>>>,
+    pub printf: &'a mut Option<iop_printf::IopPrintf>,
+    pub ran: &'a mut u64,
+    pub slices: &'a mut u64,
+}
+
+impl IopSide<'_> {
+    /// The EE's side's message, then the epoch it asks for: the reply.
+    pub fn epoch(&mut self, msg: &sif::ToIop) -> sif::ToEe {
+        self.bus.sif.take(msg);
+        for &input in &msg.input {
+            let (sif::Input::Buttons(p, _) | sif::Input::Axes(p, _) | sif::Input::AnalogButton(p)) = input;
+            let Some(pad) = self.bus.sio2.pads.get_mut(usize::from(p)) else {
+                continue;
+            };
+            match input {
+                sif::Input::Buttons(_, b) => pad.buttons = b,
+                sif::Input::Axes(_, a) => pad.axes = a,
+                sif::Input::AnalogButton(_) => pad.press_analog_button(),
+            }
+        }
+        for k in 0..msg.slices {
+            self.bus.sif.now = k;
+            self.slice(msg.timing);
+        }
+        let mut reply = self.bus.sif.give();
+        for (k, pad) in self.bus.sio2.pads.iter().enumerate().take(2) {
+            reply.pads[k] = (pad.analog, pad.rumble);
+        }
+        reply
+    }
+
+    /// A slice of the IOP's (an eighth of the EE's cycles), with its DMA
+    /// through the SIF, its timers and the video timing's interrupts;
+    /// `timing`: the frame's, as `Bus::timing` gives it.
+    fn slice(&mut self, timing: (u64, u64, u64)) {
+        *self.budget += (SLICE / iop::IOP_CLOCK_DIVIDER) as i64;
+        let mut first = true;
+        // Counted with diagnostics off too: it is saved.
+        *self.slices += 1;
+        if let Some(p) = self.printf {
+            if self.slices.is_multiple_of(20_000) {
+                p.scan(&self.bus.ram);
+            }
+            p.now = *self.slices;
+        }
+        while *self.budget > 0 {
+            // Compiled blocks, after the slice's first step (which may
+            // take an interrupt and find the idle loop): the rest of the
+            // budget, at most, as the steps below would run it (one
+            // after the other: nothing else runs between steps).
+            if !first
+                && self.printf.is_none()
+                && let Some(jit) = self.jit
+            {
+                self.bus.pending = 0;
+                self.bus.deadline = (*self.budget).min(i64::from(u32::MAX)) as u32;
+                if jit.run_chained(self.cpu, self.bus, |_| true) {
+                    let n = self.bus.pending;
+                    *self.ran += u64::from(n);
+                    *self.budget -= i64::from(n);
+                    continue;
+                }
+            }
+            self.bus.pc = self.cpu.pc;
+            if let Some(p) = self.printf {
+                p.check(self.cpu, &self.bus.ram);
+            }
+            // A cycle an instruction: the PlayStation's memory waits
+            // (`Cpu::step`'s count) would make the IOP about four times
+            // slower in its kernel's interrupt paths, and starve its
+            // low-priority threads under heavy RPC traffic (Jak X's
+            // ISO thread behind DBCMAN's pad server; see D103).
+            self.cpu.step(self.bus);
+            *self.ran += 1;
+            *self.budget -= 1;
+            // After a first step (which takes a pending interrupt), the
+            // idle loop's time passes without running it.
+            if first && self.idle() {
+                *self.budget = (*self.budget).min(0);
+            }
+            first = false;
+        }
+        while self.bus.pump_sif1() | self.bus.pump_sif0() {}
+        let (cycles, hblanks, blank) = self.clock.advance(SLICE, timing);
+        self.bus.advance(cycles, hblanks);
+        if blank & 1 != 0 {
+            self.bus.intc.raise(iop::irq::VBLANK_START);
+        }
+        if blank & 2 != 0 {
+            self.bus.intc.raise(iop::irq::VBLANK_END);
+        }
+    }
+
+    /// The EE reaching into the IOP's side: its RAM (at 0x1C000000), the
+    /// CDVD's registers (bytes).
+    pub fn access(&mut self, access: sif::Access) -> u128 {
+        match access {
+            sif::Access::Read { pa, width } if (0x1F40_2000..0x1F40_2040).contains(&pa) => (0..u32::from(width).min(4))
+                .fold(0u128, |acc, i| {
+                    acc | (u128::from(self.bus.cdvd.read(pa - 0x1F40_2000 + i)) << (8 * i))
+                }),
+            sif::Access::Read { pa, width } => {
+                let at = (pa - 0x1C00_0000) as usize;
+                let mut bytes = [0u8; 16];
+                if let Some(src) = self.bus.ram.get(at..at + usize::from(width)) {
+                    bytes[..src.len()].copy_from_slice(src);
+                }
+                u128::from_le_bytes(bytes)
+            }
+            sif::Access::Write { pa, width, value } => {
+                let at = (pa - 0x1C00_0000) as usize;
+                let n = usize::from(width);
+                if let Some(dst) = self.bus.ram.get_mut(at..at + n) {
+                    dst.copy_from_slice(&value.to_le_bytes()[..n]);
+                    self.bus.wrote_ram(at, n);
+                }
+                0
+            }
+        }
+    }
+
+    /// Whether the IOP spins in an idle loop: a jump to itself, with a NOP
+    /// in its delay slot (the IOP kernel's idle thread), which only an
+    /// interrupt leaves.
+    fn idle(&mut self) -> bool {
+        let pc = self.cpu.pc;
+        let jump = if self.cpu.in_delay_slot() {
+            pc.wrapping_sub(4)
+        } else {
+            pc
+        };
+        let to_itself = 0x0800_0000 | ((jump & 0x0FFF_FFFF) >> 2);
+        self.bus.fetch(jump) == to_itself && self.bus.fetch(jump.wrapping_add(4)) == 0
+    }
+}
+
+/// The IOP's count of time, apart from the EE's (`Bus::advance`) and kept
+/// the same: from the same start, by the same slices.
+#[derive(Clone, Copy, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct IopClock {
+    /// EE cycles towards the IOP's next cycle.
+    remainder: u64,
+    /// EE cycles into the line, and into the frame.
+    line_pos: u64,
+    frame_pos: u64,
+}
+
+impl IopClock {
+    pub fn from(bus: &Bus) -> Self {
+        let (remainder, line_pos, frame_pos) = bus.clock();
+        Self {
+            remainder,
+            line_pos,
+            frame_pos,
+        }
+    }
+
+    /// `cycles` EE cycles on: the IOP's cycles, the lines ended, and the
+    /// vertical blank's start (bit 0) and end (bit 1) reached.
+    fn advance(&mut self, cycles: u64, (frame_cycles, line_cycles, vblank_start): (u64, u64, u64)) -> (u64, u64, u32) {
+        self.remainder += cycles;
+        let iop_cycles = self.remainder / iop::IOP_CLOCK_DIVIDER;
+        self.remainder %= iop::IOP_CLOCK_DIVIDER;
+        self.line_pos += cycles;
+        let hblanks = self.line_pos / line_cycles;
+        self.line_pos %= line_cycles;
+        let before = self.frame_pos;
+        self.frame_pos += cycles;
+        let mut blank = 0;
+        if before < vblank_start && self.frame_pos >= vblank_start {
+            blank |= 1;
+        }
+        if self.frame_pos >= frame_cycles {
+            self.frame_pos -= frame_cycles;
+            blank |= 2;
+        }
+        (iop_cycles, hblanks, blank)
     }
 }
 

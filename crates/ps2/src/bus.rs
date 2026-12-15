@@ -10,8 +10,8 @@ use std::collections::BTreeMap;
 use crate::gif::Gif;
 use crate::gs::Gs;
 use crate::intc::{Intc, Interrupt};
-use crate::iop::{self, IOP_CLOCK_DIVIDER, IopBus};
-use crate::sif::FIFO_WORDS;
+use crate::iop::IopBus;
+use crate::sif::SifPort;
 use crate::timers::Timers;
 use crate::vif::{Direct, Vif};
 use crate::vu::Vu;
@@ -182,6 +182,13 @@ pub struct Bus {
     /// DMA transfers started (no transfer happens yet): channel address → count.
     #[serde(skip)]
     pub dma_starts: BTreeMap<(u32, u32), u64>,
+    /// The EE's side of the SIF, while the machine runs (see `SifPort`).
+    #[serde(skip)]
+    pub sif: SifPort,
+    /// The IOP's side in another thread, when set (see `Ps2::run`): `iop`
+    /// is not used then.
+    #[serde(skip)]
+    pub iop_link: Option<Box<dyn crate::IopLink>>,
     /// EE cycles into the current frame.
     frame_pos: u64,
     /// EE cycles not yet given to the timers (they run at half speed).
@@ -290,6 +297,8 @@ impl Bus {
             sio_out: Vec::new(),
             unknown: BTreeMap::new(),
             dma_starts: BTreeMap::new(),
+            sif: SifPort::default(),
+            iop_link: None,
             frame_pos: 0,
             bus_remainder: 0,
             line_pos: 0,
@@ -345,15 +354,10 @@ impl Bus {
         let hblanks = self.line_pos / line_cycles;
         self.line_pos %= line_cycles;
         self.timers.advance(bus_cycles, hblanks, &mut self.intc);
-        self.iop_remainder += cycles;
-        let iop_cycles = self.iop_remainder / IOP_CLOCK_DIVIDER;
-        self.iop_remainder %= IOP_CLOCK_DIVIDER;
-        self.iop.advance(iop_cycles, hblanks);
         let before = self.frame_pos;
         self.frame_pos += cycles;
         if before < vblank_start && self.frame_pos >= vblank_start {
             self.intc.raise(Interrupt::VblankStart);
-            self.iop.intc.raise(iop::irq::VBLANK_START);
             self.sync_vu1(Why::VBlank);
             self.gs.vblank();
         }
@@ -362,11 +366,22 @@ impl Bus {
             self.frames += 1;
             self.ee_cycles_hint = self.frames as u32;
             self.intc.raise(Interrupt::VblankEnd);
-            self.iop.intc.raise(iop::irq::VBLANK_END);
         }
         // The vertical blanks only: the timers' interrupts come at once.
         let blanks = 1 << Interrupt::VblankStart as u32 | 1 << Interrupt::VblankEnd as u32;
         self.intc.fresh = self.intc.stat & !raised & blanks;
+    }
+
+    /// Where the video timing and the IOP's clock are: (EE cycles towards
+    /// the IOP's next cycle, into the line, into the frame), for the IOP's
+    /// own count (`IopClock`).
+    pub(crate) fn clock(&self) -> (u64, u64, u64) {
+        (self.iop_remainder, self.line_pos, self.frame_pos)
+    }
+
+    /// The IOP's clock, counted on its side.
+    pub(crate) fn set_iop_remainder(&mut self, r: u64) {
+        self.iop_remainder = r;
     }
 
     /// Whether the video timing is PAL's (as the GS's CRTC is set).
@@ -380,7 +395,7 @@ impl Bus {
     }
 
     /// A frame, a line and the start of the vertical blank, in EE cycles.
-    fn timing(&self) -> (u64, u64, u64) {
+    pub(crate) fn timing(&self) -> (u64, u64, u64) {
         if self.pal() {
             (PAL_FRAME_CYCLES, PAL_LINE_CYCLES, PAL_VBLANK_START)
         } else {
@@ -415,6 +430,14 @@ impl Bus {
         let pa = pa & !(N as u32 - 1);
         if (0x1100_8000..0x1101_0000).contains(&pa) {
             self.sync_vu1(Why::VuMemory);
+        }
+        if let Some(link) = &mut self.iop_link
+            && (0x1C00_0000..0x1C20_0000).contains(&pa)
+        {
+            let v = link.access(crate::sif::Access::Read { pa, width: N as u8 });
+            let mut out = [0u8; N];
+            out.copy_from_slice(&v.to_le_bytes()[..N]);
+            return out;
         }
         if let Some((mem, at)) = self.memory(pa) {
             let mut out = [0u8; N];
@@ -479,6 +502,19 @@ impl Bus {
             self.vu1.micro_gen += 1;
         } else if (0x1100_0000..0x1100_4000).contains(&pa) {
             self.vu0.micro_gen += 1;
+        }
+        if let Some(link) = &mut self.iop_link
+            && (0x1C00_0000..0x1C20_0000).contains(&pa)
+        {
+            let mut bytes = [0u8; 16];
+            bytes[..N].copy_from_slice(&data);
+            let value = u128::from_le_bytes(bytes);
+            link.access(crate::sif::Access::Write {
+                pa,
+                width: N as u8,
+                value,
+            });
+            return;
         }
         if let Some((mem, at)) = self.memory(pa) {
             if let Some(dst) = mem.get_mut(at..at + N) {
@@ -580,6 +616,9 @@ impl Bus {
             },
             // The CDVD's registers, which the EE reads too (EELOAD checks
             // the disc type there): bytes.
+            0x1F40_2000..0x1F40_2040 if let Some(link) = &mut self.iop_link => {
+                link.access(crate::sif::Access::Read { pa, width: width as u8 })
+            }
             0x1F40_2000..0x1F40_2040 => (0..width.min(4) as u32).fold(0u128, |acc, i| {
                 acc | (u128::from(self.iop.cdvd.read(pa - 0x1F40_2000 + i)) << (8 * i))
             }),
@@ -703,7 +742,7 @@ impl Bus {
                 self.ipu = ipu;
                 if pa == IPU_TOP { top } else { u32::from(short) << 31 }
             }
-            0x1000_F200..0x1000_F270 => self.iop.sif.ee_read(pa - 0x1000_F200),
+            0x1000_F200..0x1000_F270 => self.sif.ee_read(pa - 0x1000_F200),
             // MCH_RICM, and the register next to it: never busy.
             MCH_RICM | MCH_STATUS => 0,
             MCH_DRD => self.mch.read_drd(),
@@ -790,7 +829,7 @@ impl Bus {
                 self.d_stat = status | mask;
             }
             SIO_TXFIFO => self.sio_out.push(value as u8),
-            0x1000_F200..0x1000_F270 => self.iop.sif.ee_write(pa - 0x1000_F200, value),
+            0x1000_F200..0x1000_F270 => self.sif.ee_write(pa - 0x1000_F200, value),
             MCH_RICM => self.mch.write_ricm(value),
             MCH_DRD => self.mch.drd = value,
             D_ENABLEW => self.d_enable = value,
@@ -825,13 +864,6 @@ impl Bus {
                     value
                 };
                 self.regs.insert(pa, value);
-                if let Some(ch @ (SIF0 | SIF1)) = started {
-                    self.iop.sif.log_tag(
-                        if ch == SIF0 { "EE start ch5" } else { "EE start ch6" },
-                        value,
-                        self.ee_cycles_hint,
-                    );
-                }
                 match started {
                     Some(SIF0) => self.sif0_end = false,
                     Some(ch) => {
@@ -982,15 +1014,7 @@ impl Bus {
 
     /// Moves data through the SIF, both ways, as far as it goes.
     pub fn pump_sif(&mut self) {
-        loop {
-            let mut moved = self.pump_ee_sif1();
-            moved |= self.iop.pump_sif1();
-            moved |= self.iop.pump_sif0();
-            moved |= self.pump_ee_sif0();
-            if !moved {
-                break;
-            }
-        }
+        while self.pump_ee_sif1() | self.pump_ee_sif0() {}
     }
 
     /// Channel 5: from the SIF0 FIFO into EE memory, by destination chain:
@@ -1003,12 +1027,11 @@ impl Bus {
                 self.dma_complete(SIF0);
                 return true;
             }
-            if self.iop.sif.sif0.len() < 4 {
+            if self.sif.sif0.len() < 4 {
                 break;
             }
-            let w: Vec<u32> = self.iop.sif.sif0.drain(..4).collect();
+            let w: Vec<u32> = self.sif.sif0.drain(..4).collect();
             if qwc == 0 {
-                self.iop.sif.log_tag("EE sif0", w[0], w[1]);
                 let chcr = self.reg(SIF0_BASE);
                 self.regs.insert(SIF0_BASE, (chcr & 0xFFFF) | (w[0] & 0xFFFF_0000));
                 self.regs.insert(SIF0_BASE + MADR, w[1]);
@@ -1032,21 +1055,24 @@ impl Bus {
     /// source chain (DMA tags in memory).
     fn pump_ee_sif1(&mut self) -> bool {
         let mut moved = false;
-        while self.reg(SIF1_BASE) & CHCR_STR != 0 && self.iop.sif.sif1.len() + 4 <= FIFO_WORDS {
+        while self.reg(SIF1_BASE) & CHCR_STR != 0 {
             let chcr = self.reg(SIF1_BASE);
             let chain = (chcr >> 2) & 3 == 1;
             let qwc = self.reg(SIF1_BASE + QWC) & 0xFFFF;
+            // Done once its last word is in the FIFO, room or not.
+            if qwc == 0 && (!chain || self.chain_end[SIF1 as usize]) {
+                self.dma_complete(SIF1);
+                return true;
+            }
+            if self.sif.sif1_space() < 4 {
+                break;
+            }
             if qwc == 0 {
-                if !chain || self.chain_end[SIF1 as usize] {
-                    self.dma_complete(SIF1);
-                    return true;
-                }
                 let tag = self.chain_tag(SIF1);
-                self.iop.sif.log_tag("EE sif1", tag as u32, (tag >> 32) as u32);
                 if chcr & CHCR_TTE != 0 {
                     // The tag's upper half goes first.
-                    self.iop.sif.sif1.push_back((tag >> 64) as u32);
-                    self.iop.sif.sif1.push_back((tag >> 96) as u32);
+                    self.sif.sif1_out.push((tag >> 64) as u32);
+                    self.sif.sif1_out.push((tag >> 96) as u32);
                 }
                 moved = true;
                 continue;
@@ -1054,7 +1080,7 @@ impl Bus {
             let madr = self.reg(SIF1_BASE + MADR);
             let v = self.read128(Self::dma_address(madr));
             for k in 0..4 {
-                self.iop.sif.sif1.push_back((v >> (32 * k)) as u32);
+                self.sif.sif1_out.push((v >> (32 * k)) as u32);
             }
             self.regs.insert(SIF1_BASE + MADR, madr.wrapping_add(16));
             self.regs.insert(SIF1_BASE + QWC, qwc - 1);

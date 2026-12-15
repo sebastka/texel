@@ -70,15 +70,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     if let Ok(path) = std::env::var("DISC") {
-        let medium = if path.ends_with(".zip") {
-            let (name, image) = unzip_image(&path)?;
-            let layout = texel_disc::Layout::single_file(&name, image.len() as u64).ok_or("not a disc image")?;
-            texel_disc::Disc::new(layout, Box::new(MemoryImage(image)) as _)
-        } else {
-            let size = std::fs::metadata(&path)?.len();
-            let layout = texel_disc::Layout::single_file(&path, size).ok_or("not a disc image")?;
-            texel_disc::Disc::new(layout, Box::new(FileImage(std::fs::File::open(&path)?)) as _)
-        };
+        let medium = open_disc(&path)?;
         let cnf = ps2.insert_disc(medium, std::env::var("OSD").is_err())?;
         println!("Disc: {} ({})", cnf.boot, cnf.volume_id);
     }
@@ -292,6 +284,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             p.tty = true;
         }
     }
+    // SPLIT=1: the IOP's side apart (`texel_ps2::Loopback`), joined again
+    // at the end: the state reached must be the same.
+    // SPLIT=2: on a thread of its own (`threaded`), as in a browser
+    // worker: the time that takes.
+    let threaded_iop = std::env::var("SPLIT").is_ok_and(|v| v == "2").then(|| {
+        let (link, join) = threaded::spawn(ps2.split_iop(), &bios, std::env::var("DISC").ok());
+        ps2.bus.iop_link = Some(Box::new(link));
+        join
+    });
+    let split = std::env::var("SPLIT").is_ok_and(|v| v != "2").then(|| {
+        let machine = std::rc::Rc::new(std::cell::RefCell::new(ps2.split_iop()));
+        ps2.bus.iop_link = Some(Box::new(texel_ps2::Loopback::new(machine.clone())));
+        machine
+    });
     while done < total {
         let now = done as f64 / EE_CLOCK as f64;
         let held = presses
@@ -309,8 +315,44 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             std::fs::write(&path, &ps2.bus.ram)?;
             break_saved = true;
         }
-        ps2.bus.iop.spu2.drain_output(&mut sound);
+        match &split {
+            Some(m) => m.borrow_mut().bus.spu2.drain_output(&mut sound),
+            None => ps2.bus.iop.spu2.drain_output(&mut sound),
+        }
         done += slice;
+        // SPLIT=3: the IOP's side taken through bytes each second, as to
+        // another worker (`IopMachine::to_bytes`).
+        let round_at = std::env::var("ROUNDAT").ok().and_then(|v| v.parse::<u64>().ok());
+        if let Some(m) = &split
+            && std::env::var("SPLIT").is_ok_and(|v| v == "3")
+            && match round_at {
+                Some(t) => done - slice <= t * EE_CLOCK && t * EE_CLOCK < done,
+                None => done % EE_CLOCK < slice,
+            }
+        {
+            let mut b = m.borrow_mut();
+            let taken = std::mem::replace(&mut *b, Ps2::new(&bios).split_iop());
+            let (bytes, mut back) = taken.to_bytes(&bios);
+            *b = texel_ps2::IopMachine::from_bytes(&bios, &bytes, |bus| {
+                bus.cdvd.disc = back.bus.cdvd.disc.take();
+                bus.sio2.cards = std::mem::take(&mut back.bus.sio2.cards);
+            })?;
+            if std::env::var("ROUNDCHECK").is_ok() {
+                let taken = std::mem::replace(&mut *b, Ps2::new(&bios).split_iop());
+                let (again, mut back) = taken.to_bytes(&bios);
+                let first = bytes.iter().zip(&again).position(|(x, y)| x != y);
+                eprintln!(
+                    "round trip at {}: {} and {} bytes, first difference {first:?}",
+                    done / EE_CLOCK,
+                    bytes.len(),
+                    again.len()
+                );
+                *b = texel_ps2::IopMachine::from_bytes(&bios, &again, |bus| {
+                    bus.cdvd.disc = back.bus.cdvd.disc.take();
+                    bus.sio2.cards = std::mem::take(&mut back.bus.sio2.cards);
+                })?;
+            }
+        }
         if let Some(dir) = &shots
             && done % EE_CLOCK < slice
         {
@@ -327,6 +369,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // How long the run took, and a hash of the state it reached (equal on
     // two runs that went the same way).
     let ran = started.elapsed().as_secs_f64();
+    if let Some(m) = split {
+        ps2.bus.iop_link = None;
+        ps2.join_iop(
+            std::rc::Rc::try_unwrap(m)
+                .ok()
+                .expect("the link is the other owner")
+                .into_inner(),
+        );
+    }
+    if let Some(join) = threaded_iop {
+        ps2.bus.iop_link = None;
+        let (machine, rest) = join.join();
+        sound.extend(rest);
+        ps2.join_iop(machine);
+    }
     ps2.settle();
     let hash = ps2.save_state().iter().fold(0xCBF2_9CE4_8422_2325u64, |h, &b| {
         (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01B3)
@@ -667,7 +724,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let sif = &ps2.bus.iop.sif;
     println!(
         "SIF MSFLG {:08X} SMFLG {:08X} MSCOM {:08X} SMCOM {:08X} (SMFLG read {} times)",
-        sif.msflg, sif.smflg, sif.mscom, sif.smcom, sif.smflg_reads
+        sif.regs.msflg, sif.regs.smflg, sif.regs.mscom, sif.regs.smcom, sif.smflg_reads
     );
     println!(
         "SIF words: IOP->EE {}, EE->IOP {}; FIFOs {} / {}",
@@ -1509,6 +1566,153 @@ fn dump_draws(ps2: &mut Ps2, frames: u64) {
                 "    x {:#06x} y {:#06x} z {:#010x} q {} rgba {:?}",
                 v.x, v.y, v.z, v.q, v.rgba
             );
+        }
+    }
+}
+
+/// A disc image (or a zipped one).
+fn open_disc(path: &str) -> Result<texel_ps2::cdvd::Medium, Box<dyn std::error::Error>> {
+    Ok(if path.ends_with(".zip") {
+        let (name, image) = unzip_image(path)?;
+        let layout = texel_disc::Layout::single_file(&name, image.len() as u64).ok_or("not a disc image")?;
+        texel_disc::Disc::new(layout, Box::new(MemoryImage(image)) as _)
+    } else {
+        let size = std::fs::metadata(path)?.len();
+        let layout = texel_disc::Layout::single_file(path, size).ok_or("not a disc image")?;
+        texel_disc::Disc::new(layout, Box::new(FileImage(std::fs::File::open(path)?)) as _)
+    })
+}
+
+/// The IOP's side on a thread of its own (SPLIT=2), its messages through
+/// channels; the EE's side waits for each epoch's reply spinning a while,
+/// then blocked. The machine goes there as bytes
+/// (`IopMachine::to_bytes`), as to a browser worker: the thread opens the
+/// disc itself.
+mod threaded {
+    use std::sync::mpsc::{Receiver, Sender, channel};
+    use texel_ps2::{IopLink, IopMachine, sif};
+
+    enum Req {
+        Epoch(sif::ToIop),
+        Access(sif::Access),
+        Join,
+    }
+
+    enum Rep {
+        Epoch(sif::ToEe),
+        Access(u128),
+    }
+
+    fn wait<T>(rx: &Receiver<T>) -> T {
+        for _ in 0..200_000 {
+            if let Ok(v) = rx.try_recv() {
+                return v;
+            }
+            std::hint::spin_loop();
+        }
+        rx.recv().expect("the other side is gone")
+    }
+
+    pub struct Link {
+        tx: Sender<Req>,
+        rx: Receiver<Rep>,
+        kept: Option<sif::ToEe>,
+    }
+
+    pub struct Join {
+        tx: Sender<Req>,
+        handle: std::thread::JoinHandle<(Vec<u8>, Vec<i16>)>,
+        /// What stays here: the disc, memory cards.
+        host: IopMachine,
+        bios: Vec<u8>,
+    }
+
+    impl Join {
+        /// The machine back, and its sound since the start.
+        pub fn join(mut self) -> (IopMachine, Vec<i16>) {
+            self.tx.send(Req::Join).expect("the IOP's thread is gone");
+            let (bytes, sound) = self.handle.join().expect("the IOP's thread failed");
+            let host = &mut self.host.bus;
+            let machine = IopMachine::from_bytes(&self.bios, &bytes, |bus| {
+                bus.cdvd.disc = host.cdvd.disc.take();
+                bus.sio2.cards = std::mem::take(&mut host.sio2.cards);
+            })
+            .expect("the IOP's side, back");
+            (machine, sound)
+        }
+    }
+
+    pub fn spawn(machine: IopMachine, bios: &[u8], disc: Option<String>) -> (Link, Join) {
+        let (tx, rx_iop) = channel();
+        let (tx_iop, rx) = channel();
+        let (bytes, host) = machine.to_bytes(bios);
+        let thread_bios = bios.to_vec();
+        let handle = std::thread::spawn(move || {
+            let disc = disc.map(|path| super::open_disc(&path).expect("the disc, again"));
+            let mut machine = IopMachine::from_bytes(&thread_bios, &bytes, |_| {}).expect("the IOP's side, taken up");
+            if let Some(medium) = disc {
+                machine.put_disc(medium);
+            }
+            let mut sound = Vec::new();
+            let mut busy = std::time::Duration::ZERO;
+            let started = std::time::Instant::now();
+            loop {
+                match wait(&rx_iop) {
+                    Req::Epoch(m) => {
+                        let t = std::time::Instant::now();
+                        let reply = machine.side().epoch(&m);
+                        busy += t.elapsed();
+                        machine.bus.spu2.drain_output(&mut sound);
+                        let _ = tx_iop.send(Rep::Epoch(reply));
+                    }
+                    Req::Access(a) => {
+                        let _ = tx_iop.send(Rep::Access(machine.side().access(a)));
+                    }
+                    Req::Join => {
+                        let total = started.elapsed().as_secs_f64();
+                        println!("IOP thread: busy {:.2} s of {total:.2} s", busy.as_secs_f64());
+                        return (machine.to_bytes(&thread_bios).0, sound);
+                    }
+                }
+            }
+        });
+        let link = Link {
+            tx: tx.clone(),
+            rx,
+            kept: None,
+        };
+        let join = Join {
+            tx,
+            handle,
+            host,
+            bios: bios.to_vec(),
+        };
+        (link, join)
+    }
+
+    impl IopLink for Link {
+        fn send(&mut self, msg: &sif::ToIop) {
+            self.tx.send(Req::Epoch(msg.clone())).expect("the IOP's thread is gone");
+        }
+
+        fn receive(&mut self) -> sif::ToEe {
+            if let Some(r) = self.kept.take() {
+                return r;
+            }
+            match wait(&self.rx) {
+                Rep::Epoch(r) => r,
+                Rep::Access(_) => unreachable!("an access answered without one asked"),
+            }
+        }
+
+        fn access(&mut self, access: sif::Access) -> u128 {
+            self.tx.send(Req::Access(access)).expect("the IOP's thread is gone");
+            loop {
+                match wait(&self.rx) {
+                    Rep::Epoch(r) => self.kept = Some(r),
+                    Rep::Access(v) => return v,
+                }
+            }
         }
     }
 }

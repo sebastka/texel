@@ -36,6 +36,9 @@ pub struct Ps2Emulator {
     /// The GS on the GPU in another worker (`setGsWorker`).
     #[cfg(target_arch = "wasm32")]
     gs_worker: Option<GsLink>,
+    /// With the IOP in another worker (`splitIop`): what stayed here of
+    /// its side (the disc, memory cards).
+    iop_host: Option<texel_ps2::IopMachine>,
 }
 
 /// The emulation worker's end of a `GsWorker`: `send(bytes)` posts it one
@@ -145,7 +148,28 @@ impl Ps2Emulator {
             gpu: None,
             #[cfg(target_arch = "wasm32")]
             gs_worker: None,
+            iop_host: None,
         })
+    }
+
+    /// Runs the IOP's side in another worker from now on (an `IopWorker`
+    /// made from the bytes returned): `send(bytes)` hands it an epoch's
+    /// message (a view of this module's memory: to copy at once),
+    /// `receive()` waits for its reply (a Uint8Array), `access(bytes)` asks
+    /// it for the EE's reach into its side and waits for the answer.
+    #[wasm_bindgen(js_name = splitIop)]
+    pub fn split_iop(
+        &mut self,
+        send: js_sys::Function,
+        receive: js_sys::Function,
+        access: js_sys::Function,
+    ) -> Vec<u8> {
+        self.ps2.settle();
+        let machine = self.ps2.split_iop();
+        let (bytes, host) = machine.to_bytes(&self.bios);
+        self.iop_host = Some(host);
+        self.ps2.bus.iop_link = Some(Box::new(JsIop { send, receive, access }));
+        bytes
     }
 
     /// Draws on the GPU in another worker from now on (see `GsWorker`):
@@ -659,6 +683,131 @@ impl texel_ps2::vu1q::Vu1Backend for JsVu1 {
 
     fn dropped(&mut self) {
         self.given = self.sent;
+    }
+}
+
+/// The IOP's side in another worker, through the functions given to
+/// `splitIop`.
+struct JsIop {
+    send: js_sys::Function,
+    receive: js_sys::Function,
+    access: js_sys::Function,
+}
+
+impl texel_ps2::IopLink for JsIop {
+    fn send(&mut self, msg: &texel_ps2::sif::ToIop) {
+        let bytes = msg.to_bytes();
+        self.send
+            .call1(&JsValue::NULL, &memory_view(&bytes))
+            .expect("the IOP's worker took no message");
+    }
+
+    fn receive(&mut self) -> texel_ps2::sif::ToEe {
+        let reply = self
+            .receive
+            .call0(&JsValue::NULL)
+            .expect("the IOP's worker gave no reply");
+        let reply = reply.unchecked_into::<js_sys::Uint8Array>().to_vec();
+        texel_ps2::sif::ToEe::from_bytes(&reply).expect("a bad reply from the IOP's worker")
+    }
+
+    fn access(&mut self, access: texel_ps2::sif::Access) -> u128 {
+        let bytes = access.to_bytes();
+        let answer = self
+            .access
+            .call1(&JsValue::NULL, &memory_view(&bytes))
+            .expect("the IOP's worker gave no answer");
+        let answer = answer.unchecked_into::<js_sys::Uint8Array>().to_vec();
+        let mut v = [0u8; 16];
+        let n = answer.len().min(16);
+        v[..n].copy_from_slice(&answer[..n]);
+        u128::from_le_bytes(v)
+    }
+}
+
+/// The IOP's side for another worker (see `Ps2Emulator::splitIop`): runs
+/// each epoch's message, returning its reply.
+#[wasm_bindgen]
+pub struct IopWorker {
+    machine: texel_ps2::IopMachine,
+    epochs: u32,
+    reply: Vec<u8>,
+    audio: Vec<i16>,
+}
+
+#[wasm_bindgen]
+impl IopWorker {
+    /// From `splitIop`'s bytes, with the same BIOS.
+    #[wasm_bindgen(constructor)]
+    pub fn new(bios: &[u8], bytes: &[u8]) -> Result<IopWorker, JsError> {
+        let machine = texel_ps2::IopMachine::from_bytes(bios, bytes, |_| {}).map_err(|e| JsError::new(&e))?;
+        Ok(Self {
+            machine,
+            epochs: 0,
+            reply: Vec::new(),
+            audio: Vec::new(),
+        })
+    }
+
+    /// The disc the machine was split with (as `Ps2Emulator::insertDisc`
+    /// takes it), read from here.
+    #[wasm_bindgen(js_name = putDisc)]
+    pub fn put_disc(
+        &mut self,
+        cue: Option<String>,
+        names: Vec<String>,
+        sizes: Vec<f64>,
+        read: js_sys::Function,
+    ) -> Result<(), JsError> {
+        let disc = texel_web_disc::open(cue, &names, &sizes, read)?;
+        self.machine.put_disc(disc);
+        Ok(())
+    }
+
+    /// Compiles the IOP's code (`true`), at once (this worker does not go
+    /// back to its event loop), or interprets it.
+    #[wasm_bindgen(js_name = setCompiler)]
+    pub fn set_compiler(&mut self, on: bool) -> Result<(), JsError> {
+        self.machine.jit = None;
+        #[cfg(target_arch = "wasm32")]
+        if on {
+            let backend = jit::WebBackend::new_sync().map_err(|e| JsError::new(&format!("{e:?}")))?;
+            self.machine.jit = Some(Box::new(texel_ps2::ps1::jit::Jit::new(Box::new(backend))));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = on;
+        Ok(())
+    }
+
+    /// Runs an epoch: its reply, as a view of this module's memory (valid
+    /// until the next call: copied at once).
+    pub fn epoch(&mut self, msg: &[u8]) -> Result<js_sys::Uint8Array, JsError> {
+        let msg = texel_ps2::sif::ToIop::from_bytes(msg).map_err(|e| JsError::new(&e))?;
+        let reply = self.machine.side().epoch(&msg);
+        self.machine.bus.spu2.drain_output(&mut self.audio);
+        // The blocks compiled go in now and then, as a frame's would.
+        self.epochs = self.epochs.wrapping_add(1);
+        if self.epochs.is_multiple_of(256)
+            && let Some(jit) = &mut self.machine.jit
+        {
+            jit.end_frame();
+        }
+        self.reply = reply.to_bytes();
+        Ok(memory_view(&self.reply))
+    }
+
+    /// The EE's reach into this side: its answer (16 bytes).
+    pub fn access(&mut self, access: &[u8]) -> Result<Vec<u8>, JsError> {
+        let access = texel_ps2::sif::Access::from_bytes(access).map_err(|e| JsError::new(&e))?;
+        Ok(self.machine.side().access(access).to_le_bytes().to_vec())
+    }
+
+    /// Sound made since the last call (48 kHz, interleaved stereo).
+    #[wasm_bindgen(js_name = takeAudio)]
+    pub fn take_audio(&mut self) -> js_sys::Int16Array {
+        let out = js_sys::Int16Array::from(&self.audio[..]);
+        self.audio.clear();
+        out
     }
 }
 

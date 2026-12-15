@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use texel_ps1::cpu::CpuBus;
 
 use crate::cdvd::Cdvd;
-use crate::sif::{FIFO_WORDS, Sif};
+use crate::sif::Sif;
 use crate::sio2::Sio2;
 use crate::spu2::{ADMA_BYTES, Spu2};
 
@@ -241,6 +241,11 @@ pub struct Dma {
     pub sif0_part: [u32; 4],
     #[serde(skip)]
     pub sif0_fill: u32,
+    /// SIF0's end, held while the IOP holds its interrupts off: for how
+    /// many slices so far (see `IopBus::interruptible`). Saved after the
+    /// machine (state format 9).
+    #[serde(skip)]
+    pub sif0_held: u32,
     pub sif1_words: u32,
     pub sif1_end: bool,
     /// Transfers under way: channel, IOP cycles left.
@@ -283,6 +288,10 @@ impl Dma {
 
 /// IOP cycles per word of SPU2 DMA (PCSX2 has 24 per halfword).
 const SPU2_DMA_CYCLES_PER_WORD: u64 = 48;
+
+/// Slices SIF0's end may be held (see `IopBus::interruptible`): sifman's
+/// critical sections last a few hundred instructions.
+const SIF0_HOLD: u32 = 4;
 
 /// CHCR: the channel is busy.
 pub const CHCR_BUSY: u32 = 1 << 24;
@@ -909,7 +918,23 @@ impl IopBus {
     /// Returns whether anything moved.
     pub fn pump_sif0(&mut self) -> bool {
         let mut moved = false;
-        while self.dma.ch[9][2] & CHCR_BUSY != 0 && self.sif.sif0.len() < FIFO_WORDS {
+        while self.dma.ch[9][2] & CHCR_BUSY != 0 {
+            // The channel is done once its last word is in the FIFO, room
+            // or not; when the IOP can take the interrupt (see
+            // `interruptible`).
+            if self.dma.sif0_words == 0 && self.dma.sif0_pad == 0 && self.dma.sif0_end {
+                if !self.interruptible() && self.dma.sif0_held < SIF0_HOLD {
+                    self.dma.sif0_held += 1;
+                    break;
+                }
+                self.dma.sif0_held = 0;
+                self.dma.sif0_end = false;
+                self.dma.complete(9, &mut self.intc);
+                return true;
+            }
+            if self.sif.sif0_space() == 0 {
+                break;
+            }
             if self.dma.sif0_words == 0 && self.dma.sif0_pad > 0 {
                 let w = self.dma.sif0_last[self.dma.sif0_fill as usize & 3];
                 self.dma.sif0_pad -= 1;
@@ -918,12 +943,7 @@ impl IopBus {
                 continue;
             }
             if self.dma.sif0_words == 0 {
-                if self.dma.sif0_end {
-                    self.dma.sif0_end = false;
-                    self.dma.complete(9, &mut self.intc);
-                    return true;
-                }
-                if self.sif.sif0.len() + 4 > FIFO_WORDS {
+                if self.sif.sif0_space() < 4 {
                     break;
                 }
                 let tadr = self.dma.ch[9][3];
@@ -942,7 +962,7 @@ impl IopBus {
                 }
                 for k in 0..4 {
                     let w = self.ram_word(tadr + 8 + 4 * k);
-                    self.sif.sif0.push_back(w);
+                    self.sif.sif0_out.push(w);
                     self.dma.sif0_last[k as usize] = w;
                 }
                 self.dma.sif0_fill = 0;
@@ -968,10 +988,24 @@ impl IopBus {
         moved
     }
 
+    /// Whether the IOP would take an interrupt now: I_CTRL is not held
+    /// (`CpuSuspendIntr` reads it, which clears it). sifman's
+    /// `sceSifSetDma` runs so, and takes channel 9 idle for its interrupt
+    /// handled: it starts the next chain itself, and the finished chain's
+    /// callbacks are never run. A SIF0 transfer finishing in that window
+    /// is rare on the console; with the IOP's FIFO room counted per epoch,
+    /// a long transfer ends at a slice's end, anywhere (Jak II: OVERLORD's
+    /// 0x990-byte reply, then waiting for its callback for good). Held a
+    /// few slices at most (`SIF0_HOLD`): code may wait for the end with its
+    /// interrupts off (Yetisports Arctic Adventures, after its camera's
+    /// driver starts).
+    fn interruptible(&self) -> bool {
+        self.intc.ctrl != 0
+    }
+
     /// A word of a SIF0 block into the FIFO (see `pump_sif0`).
     fn push_sif0(&mut self, w: u32) {
-        self.sif.sif0.push_back(w);
-        self.sif.sif0_words += 1;
+        self.sif.push_sif0(w);
         let d = &mut self.dma;
         d.sif0_part[d.sif0_fill as usize & 3] = w;
         d.sif0_fill += 1;
@@ -1218,12 +1252,29 @@ mod tests {
         bus.dma.dicr2 = 1 << (16 + 2);
         bus.store32(0xBF80_152C, 0x1000);
         bus.store32(0xBF80_1528, CHCR_BUSY);
+        bus.sif.sif0_room = 32;
         assert!(bus.pump_sif0());
-        let words: Vec<u32> = bus.sif.sif0.drain(..).collect();
+        let words = std::mem::take(&mut bus.sif.sif0_out);
         assert_eq!(
             words,
             [0xAAAA_0001, 0x0050_0000, 0x3333, 0x4444, 0x11, 0x22, 0x3333, 0x4444]
         );
+        // Not while the IOP holds its interrupts off (`interruptible`), for
+        // a few slices (the first one above).
+        for _ in 1..SIF0_HOLD {
+            bus.pump_sif0();
+            assert_ne!(bus.dma.ch[9][2] & CHCR_BUSY, 0);
+        }
+        bus.pump_sif0();
+        assert_eq!(bus.dma.ch[9][2] & CHCR_BUSY, 0);
+        assert_eq!(bus.intc.stat, 1 << irq::DMA);
+        // Ended at once when the IOP would take the interrupt.
+        bus.intc.stat = 0;
+        bus.store32(0xBF80_1078, 1);
+        bus.store32(0xBF80_152C, 0x1000);
+        bus.store32(0xBF80_1528, CHCR_BUSY);
+        bus.sif.sif0_room = 32;
+        bus.sif.sif0_out.clear();
         bus.pump_sif0();
         assert_eq!(bus.dma.ch[9][2] & CHCR_BUSY, 0);
         assert_eq!(bus.intc.stat, 1 << irq::DMA);
