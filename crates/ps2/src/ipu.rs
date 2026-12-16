@@ -57,13 +57,43 @@ struct Bits<'a> {
     input: &'a mut VecDeque<u128>,
     pos: u64,
     pull: &'a mut dyn FnMut() -> Option<u128>,
+    /// The bits the input has (only `more` and `clear` change it).
+    end: u64,
+    /// Its 64-bit words `at` and `at + 1`, the first bit on top.
+    at: u64,
+    words: [u64; 2],
 }
 
-impl Bits<'_> {
+impl<'a> Bits<'a> {
+    fn new(input: &'a mut VecDeque<u128>, pos: u64, pull: &'a mut dyn FnMut() -> Option<u128>) -> Self {
+        Self {
+            end: input.len() as u64 * 128,
+            input,
+            pos,
+            pull,
+            at: u64::MAX,
+            words: [0; 2],
+        }
+    }
+
+    #[inline]
     fn ensure(&mut self, n: u32) -> Step<()> {
+        if self.pos + u64::from(n) <= self.end {
+            return Ok(());
+        }
+        self.more(n)
+    }
+
+    #[cold]
+    fn more(&mut self, n: u32) -> Step<()> {
+        // (The second word may be among those coming.)
+        self.at = u64::MAX;
         while (self.input.len() as u64) * 128 < self.pos + u64::from(n) {
             match (self.pull)() {
-                Some(q) => self.input.push_back(q),
+                Some(q) => {
+                    self.input.push_back(q);
+                    self.end += 128;
+                }
                 None => return Err(Halt::Stall),
             }
         }
@@ -76,16 +106,38 @@ impl Bits<'_> {
             return Ok(0);
         }
         self.ensure(n)?;
-        let i = (self.pos / 128) as usize;
-        let off = (self.pos % 128) as u32;
-        let a = self.input[i].swap_bytes();
-        let w = if off == 0 {
-            a
-        } else {
-            let b = self.input.get(i + 1).map_or(0, |q| q.swap_bytes());
-            (a << off) | (b >> (128 - off))
+        let (at, off) = (self.pos / 64, (self.pos % 64) as u32);
+        if at != self.at {
+            self.load(at);
+        }
+        let mut w = self.words[0] << off;
+        if off + n > 64 {
+            w |= self.words[1] >> (64 - off);
+        }
+        Ok((w >> (64 - n)) as u32)
+    }
+
+    /// Drops the input.
+    fn clear(&mut self) {
+        self.input.clear();
+        self.end = 0;
+        self.at = u64::MAX;
+    }
+
+    /// Has words `at` and `at + 1` in hand: 64 bits at a time, 128-bit
+    /// shifts being slow in WebAssembly.
+    fn load(&mut self, at: u64) {
+        let word = |k: usize| {
+            let q = self.input.get(k / 2).copied().unwrap_or(0);
+            (if k.is_multiple_of(2) {
+                q as u64
+            } else {
+                (q >> 64) as u64
+            })
+            .swap_bytes()
         };
-        Ok((w >> (128 - n)) as u32)
+        self.words = [word(at as usize), word(at as usize + 1)];
+        self.at = at;
     }
 
     /// The next `n` bits as `peek`, but when fewer are there (the end of
@@ -631,15 +683,15 @@ fn idct(f: &[i32; 64], lo: i32, hi: i32) -> [i32; 64] {
 const DITHER: [[i32; 4]; 4] = [[-4, 0, -3, 1], [2, -2, 3, -1], [-3, 1, -4, 0], [3, -1, 2, -2]];
 
 /// RGB from YCbCr (ITU-R BT.601, studio range), in 7-bit fixed point.
-fn rgb(y: u8, cb: u8, cr: u8) -> [i32; 3] {
+fn rgb(y: u8, chroma: [i32; 3]) -> [i32; 3] {
     let y = (i32::from(y) - 16) * 149;
+    chroma.map(|c| ((y + c) >> 7).clamp(0, 255))
+}
+
+/// What Cb and Cr add to R, G and B (see `rgb`), the rounding included.
+fn chroma(cb: u8, cr: u8) -> [i32; 3] {
     let (cb, cr) = (i32::from(cb) - 128, i32::from(cr) - 128);
-    [
-        (y + 204 * cr + 64) >> 7,
-        (y - 50 * cb - 104 * cr + 64) >> 7,
-        (y + 258 * cb + 64) >> 7,
-    ]
-    .map(|c| c.clamp(0, 255))
+    [204 * cr + 64, -50 * cb - 104 * cr + 64, 258 * cb + 64]
 }
 
 /// A macroblock's samples: luma 16×16, then Cb and Cr 8×8.
@@ -860,11 +912,7 @@ impl Ipu {
 
     /// IPU_TOP: the next 32 bits, and whether they are not all there.
     pub fn read_top(&mut self, pull: &mut dyn FnMut() -> Option<u128>) -> (u32, bool) {
-        let mut b = Bits {
-            input: &mut self.input,
-            pos: self.pos,
-            pull,
-        };
+        let mut b = Bits::new(&mut self.input, self.pos, pull);
         match b.peek(32) {
             Ok(v) => (v, false),
             Err(_) => {
@@ -938,11 +986,7 @@ impl Ipu {
             }
         }
         let trace_base = self.trace.as_ref().map(|t| t.removed * 128);
-        let mut b = Bits {
-            input: &mut self.input,
-            pos: self.pos,
-            pull,
-        };
+        let mut b = Bits::new(&mut self.input, self.pos, pull);
         let mut reach = 0;
         let started = b.pos;
         if let (Some(t), Some(base)) = (self.trace.as_mut(), trace_base)
@@ -1029,7 +1073,7 @@ fn execute(
         let step = match job.code {
             // BCLR.
             0x0 => {
-                b.input.clear();
+                b.clear();
                 b.pos = u64::from(job.opt & 0x7F);
                 return true;
             }
@@ -1235,10 +1279,14 @@ impl Decoder {
     /// RGB32 (with alpha by the thresholds) or RGB16 (dithered or not) from
     /// a macroblock's samples.
     fn csc(&self, raw: &Raw8, rgb16: bool, dither: bool, out: &mut Vec<u8>) {
+        out.reserve(if rgb16 { 512 } else { 1024 });
         for y in 0..16 {
+            let add: [[i32; 3]; 8] = std::array::from_fn(|x| {
+                let c = (y / 2) * 8 + x;
+                chroma(raw[256 + c], raw[320 + c])
+            });
             for x in 0..16 {
-                let c = (y / 2) * 8 + x / 2;
-                let [r, g, bl] = rgb(raw[y * 16 + x], raw[256 + c], raw[320 + c]);
+                let [r, g, bl] = rgb(raw[y * 16 + x], add[x / 2]);
                 let below = |t: i32| r < t && g < t && bl < t;
                 let (rgbv, a) = if below(self.th[0]) {
                     ([0, 0, 0], 0)
@@ -1446,11 +1494,7 @@ mod tests {
             }
             let mut input = VecDeque::from([u128::from_le_bytes(bytes), 0]);
             let mut pull = || None;
-            let mut b = Bits {
-                input: &mut input,
-                pos: 0,
-                pull: &mut pull,
-            };
+            let mut b = Bits::new(&mut input, 0, &mut pull);
             let t = tables();
             let vlc = if f[0] == "dct" {
                 &t.dct[f[1].parse::<usize>().unwrap()]
@@ -1521,9 +1565,9 @@ mod tests {
         let mut f = [0i32; 64];
         f[0] = 128 * 8;
         assert!(idct(&f, 0, 255).iter().all(|&v| v == 128));
-        assert_eq!(rgb(235, 128, 128), [255, 255, 255]);
-        assert_eq!(rgb(16, 128, 128), [0, 0, 0]);
-        let [r, g, b] = rgb(126, 128, 128);
+        assert_eq!(rgb(235, chroma(128, 128)), [255, 255, 255]);
+        assert_eq!(rgb(16, chroma(128, 128)), [0, 0, 0]);
+        let [r, g, b] = rgb(126, chroma(128, 128));
         assert!(r == g && g == b && (127..=129).contains(&r));
     }
 

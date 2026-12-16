@@ -68,12 +68,6 @@ impl Default for PageTable {
 }
 
 impl PageTable {
-    /// Where the table and its `stale` flag are (for compiled code, which
-    /// reads them directly).
-    pub fn addresses(&self) -> (usize, usize) {
-        (self.pages.as_ptr() as usize, &self.stale as *const bool as usize)
-    }
-
     pub fn invalidate(&mut self) {
         self.stale = true;
         self.generation = self.generation.wrapping_add(1);
@@ -144,7 +138,29 @@ impl Cop0 {
     /// TLB, the ASID, Status.ERL).
     #[inline]
     pub fn mapping(&self) -> u32 {
-        (self.pages.generation << 1) | u32::from(self.regs[cop0::STATUS] & cop0::STATUS_ERL != 0)
+        (self.pages.generation << 1) | u32::from(self.erl())
+    }
+
+    /// Whether Status.ERL is set: kuseg is then not mapped by the TLB.
+    #[inline]
+    pub fn erl(&self) -> bool {
+        self.regs[cop0::STATUS] & cop0::STATUS_ERL != 0
+    }
+
+    /// The pages the TLB maps (when ERL is not set): their numbers, their
+    /// physical addresses, and whether they are writable. For compiled
+    /// code's own table.
+    pub fn mapped(&mut self) -> impl Iterator<Item = (u32, u32, bool)> + '_ {
+        if self.pages.stale {
+            self.pages.rebuild(&self.regs, &self.tlb);
+        }
+        let pages = &self.pages;
+        pages
+            .filled
+            .iter()
+            .map(|&p| (p, pages.pages[p as usize]))
+            .filter(|(_, e)| e & VALID != 0)
+            .map(|(p, e)| (p, e & !0xFFF, e & DIRTY != 0))
     }
 
     /// A virtual address's physical address.
@@ -155,7 +171,7 @@ impl Cop0 {
             return Ok(va & 0x1FFF_FFFF);
         }
         // With ERL set (at reset), kuseg is unmapped too.
-        if va < 0x8000_0000 && self.regs[cop0::STATUS] & cop0::STATUS_ERL != 0 {
+        if va < 0x8000_0000 && self.erl() {
             return Ok(va & 0x1FFF_FFFF);
         }
         if self.pages.stale {

@@ -14,6 +14,7 @@
 //! interpreted.
 
 mod compile;
+mod direct;
 #[cfg(test)]
 mod tests;
 pub mod wasm;
@@ -24,10 +25,17 @@ use std::hash::{BuildHasherDefault, Hasher};
 use super::Ee;
 use crate::bus::{Bus, CODE_LINE};
 
-pub use compile::{Compiled, Layout, MAX_LEN, Source, batch, compile, idle_candidate};
+use compile::SEGMENT;
+pub use compile::{Compiled, MAX_LEN, Places, Source, batch, compile, idle_candidate};
 
 /// The type index of `exec` in compiled modules.
 const EXEC_TYPE: u32 = 1;
+/// And that of blocks.
+const BLOCK_TYPE: u32 = 0;
+
+/// `Ee::chain` while blocks must return to `Ee::run` (never a mapping's:
+/// those count up from 0).
+const NO_CHAIN: u32 = u32::MAX;
 
 /// Runs a block before compiling it this many times.
 const HOT: u32 = 2;
@@ -54,7 +62,8 @@ pub trait Backend {
     fn ready(&mut self) -> Vec<(u32, Option<Vec<u32>>)>;
 
     /// Runs function `func` (from `ready`) on `ee` and `bus`, for at
-    /// most `left` instructions: returns the number it ran.
+    /// most `left` instructions (with the blocks it goes on with): returns
+    /// how many are left.
     fn call(&mut self, func: u32, ee: &mut Ee, bus: &mut Bus, left: u32) -> u32;
 
     /// Function `func` (from `ready`) will not be called again: its
@@ -66,6 +75,11 @@ pub trait Backend {
     /// `(ee: i32, bus: i32, instr: i32, pc: i32, flags: i32) -> i32` doing
     /// what `helpers::exec` does.
     fn exec_index(&self) -> u32;
+
+    /// Whether compiled code may use tail calls.
+    fn tail_calls(&self) -> bool {
+        false
+    }
 }
 
 enum Entry {
@@ -131,7 +145,8 @@ type Map<V> = HashMap<u32, V, BuildHasherDefault<AddressHasher>>;
 
 /// A compiled block in the dispatch cache (`len`: the instructions it
 /// needs left to start), and the mapping it was looked up with.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
+#[repr(C)]
 struct Slot {
     va: u32,
     mapping: u32,
@@ -139,11 +154,28 @@ struct Slot {
     len: u32,
 }
 
+/// Lines of code in a 4 KiB page.
+const LINES: u32 = 4096 / CODE_LINE as u32;
+
+impl Default for Slot {
+    /// No block: no instruction is at an odd address.
+    fn default() -> Self {
+        Self {
+            va: 1,
+            mapping: 0,
+            func: 0,
+            len: 0,
+        }
+    }
+}
+
 /// Dispatch cache slots (by address bits 2 and up).
 const SLOTS: usize = 1 << 14;
 
 pub struct Jit {
     backend: Box<dyn Backend>,
+    /// Where the blocks find memory.
+    direct: direct::Direct,
     /// The blocks run lately, found without hashing or translating: valid
     /// while the mapping has not changed (and the block is not dropped).
     slots: Box<[Slot]>,
@@ -156,6 +188,9 @@ pub struct Jit {
     queue: Vec<Pending>,
     compiling: HashMap<u32, Vec<Pending>>,
     next_ticket: u64,
+    /// The instruction at pc is the interpreter's for good: a block may start
+    /// right after it.
+    resume: bool,
     /// Blocks compiled in this frame (see `PER_FRAME`).
     this_frame: u32,
     pub stats: Stats,
@@ -174,12 +209,14 @@ impl Jit {
     pub fn new(backend: Box<dyn Backend>) -> Self {
         Self {
             backend,
+            direct: direct::Direct::default(),
             slots: vec![Slot::default(); SLOTS].into_boxed_slice(),
             blocks: Map::default(),
             lines: Map::default(),
             queue: Vec::new(),
             compiling: HashMap::new(),
             next_ticket: 0,
+            resume: false,
             this_frame: 0,
             stats: Stats::default(),
         }
@@ -247,8 +284,12 @@ impl Jit {
     }
 
     /// Forgets the blocks of the RAM lines written since they were compiled.
-    fn invalidate(&mut self, bus: &mut Bus) {
+    fn invalidate(&mut self, cop0: &mut super::cop0::Cop0, bus: &mut Bus) {
         for line in bus.take_written_code() {
+            let page = line / LINES;
+            if !bus.has_code(page) {
+                self.direct.code(cop0, bus, page);
+            }
             for va in self.lines.remove(&line).unwrap_or_default() {
                 if let Some(Entry::Compiled { func, .. }) = self.blocks.remove(&va) {
                     self.backend.release(func);
@@ -277,10 +318,20 @@ impl Ee {
     /// loop, or polling INTC_STAT, the rest of the time passes without
     /// running it.
     pub fn run(&mut self, bus: &mut Bus, cycles: u64) {
+        if self.waits.on {
+            if self.hold(bus, cycles) {
+                return;
+            }
+            self.look();
+        }
         let Some(mut jit) = self.jit.take() else {
             for k in 0..cycles {
                 if self.idling() || std::mem::take(&mut self.polling) {
                     self.skip(cycles - k);
+                    return;
+                }
+                // After a jump, where a block would start.
+                if self.waits.watching() && self.jumped() && self.looked(bus) && self.hold(bus, cycles - k) {
                     return;
                 }
                 self.step(bus);
@@ -288,40 +339,55 @@ impl Ee {
             return;
         };
         let mut left = cycles;
+        // Whether the EE is where a block may start: not where a slice ended,
+        // or a block for want of time (each such place would get a block of
+        // its own, the rest of one that is there already).
+        let mut natural = false;
         while left > 0 {
             if self.idling() || std::mem::take(&mut self.polling) {
+                // No block goes on with the idle loop: time passes here.
+                if let Some((a, b)) = self.idle {
+                    for va in (a..=b).step_by(4) {
+                        let slot = &mut jit.slots[slot_of(va)];
+                        if slot.va == va {
+                            *slot = Slot::default();
+                        }
+                    }
+                }
                 self.skip(left);
                 break;
             }
-            if bus.code_written() {
-                jit.invalidate(bus);
+            if self.waits.watching() && self.jumped() && self.looked(bus) && self.hold(bus, left) {
+                break;
             }
-            // The dispatch cache first (func 0 is no function).
+            if bus.code_written() {
+                jit.invalidate(&mut self.cop0, bus);
+            }
+            // The dispatch cache first.
             let slot = jit.slots[slot_of(self.pc)];
             if slot.va == self.pc
-                && slot.func != 0
                 && !self.delay_pending
                 && !self.pending_di
                 && slot.mapping == self.cop0.mapping()
+                && jit.direct.follows(slot.mapping)
                 && u64::from(slot.len) <= left
             {
-                let n = jit
-                    .backend
-                    .call(slot.func, self, bus, left.min(u64::from(u32::MAX)) as u32);
-                self.catch_up(n);
-                self.counted = 0;
+                let n = self.call_block(&mut jit, bus, slot.func, left);
                 jit.stats.runs += 1;
                 jit.stats.in_blocks += u64::from(n);
                 left -= u64::from(n);
+                natural = left > SEGMENT as u64;
                 continue;
             }
-            if let Some(n) = self.run_block(&mut jit, bus, left) {
+            if natural && let Some(n) = self.run_block(&mut jit, bus, left) {
                 jit.stats.in_blocks += u64::from(n);
                 left -= u64::from(n);
+                natural = left > SEGMENT as u64;
             } else {
                 self.step(bus);
                 jit.stats.interpreted += 1;
                 left -= 1;
+                natural = std::mem::take(&mut jit.resume) || self.jumped();
             }
         }
         self.jit = Some(jit);
@@ -331,8 +397,9 @@ impl Ee {
     /// (compiling it if it is hot): the instructions it ran.
     fn run_block(&mut self, jit: &mut Jit, bus: &mut Bus, left: u64) -> Option<u32> {
         // In a delay slot, or after a DI (whose write lands after the
-        // next instruction): the interpreter's.
-        if self.delay_pending || self.pending_di {
+        // next instruction), or with ERL set (see `direct`): the
+        // interpreter's.
+        if self.delay_pending || self.pending_di || self.cop0.erl() {
             jit.stats.delay += 1;
             return None;
         }
@@ -342,6 +409,7 @@ impl Ee {
         match *entry {
             Entry::Interpreted => {
                 jit.stats.kept += 1;
+                jit.resume = true;
                 return None;
             }
             Entry::Queued(_) => {
@@ -353,16 +421,15 @@ impl Ee {
                     jit.stats.tail += 1;
                     return None;
                 }
+                jit.direct.follow(&mut self.cop0, bus);
                 jit.slots[slot_of(va)] = Slot {
                     va,
                     mapping: self.cop0.mapping(),
                     func,
                     len,
                 };
-                let n = jit.backend.call(func, self, bus, left.min(u64::from(u32::MAX)) as u32);
+                let n = self.call_block(jit, bus, func, left);
                 jit.stats.runs += 1;
-                self.catch_up(n);
-                self.counted = 0;
                 return Some(n);
             }
             // Compiled for another mapping: compile it again.
@@ -407,21 +474,14 @@ impl Ee {
                 }
             }
         }
-        let (pages, stale) = self.cop0.pages.addresses();
-        let (ram, code_lines, scratchpad) = bus.addresses();
-        let base = self as *const Ee as usize;
-        let status = &self.cop0.regs[super::cop0::STATUS] as *const u32 as usize;
-        let layout = Layout {
-            pages: pages as u32,
-            ram: ram as u32,
-            scratchpad: scratchpad as u32,
-            code_lines: code_lines as u32,
-            stale_offset: (stale - base) as u32,
-            status_offset: (status - base) as u32,
+        let places = Places {
+            direct: jit.direct.address() as u32,
+            slots: jit.backend.tail_calls().then_some(jit.slots.as_ptr() as u32),
         };
         jit.this_frame += 1;
-        let compiled = compile(&Source { va, words, idle }, jit.backend.exec_index(), layout)?;
+        let compiled = compile(&Source { va, words, idle }, jit.backend.exec_index(), places)?;
         let len = compiled.first;
+        let compiled_words = compiled.words;
         jit.stats.native += u64::from(compiled.native);
         jit.stats.total += u64::from(compiled.words);
         // Interpreted until its module is ready; dropped if its code
@@ -438,9 +498,13 @@ impl Ee {
         });
         if (pa as usize) < crate::bus::RAM_SIZE {
             let line = |a: u32| a / CODE_LINE as u32;
-            for l in line(pa)..=line(pa + 4 * len - 1) {
+            for l in line(pa)..=line(pa + 4 * compiled_words - 1) {
                 jit.lines.entry(l).or_default().push(va);
+                let first = !bus.has_code(l / LINES);
                 bus.watch_code(l);
+                if first {
+                    jit.direct.code(&mut self.cop0, bus, l / LINES);
+                }
             }
         }
         if jit.queue.len() >= BATCH {
@@ -449,7 +513,24 @@ impl Ee {
         None
     }
 
-    /// Counts the instructions a block ran up to `index` (from its start)
+    /// Runs block `func`, and those it goes on with: the instructions they
+    /// ran.
+    fn call_block(&mut self, jit: &mut Jit, bus: &mut Bus, func: u32, left: u64) -> u32 {
+        // (`exec` gets it with a flag below.)
+        self.block_left = left.min(1 << 30) as u32;
+        // While looking for a wait, every jump comes back to `run`.
+        self.chain = if self.waits.watching() {
+            NO_CHAIN
+        } else {
+            self.cop0.mapping()
+        };
+        let n = self.block_left - jit.backend.call(func, self, bus, self.block_left);
+        self.catch_up(n);
+        self.counted = 0;
+        n
+    }
+
+    /// Counts the instructions blocks ran up to `index` (from the call)
     /// that are not counted yet: as `step` would have, one cycle each.
     fn catch_up(&mut self, index: u32) {
         let n = index - self.counted;
@@ -465,18 +546,20 @@ pub mod helpers {
 
     /// Runs one instruction of a compiled block through the interpreter:
     /// `instr`, at `pc`; `flags`: bit 0, it is a delay slot; above, how many
-    /// of the block's instructions ran before it. The block has set pc and
+    /// instructions are left from it on. The block has set pc and
     /// next_pc as `step` would have. Returns 1 when the block must stop
     /// there: an exception, a change of where the EE goes next, or a poll
-    /// of INTC_STAT found (the rest of the slice then passes at once, from
+    /// of INTC_STAT found, or compiled code written (the rest of the slice then passes at once, from
     /// right after it, as with the interpreter).
     pub fn exec(ee: &mut Ee, bus: &mut Bus, instr: u32, pc: u32, flags: u32) -> u32 {
-        ee.catch_up(flags >> 1);
+        ee.catch_up(ee.block_left - (flags >> 1));
         let (p, n) = (ee.pc, ee.next_pc);
         ee.current_pc = pc;
         ee.in_delay = flags & 1 != 0;
         ee.delay_pending = false;
         ee.execute(instr, bus);
-        u32::from(ee.pc != p || ee.next_pc != n || ee.delay_pending || ee.polling || ee.pending_di)
+        u32::from(
+            ee.pc != p || ee.next_pc != n || ee.delay_pending || ee.polling || ee.pending_di || bus.code_written(),
+        )
     }
 }

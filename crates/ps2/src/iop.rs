@@ -1062,6 +1062,7 @@ fn physical(addr: u32) -> u32 {
 }
 
 impl CpuBus for IopBus {
+    const TIMED: bool = false;
     fn fetch(&mut self, addr: u32) -> u32 {
         u32::from_le_bytes(self.read(addr))
     }

@@ -68,6 +68,16 @@ impl Gif {
         self.paths[path].nloop == 0 && self.paths[path].eop
     }
 
+    /// Whether `qword`, next on a path, writes the GS's SIGNAL, FINISH or
+    /// LABEL.
+    pub(crate) fn signals(&self, path: usize, qword: u128) -> bool {
+        let p = &self.paths[path];
+        p.nloop != 0
+            && p.format == 0
+            && (p.regs >> (4 * p.index)) & 15 == 0xE
+            && matches!((qword >> 64) as u8, reg::SIGNAL | reg::FINISH | reg::LABEL)
+    }
+
     /// Whether the GS is elsewhere: see `forward`. Starting, or stopping,
     /// drops what was kept.
     pub fn set_forward(&mut self, on: bool) {

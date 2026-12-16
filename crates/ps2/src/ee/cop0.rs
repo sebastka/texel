@@ -46,7 +46,7 @@ pub struct Cop0 {
     pub tlb: [TlbEntry; 48],
     /// Performance counter registers (MFPC/MTPC) and debug registers
     /// (breakpoints), kept as written.
-    perf: [u32; 3],
+    pub(super) perf: [u32; 3],
     debug: [u32; 8],
     /// The TLB, expanded for translation (see tlb.rs).
     #[serde(skip)]

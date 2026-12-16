@@ -27,24 +27,89 @@ pub struct Prim {
     /// Covered area: x0, y0, x1, y1 (end excluded).
     pub bbox: [i32; 4],
     /// Memory it writes (frame and depth buffers) and reads (its texture).
-    pub writes: [Option<Region>; 2],
-    pub reads: Option<Region>,
+    pub writes: [Option<Written>; 2],
+    pub reads: Option<Pages>,
 }
 
-/// A range of GS memory words, and the layout a primitive addresses it
-/// through (base, width, format): two primitives with the same layout put
-/// a pixel at the same address, so the same GPU thread handles both.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Region {
-    pub start: u32,
-    pub end: u32,
-    pub layout: u32,
-}
+/// Pages of GS memory (512, of 2048 words), a bit each.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Pages([u64; 8]);
 
-impl Region {
-    pub fn overlaps(&self, o: &Region) -> bool {
-        self.start < o.end && o.start < self.end
+impl Pages {
+    pub fn add(&mut self, page: u32) {
+        let page = page as usize % 512;
+        self.0[page / 64] |= 1 << (page % 64);
     }
+
+    pub fn join(&mut self, o: &Self) {
+        for (a, b) in self.0.iter_mut().zip(&o.0) {
+            *a |= b;
+        }
+    }
+
+    pub fn overlaps(&self, o: &Self) -> bool {
+        self.0.iter().zip(&o.0).any(|(a, b)| a & b != 0)
+    }
+
+    /// Those of the pixels from (`x0`, `y0`) to (`x1`, `y1`), end excluded,
+    /// of a buffer in format `psm` at `block` (of 64 words), `width` wide (in
+    /// 64 pixels).
+    fn add_area(&mut self, psm: u32, block: u32, width: u32, [x0, y0, x1, y1]: [u32; 4]) {
+        // A page's size, as powers of two, and pages a row (as the shader
+        // addresses them: the formats in a word's top bits are 32-bit's).
+        let (across, down, row) = match psm {
+            0x02 | 0x0A | 0x32 | 0x3A => (6, 6, width),
+            0x13 => (7, 6, width >> 1),
+            0x14 => (7, 7, width >> 1),
+            _ => (6, 5, width),
+        };
+        // A base within a page: each page's pixels may end in the next.
+        let base = block / 32;
+        let last = if (x1 - 1) >> across == 0 && (y1 - 1) >> down == 0 {
+            last_block(psm, x1 - 1, y1 - 1)
+        } else {
+            31
+        };
+        let more = u32::from(block % 32 + last > 31);
+        for y in y0 >> down..=(y1 - 1) >> down {
+            for x in x0 >> across..=((x1 - 1) >> across) + more {
+                self.add(base + y * row.max(1) + x);
+            }
+        }
+    }
+}
+
+/// The last block (of a page's 32) the pixels up to (`x`, `y`) can be in: the
+/// blocks' numbers interleave the bits of their column and row.
+fn last_block(psm: u32, x: u32, y: u32) -> u32 {
+    // Blocks of 8×8, 16×8, 16×16 and 32×16 pixels; whose bit goes first.
+    let (bx, by, x_first) = match psm {
+        0x02 | 0x32 => (x >> 4, y >> 3, false),
+        // (CT16S and Z16S order them their own way.)
+        0x0A | 0x3A => return 31,
+        0x13 => (x >> 4, y >> 4, true),
+        0x14 => (x >> 5, y >> 4, false),
+        _ => (x >> 3, y >> 3, true),
+    };
+    // Every bit below the highest: a column before may have them.
+    let all = |v: u32| (v + 1).next_power_of_two() - 1;
+    let (first, second) = if x_first {
+        (all(bx), all(by))
+    } else {
+        (all(by), all(bx))
+    };
+    (0..3).fold(0, |n, k| {
+        n | (first >> k & 1) << (2 * k) | (second >> k & 1) << (2 * k + 1)
+    })
+}
+
+/// Memory a primitive draws into, and the layout it addresses it through
+/// (base, width, format): two primitives with the same layout put a pixel at
+/// the same address, so the same GPU thread handles both.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Written {
+    pub pages: Pages,
+    pub layout: u32,
 }
 
 /// The eleven attributes of a vertex: z, r, g, b, a, s, t, q, u, v, fog.
@@ -95,21 +160,27 @@ fn env(r: &DrawRegs) -> Env {
 pub struct Context {
     e: Env,
     regs: [u32; REG_WORDS],
-    /// The frame and depth buffers' first word and layout (they end after
-    /// the last row of pages drawn), their width in pages.
-    frame: Option<(u32, u32)>,
-    depth: Option<(u32, u32)>,
+    /// The frame and depth buffers' first block, format and layout, their
+    /// width in pages.
+    frame: Option<(u32, u32, u32)>,
+    depth: Option<(u32, u32, u32)>,
     fbw: u32,
-    reads: Option<Region>,
     /// The texture, for primitives that read what they draw (`feedback`).
     tex: Option<Texture>,
 }
 
 /// What `feedback` needs of a context's texture.
 struct Texture {
-    /// The memory it can be read from (all mipmap levels; whole pages along
-    /// its buffer's width: see `texture_span`).
-    span: (u32, u32),
+    /// The memory it can be read from (all mipmap levels).
+    pages: Pages,
+    /// Its format, base and width; the texels it can sample (x0, y0, x1, y1,
+    /// end excluded); CLAMP's modes; whether it has mipmaps.
+    psm: u32,
+    block: u32,
+    width: u32,
+    area: [u32; 4],
+    modes: [u32; 2],
+    levels: bool,
     /// The frame buffer's own layout (base, width, format): its texels are
     /// the frame's pixels.
     is_frame: bool,
@@ -119,6 +190,76 @@ struct Texture {
     /// (REPEAT, REGION_REPEAT: coordinates past the size read elsewhere).
     linear: bool,
     wraps: bool,
+}
+
+impl Texture {
+    /// The texels at the vertices (the extremes of those sampled are there,
+    /// perspective or not), and the area sampled (u0, v0, u1, v1), before
+    /// wrapping or clamping; `None` when they have none.
+    #[allow(clippy::type_complexity)]
+    fn texels(&self, prim: u32, v: &[Vertex]) -> Option<(Vec<(f32, f32)>, [f32; 4])> {
+        let fst = prim & 0x100 != 0;
+        let texels = v
+            .iter()
+            .map(|k| {
+                if fst {
+                    Some((k.u as f32 / 16.0, k.v as f32 / 16.0))
+                } else if k.q != 0.0 {
+                    Some((k.s / k.q * self.w, k.t / k.q * self.h))
+                } else {
+                    None
+                }
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let pad = if self.linear { 1.0 } else { 0.0 };
+        let mut a = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+        for &(u, v) in &texels {
+            a = [
+                a[0].min(u - pad),
+                a[1].min(v - pad),
+                a[2].max(u + 1.0 + pad),
+                a[3].max(v + 1.0 + pad),
+            ];
+        }
+        Some((texels, a))
+    }
+
+    /// The memory a primitive samples: less than the texture's, where its
+    /// vertices tell.
+    fn sampled(&self, prim: u32, v: &[Vertex]) -> Pages {
+        // (Past a Q of zero, between vertices of both signs, no limit.)
+        let ahead = prim & 0x100 != 0 || v.iter().all(|k| k.q > 0.0) || v.iter().all(|k| k.q < 0.0);
+        if self.levels || !ahead {
+            return self.pages;
+        }
+        let Some((_, t)) = self.texels(prim, v) else {
+            return self.pages;
+        };
+        let mut area = self.area;
+        for axis in 0..2 {
+            // A texel more around, for the GPU's rounding.
+            let (from, to) = (t[axis] - 1.0, t[axis + 2] + 1.0);
+            let (first, end) = (area[axis], area[axis + 2]);
+            if !from.is_finite() || !to.is_finite() {
+                return self.pages;
+            }
+            let within = from >= first as f32 && to <= end as f32;
+            let clamped = matches!(self.modes[axis], 1 | 2);
+            if clamped || (self.modes[axis] == 0 && within) {
+                area[axis] = (from.max(0.0) as u32).clamp(first, end - 1);
+                area[axis + 2] = (to.max(0.0).ceil() as u32).clamp(area[axis] + 1, end);
+            }
+        }
+        let mut pages = Pages::default();
+        pages.add_area(self.psm, self.block, self.width, area);
+        pages
+    }
+}
+
+/// The memory a primitive samples exactly (see `Texture::sampled`), where
+/// its whole texture (`Prim::reads`) is in the way.
+pub fn sampled(c: &Context, v: &[Vertex]) -> Option<Pages> {
+    c.tex.as_ref().map(|t| t.sampled(c.regs[0], v))
 }
 
 /// PRIM's bit the GPU reads as "textures from the snapshot of GS memory
@@ -166,71 +307,46 @@ impl Context {
                 words[16 + 3 * i + j] = field(miptbp, 20 * j as u32, 20);
             }
         }
-        // Frame and depth buffers: whole pages (down to the last row drawn).
         let fbw = field(r.frame, 16, 6).max(1);
-        let frame =
-            (field(r.frame, 32, 32) != u32::MAX).then_some((field(r.frame, 0, 9) * 2048, field(r.frame, 0, 30)));
+        let frame = (field(r.frame, 32, 32) != u32::MAX).then_some((
+            field(r.frame, 0, 9) * 32,
+            field(r.frame, 24, 6),
+            field(r.frame, 0, 30),
+        ));
         // The depth buffer counts when tested (read) or written.
         let zte = field(r.test, 16, 1) != 0;
         let depth = zte.then_some((
-            field(r.zbuf, 0, 9) * 2048,
+            field(r.zbuf, 0, 9) * 32,
+            field(r.zbuf, 24, 4) | 0x30,
             (field(r.zbuf, 0, 9) | field(r.zbuf, 24, 4) << 24) | fbw << 16 | 1 << 31,
         ));
-        let reads = (field(prim, 4, 1) != 0).then(|| {
-            let tbp = field(r.tex0, 0, 14) * 64;
-            let bits = match field(r.tex0, 20, 6) {
-                0x02 | 0x0A => 16,
-                0x13 | 0x1B => 8,
-                0x14 | 0x24 | 0x2C => 4,
-                _ => 32,
-            };
-            let w = 1u32 << field(r.tex0, 26, 4).min(10);
-            let h = 1u32 << field(r.tex0, 30, 4).min(10);
-            // Whole pages too: the layouts spread a texture over its pages.
-            let size = |w: u32, h: u32| (w * h * bits / 32).div_ceil(2048).max(1) * 2048;
-            let (mut start, mut end) = (tbp, tbp + size(w, h));
-            // With mipmaps, the levels drawn from too (all the memory from
-            // the lowest to the highest).
-            let mxl = field(r.tex1, 2, 3).min(6);
-            if (2..=5).contains(&field(r.tex1, 6, 3)) && mxl > 0 {
-                for level in 1..=mxl {
-                    let miptbp = if level <= 3 { r.miptbp1 } else { r.miptbp2 };
-                    let at = field(miptbp, 20 * ((level - 1) % 3), 14) * 64;
-                    start = start.min(at);
-                    end = end.max(at + size((w >> level).max(1), (h >> level).max(1)));
-                }
-            }
-            Region {
-                start,
-                end,
-                layout: r.tex0 as u32,
-            }
-        });
         let tex = (field(prim, 4, 1) != 0).then(|| {
-            let bits = match field(r.tex0, 20, 6) {
-                0x02 | 0x0A => 16,
-                0x13 | 0x1B => 8,
-                0x14 | 0x24 | 0x2C => 4,
-                _ => 32,
-            };
+            let psm = field(r.tex0, 20, 6);
             let (w, h) = (
                 1u32 << field(r.tex0, 26, 4).min(10),
                 1u32 << field(r.tex0, 30, 4).min(10),
             );
-            let mut span = texture_span(field(r.tex0, 0, 14), field(r.tex0, 14, 6), bits, w, h);
+            // The texels it can sample along each axis: its size, or with a
+            // region's clamp or repeat (CLAMP's modes 2 and 3) the region.
+            let reach = |mode: u32, size: u32, min: u32, max: u32| match mode {
+                2 => (min.min(max), max + 1),
+                3 => (max, (min | max) + 1),
+                _ => (0, size),
+            };
+            let (x0, x1) = reach(field(r.clamp, 0, 2), w, field(r.clamp, 4, 10), field(r.clamp, 14, 10));
+            let (y0, y1) = reach(field(r.clamp, 2, 2), h, field(r.clamp, 24, 10), field(r.clamp, 34, 10));
+            let mut pages = Pages::default();
+            pages.add_area(psm, field(r.tex0, 0, 14), field(r.tex0, 14, 6), [x0, y0, x1, y1]);
+            // With mipmaps, the levels drawn from too.
             let mxl = field(r.tex1, 2, 3).min(6);
-            if (2..=5).contains(&field(r.tex1, 6, 3)) && mxl > 0 {
+            let levels = (2..=5).contains(&field(r.tex1, 6, 3)) && mxl > 0;
+            if levels {
                 for level in 1..=mxl {
                     let miptbp = if level <= 3 { r.miptbp1 } else { r.miptbp2 };
                     let at = 20 * ((level - 1) % 3);
-                    let (s, e) = texture_span(
-                        field(miptbp, at, 14),
-                        field(miptbp, at + 14, 6),
-                        bits,
-                        (w >> level).max(1),
-                        (h >> level).max(1),
-                    );
-                    span = (span.0.min(s), span.1.max(e));
+                    let end = |v: u32, from: u32| (v >> level).max((from >> level) + 1);
+                    let area = [x0 >> level, y0 >> level, end(x1, x0), end(y1, y0)];
+                    pages.add_area(psm, field(miptbp, at, 14), field(miptbp, at + 14, 6), area);
                 }
             }
             // TBP in blocks of 64 words, FBP in pages; widths in 64 pixels.
@@ -238,7 +354,13 @@ impl Context {
                 && field(r.tex0, 14, 6) == field(r.frame, 16, 6)
                 && field(r.tex0, 20, 6) == field(r.frame, 24, 6);
             Texture {
-                span,
+                pages,
+                psm,
+                block: field(r.tex0, 0, 14),
+                width: field(r.tex0, 14, 6),
+                area: [x0, y0, x1, y1],
+                modes: [field(r.clamp, 0, 2), field(r.clamp, 2, 2)],
+                levels,
                 is_frame,
                 w: w as f32,
                 h: h as f32,
@@ -252,7 +374,6 @@ impl Context {
             frame,
             depth,
             fbw,
-            reads,
             tex,
         }
     }
@@ -322,19 +443,14 @@ pub fn setup(kind: u32, c: &Context, v: &[Vertex], words: &mut [u32; PRIM_WORDS]
     }
     // PRIM as the kind leaves it (no Gouraud shading for points and
     // sprites, nor for some lines).
-    let end = c.fbw * (bbox[3].max(1) as u32).div_ceil(32) * 2048;
-    let writes = [
-        c.frame.map(|(start, layout)| Region {
-            start,
-            end: start + end,
-            layout,
-        }),
-        c.depth.map(|(start, layout)| Region {
-            start,
-            end: start + end,
-            layout,
-        }),
-    ];
+    let drawn = |buffer: Option<(u32, u32, u32)>| {
+        buffer.map(|(block, psm, layout)| {
+            let mut pages = Pages::default();
+            pages.add_area(psm, block, c.fbw, bbox.map(|v| v as u32));
+            Written { pages, layout }
+        })
+    };
+    let writes = [drawn(c.frame), drawn(c.depth)];
     let mut prim = prim as u32;
     if feedback(c, kind, v, bbox, &writes) {
         prim |= PRIM_SNAPSHOT;
@@ -343,7 +459,7 @@ pub fn setup(kind: u32, c: &Context, v: &[Vertex], words: &mut [u32; PRIM_WORDS]
         prim,
         bbox,
         writes,
-        reads: c.reads,
+        reads: c.tex.as_ref().map(|t| t.pages),
     })
 }
 
@@ -356,44 +472,27 @@ pub fn setup(kind: u32, c: &Context, v: &[Vertex], words: &mut [u32; PRIM_WORDS]
 /// texture is its own frame buffer and it samples outside the area it
 /// draws, or only the pixel it draws (a sprite copying the frame 1:1,
 /// unfiltered: each pixel is one thread, reading before writing).
-fn feedback(c: &Context, kind: u32, v: &[Vertex], bbox: [i32; 4], writes: &[Option<Region>; 2]) -> bool {
+fn feedback(c: &Context, kind: u32, v: &[Vertex], bbox: [i32; 4], writes: &[Option<Written>; 2]) -> bool {
     let Some(t) = &c.tex else {
         return false;
     };
-    let (start, end) = t.span;
-    if !writes.iter().flatten().any(|w| w.start < end && start < w.end) {
+    let meets = |pages: &Pages| writes.iter().flatten().any(|w| w.pages.overlaps(pages));
+    if !meets(&t.pages) {
+        return false;
+    }
+    let pages = t.sampled(c.regs[0], v);
+    if !meets(&pages) {
         return false;
     }
     // Through another layout (or the depth buffer): no cheaper test.
-    let depth = writes[1].is_some_and(|w| w.start < end && start < w.end);
+    let depth = writes[1].is_some_and(|w| w.pages.overlaps(&pages));
     if !t.is_frame || depth {
         return true;
     }
-    // The texels sampled, from the vertices' coordinates (their extremes
-    // are at the vertices, perspective or not), and the pixels drawn.
-    let fst = c.regs[0] & 0x100 != 0;
-    let texel = |k: &Vertex| -> Option<(f32, f32)> {
-        if fst {
-            Some((k.u as f32 / 16.0, k.v as f32 / 16.0))
-        } else if k.q != 0.0 {
-            Some((k.s / k.q * t.w, k.t / k.q * t.h))
-        } else {
-            None
-        }
-    };
-    let Some(texels) = v.iter().map(texel).collect::<Option<Vec<_>>>() else {
+    // The texels sampled, and the pixels drawn.
+    let Some((texels, [u0, v0, u1, v1])) = t.texels(c.regs[0], v) else {
         return true;
     };
-    let pad = if t.linear { 1.0 } else { 0.0 };
-    let (mut u0, mut v0, mut u1, mut v1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
-    for &(u, vv) in &texels {
-        (u0, v0, u1, v1) = (
-            u0.min(u - pad),
-            v0.min(vv - pad),
-            u1.max(u + 1.0 + pad),
-            v1.max(vv + 1.0 + pad),
-        );
-    }
     if t.wraps && (u0 < 0.0 || v0 < 0.0 || u1 > t.w || v1 > t.h) {
         return true;
     }
@@ -414,26 +513,6 @@ fn feedback(c: &Context, kind: u32, v: &[Vertex], bbox: [i32; 4], writes: &[Opti
         }
     }
     true
-}
-
-/// The GS memory (words, end excluded) a texture can be read from: its
-/// base `tbp` (blocks of 64 words), buffer width `tbw` (64 pixels), bits a
-/// texel, size. Whole pages: a row of pages is the buffer's width, so a
-/// narrow texture in a wide buffer reaches far past width × height. One
-/// page more for a base within a page.
-fn texture_span(tbp: u32, tbw: u32, bits: u32, w: u32, h: u32) -> (u32, u32) {
-    // Pages: 64×32 texels at 32 bits, 64×64 at 16, 128×64 at 8, 128×128 at 4.
-    let (pw, ph) = match bits {
-        32 => (64, 32),
-        16 => (64, 64),
-        8 => (128, 64),
-        _ => (128, 128),
-    };
-    let per_row = (tbw.max(1) * 64).div_ceil(pw);
-    let pages = (h.div_ceil(ph) - 1) * per_row + w.div_ceil(pw) + 1;
-    let least = (w * h * bits / 32).div_ceil(2048).max(1) + 1;
-    let start = (tbp * 64) & !2047;
-    (start, start + pages.max(least) * 2048)
 }
 
 fn sprite(e: &Env, a: &Vertex, b: &Vertex, words: &mut [u32; PRIM_WORDS]) -> Option<[i32; 4]> {
@@ -595,4 +674,31 @@ fn triangle(e: &Env, v: &[Vertex], words: &mut [u32; PRIM_WORDS]) -> Option<[i32
     words[1] = bx0 as u32;
     words[2] = by0 as u32;
     Some(bbox)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A texture within its page reaches the next one only when its blocks
+    /// do.
+    #[test]
+    fn pages_of_small_textures() {
+        let pages = |psm, block, w, h| {
+            let mut p = Pages::default();
+            p.add_area(psm, block, 1, [0, 0, w, h]);
+            (0..512)
+                .filter(|&k| p.0[k / 64] >> (k % 64) & 1 != 0)
+                .collect::<Vec<_>>()
+        };
+        // 32 bits, 16×16: blocks 0 to 3.
+        assert_eq!(pages(0x00, 28, 16, 16), [0]);
+        assert_eq!(pages(0x00, 29, 16, 16), [0, 1]);
+        // 4 bits, 64×32: blocks 0 to 3; 128×128: all.
+        assert_eq!(pages(0x14, 32 + 28, 64, 32), [1]);
+        assert_eq!(pages(0x14, 33, 128, 128), [1, 2]);
+        // 8 bits, 32×16: blocks 0 and 1; the last page wraps.
+        assert_eq!(pages(0x13, 16382, 32, 16), [511]);
+        assert_eq!(pages(0x13, 16383, 32, 16), [0, 511]);
+    }
 }

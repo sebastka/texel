@@ -7,6 +7,10 @@ use crate::gte::Gte;
 /// What the CPU needs from the machine around it: the PlayStation's bus,
 /// or the PlayStation 2's IOP, which is this CPU too.
 pub trait CpuBus {
+    /// Whether the CPU counts its cycles (the instruction cache, memory's
+    /// and the multiplier's waits). The PS2's IOP does not: its time is its
+    /// instructions' count, and nothing reads these.
+    const TIMED: bool = true;
     /// An instruction fetch.
     fn fetch(&mut self, addr: u32) -> u32;
     fn load8(&mut self, addr: u32) -> u8;
@@ -281,7 +285,10 @@ impl Cpu {
 
     /// Cycles to fetch the instruction at `pc`, through the instruction
     /// cache when the address is cached (KUSEG/KSEG0) and the cache is on.
-    fn fetch_cycles(&mut self, pc: u32, bus: &impl CpuBus) -> u32 {
+    fn fetch_cycles<B: CpuBus>(&mut self, pc: u32, bus: &B) -> u32 {
+        if !B::TIMED {
+            return CYCLES_PER_INSTRUCTION;
+        }
         let p = pc & 0x1fff_ffff;
         let uncached = match p {
             0x0000_0000..=0x007f_ffff => RAM_ACCESS,
@@ -376,9 +383,9 @@ impl Cpu {
     /// `step` does after fetching it (the fetch's extra cycles given), with
     /// the CPU's state as `step` would find it. Returns its cycles, and
     /// whether it ran plainly (no exception, no load issued).
-    pub fn step_compiled(
+    pub fn step_compiled<B: CpuBus>(
         &mut self,
-        bus: &mut impl CpuBus,
+        bus: &mut B,
         instr: u32,
         pc: u32,
         in_delay: bool,
@@ -397,7 +404,9 @@ impl Cpu {
         self.execute(instr, bus);
         self.land();
         let cycles = CYCLES_PER_INSTRUCTION + self.extra;
-        self.cycles += u64::from(cycles);
+        if B::TIMED {
+            self.cycles += u64::from(cycles);
+        }
         (cycles, self.pc == expected && self.load.0 == 0)
     }
 
@@ -412,9 +421,11 @@ impl Cpu {
         self.branch
     }
 
-    pub fn step(&mut self, bus: &mut impl CpuBus) -> u32 {
+    pub fn step<B: CpuBus>(&mut self, bus: &mut B) -> u32 {
         let cycles = self.step_inner(bus);
-        self.cycles += u64::from(cycles);
+        if B::TIMED {
+            self.cycles += u64::from(cycles);
+        }
         cycles
     }
 

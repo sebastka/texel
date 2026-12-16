@@ -29,7 +29,7 @@ pub const RAM_SIZE: usize = 32 * 1024 * 1024;
 /// Writes to compiled code are watched by lines of this many bytes.
 pub const CODE_LINE: usize = 64;
 pub const BIOS_SIZE: usize = crate::bios::BIOS_SIZE;
-const SCRATCHPAD_SIZE: usize = 16 * 1024;
+pub const SCRATCHPAD_SIZE: usize = 16 * 1024;
 /// Where the scratchpad is, for this bus: past the 512 MiB of physical
 /// addresses, which nothing else uses.
 pub const SCRATCHPAD: u32 = 0x2000_0000;
@@ -372,6 +372,14 @@ impl Bus {
         self.intc.fresh = self.intc.stat & !raised & blanks;
     }
 
+    /// A timer's count after `cycles` more (EE cycles, nothing written to it
+    /// until then).
+    pub(crate) fn timer_after(&self, timer: usize, cycles: u64) -> u32 {
+        let hblanks = (self.line_pos + cycles) / self.timing().1;
+        self.timers
+            .count_after(timer, (self.bus_remainder + cycles) / 2, hblanks)
+    }
+
     /// Where the video timing and the IOP's clock are: (EE cycles towards
     /// the IOP's next cycle, into the line, into the frame), for the IOP's
     /// own count (`IopClock`).
@@ -537,14 +545,21 @@ impl Bus {
         self.code_lines[(line / 64) as usize] |= 1 << (line % 64);
     }
 
-    /// Where RAM, the bitmap of watched lines and the scratchpad are (for compiled code,
-    /// which reads and writes them directly).
-    pub fn addresses(&self) -> (usize, usize, usize) {
-        (
-            self.ram.as_ptr() as usize,
-            self.code_lines.as_ptr() as usize,
-            self.scratchpad.as_ptr() as usize,
-        )
+    /// Whether RAM address `pa` is in a watched line.
+    pub(crate) fn watched(&self, pa: u32) -> bool {
+        let line = pa / CODE_LINE as u32;
+        (pa as usize) < RAM_SIZE && self.code_lines[(line / 64) as usize] >> (line % 64) & 1 != 0
+    }
+
+    /// Where RAM and the scratchpad are (for compiled code, which reads and
+    /// writes them directly).
+    pub fn addresses(&self) -> (usize, usize) {
+        (self.ram.as_ptr() as usize, self.scratchpad.as_ptr() as usize)
+    }
+
+    /// Whether RAM's 4 KiB page `page` has watched lines (64, a word).
+    pub fn has_code(&self, page: u32) -> bool {
+        self.code_lines[page as usize] != 0
     }
 
     /// Whether watched lines were written.
@@ -659,8 +674,7 @@ impl Bus {
                         }
                     }
                     _ => {
-                        self.sync_vu1(Why::Gif);
-                        self.gif.write(2, value, &mut self.gs);
+                        self.path3(value);
                     }
                 }
             }
@@ -1362,14 +1376,9 @@ impl Bus {
                 }
                 continue;
             }
-            // VIF1's quadwords in one go (not the memory FIFO's ring, nor
-            // with a diagnostic watching each one's address).
-            if ch == 1
-                && self.mfifo_drain() != Some(1)
-                && !self.vif1.stalled
-                && self.vif1.held.is_empty()
-                && self.vif1.watch.is_none()
-            {
+            // VIF1's quadwords in one go (not with a diagnostic watching
+            // each one's address).
+            if ch == 1 && !self.vif1.stalled && self.vif1.held.is_empty() && self.vif1.watch.is_none() {
                 self.vif1_run(base, qwc);
                 continue;
             }
@@ -1450,12 +1459,9 @@ impl Bus {
         let madr = self.reg(base + MADR);
         let mut words = std::mem::take(&mut self.vif1_words);
         words.clear();
-        for k in 0..qwc {
-            let q = self.read128(Self::dma_address(madr.wrapping_add(16 * k)));
-            words.extend((0..4).map(|i| (q >> (32 * i)) as u32));
-        }
+        let next = self.vif1_words_from(madr, qwc, Some(&mut words));
         self.vif1.dma_source = madr;
-        self.regs.insert(base + MADR, madr.wrapping_add(16 * qwc));
+        self.regs.insert(base + MADR, next);
         self.regs.insert(base + QWC, 0);
         self.vif1(&words);
         self.vif1_words = words;
@@ -1468,10 +1474,44 @@ impl Bus {
             if back > 0 {
                 let keep = self.vif1.held.len() - 4 * back as usize;
                 self.vif1.held.truncate(keep);
-                self.regs.insert(base + MADR, madr.wrapping_add(16 * (qwc - back)));
+                let next = self.vif1_words_from(madr, qwc - back, None);
+                self.regs.insert(base + MADR, next);
                 self.regs.insert(base + QWC, back);
             }
         }
+    }
+
+    /// The `qwc` quadwords from `madr` for VIF1, added to `words` if given,
+    /// and where MADR is after them. In the memory FIFO's ring, the address
+    /// wraps before each (`mfifo_addr`).
+    fn vif1_words_from(&self, madr: u32, qwc: u32, mut words: Option<&mut Vec<u32>>) -> u32 {
+        let mut copy = |at: u32, len: usize| {
+            let Some(words) = words.as_mut() else { return };
+            let at = Self::dma_address(at);
+            let bytes = if at >= SCRATCHPAD {
+                let at = (at - SCRATCHPAD) as usize;
+                &self.scratchpad[at..at + len]
+            } else {
+                &self.ram[at as usize..at as usize + len]
+            };
+            words.extend(bytes.as_chunks::<4>().0.iter().map(|w| u32::from_le_bytes(*w)));
+        };
+        let ring = self.mfifo_drain() == Some(1);
+        let len = 16 * qwc as usize;
+        if !ring && madr & 0x8000_0000 == 0 && Self::dma_address(madr) as usize + len <= RAM_SIZE {
+            copy(madr, len);
+            return madr.wrapping_add(16 * qwc);
+        }
+        let (rbor, rbsr) = (self.reg(D_RBOR), self.reg(D_RBSR));
+        let mut at = madr;
+        for _ in 0..qwc {
+            if ring && (rbor..=rbor.wrapping_add(rbsr).wrapping_add(16)).contains(&at) {
+                at = (at & rbsr) | rbor;
+            }
+            copy(at, 16);
+            at = at.wrapping_add(16);
+        }
+        at
     }
 
     /// Where a channel's data goes.
@@ -1480,8 +1520,7 @@ impl Bus {
             0 => self.vif_write(0, words),
             1 => self.vif1(words),
             2 => {
-                self.sync_vu1(Why::Gif);
-                self.gif.write(2, q, &mut self.gs);
+                self.path3(q);
             }
             _ => {
                 // To the scratchpad, at SADR.
@@ -1535,6 +1574,21 @@ impl Bus {
             let rest = std::mem::take(&mut self.vif1.held);
             self.vu1q.vif1(&mut self.vif1, &mut self.vu1, &rest);
         }
+    }
+
+    /// A quadword on the GIF's path 3, after VU1's queued work: run first, or
+    /// only placed before it (`Vu1Queue::place`) when the EE cannot tell.
+    /// It could from the GS's SIGNAL and FINISH in VU1's data, late: their
+    /// interrupts must be masked (what reads them otherwise syncs first) or
+    /// none be expected, and path 3 not write them too.
+    fn path3(&mut self, q: u128) {
+        const MASKED: u64 = 1 << 8 | 1 << 9;
+        let masked = self.gs.privileged.imr & MASKED == MASKED;
+        let placed = !self.gif.signals(2, q) && (masked || !self.vu1q.may_signal()) && self.vu1q.place(&mut self.gif);
+        if !placed {
+            self.sync_vu1(Why::Gif);
+        }
+        self.gif.write(2, q, &mut self.gs);
     }
 
     /// Runs VU1's queued work (see `vu1q`): before anything reads or

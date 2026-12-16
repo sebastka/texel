@@ -105,6 +105,19 @@ impl Timers {
         }
     }
 
+    pub fn counts(&self) -> [u32; 4] {
+        std::array::from_fn(|k| self.t[k].count)
+    }
+
+    /// A timer's count after `bus_cycles` and `hblanks` more.
+    pub fn count_after(&self, timer: usize, bus_cycles: u64, hblanks: u64) -> u32 {
+        let mut t = self.t[timer].clone();
+        if t.enabled() {
+            t.count_ticks(t.divider().map_or(hblanks, |d| (t.remainder + bus_cycles) / d));
+        }
+        t.count
+    }
+
     /// `offset`: within the timers' range, 0x10000000-0x10001FFF.
     pub fn read(&self, offset: u32) -> u32 {
         let t = &self.t[(offset >> 11) as usize & 3];

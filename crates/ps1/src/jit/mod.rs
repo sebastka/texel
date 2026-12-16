@@ -105,6 +105,43 @@ pub trait Backend<B = Bus> {
     /// they leave to the interpreter: of type `(cpu: i32, bus: i32, instr:
     /// i32, pc: i32, flags: i32) -> i32`, doing what `helpers::exec` does.
     fn exec_index(&self) -> u32;
+
+    /// Whether it takes WebAssembly's tail calls (blocks then go on in one
+    /// another, on the IOP).
+    fn tail_calls(&self) -> bool {
+        false
+    }
+}
+
+/// The blocks run last, by address (one a slot): what `Jit::call` looks at
+/// first, and compiled code to go on in the next (`Emitter::chain`).
+pub(crate) const SLOTS: usize = 1 << 12;
+pub(crate) const SLOT_SHIFT: u32 = 5;
+const _: () = assert!(size_of::<Slot>() == 1 << SLOT_SHIFT);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct Slot {
+    /// Its first instruction's address (1: no block).
+    pub pc: u32,
+    pub func: u32,
+    /// The addresses of its first and last pages' write counts, and what
+    /// they were when its code was checked.
+    pub counts: [u32; 2],
+    pub writes: [u32; 2],
+    _pad: [u32; 2],
+}
+
+const NO_SLOT: Slot = Slot {
+    pc: 1,
+    func: 0,
+    counts: [0; 2],
+    writes: [0; 2],
+    _pad: [0; 2],
+};
+
+fn slot_of(pc: u32) -> usize {
+    pc as usize >> 2 & (SLOTS - 1)
 }
 
 enum Entry {
@@ -186,6 +223,13 @@ pub struct Jit<B: JitBus = Bus> {
     compiling: HashMap<u32, Vec<Pending>>,
     /// Blocks compiled this frame (see `PER_FRAME`).
     this_frame: u32,
+    /// Whether code starts at the CPU's pc by itself (a jump came there, or
+    /// a block ended), not because a time slice ended amid a block: only
+    /// there are blocks compiled (else as many as there are places to stop
+    /// at; see the EE's `jit`). The caller clears it when it steps on.
+    pub natural: bool,
+    /// Where blocks find one another (`JitBus::FLAT`).
+    slots: Box<[Slot]>,
     pub stats: Stats,
 }
 
@@ -197,6 +241,8 @@ impl<B: JitBus> Jit<B> {
             queue: Vec::new(),
             compiling: HashMap::new(),
             this_frame: 0,
+            natural: true,
+            slots: vec![NO_SLOT; SLOTS].into_boxed_slice(),
             stats: Stats::default(),
         }
     }
@@ -207,6 +253,7 @@ impl<B: JitBus> Jit<B> {
         self.queue.clear();
         // Their functions, once ready, are released (`take_ready`).
         self.compiling.clear();
+        self.slots.fill(NO_SLOT);
         for (_, entry) in self.blocks.drain() {
             if let Entry::Compiled { func, .. } = entry {
                 self.backend.release(func);
@@ -224,6 +271,9 @@ impl<B: JitBus> Jit<B> {
         let pc = cpu.pc;
         if let Some(ran) = self.call(cpu, bus, pc, cause) {
             return ran;
+        }
+        if !self.natural {
+            return false;
         }
         let entry = self.blocks.entry(pc).or_insert(Entry::Cold(0));
         match entry {
@@ -249,7 +299,10 @@ impl<B: JitBus> Jit<B> {
         let end = if ram { 0x0080_0000 } else { 0x1fc8_0000 };
         let count = ((end - pa) / 4).min(MAX_LEN as u32 + 1);
         let words: Vec<u32> = (0..count).map(|k| bus.fetch(pc.wrapping_add(4 * k))).collect();
-        let layout = Layout::new(cpu, bus);
+        let mut layout = Layout::new(cpu, bus);
+        if B::FLAT && self.backend.tail_calls() {
+            layout.slots = Some(self.slots.as_ptr() as usize as u32);
+        }
         let icache = bus.icache_enabled();
         let ram_mask = bus.places().ram_mask;
         let ram_range = ram.then(|| {
@@ -304,6 +357,8 @@ impl<B: JitBus> Jit<B> {
                 break;
             }
         }
+        // (A block leaves before a segment that does not fit.)
+        self.natural = !B::FLAT || bus.deadline().saturating_sub(bus.pending()) > compile::SEGMENT as u32;
         true
     }
 
@@ -311,6 +366,17 @@ impl<B: JitBus> Jit<B> {
     /// may run (`cause`: the CPU's, see `Cpu::plain_start`): whether it
     /// ran; `None`: no block compiled there.
     fn call(&mut self, cpu: &mut Cpu, bus: &mut B, pc: u32, cause: u32) -> Option<bool> {
+        if B::FLAT {
+            let slot = self.slots[slot_of(pc)];
+            if slot.pc == pc {
+                let first = bus.places().ram_writes as u32;
+                let count = |at: u32| bus.ram_writes()[(at - first) as usize / 4];
+                if slot.counts.map(count) == slot.writes {
+                    cpu.set_cause(cause);
+                    return Some(self.enter(cpu, bus, slot.func));
+                }
+            }
+        }
         let entry = self.blocks.get_mut(&pc)?;
         let Entry::Compiled {
             func,
@@ -327,6 +393,10 @@ impl<B: JitBus> Jit<B> {
             if code_at(bus, *pa, code.len()) != Some(&code[..]) {
                 self.backend.release(*func);
                 *entry = Entry::Cold(0);
+                let slot = &mut self.slots[slot_of(pc)];
+                if slot.pc == pc {
+                    *slot = NO_SLOT;
+                }
                 self.stats.invalidated += 1;
                 return Some(false);
             }
@@ -337,6 +407,20 @@ impl<B: JitBus> Jit<B> {
         }
         let func = *func;
         cpu.set_cause(cause);
+        if B::FLAT {
+            if *pa != u32::MAX && !code.is_empty() {
+                let places = bus.places();
+                let count = |at: u32| places.ram_writes as u32 + (at & places.ram_mask) / (1 << RAM_PAGE_BITS) * 4;
+                self.slots[slot_of(pc)] = Slot {
+                    pc,
+                    func,
+                    counts: [count(*pa), count(*pa + code.len() as u32 - 1)],
+                    writes: now,
+                    ..NO_SLOT
+                };
+            }
+            return Some(self.enter(cpu, bus, func));
+        }
         let n = self.backend.call(func, cpu, bus);
         // None run: the deadline may come within it (see `compile`), the
         // interpreter runs them.
@@ -346,6 +430,17 @@ impl<B: JitBus> Jit<B> {
         self.stats.runs += 1;
         self.stats.in_blocks += u64::from(n);
         Some(true)
+    }
+
+    /// Flat: runs the block `func`, and those it goes on in: whether any
+    /// instruction ran (each is a pending cycle).
+    fn enter(&mut self, cpu: &mut Cpu, bus: &mut B, func: u32) -> bool {
+        let before = bus.pending();
+        self.backend.call(func, cpu, bus);
+        let n = bus.pending().wrapping_sub(before);
+        self.stats.runs += 1;
+        self.stats.in_blocks += u64::from(n);
+        n != 0
     }
 
     /// Puts the modules compiled since in use, then sends the blocks

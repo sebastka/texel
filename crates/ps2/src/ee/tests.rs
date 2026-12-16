@@ -137,12 +137,13 @@ fn syscall_and_eret() {
 
 #[test]
 fn interrupts_need_ie_and_eie() {
-    let (mut ee, _) = run(&[0; 4], 1, |_, _| {});
+    let (mut ee, mut bus) = run(&[0; 4], 1, |_, _| {});
+    (bus.intc.stat, bus.intc.mask) = (1, 1);
     ee.cop0.regs[cop0::STATUS] = cop0::STATUS_IE | (1 << 10);
-    ee.check_interrupts(true, false);
+    ee.check_interrupts(&mut bus);
     assert_eq!(ee.pc, RESET_VECTOR + 4);
     ee.cop0.regs[cop0::STATUS] |= cop0::STATUS_EIE;
-    ee.check_interrupts(true, false);
+    ee.check_interrupts(&mut bus);
     assert_eq!(ee.pc, 0x8000_0200);
     assert_eq!(ee.cop0.regs[cop0::EPC], RESET_VECTOR + 4);
 }

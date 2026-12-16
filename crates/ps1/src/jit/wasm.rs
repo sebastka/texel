@@ -17,6 +17,7 @@ pub mod op {
     pub const BR_IF: u8 = 0x0D;
     pub const RETURN: u8 = 0x0F;
     pub const CALL_INDIRECT: u8 = 0x11;
+    pub const DROP: u8 = 0x1A;
     pub const SELECT: u8 = 0x1B;
     pub const LOCAL_GET: u8 = 0x20;
     pub const LOCAL_SET: u8 = 0x21;
@@ -72,6 +73,7 @@ pub mod op {
     pub const I64_GE_S: u8 = 0x59;
     pub const I64_ADD: u8 = 0x7C;
     pub const I64_SUB: u8 = 0x7D;
+    pub const I64_MUL: u8 = 0x7E;
     pub const I64_AND: u8 = 0x83;
     pub const I64_OR: u8 = 0x84;
     pub const I64_XOR: u8 = 0x85;
@@ -115,6 +117,9 @@ pub fn sleb(out: &mut Vec<u8>, mut v: i64) {
 #[derive(Default)]
 pub struct Code {
     pub bytes: Vec<u8>,
+    /// Hinted branches: where each is in `bytes`, and whether it is likely
+    /// taken (see `hint`).
+    pub hints: Vec<(u32, bool)>,
 }
 
 impl Code {
@@ -163,6 +168,14 @@ impl Code {
     }
 
     /// `if` with no result.
+    /// Says whether the `if` or `br_if` coming next is likely taken (the
+    /// branch hinting section): browsers lay the unlikely side out of the
+    /// way, for the instruction cache. One without support ignores it.
+    pub fn hint(&mut self, likely: bool) -> &mut Self {
+        self.hints.push((self.bytes.len() as u32, likely));
+        self
+    }
+
     pub fn if_(&mut self) -> &mut Self {
         self.op(op::IF).op(0x40)
     }
@@ -195,6 +208,14 @@ impl Code {
     }
 
     /// An indirect call through table 0, with type `ty`.
+    /// A tail call: the function called returns to this one's caller.
+    pub fn return_call_indirect(&mut self, ty: u32) -> &mut Self {
+        self.op(0x13);
+        uleb(&mut self.bytes, u64::from(ty));
+        self.bytes.push(0);
+        self
+    }
+
     pub fn call_indirect(&mut self, ty: u32) -> &mut Self {
         self.op(op::CALL_INDIRECT);
         uleb(&mut self.bytes, u64::from(ty));
@@ -218,6 +239,17 @@ fn section(out: &mut Vec<u8>, id: u8, body: &[u8]) {
 fn name(out: &mut Vec<u8>, s: &str) {
     uleb(out, s.len() as u64);
     out.extend_from_slice(s.as_bytes());
+}
+
+/// A function's locals, (count, type) groups, as its body starts with them.
+fn declare(locals: &[(u32, u8)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    uleb(&mut out, locals.len() as u64);
+    for &(n, t) in locals {
+        uleb(&mut out, u64::from(n));
+        out.push(t);
+    }
+    out
 }
 
 /// A module of one function, exported as "block", of type `types[0]`,
@@ -284,15 +316,32 @@ fn encode(
     }
     section(&mut out, 7, &body);
 
+    // The branch hints (custom, before the code): by function, where each
+    // branch is from the start of the function's locals.
+    let hinted = funcs.iter().filter(|(_, code)| !code.hints.is_empty()).count();
+    if hinted > 0 {
+        body.clear();
+        name(&mut body, "metadata.code.branch_hint");
+        uleb(&mut body, hinted as u64);
+        for (k, (locals, code)) in funcs.iter().enumerate() {
+            if code.hints.is_empty() {
+                continue;
+            }
+            let before = declare(locals).len() as u64;
+            uleb(&mut body, k as u64);
+            uleb(&mut body, code.hints.len() as u64);
+            for &(at, likely) in &code.hints {
+                uleb(&mut body, before + u64::from(at));
+                body.extend_from_slice(&[1, u8::from(likely)]);
+            }
+        }
+        section(&mut out, 0, &body);
+    }
+
     body.clear();
     uleb(&mut body, funcs.len() as u64);
     for (locals, code) in funcs {
-        let mut func = Vec::new();
-        uleb(&mut func, locals.len() as u64);
-        for &(n, t) in *locals {
-            uleb(&mut func, u64::from(n));
-            func.push(t);
-        }
+        let mut func = declare(locals);
         func.extend_from_slice(&code.bytes);
         uleb(&mut body, func.len() as u64);
         body.extend_from_slice(&func);

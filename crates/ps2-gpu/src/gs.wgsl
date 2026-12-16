@@ -600,11 +600,42 @@ fn shade(p: u32, x: u32, y: u32, z_in: u32, color: vec4<u32>, tc: vec3<f32>, fog
 
 // A batch: job.a = (first primitive, count, x0, y0) of the dispatch's area,
 // job.b.x = the first register set's word.
+//
+// Each group first finds the primitives whose box meets its 8×8 pixels (a
+// bit each, each invocation looking at its share); its pixels then go
+// through those only, in order.
+// (As many as lib.rs's BATCH has primitives.)
+const NEAR_WORDS: u32 = 32u;
+var<workgroup> near: array<atomic<u32>, NEAR_WORDS>;
+
 @compute @workgroup_size(8, 8)
-fn draw(@builtin(global_invocation_id) id: vec3<u32>) {
+fn draw(
+    @builtin(global_invocation_id) id: vec3<u32>,
+    @builtin(local_invocation_index) mine: u32,
+    @builtin(workgroup_id) group: vec3<u32>,
+) {
+    let left = i32(job.a.z + group.x * 8u);
+    let top = i32(job.a.w + group.y * 8u);
+    for (var n = mine; n < job.a.y; n += 64u) {
+        let p = job.a.x + n;
+        if (left + 8 > pi(p, 1u) && top + 8 > pi(p, 2u) && left < pi(p, 3u) && top < pi(p, 4u)) {
+            atomicOr(&near[n / 32u], 1u << (n % 32u));
+        }
+    }
+    workgroupBarrier();
     let x = i32(job.a.z + id.x);
     let y = i32(job.a.w + id.y);
-    for (var n = 0u; n < job.a.y; n++) {
+    let words = (job.a.y + 31u) / 32u;
+    var word = 0u;
+    var bits = atomicLoad(&near[0]);
+    loop {
+        while (bits == 0u) {
+            word++;
+            if (word >= words) { return; }
+            bits = atomicLoad(&near[word]);
+        }
+        let n = word * 32u + countTrailingZeros(bits);
+        bits &= bits - 1u;
         let p = job.a.x + n;
         if (x < pi(p, 1u) || y < pi(p, 2u) || x >= pi(p, 3u) || y >= pi(p, 4u)) { continue; }
         let c = cover(p, x, y);

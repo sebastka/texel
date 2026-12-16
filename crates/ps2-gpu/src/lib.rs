@@ -17,15 +17,18 @@ pub use wgpu;
 use texel_ps2::gs::{Command, DrawRegs, Privileged};
 use wgpu::util::DeviceExt;
 
-use prims::{PRIM_WORDS, Prim, REG_WORDS, Region};
+use prims::{PRIM_WORDS, Pages, Prim, REG_WORDS, Written};
 
 /// GS local memory, in 32-bit words.
 const VRAM_WORDS: u64 = 1024 * 1024;
 /// CLUT slots (256 entries each): every load writes the next one, and
 /// draws use the slot current when they were recorded.
 const CLUT_SLOTS: u32 = 1024;
-/// Primitives per batch, at most.
-const BATCH: usize = 256;
+/// Primitives per batch, at most (the shader's `NEAR_WORDS` has a bit for
+/// each).
+const BATCH: usize = 1024;
+/// CLUT loads per batch, at most (well under `CLUT_SLOTS`).
+const CLUT_BATCH: usize = 256;
 /// Uniform slots are 256 bytes apart (WebGPU's minimum offset alignment).
 const JOB_STRIDE: u64 = 256;
 
@@ -267,15 +270,21 @@ impl GpuGs {
                     let at = prims.len();
                     prims.resize(at + PRIM_WORDS, 0);
                     let words = (&mut prims[at..]).try_into().expect("PRIM_WORDS words");
-                    let Some(prim) = prims::setup(*kind, c, vertices, words) else {
+                    let Some(mut prim) = prims::setup(*kind, c, vertices, words) else {
                         prims.truncate(at);
                         continue;
                     };
-                    let why = if batch.count == BATCH {
+                    let mut why = if batch.count == BATCH {
                         Some(3)
                     } else {
                         batch.conflicts(&prim)
                     };
+                    if matches!(why, Some(0 | 1)) {
+                        // Its texture's memory is in the way: what it
+                        // samples may not be.
+                        prim.reads = prims::sampled(c, vertices);
+                        why = batch.conflicts(&prim);
+                    }
                     if let Some(why) = why {
                         self.ended[why] += 1;
                         batch.flush(&mut dispatches, &mut data, &mut self.batches);
@@ -354,13 +363,11 @@ impl GpuGs {
                     // it keep theirs), unless the batch draws into the
                     // CLUT's memory (whole pages; a CLUT is at most 256
                     // words).
-                    let start = (((*tex0 >> 37) as u32 & 0x3FFF) * 64) & !2047;
-                    let source = Region {
-                        start,
-                        end: start + 2 * 2048,
-                        layout: 0,
-                    };
-                    if batch.cluts.len() == BATCH || batch.writes.iter().any(|w| w.overlaps(&source)) {
+                    let block = (*tex0 >> 37) as u32 & 0x3FFF;
+                    let mut source = Pages::default();
+                    source.add(block / 32);
+                    source.add(block / 32 + 1);
+                    if batch.cluts.len() == CLUT_BATCH || batch.writes(&source) {
                         batch.flush(&mut dispatches, &mut data, &mut self.batches);
                     }
                     let previous = self.clut_slot;
@@ -714,8 +721,9 @@ struct Batch {
     first: u32,
     count: usize,
     area: Option<[i32; 4]>,
-    writes: Vec<Region>,
-    reads: Vec<Region>,
+    /// The memory it draws into, by layout, and reads.
+    writes: Vec<Written>,
+    reads: Pages,
     /// CLUT loads before its draw: slot, the slot it starts from, TEX0.
     cluts: Vec<[u32; 4]>,
     /// A primitive reads the snapshot: GS memory copied before the draw.
@@ -728,17 +736,13 @@ impl Batch {
     /// not read what the batch writes, write what it reads, or write what it
     /// writes through another layout (another thread's pixel).
     fn conflicts(&self, p: &Prim) -> Option<usize> {
-        let raw = p.reads.is_some_and(|r| self.writes.iter().any(|w| w.overlaps(&r)));
-        let war = p
-            .writes
-            .iter()
-            .flatten()
-            .any(|w| self.reads.iter().any(|r| r.overlaps(w)));
-        let waw = p
-            .writes
-            .iter()
-            .flatten()
-            .any(|w| self.writes.iter().any(|o| o.overlaps(w) && o.layout != w.layout));
+        let raw = p.reads.is_some_and(|r| self.writes(&r));
+        let war = p.writes.iter().flatten().any(|w| self.reads.overlaps(&w.pages));
+        let waw = p.writes.iter().flatten().any(|w| {
+            self.writes
+                .iter()
+                .any(|o| o.layout != w.layout && o.pages.overlaps(&w.pages))
+        });
         if raw {
             Some(0)
         } else if war {
@@ -748,6 +752,10 @@ impl Batch {
         } else {
             None
         }
+    }
+
+    fn writes(&self, pages: &Pages) -> bool {
+        self.writes.iter().any(|w| w.pages.overlaps(pages))
     }
 
     fn add(&mut self, p: &Prim) {
@@ -763,14 +771,13 @@ impl Batch {
             ],
         });
         for w in p.writes.into_iter().flatten() {
-            if !self.writes.contains(&w) {
-                self.writes.push(w);
+            match self.writes.iter_mut().find(|o| o.layout == w.layout) {
+                Some(o) => o.pages.join(&w.pages),
+                None => self.writes.push(w),
             }
         }
-        if let Some(r) = p.reads
-            && !self.reads.contains(&r)
-        {
-            self.reads.push(r);
+        if let Some(r) = &p.reads {
+            self.reads.join(r);
         }
     }
 

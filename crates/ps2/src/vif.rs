@@ -25,6 +25,10 @@ pub trait VuSink {
     fn write_vec(&mut self, qaddr: u32, v: [u32; 4]) {
         self.write_lanes(qaddr, v.map(Some));
     }
+    /// The bits of data quadword `qaddr` (wrapped) that `mask` has.
+    fn write_bits(&mut self, qaddr: u32, v: [u32; 4], mask: [u32; 4]) {
+        self.write_lanes(qaddr, std::array::from_fn(|k| (mask[k] != 0).then_some(v[k])));
+    }
     /// Micro memory's word at byte `at` (wrapped).
     fn write_micro(&mut self, at: u32, word: u32);
     fn micro_len(&self) -> u32;
@@ -64,6 +68,12 @@ impl VuSink for Direct<'_> {
 
     fn write_vec(&mut self, qaddr: u32, v: [u32; 4]) {
         self.vu.write_vec(qaddr, v);
+    }
+
+    fn write_bits(&mut self, qaddr: u32, v: [u32; 4], mask: [u32; 4]) {
+        let old = self.vu.read_q(qaddr);
+        self.vu
+            .write_vec(qaddr, std::array::from_fn(|k| (old[k] & !mask[k]) | (v[k] & mask[k])));
     }
 
     fn write_micro(&mut self, at: u32, word: u32) {
@@ -698,21 +708,14 @@ impl Vif {
         };
         let total = words.len() * 4;
         let mut at = 0;
-        // The usual case: whole vectors, one after the other (no mask, no
-        // row, no filling, not V3, whose w depends on what follows).
-        let plain = (self.code >> 24) & 0x10 == 0 && self.mode == 0 && self.wl == self.cl && self.watch.is_none();
-        if plain && elements != 3 {
-            let n = (self.vectors_left() as usize).min(total / size);
-            for _ in 0..n {
-                let dest = self.addr + self.written;
-                let v = lanes(elements, |k| get(at, k), None).map(|l| l.unwrap_or(0));
-                vu.write_vec(dest, v);
-                self.written += 1;
-                at += size;
-            }
-            if let Pending::Unpack(left) = self.pending {
-                self.pending = Pending::Unpack(left - n as u32);
-            }
+        // The usual cases: every vector takes input, none changes the row.
+        if self.wl <= self.cl && self.mode <= 1 && self.watch.is_none() {
+            at = match elements {
+                1 => self.unpack_fast::<1>(total, size, get, vu),
+                2 => self.unpack_fast::<2>(total, size, get, vu),
+                3 => self.unpack_fast::<3>(total, size, get, vu),
+                _ => self.unpack_fast::<4>(total, size, get, vu),
+            };
         }
         while self.vectors_left() > 0 {
             if !self.needs_data() {
@@ -737,6 +740,88 @@ impl Vif {
             };
             self.write_vector(lanes(elements, |k| get(at, k), next), vu);
             at += size;
+        }
+        at
+    }
+
+    /// `unpack_run`'s vectors while they are whole ones of the usual cases
+    /// (its caller checks): the bytes used. A V3 vector whose w is not here
+    /// is left to it, with the rest.
+    #[inline(always)]
+    fn unpack_fast<const N: usize>(
+        &mut self,
+        total: usize,
+        size: usize,
+        get: impl Fn(usize, usize) -> u32,
+        vu: &mut impl VuSink,
+    ) -> usize {
+        let masked = (self.code >> 24) & 0x10 != 0;
+        let add = if self.mode == 1 { self.row } else { [0; 4] };
+        // By row of the mask (a cycle's vectors, the fourth on alike): the
+        // bits from the data, those written, and the others' values.
+        let rows: [[[u32; 4]; 3]; 4] = std::array::from_fn(|row| {
+            let m = |k: usize| {
+                if masked {
+                    (self.mask >> (row * 8 + 2 * k)) & 3
+                } else {
+                    0
+                }
+            };
+            [
+                std::array::from_fn(|k| if m(k) == 0 { u32::MAX } else { 0 }),
+                std::array::from_fn(|k| if m(k) == 3 { 0 } else { u32::MAX }),
+                std::array::from_fn(|k| match m(k) {
+                    1 => self.row[k],
+                    2 => self.col[row],
+                    _ => 0,
+                }),
+            ]
+        });
+        let wl = self.wl.max(1);
+        let (mut cycle, mut base) = (self.written % wl, self.addr + self.written / wl * self.cl);
+        let n = (self.vectors_left() as usize).min(total / size);
+        let mut at = 0;
+        for k in 0..n {
+            let w = if N == 3 {
+                // As in `unpack_run`.
+                let end = at + size;
+                if (usize::from(self.qpos) * 4 + end).is_multiple_of(16) {
+                    0
+                } else if end + size / 3 <= total && (k + 1 < self.vectors_left() as usize || !self.stall_next) {
+                    get(at, 3)
+                } else {
+                    break;
+                }
+            } else {
+                0
+            };
+            let v: [u32; 4] = match N {
+                1 => [get(at, 0); 4],
+                2 => {
+                    let (x, y) = (get(at, 0), get(at, 1));
+                    [x, y, x, y]
+                }
+                3 => [get(at, 0), get(at, 1), get(at, 2), w],
+                _ => [get(at, 0), get(at, 1), get(at, 2), get(at, 3)],
+            };
+            let v: [u32; 4] = std::array::from_fn(|k| v[k].wrapping_add(add[k]));
+            if masked {
+                let [data, written, fixed] = rows[cycle.min(3) as usize];
+                let v = std::array::from_fn(|k| (v[k] & data[k]) | fixed[k]);
+                vu.write_bits(base + cycle, v, written);
+            } else {
+                vu.write_vec(base + cycle, v);
+            }
+            self.written += 1;
+            at += size;
+            cycle += 1;
+            if cycle == wl {
+                cycle = 0;
+                base += self.cl;
+            }
+        }
+        if let Pending::Unpack(left) = self.pending {
+            self.pending = Pending::Unpack(left - (at / size) as u32);
         }
         at
     }
@@ -901,7 +986,7 @@ mod tests {
             seed ^= seed << 17;
             (seed % u64::from(n)) as u32
         };
-        for round in 0..200 {
+        for round in 0..400 {
             let (mut slow, mut fast) = (Vif::new(1), Vif::new(1));
             let (mut slow_vu, mut fast_vu) = (Vu::new(1), Vu::new(1));
             let (mut gif, mut gs) = (Gif::default(), Gs::default());
@@ -946,7 +1031,8 @@ mod tests {
             let mut counted = Vif::new(1);
             let mut at = 0;
             while at < stream.len() {
-                let n = (rand(12) as usize + 1).min(stream.len() - at);
+                let most = if round % 2 == 0 { 12 } else { 90 };
+                let n = (rand(most) as usize + 1).min(stream.len() - at);
                 feed(&mut fast, &mut fast_vu, &stream[at..at + n]);
                 counted.write(&stream[at..at + n], &mut Count);
                 at += n;

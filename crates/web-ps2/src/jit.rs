@@ -42,7 +42,11 @@ pub struct WebBackend {
     next: u32,
     /// Modules compiled at once (`new_sync`).
     sync: bool,
+    tail_calls: bool,
 }
+
+/// A module whose one function tail-calls itself.
+const TAIL_CALL: [u8; 26] = *b"\0asm\x01\0\0\0\x01\x04\x01\x60\0\0\x03\x02\x01\0\x0A\x06\x01\x04\0\x12\0\x0B";
 
 #[derive(Default)]
 struct Shared {
@@ -66,6 +70,7 @@ impl WebBackend {
             shared: Rc::default(),
             next: 0,
             sync: false,
+            tail_calls: WebAssembly::validate(&Uint8Array::from(&TAIL_CALL[..]).into()).unwrap_or(false),
         })
     }
 
@@ -176,6 +181,10 @@ impl Backend for WebBackend {
         block(ee, bus, left)
     }
 
+    fn tail_calls(&self) -> bool {
+        self.tail_calls
+    }
+
     fn exec_index(&self) -> u32 {
         exec as Exec as usize as u32
     }
@@ -192,7 +201,13 @@ extern "C" fn exec(ee: *mut Ee, bus: *mut Bus, instr: u32, pc: u32, flags: u32) 
 
 impl VuBackend for WebBackend {
     fn install(&mut self, module: &[u8]) -> Option<u32> {
-        self.install_now(module)
+        let func = self.install_now(module)?;
+        use std::ptr::null_mut;
+        // SAFETY: as in `call`; without a VU, a program returns at once.
+        let program = unsafe { std::mem::transmute::<usize, Program>(func as usize) };
+        let turns = std::ptr::without_provenance_mut((3 * module.len()).max(7000));
+        program(null_mut(), turns, null_mut(), null_mut());
+        Some(func)
     }
 
     fn release(&mut self, func: u32) {
@@ -246,6 +261,10 @@ impl texel_ps2::ps1::jit::Backend<IopBus> for WebBackend {
 
     fn exec_index(&self) -> u32 {
         iop_exec as IopExec as usize as u32
+    }
+
+    fn tail_calls(&self) -> bool {
+        self.tail_calls
     }
 }
 

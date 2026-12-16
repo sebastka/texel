@@ -24,7 +24,7 @@ pub const SO: u32 = 1 << 4;
 const FCR31_ONES: u32 = 0x0100_0001;
 const FCR31_WRITTEN: u32 = 0x0083_C078;
 
-#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Fpu {
     pub fpr: [u32; 32],
     pub acc: u32,

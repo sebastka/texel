@@ -265,10 +265,34 @@ fn execute(ops: &[u8], vu: &mut Vu, gif: &mut Gif, gs: &mut Gs, vif: &mut Vif, w
     }
 }
 
+/// Whether VIF words may hold a quadword writing SIGNAL, FINISH or LABEL: the
+/// register's number, then zeros. Not a value alike written to another
+/// register (TEX1's 0x60, in every texture's setup): registers' numbers come
+/// two words before it (the last quadword's, or a tag's) and after it.
+fn signal_data(words: &[u32]) -> bool {
+    let register = |at: usize| {
+        words
+            .get(at..at + 2)
+            .is_some_and(|w| matches!(w[0], 1..=0x5F) && w[1] == 0)
+    };
+    let signal = |k: usize| {
+        matches!(words[k], 0x60..=0x62)
+            && words.get(k + 1).is_none_or(|&next| next == 0)
+            && !(k >= 2 && register(k - 2) && register(k + 2))
+    };
+    // Sixteen words at once first: few have such a number.
+    words.chunks(16).enumerate().any(|(c, chunk)| {
+        chunk.iter().fold(false, |any, w| any | (w.wrapping_sub(0x60) <= 2))
+            && (16 * c..16 * c + chunk.len()).any(signal)
+    })
+}
+
 /// Passes what an engine recorded to the real GIF and GS, and VU1's state
-/// to `vu`.
-fn replay(records: &[u8], vu: &mut Vu, gif: &mut Gif, gs: &mut Gs) {
+/// to `vu`. Whether the GS's SIGNAL, FINISH or LABEL were among it, apart
+/// (`rec::REG`: an engine whose data goes to the GS elsewhere).
+fn replay(records: &[u8], vu: &mut Vu, gif: &mut Gif, gs: &mut Gs) -> bool {
     let mut r = Reader(records);
+    let mut signals = false;
     while !r.0.is_empty() {
         match r.u8() {
             rec::PATH => {
@@ -284,6 +308,7 @@ fn replay(records: &[u8], vu: &mut Vu, gif: &mut Gif, gs: &mut Gs) {
             rec::REG => {
                 let reg = r.u8();
                 gs.write_reg(reg, r.u64());
+                signals = true;
             }
             rec::VU1 => {
                 let first = r.u32();
@@ -292,6 +317,7 @@ fn replay(records: &[u8], vu: &mut Vu, gif: &mut Gif, gs: &mut Gs) {
             t => panic!("VU1 queue: unknown record {t}"),
         }
     }
+    signals
 }
 
 /// Adds to `records` (an engine's, split: see `Vu1Engine::set_split`)
@@ -345,6 +371,18 @@ pub trait Vu1Backend {
     /// Waits for the batches sent to have run: what they recorded, in
     /// order.
     fn wait(&mut self) -> Vec<u8>;
+
+    /// Where VU1's data goes to the GS directly (see `rec::VU1`): the batches
+    /// sent and not placed yet in the GIF's stream, which the caller places
+    /// now, before they have run. `wait` still gives their other records.
+    fn place(&mut self) -> Option<(u32, u32)> {
+        None
+    }
+
+    /// Whether `place` can.
+    fn places(&self) -> bool {
+        false
+    }
 
     /// What the last `wait` gave was dropped (a state loaded).
     fn dropped(&mut self) {}
@@ -577,6 +615,11 @@ pub struct Stats {
 }
 
 pub struct Vu1Queue {
+    /// The VIF data queued since the last sync may have VU1 or the GIF write
+    /// the GS's SIGNAL, FINISH or LABEL (see `may_signal`); and whether they
+    /// once were without.
+    signal_data: bool,
+    unforeseen: bool,
     /// With a backend: the operations not sent yet, encoded.
     ops: Stream,
     backend: Option<Box<dyn Vu1Backend>>,
@@ -605,6 +648,8 @@ impl Default for Vu1Queue {
             backend: None,
             sent: false,
             behind: false,
+            signal_data: false,
+            unforeseen: false,
             gif,
             gs: Box::default(),
             now: 0,
@@ -680,6 +725,7 @@ impl Vu1Queue {
         };
         vif.held.extend_from_slice(&words[took..]);
         if self.backend.is_some() && took > 0 {
+            self.signal_data |= signal_data(&words[..took]);
             self.begin();
             self.ops.elements(op::VIF, 0, 0, 0, &[], took as u32);
             // In one go: a transfer's words (a word at a time, the buffer
@@ -806,7 +852,9 @@ impl Vu1Queue {
         };
         #[cfg(not(target_arch = "wasm32"))]
         let replaying = std::time::Instant::now();
-        replay(&records, vu, gif, gs);
+        let signals = replay(&records, vu, gif, gs);
+        self.unforeseen |= signals && !self.signal_data;
+        self.signal_data = false;
         // The buffer, for the next ones.
         if self.backend.is_none()
             && let Some(c) = self.gif.capture.as_mut()
@@ -818,6 +866,30 @@ impl Vu1Queue {
             self.stats.replay_ns += replaying.elapsed().as_nanos() as u64;
             self.stats.sync_ns += started.elapsed().as_nanos() as u64;
         }
+    }
+
+    /// Whether VU1's work since the last sync may write the GS's SIGNAL,
+    /// FINISH or LABEL: the quadword doing it (A+D: the data, then the
+    /// register's number) comes through VIF1, so it is in what was queued;
+    /// unless VU1 makes it, or keeps it from before: once seen, always
+    /// expected. (Kya: Dark Lineage sends a FINISH a field, and waits for
+    /// its interrupt, among 150 textures on path 3.)
+    pub fn may_signal(&self) -> bool {
+        self.signal_data || self.unforeseen
+    }
+
+    /// What comes next on the GIF's path 3 goes after what is queued:
+    /// where the GS gets VU1's data directly, only its place is needed, not
+    /// its end. Else (false), the caller runs it.
+    pub fn place(&mut self, gif: &mut Gif) -> bool {
+        if !self.backend.as_ref().is_some_and(|b| b.places()) {
+            return false;
+        }
+        self.send();
+        if let Some((first, upto)) = self.backend.as_mut().and_then(|b| b.place()) {
+            gif.forward_vu1(first, upto);
+        }
+        true
     }
 
     fn enc_start(&mut self, pc: Option<u32>, itop: Option<u16>, top: Option<u16>) {
@@ -922,6 +994,20 @@ mod tests {
 
     fn code(cmd: u32, num: u32, imm: u32) -> u32 {
         (cmd << 24) | (num << 16) | imm
+    }
+
+    #[test]
+    fn signals_are_told_from_values() {
+        // A tag (A+D), TEX1_1's value 0x60, then XYZ2's.
+        let tex1 = [0x8002, 0x1000_0000, 0xE, 0, 0x60, 0, 0x14, 0, 7, 0, 5, 0];
+        assert!(!signal_data(&tex1));
+        // FINISH, whatever its value; at the end of what came, or its
+        // value or what follows not there yet.
+        let finish = [0x8001, 0x1000_0000, 0xE, 0, 0x61, 0, 0x61, 0];
+        assert!(signal_data(&finish));
+        assert!(signal_data(&finish[..7]) && signal_data(&finish[6..]));
+        assert!(signal_data(&[0x8001, 0x1000_0000, 0xE, 0, 0, 0, 0x61, 0, 0x14, 0]));
+        assert!(signal_data(&[0x60, 0, 0x14, 0]));
     }
 
     /// VIF1 code: a program (it kicks the packet at 0x10, then the one at

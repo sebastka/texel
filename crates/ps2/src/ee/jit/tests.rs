@@ -2,7 +2,8 @@
 //! they should. (That compiled blocks run as the interpreter does is checked
 //! in WebAssembly itself: frontend/scripts/check-ps2-compiler.mjs.)
 
-use super::compile::{Layout, Source, compile, idle_candidate};
+use super::SEGMENT;
+use super::compile::{Places, Source, compile, idle_candidate};
 
 const VA: u32 = 0x0010_0000;
 
@@ -24,15 +25,15 @@ fn compiled(words: Vec<u32>) -> super::Compiled {
 }
 
 fn compiled_with(words: Vec<u32>, idle: Vec<u32>) -> super::Compiled {
-    let layout = Layout {
-        pages: 0x10_0000,
-        ram: 0x20_0000,
-        scratchpad: 0x28_0000,
-        code_lines: 0x30_0000,
-        stale_offset: 0x100,
-        status_offset: 0x104,
-    };
-    let c = compile(&Source { va: VA, words, idle }, 7, layout).expect("a block");
+    let c = compile(
+        &Source { va: VA, words, idle },
+        7,
+        Places {
+            direct: 0x10_0000,
+            slots: Some(0x90_0000),
+        },
+    )
+    .expect("a block");
     let mut v = wasmparser::Validator::new();
     if let Err(e) = v.validate_all(&super::batch(&[&c])) {
         panic!("invalid module: {e}");
@@ -56,8 +57,8 @@ fn integer_instructions() {
     words.push(r(4, 5, 0, 0, 0x21));
     let n = words.len() as u32;
     let c = compiled(words);
-    // It starts with one instruction left: it can stop after any.
-    assert_eq!((c.words, c.native, c.first), (n, n, 1));
+    // It starts with the instructions up to its first check left.
+    assert_eq!((c.words, c.native, c.first), (n, n, SEGMENT as u32));
 }
 
 #[test]
@@ -78,13 +79,43 @@ fn loads_stores_and_the_interpreter() {
         i(0x1F, 29, 8, 16),
         // A load to r0: the interpreter's.
         i(0x23, 29, 0, 4),
-        // MULT and PMADDH: the interpreter's.
-        r(4, 5, 6, 0, 0x18),
+        // DIV and PMADDH: the interpreter's.
+        r(4, 5, 0, 0, 0x1A),
         (0x1C << 26) | r(4, 5, 6, 0x10, 0x09),
     ];
     let c = compiled(words);
     // The loads and stores compile (with the interpreter for slow paths).
     assert_eq!((c.words, c.native), (16, 13));
+}
+
+#[test]
+fn products_and_unaligned_doublewords() {
+    let mmi = |funct: u32| (0x1C << 26) | r(4, 5, 6, 0, funct);
+    let words = vec![
+        // MULT, MULTU, and the second pipeline's; MFHI1 to MTLO1.
+        r(4, 5, 6, 0, 0x18),
+        r(4, 5, 0, 0, 0x19),
+        mmi(0x18),
+        mmi(0x19),
+        mmi(0x10),
+        mmi(0x11),
+        mmi(0x12),
+        mmi(0x13),
+        // MFSA, MTSA.
+        r(0, 0, 6, 0, 0x28),
+        r(4, 0, 0, 0, 0x29),
+        // LDL, LDR, SDL, SDR.
+        i(0x1A, 29, 8, 7),
+        i(0x1B, 29, 8, 0),
+        i(0x2C, 29, 8, 7),
+        i(0x2D, 29, 8, 0),
+        // MFC0 of Status; of Count: the interpreter's. Neither ends it.
+        (0x10 << 26) | r(0, 8, 12, 0, 0),
+        (0x10 << 26) | r(0, 8, 9, 0, 0),
+        i(0x09, 8, 8, 1),
+    ];
+    let c = compiled(words);
+    assert_eq!((c.words, c.native), (17, 16));
 }
 
 #[test]
@@ -197,7 +228,7 @@ fn every_branch() {
     for b in branches {
         // A jump ends the block, after its delay slot.
         let c = compiled(vec![r(4, 5, 6, 0, 0x21), b, r(4, 5, 7, 0, 0x21), nop, nop]);
-        assert_eq!((c.words, c.first), (3, 1));
+        assert_eq!((c.words, c.first), (3, 3));
     }
     for op in [0x04, 0x05, 0x06, 0x07, 0x14, 0x15, 0x16, 0x17] {
         let words = vec![i(op, 4, 5, rel(0, 3)), nop, nop, nop];
@@ -228,7 +259,13 @@ fn segments_and_stops() {
         nop,
     ];
     let c = compiled(words);
-    assert_eq!((c.words, c.first), (8, 1));
+    assert_eq!((c.words, c.first), (8, 3));
+    // A segment is cut at `SEGMENT`, but not between a branch and its slot.
+    for (before, first) in [(SEGMENT - 2, SEGMENT), (SEGMENT - 1, SEGMENT + 1), (SEGMENT, SEGMENT)] {
+        let mut words = vec![nop; before];
+        words.extend([i(0x04, 4, 5, 4), nop, nop]);
+        assert_eq!(compiled(words).first as usize, first);
+    }
     // A branch whose delay slot is another branch: not compiled.
     let c = compiled(vec![nop, i(0x04, 4, 5, 4), i(0x04, 4, 5, 4), nop]);
     assert_eq!(c.words, 1);

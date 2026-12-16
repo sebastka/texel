@@ -213,6 +213,7 @@ impl Ps2Emulator {
     pub fn set_compiler(&mut self, on: bool) -> Result<(), JsError> {
         self.compiler = on;
         self.ps2.ee.jit = None;
+        self.ps2.ee.waits.on = on;
         self.ps2.iop_jit = None;
         #[cfg(target_arch = "wasm32")]
         if on {
@@ -642,7 +643,7 @@ struct JsVu1 {
     wait: js_sys::Function,
     /// VU1's worker sends its GIF data to the GS worker itself: the
     /// records say where it goes (`rec::VU1`), from the batches sent and
-    /// those whose records were given (counted from 1).
+    /// those placed (counted from 1).
     direct: bool,
     sent: u32,
     given: u32,
@@ -679,6 +680,17 @@ impl texel_ps2::vu1q::Vu1Backend for JsVu1 {
             self.given = self.sent;
         }
         records
+    }
+
+    fn places(&self) -> bool {
+        self.direct
+    }
+
+    fn place(&mut self) -> Option<(u32, u32)> {
+        let first = self.given.wrapping_add(1);
+        let placed = self.direct && self.sent != self.given;
+        self.given = self.sent;
+        placed.then_some((first, self.sent))
     }
 
     fn dropped(&mut self) {

@@ -449,6 +449,7 @@ impl Ps2 {
             let reply = self.iop_receive();
             self.bus.sif.take(reply);
         }
+        self.ee.settle(&mut self.bus);
         // The last epoch's exchange, for the IOP's side.
         let input = std::mem::take(&mut self.input);
         let msg = self.bus.sif.give(0, self.bus.timing(), input);
@@ -497,6 +498,7 @@ impl Ps2 {
     /// A slice of the EE's (with VU0, the DMA, the timers and the video
     /// timing).
     fn ee_slice(&mut self) {
+        self.ee.waits.slice(self.ee.cycles, &self.bus);
         let mut left = SLICE;
         if self.bus.intc.fresh != 0 {
             // A vertical blank's interrupt, taken right after the next
@@ -508,8 +510,7 @@ impl Ps2 {
             self.ee.intc_watch = false;
             left -= INTC_LATENCY;
             self.bus.intc.fresh = 0;
-            let (int0, int1) = (self.bus.intc.line(), self.bus.dmac_line());
-            self.ee.check_interrupts(int0, int1);
+            self.ee.check_interrupts(&mut self.bus);
         }
         self.run_ee(left);
         // VU0 running (a paused program) goes on beside the EE.
@@ -522,8 +523,7 @@ impl Ps2 {
         if self.boot.is_some() {
             self.fast_boot();
         }
-        let (int0, int1) = (self.bus.intc.line(), self.bus.dmac_line());
-        self.ee.check_interrupts(int0, int1);
+        self.ee.check_interrupts(&mut self.bus);
     }
 }
 
@@ -772,7 +772,11 @@ impl IopSide<'_> {
             // slower in its kernel's interrupt paths, and starve its
             // low-priority threads under heavy RPC traffic (Jak X's
             // ISO thread behind DBCMAN's pad server; see D103).
+            let next = self.cpu.pc.wrapping_add(4);
             self.cpu.step(self.bus);
+            if let Some(jit) = self.jit {
+                jit.natural = self.cpu.pc != next;
+            }
             *self.ran += 1;
             *self.budget -= 1;
             // After a first step (which takes a pending interrupt), the

@@ -201,6 +201,9 @@ export class Vu1Data {
   /** Bytes taken from the pipe, not handed over yet: whole batches
    * (number, length, data) and the start of the next. */
   private buf = new Uint8Array(1 << 20);
+  /** Where they start and end in `buf` (moved to its start only to make
+   * room: VU1 may be megabytes ahead). */
+  private from = 0;
   private len = 0;
   /** The last batch handed over (or dropped). */
   private last = 0;
@@ -216,9 +219,14 @@ export class Vu1Data {
       const used = this.pipe.used();
       if (used === 0) return;
       if (this.buf.length - this.len < used) {
-        const bigger = new Uint8Array(Math.max(this.buf.length * 2, this.len + used));
-        bigger.set(this.buf.subarray(0, this.len));
+        const kept = this.len - this.from;
+        // Moved at most once for as many bytes taken.
+        const bigger =
+          kept + used > this.buf.length / 2 ? new Uint8Array(Math.max(this.buf.length * 2, 2 * (kept + used))) : this.buf;
+        bigger.set(this.buf.subarray(this.from, this.len));
         this.buf = bigger;
+        this.from = 0;
+        this.len = kept;
       }
       this.len += this.pipe.take(this.buf.subarray(this.len));
     }
@@ -226,31 +234,38 @@ export class Vu1Data {
 
   /** The data of batches `first` to `upto`, those before `first` dropped;
    * waits for them (VU1's worker sent them before the emulation worker
-   * could place them). */
+   * could place them). Valid until the next call: the core copies it at
+   * once. */
   take(first: number, upto: number): Uint8Array {
     const parts: Uint8Array[] = [];
     let size = 0;
-    let at = 0;
     while (this.last < upto) {
-      const view = new DataView(this.buf.buffer, this.buf.byteOffset);
-      if (this.len - at >= 8 && this.len - at >= 8 + view.getUint32(at + 4, true)) {
-        const n = view.getUint32(at, true);
-        const length = view.getUint32(at + 4, true);
+      const at = this.from;
+      const held = this.len - at;
+      const view = new DataView(this.buf.buffer, at);
+      if (held >= 8 && held >= 8 + view.getUint32(4, true)) {
+        const n = view.getUint32(0, true);
+        const length = view.getUint32(4, true);
         if (n >= first) {
-          parts.push(this.buf.slice(at + 8, at + 8 + length));
+          parts.push(this.buf.subarray(at + 8, at + 8 + length));
           size += length;
         }
         this.last = n;
-        at += 8 + length;
+        this.from = at + 8 + length;
         continue;
       }
       const seen = this.pipe.signal();
-      const before = this.len;
+      const before = this.pipe.used();
+      if (before === 0) {
+        this.pipe.waitSignal(seen);
+        continue;
+      }
+      // The parts are in `buf`, which this may move.
+      parts.forEach((p, k) => (parts[k] = p.slice()));
       this.drain();
-      if (this.len === before) this.pipe.waitSignal(seen);
     }
-    this.buf.copyWithin(0, at, this.len);
-    this.len -= at;
+    const [only] = parts;
+    if (only && parts.length === 1) return only;
     const out = new Uint8Array(size);
     let off = 0;
     for (const p of parts) {
@@ -278,10 +293,14 @@ export function serve(
   let batches = 0;
   const head = new Uint8Array(4);
   let busy = 0;
+  // The batch run (the core copies it).
+  let room = new Uint8Array(1 << 17);
   try {
     for (;;) {
       input.read(head);
-      const batch = new Uint8Array(new DataView(head.buffer).getUint32(0, true));
+      const length = new DataView(head.buffer).getUint32(0, true);
+      if (room.length < length) room = new Uint8Array(2 * length);
+      const batch = room.subarray(0, length);
       input.read(batch);
       const started = performance.now();
       const out = process(batch);

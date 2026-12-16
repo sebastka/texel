@@ -11,6 +11,7 @@ pub(crate) mod fpu;
 pub mod jit;
 mod mmi;
 mod tlb;
+mod wait;
 
 use std::collections::BTreeMap;
 
@@ -18,6 +19,7 @@ use crate::bus::Bus;
 
 pub use cop0::Cop0;
 use tlb::Fault;
+pub use wait::Waits;
 
 /// Exception codes (Cause.ExcCode).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -96,9 +98,19 @@ pub struct Ee {
     pub jit: Option<Box<jit::Jit>>,
     /// Instructions of the running compiled block already counted.
     counted: u32,
+    /// The instructions left when compiled code was called (`jit`).
+    #[serde(skip)]
+    block_left: u32,
+    /// What a block's `Slot::mapping` must be for another to go on with it
+    /// (`NO_CHAIN`: none does).
+    #[serde(skip)]
+    chain: u32,
     /// Cycles not yet counted in COP0's Count: it is ticked in bulk, before
     /// anything reads COP0 (its instructions, interrupts).
     unticked: u32,
+    /// Other waits, found and skipped (`wait`).
+    #[serde(skip)]
+    pub waits: Waits,
     /// An idle loop found: NOPs, and an unconditional branch back to them
     /// (first and last address, the delay slot included). Running it
     /// changes nothing but time.
@@ -189,9 +201,12 @@ impl Ee {
             unticked: 0,
             jit: None,
             counted: 0,
+            block_left: 0,
+            chain: 0,
             poll: (0, 0),
             polling: false,
             intc_watch: false,
+            waits: Waits::default(),
             idle: None,
             osd_config: None,
             unimplemented: BTreeMap::new(),
@@ -325,11 +340,13 @@ impl Ee {
         self.delay_pending = false;
     }
 
-    /// Updates the interrupt lines and takes an interrupt if one is due.
-    pub fn check_interrupts(&mut self, int0: bool, int1: bool) {
+    /// Updates the interrupt lines (INTC's, the DMAC's) and takes an
+    /// interrupt if one is due.
+    pub fn check_interrupts(&mut self, bus: &mut Bus) {
         self.flush_ticks();
-        self.cop0.set_ip(2, int0);
-        self.cop0.set_ip(3, int1);
+        self.cop0.set_ip(2, bus.intc.line());
+        self.cop0.set_ip(3, bus.dmac_line());
+        self.settle_for_lines(bus);
         if self.cop0.interrupt_pending() {
             // The interrupted instruction runs again on return.
             self.current_pc = self.pc;

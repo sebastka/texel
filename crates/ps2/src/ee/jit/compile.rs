@@ -15,12 +15,14 @@
 use std::mem::offset_of;
 
 use super::super::Ee;
-use super::EXEC_TYPE;
 use super::wasm::{self, Code, FuncType, I32, op};
+use super::{BLOCK_TYPE, EXEC_TYPE, SLOTS, Slot};
 use crate::vu_jit::{MACRO_I32_LOCALS, MACRO_V128_LOCALS, V128_TYPE, macro_upper};
 
 /// Instructions in a block, at most (its delay slot not counted).
 pub const MAX_LEN: usize = 64;
+/// Instructions between two checks that the rest fits in the slice, at most.
+pub(super) const SEGMENT: usize = 8;
 
 /// Float opcodes the shared encoder does not name.
 const F64_EQ: u8 = 0x61;
@@ -231,32 +233,26 @@ const VU0: u32 = 9;
 const COND_F: u32 = 19;
 const RES_F: u32 = 20;
 const F64: u8 = 0x7C;
+const I64: u8 = 0x7E;
+/// A register's number for `Gen::local`, past the EE's: a product.
+const PRODUCT: u32 = 32;
+/// The same, for `Gen::unaligned`: the doubleword in memory, the shift.
+const DOUBLE: u32 = 33;
+const SHIFT: u32 = 34;
+/// Where the locals end without the VU's and the FPU's.
+const PLAIN: u32 = 9;
 const _: () = assert!(COND_F == 3 + MACRO_I32_LOCALS + MACRO_V128_LOCALS);
 
-/// Where the state compiled blocks read directly is, in the emulator's
-/// memory (addresses, which only mean something in WebAssembly): the TLB's
-/// page table, RAM, the scratchpad, and the bitmap of RAM lines holding
-/// compiled code (all on the heap, where they stay); and, from the `Ee` (which may move),
-/// whether the page table must be rebuilt, and COP0's Status.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Layout {
-    pub pages: u32,
-    pub ram: u32,
-    pub scratchpad: u32,
-    pub code_lines: u32,
-    pub stale_offset: u32,
-    pub status_offset: u32,
+/// Where tables compiled code reads are, in the emulator's memory
+/// (addresses, which only mean something in WebAssembly).
+#[derive(Clone, Copy, Debug)]
+pub struct Places {
+    /// Memory's places (`direct`).
+    pub direct: u32,
+    /// The dispatch cache (`Slot`), for blocks to go on with the next one;
+    /// `None`: they return (browsers without tail calls).
+    pub slots: Option<u32>,
 }
-
-/// The page table's flags (tlb.rs), and Status.ERL.
-const VALID: i32 = 2;
-const DIRTY: i32 = 4;
-const STATUS_ERL: i32 = 1 << 2;
-const RAM_SIZE: i32 = crate::bus::RAM_SIZE as i32;
-/// The scratchpad: its physical address here (bus.rs), its size.
-const SCRATCHPAD: u32 = crate::bus::SCRATCHPAD;
-const SCRATCHPAD_SIZE: i32 = 16 * 1024;
-const _: () = assert!(crate::bus::CODE_LINE == 64);
 
 /// A block's code, read from memory: its instructions from `va`; and the
 /// idle loops' branches among them (`beq $0, $0` back over NOPs only),
@@ -366,7 +362,7 @@ fn branch(i: u32, pc: u32, idle: &[u32]) -> Result<Option<Branch>, ()> {
 /// Whether the interpreter must look again after this instruction: COP0
 /// (TLB, Status, ERET), SYSCALL and BREAK.
 fn stops(i: u32) -> bool {
-    i >> 26 == 0x10 || (i >> 26 == 0 && matches!(i & 0x3F, 0x0C | 0x0D))
+    (i >> 26 == 0x10 && (i >> 21) & 31 != 0) || (i >> 26 == 0 && matches!(i & 0x3F, 0x0C | 0x0D))
 }
 
 fn gpr(r: u32) -> u32 {
@@ -400,21 +396,78 @@ enum Reg {
 struct Gen {
     code: Code,
     exec: u32,
-    layout: Layout,
+    places: Places,
     /// Instructions compiled (not left to the interpreter).
     natives: u32,
-    /// Whether it has VU0 macro or FPU instructions (which need their
-    /// locals).
-    vu0: bool,
+    /// The locals keeping registers (their lower 64 bits): where they
+    /// start, and the registers given one, in order.
+    gprs: u32,
+    kept: Vec<u32>,
+    /// The registers whose local has their value (a bit each). Memory has
+    /// it too, always: what is kept is never to be written back.
+    held: u32,
+    /// Where the EE goes after the branch being compiled.
+    dest: Dest,
+}
+
+/// Where a branch goes: in the DEST local, or worked out only where it is
+/// needed (the ways out, which are rarely taken or have it constant).
+#[derive(Clone, Copy)]
+enum Dest {
+    Local,
+    Const(u32),
+    /// As COND says.
+    If {
+        target: u32,
+        after: u32,
+    },
 }
 
 impl Gen {
+    /// The local keeping register `r`.
+    fn local(&mut self, r: u32) -> u32 {
+        let k = self.kept.iter().position(|&x| x == r).unwrap_or_else(|| {
+            self.kept.push(r);
+            self.kept.len() - 1
+        });
+        self.gprs + k as u32
+    }
+
+    /// Has register `r` in its local.
+    fn hold(&mut self, r: u32) {
+        if r != 0 && self.held & (1 << r) == 0 {
+            self.get(r);
+            self.code.op(op::DROP);
+        }
+    }
+
+    /// Sets the DEST local.
+    fn put_dest(&mut self) {
+        match self.dest {
+            Dest::Local => return,
+            Dest::Const(to) => self.code.i32_const(to as i32),
+            Dest::If { target, after } => self
+                .code
+                .i32_const(target as i32)
+                .i32_const(after as i32)
+                .local_get(COND)
+                .op(op::SELECT),
+        };
+        self.code.local_set(DEST);
+    }
+
     /// Pushes register `r`'s lower 64 bits.
     fn get(&mut self, r: u32) {
         if r == 0 {
             self.code.i64_const(0);
+            return;
+        }
+        let local = self.local(r);
+        if self.held & (1 << r) != 0 {
+            self.code.local_get(local);
         } else {
-            self.code.local_get(EE).mem(op::I64_LOAD, 3, gpr(r));
+            self.code.local_get(EE).mem(op::I64_LOAD, 3, gpr(r)).local_tee(local);
+            self.held |= 1 << r;
         }
     }
 
@@ -425,7 +478,9 @@ impl Gen {
         }
         self.code.local_get(EE);
         value(self);
-        self.code.mem(op::I64_STORE, 3, gpr(r));
+        let local = self.local(r);
+        self.code.local_tee(local).mem(op::I64_STORE, 3, gpr(r));
+        self.held |= 1 << r;
     }
 
     fn set_const(&mut self, r: u32, v: u64) {
@@ -467,6 +522,7 @@ impl Gen {
     /// says so.
     fn exec(&mut self, i: u32, pc: u32, index: u32, slot: bool) {
         if slot {
+            self.put_dest();
             self.set_pc_dest();
         } else {
             self.set_pc(pc.wrapping_add(4));
@@ -476,10 +532,82 @@ impl Gen {
             .local_get(BUS)
             .i32_const(i as i32)
             .i32_const(pc as i32)
-            .i32_const(((index << 1) | u32::from(slot)) as i32)
+            .local_get(LEFT)
+            .i32_const(index as i32)
+            .op(op::I32_SUB)
+            .i32_const(1)
+            .op(op::I32_SHL)
+            .i32_const(i32::from(slot))
+            .op(op::I32_OR)
             .i32_const(self.exec as i32)
             .call_indirect(EXEC_TYPE);
-        self.code.if_().i32_const(index as i32 + 1).op(op::RETURN).op(op::END);
+        self.code.hint(false).if_();
+        self.left_after(index + 1);
+        self.code.op(op::RETURN).op(op::END);
+        // It may have written any register.
+        self.held = 0;
+    }
+
+    /// Pushes how many instructions are left after `ran` of the block's.
+    fn left_after(&mut self, ran: u32) {
+        self.code.local_get(LEFT);
+        if ran != 0 {
+            self.code.i32_const(ran as i32).op(op::I32_SUB);
+        }
+    }
+
+    /// Goes on at DEST, after `ran` of the block's instructions: to the
+    /// block's way out, `depth` labels up (see `out`).
+    fn leave(&mut self, ran: u32, depth: u32) {
+        self.put_dest();
+        self.left_after(ran);
+        self.code.local_set(LEFT).br(depth);
+    }
+
+    /// The way out: the block at DEST goes on from here if it is in the
+    /// dispatch cache, for this mapping, and may start with what is left to
+    /// run (`Ee::run`'s own conditions; the others cannot change within a
+    /// block, or `exec` stops it). Else back to `Ee::run`.
+    fn out(&mut self) {
+        if let Some(slots) = self.places.slots {
+            let at = |o: usize| slots + o as u32;
+            self.code
+                .local_get(DEST)
+                .i32_const(2)
+                .op(op::I32_SHL)
+                .i32_const((SLOTS as i32 - 1) * size_of::<Slot>() as i32)
+                .op(op::I32_AND)
+                .local_tee(TMP)
+                .mem(op::I32_LOAD, 2, at(offset_of!(Slot, va)))
+                .local_get(DEST)
+                .op(op::I32_EQ);
+            self.code
+                .local_get(TMP)
+                .mem(op::I32_LOAD, 2, at(offset_of!(Slot, mapping)))
+                .local_get(EE)
+                .mem(op::I32_LOAD, 2, field(offset_of!(Ee, chain)))
+                .op(op::I32_EQ)
+                .op(op::I32_AND);
+            self.code
+                .local_get(TMP)
+                .mem(op::I32_LOAD, 2, at(offset_of!(Slot, len)))
+                .local_get(LEFT)
+                .op(op::I32_GT_U)
+                .op(op::I32_EQZ)
+                .op(op::I32_AND)
+                .hint(true)
+                .if_();
+            self.code
+                .local_get(EE)
+                .local_get(BUS)
+                .local_get(LEFT)
+                .local_get(TMP)
+                .mem(op::I32_LOAD, 2, at(offset_of!(Slot, func)))
+                .return_call_indirect(BLOCK_TYPE)
+                .op(op::END);
+        }
+        self.set_pc_dest();
+        self.code.local_get(LEFT);
     }
 
     /// The PS2 float on the stack (its bits, i32) as an f64, as
@@ -758,95 +886,21 @@ impl Gen {
         self.simd(simd::STORE);
         wasm::uleb(&mut self.code.bytes, 4);
         wasm::uleb(&mut self.code.bytes, u64::from(gpr(rd)));
+        self.held &= !(1 << rd);
         true
     }
 
     /// Compiles `i` if it is an integer instruction, else runs it through
     /// the interpreter.
     fn instruction(&mut self, i: u32, pc: u32, index: u32, slot: bool) {
-        if self.memory(i, pc, index, slot) || self.native(i) || (i >> 26 == 0x1C && self.mmi(i)) {
+        if self.memory(i, pc, index, slot)
+            || self.unaligned(i, pc, index, slot)
+            || self.native(i)
+            || (i >> 26 == 0x1C && self.mmi(i))
+        {
             self.natives += 1;
         } else {
             self.exec(i, pc, index, slot);
-        }
-    }
-
-    /// Leaves in PA the physical address of VA, or -1 where the interpreter
-    /// must translate it (the TLB fault, a table to rebuild, ERL set).
-    fn translate(&mut self, write: bool) {
-        let l = self.layout;
-        let need = if write { VALID | DIRTY } else { VALID };
-        // kseg0 and kseg1: fixed windows.
-        self.code
-            .local_get(VA)
-            .i32_const(0xC000_0000u32 as i32)
-            .op(op::I32_AND)
-            .i32_const(0x8000_0000u32 as i32)
-            .op(op::I32_EQ)
-            .if_i32();
-        self.code.local_get(VA).i32_const(0x1FFF_FFFF).op(op::I32_AND);
-        self.code.op(op::ELSE);
-        // The page table, if current and ERL is clear.
-        self.code
-            .local_get(EE)
-            .mem(op::I32_LOAD8_U, 0, l.stale_offset)
-            .local_get(EE)
-            .mem(op::I32_LOAD, 2, l.status_offset)
-            .i32_const(STATUS_ERL)
-            .op(op::I32_AND)
-            .op(op::I32_OR)
-            .if_i32();
-        self.code.i32_const(-1);
-        self.code.op(op::ELSE);
-        self.code
-            .local_get(VA)
-            .i32_const(12)
-            .op(op::I32_SHR_U)
-            .i32_const(2)
-            .op(op::I32_SHL)
-            .mem(op::I32_LOAD, 2, l.pages)
-            .local_tee(TMP)
-            .i32_const(need)
-            .op(op::I32_AND)
-            .i32_const(need)
-            .op(op::I32_EQ)
-            .if_i32();
-        self.code
-            .local_get(TMP)
-            .i32_const(!0xFFF)
-            .op(op::I32_AND)
-            .local_get(VA)
-            .i32_const(0xFFF)
-            .op(op::I32_AND)
-            .op(op::I32_OR);
-        self.code.op(op::ELSE).i32_const(-1).op(op::END);
-        self.code.op(op::END);
-        self.code.op(op::END).local_set(PA);
-    }
-
-    /// Pushes whether PA is RAM (and, for writes, not compiled code): the
-    /// fast path.
-    fn fast(&mut self, write: bool) {
-        self.code.local_get(PA).i32_const(RAM_SIZE).op(op::I32_LT_U);
-        if write {
-            // Its line's bit in the bitmap of compiled code is clear.
-            self.code
-                .local_get(PA)
-                .i32_const(6)
-                .op(op::I32_SHR_U)
-                .local_tee(TMP)
-                .i32_const(6)
-                .op(op::I32_SHR_U)
-                .i32_const(3)
-                .op(op::I32_SHL)
-                .mem(op::I64_LOAD, 3, self.layout.code_lines)
-                .local_get(TMP)
-                .op(op::I64_EXTEND_I32_U)
-                .op(op::I64_SHR_U)
-                .i64_const(1)
-                .op(op::I64_AND)
-                .op(op::I64_EQZ)
-                .op(op::I32_AND);
         }
     }
 
@@ -888,46 +942,147 @@ impl Gen {
         if !write && rt == 0 && !matches!(reg, Reg::Fpr(_)) {
             return false;
         }
+        if let Reg::Gpr(r) = reg
+            && write
+        {
+            self.hold(r);
+        }
         // VA = rs + offset (LQ and SQ: aligned to 16 bytes).
         self.get(rs);
         self.code.op(op::I32_WRAP_I64).i32_const(simm as i32).op(op::I32_ADD);
-        if size == 16 {
-            self.code.i32_const(!15).op(op::I32_AND);
+        if size > 1 {
+            self.code.i32_const(-(size as i32)).op(op::I32_AND);
         }
-        self.code.local_set(VA);
-        self.translate(write);
-        // RAM, then the scratchpad (from its TLB entry), else the
-        // interpreter.
-        self.fast(write);
-        self.code.if_();
-        self.access(write, size, load, store, reg, self.layout.ram, !(size as i32 - 1));
-        self.code.op(op::ELSE);
         self.code
-            .local_get(PA)
-            .i32_const(!(SCRATCHPAD_SIZE - 1))
-            .op(op::I32_AND)
-            .i32_const(SCRATCHPAD as i32)
-            .op(op::I32_EQ)
+            .local_tee(VA)
+            .i32_const(12)
+            .op(op::I32_SHR_U)
+            .i32_const(3)
+            .op(op::I32_SHL)
+            .mem(op::I32_LOAD, 2, self.places.direct + if write { 4 } else { 0 })
+            .local_tee(PA)
+            .hint(true)
             .if_();
-        let mask = (SCRATCHPAD_SIZE - 1) & !(size as i32 - 1);
-        self.access(write, size, load, store, reg, self.layout.scratchpad, mask);
+        self.code.local_get(PA).local_get(VA).op(op::I32_ADD).local_set(PA);
+        // After it, held: what is now, and the register loaded (the
+        // interpreter writes no other here).
+        let held = self.held;
+        self.access(write, size, load, store, reg);
         self.code.op(op::ELSE);
         self.exec(i, pc, index, slot);
-        self.code.op(op::END);
+        self.held = held;
+        if let Reg::Gpr(r) = reg
+            && !write
+        {
+            self.held &= !(1 << r);
+            self.hold(r);
+        }
         self.code.op(op::END);
         true
     }
 
-    /// The access itself, at `base` + (PA & `mask`), of `size` bytes with
-    /// the wasm `load` or `store`: a register's (a 16-byte access in two
-    /// halves).
-    #[allow(clippy::too_many_arguments)]
-    fn access(&mut self, write: bool, size: u32, load: u8, store: u8, reg: Reg, base: u32, mask: i32) {
+    /// Compiles LDL, LDR, SDL and SDR, as `memory`: the doubleword at the
+    /// address aligned, part of it the register's. False if `i` is not one.
+    fn unaligned(&mut self, i: u32, pc: u32, index: u32, slot: bool) -> bool {
+        let (rs, rt) = ((i >> 21) & 31, (i >> 16) & 31);
+        let (left, write) = match i >> 26 {
+            0x1A => (true, false),
+            0x1B => (false, false),
+            0x2C => (true, true),
+            0x2D => (false, true),
+            _ => return false,
+        };
+        if rt == 0 {
+            return false;
+        }
+        self.hold(rt);
+        self.get(rs);
+        self.code
+            .op(op::I32_WRAP_I64)
+            .i32_const(sext16(i & 0xFFFF) as i32)
+            .op(op::I32_ADD)
+            .local_tee(VA)
+            .i32_const(12)
+            .op(op::I32_SHR_U)
+            .i32_const(3)
+            .op(op::I32_SHL)
+            .mem(op::I32_LOAD, 2, self.places.direct + if write { 4 } else { 0 })
+            .local_tee(PA)
+            .hint(true)
+            .if_();
+        let held = self.held;
+        let (double, shift, reg) = (self.local(DOUBLE), self.local(SHIFT), self.local(rt));
+        self.code
+            .local_get(PA)
+            .local_get(VA)
+            .i32_const(-8)
+            .op(op::I32_AND)
+            .op(op::I32_ADD)
+            .local_tee(PA)
+            .mem(op::I64_LOAD, 3, 0)
+            .local_set(double);
+        self.code
+            .local_get(VA)
+            .i32_const(7)
+            .op(op::I32_AND)
+            .i32_const(3)
+            .op(op::I32_SHL)
+            .op(op::I64_EXTEND_I32_U)
+            .local_set(shift);
+        // The bits of `keep` that stay, and the other's, shifted: `up` by
+        // the shift itself, else by 56 less it (so that all 64 go at the
+        // ends, where a shift by 64 would do nothing).
+        let (keep, other) = if write { (double, reg) } else { (reg, double) };
+        let by = |g: &mut Self, up: bool| {
+            if up {
+                g.code.local_get(shift);
+            } else {
+                g.code.i64_const(56).local_get(shift).op(op::I64_SUB);
+            }
+        };
+        let (low, high) = (0x00FF_FFFF_FFFF_FFFF, !0xFF);
+        // The mask, its shift; the other's shift.
+        let (mask, o, up, o2, up2) = match (left, write) {
+            (true, false) => (low, op::I64_SHR_U, true, op::I64_SHL, false),
+            (false, false) => (high, op::I64_SHL, false, op::I64_SHR_U, true),
+            (true, true) => (high, op::I64_SHL, true, op::I64_SHR_U, false),
+            (false, true) => (low, op::I64_SHR_U, false, op::I64_SHL, true),
+        };
+        if write {
+            self.code.local_get(PA);
+        } else {
+            self.code.local_get(EE);
+        }
+        self.code.local_get(keep).i64_const(mask);
+        by(self, up);
+        self.code.op(o).op(op::I64_AND).local_get(other);
+        by(self, up2);
+        self.code.op(o2).op(op::I64_OR);
+        if write {
+            self.code.mem(op::I64_STORE, 3, 0);
+        } else {
+            self.code.local_tee(reg).mem(op::I64_STORE, 3, gpr(rt));
+        }
+        self.code.op(op::ELSE);
+        self.exec(i, pc, index, slot);
+        self.held = held;
+        if !write {
+            self.held &= !(1 << rt);
+            self.hold(rt);
+        }
+        self.code.op(op::END);
+        true
+    }
+
+    /// The access itself, at PA (here its address in this program's memory),
+    /// of `size` bytes with the wasm `load` or `store`: a register's (a
+    /// 16-byte access in two halves).
+    fn access(&mut self, write: bool, size: u32, load: u8, store: u8, reg: Reg) {
         let align = size.min(8).trailing_zeros();
         let halves: &[u32] = if size == 16 { &[0, 8] } else { &[0] };
         for &h in halves {
             if write {
-                self.code.local_get(PA).i32_const(mask).op(op::I32_AND);
+                self.code.local_get(PA);
                 match reg {
                     Reg::Gpr(r) if h == 0 => self.get(r),
                     Reg::Gpr(r) => self.get_high(r),
@@ -938,16 +1093,21 @@ impl Gen {
                         self.code.local_get(BUS).mem(op::I64_LOAD, 3, vf(v) + h);
                     }
                 }
-                self.code.mem(store, align, base + h);
+                self.code.mem(store, align, h);
             } else {
                 let (local, at, reg_store, reg_align) = match reg {
                     Reg::Gpr(r) => (EE, gpr(r), op::I64_STORE, 3),
                     Reg::Fpr(f) => (EE, fpr(f), op::I32_STORE, 2),
                     Reg::Vf(v) => (BUS, vf(v), op::I64_STORE, 3),
                 };
-                self.code.local_get(local);
-                self.code.local_get(PA).i32_const(mask).op(op::I32_AND);
-                self.code.mem(load, align, base + h);
+                self.code.local_get(local).local_get(PA);
+                self.code.mem(load, align, h);
+                if let Reg::Gpr(r) = reg
+                    && h == 0
+                {
+                    let local = self.local(r);
+                    self.code.local_tee(local);
+                }
                 self.code.mem(reg_store, reg_align, at + h);
             }
         }
@@ -970,6 +1130,36 @@ impl Gen {
             for &o in ops {
                 g.code.op(o);
             }
+        });
+    }
+
+    /// MULT, MULTU (`i`'s lowest bit) and the second pipeline's: the 32-bit
+    /// halves of the product, sign-extended, to LO and HI's 64 bits at
+    /// `half`, and LO's to rd.
+    fn mult(&mut self, i: u32, half: usize) {
+        let product = self.local(PRODUCT);
+        for r in [(i >> 21) & 31, (i >> 16) & 31] {
+            self.get(r);
+            if i & 1 == 0 {
+                self.code.op(op::I64_EXTEND32_S);
+            } else {
+                self.code.i64_const(0xFFFF_FFFF).op(op::I64_AND);
+            }
+        }
+        self.code.op(op::I64_MUL).local_set(product);
+        self.code.local_get(EE).local_get(product).op(op::I64_EXTEND32_S).mem(
+            op::I64_STORE,
+            3,
+            field(offset_of!(Ee, lo) + half),
+        );
+        self.code
+            .local_get(EE)
+            .local_get(product)
+            .i64_const(32)
+            .op(op::I64_SHR_S)
+            .mem(op::I64_STORE, 3, field(offset_of!(Ee, hi) + half));
+        self.set((i >> 11) & 31, |g| {
+            g.code.local_get(product).op(op::I64_EXTEND32_S);
         });
     }
 
@@ -1029,16 +1219,16 @@ impl Gen {
                 }),
                 // MOVZ, MOVN.
                 0x0A | 0x0B => {
-                    if rd != 0 {
-                        self.get(rt);
-                        self.code.op(op::I64_EQZ);
+                    self.set(rd, |g| {
+                        g.get(rs);
+                        g.get(rd);
+                        g.get(rt);
+                        g.code.op(op::I64_EQZ);
                         if i & 1 == 1 {
-                            self.code.op(op::I32_EQZ);
+                            g.code.op(op::I32_EQZ);
                         }
-                        self.code.if_();
-                        self.set(rd, |g| g.get(rs));
-                        self.code.op(op::END);
-                    }
+                        g.code.op(op::SELECT);
+                    });
                 }
                 // SYNC.
                 0x0F => {}
@@ -1062,6 +1252,21 @@ impl Gen {
                     self.code.local_get(EE);
                     self.get(rs);
                     self.code.mem(op::I64_STORE, 3, field(at));
+                }
+                // MULT, MULTU.
+                0x18 | 0x19 => self.mult(i, 0),
+                // MFSA, MTSA.
+                0x28 => self.set(rd, |g| {
+                    g.code.local_get(EE).mem(op::I64_LOAD32_U, 2, field(offset_of!(Ee, sa)));
+                }),
+                0x29 => {
+                    self.code.local_get(EE);
+                    self.get(rs);
+                    self.code.op(op::I32_WRAP_I64).i32_const(15).op(op::I32_AND).mem(
+                        op::I32_STORE,
+                        2,
+                        field(offset_of!(Ee, sa)),
+                    );
                 }
                 // DSLLV, DSRLV, DSRAV (wasm masks the amount by 63 too).
                 0x14 => self.binary(rd, rt, rs, &[op::I64_SHL]),
@@ -1124,14 +1329,46 @@ impl Gen {
                 g.get(rs);
                 g.code.i64_const(simm).op(op::I64_ADD);
             }),
+            // MFC0, of the registers time does not change (not Random,
+            // Count, Cause, nor the debug and performance counters').
+            0x10 if rs == 0 && !matches!(rd, 1 | 9 | 13 | 24 | 25) => self.set(rt, |g| {
+                let regs = offset_of!(Ee, cop0) + offset_of!(super::super::cop0::Cop0, regs);
+                g.code
+                    .local_get(EE)
+                    .mem(op::I64_LOAD32_S, 2, field(regs + 4 * rd as usize));
+            }),
+            0x1C => match i & 0x3F {
+                // MFHI1, MFLO1, MTHI1, MTLO1: the upper 64 bits.
+                f @ (0x10 | 0x12) => {
+                    let at = if f == 0x10 {
+                        offset_of!(Ee, hi)
+                    } else {
+                        offset_of!(Ee, lo)
+                    };
+                    self.set(rd, |g| {
+                        g.code.local_get(EE).mem(op::I64_LOAD, 3, field(at + 8));
+                    });
+                }
+                f @ (0x11 | 0x13) => {
+                    let at = if f == 0x11 {
+                        offset_of!(Ee, hi)
+                    } else {
+                        offset_of!(Ee, lo)
+                    };
+                    self.code.local_get(EE);
+                    self.get(rs);
+                    self.code.mem(op::I64_STORE, 3, field(at + 8));
+                }
+                // MULT1, MULTU1.
+                0x18 | 0x19 => self.mult(i, 8),
+                _ => return false,
+            },
             // CACHE, PREF.
             0x2F | 0x33 => {}
             0x11 if rs == 0x10 => {
-                self.vu0 = true;
                 return self.fpu_single(i);
             }
             0x11 if rs == 0x14 && i & 0x3F == 0x20 => {
-                self.vu0 = true;
                 self.cvt_s_w(i);
             }
             // MFC1, MTC1.
@@ -1153,6 +1390,7 @@ impl Gen {
                             .mem(op::I64_LOAD, 3, vf(rd) + h)
                             .mem(op::I64_STORE, 3, gpr(rt) + h);
                     }
+                    self.held &= !(1 << rt);
                 }
             }
             // VU0's upper instructions in macro mode.
@@ -1167,7 +1405,6 @@ impl Gen {
                     .op(op::I32_ADD)
                     .local_set(VU0);
                 self.code.bytes.extend_from_slice(&c.bytes);
-                self.vu0 = true;
             }
             0x12 if rs == 0x05 => {
                 if rd != 0 {
@@ -1240,7 +1477,7 @@ fn segment(src: &Source, k: usize) -> usize {
 }
 
 /// The functions' types in compiled modules: blocks (`ee`, `bus`, `left`
-/// → instructions run), and `exec` (see `helpers::exec`).
+/// → left after it), and `exec` (see `helpers::exec`).
 const TYPES: [FuncType; 2] = [
     FuncType {
         params: &[I32, I32, I32],
@@ -1256,8 +1493,7 @@ const TYPES: [FuncType; 2] = [
 pub struct Compiled {
     pub code: Code,
     pub locals: Vec<(u32, u8)>,
-    /// The instructions it must have left to start: its first, with its
-    /// delay slot when it is a branch (it can stop after any other).
+    /// The instructions it must have left to start: its first segment's.
     pub first: u32,
     /// Its instructions, and those compiled (not left to the interpreter;
     /// branches included).
@@ -1269,48 +1505,70 @@ pub struct Compiled {
 /// (its first instruction is one the interpreter keeps).
 ///
 /// Conditional branches leave the block when taken, and it goes on when
-/// not (a superblock); jumps end it. Each instruction after the first
-/// starts by leaving the block if none are left to run (two for a branch,
-/// which runs with its delay slot): the slices of time the EE runs in are
-/// short (`Ps2::run`), and the interpreter takes the rest of one where a
-/// block stops, as it would have. Every way out stores pc and next_pc and
-/// returns how many instructions ran.
+/// not (a superblock); jumps end it. Each segment (up to a branch, at most
+/// `SEGMENT` instructions) starts by leaving the block if it does not fit in
+/// what is left to run: the slices of time the EE runs in are short
+/// (`Ps2::run`), and the interpreter takes the rest of one where a block
+/// stops, as it would have. Every way out stores pc and next_pc and
+/// returns how many
+/// instructions are left; or the next block goes on (`Gen::out`).
 ///
 /// `exec`: the function-table index of the interpreter's entry point (see
-/// `Backend::exec_index`); `layout`: where the EE's memory is.
-pub fn compile(src: &Source, exec: u32, layout: Layout) -> Option<Compiled> {
+/// `Backend::exec_index`); `places`: where its tables are.
+pub fn compile(src: &Source, exec: u32, places: Places) -> Option<Compiled> {
+    // (COP1 and COP2.)
+    let vu0 = src
+        .words
+        .iter()
+        .take(MAX_LEN + 1)
+        .any(|i| matches!(i >> 26, 0x11 | 0x12));
     let mut g = Gen {
         code: Code::default(),
         exec,
-        layout,
+        places,
         natives: 0,
-        vu0: false,
+        gprs: if vu0 { RES_F + 1 } else { PLAIN },
+        kept: Vec::new(),
+        held: 0,
+        dest: Dest::Local,
     };
+    g.code.block();
     // k: the next word; ran: the instructions run so far on the path
     // compiled (a likely branch not taken skips its delay slot).
     let mut k = 0;
     let mut ran = 0u32;
     let mut ended = false;
-    // To start: the first instruction, with its delay slot if a branch.
-    let is_branch = |k: usize| {
-        let pc = src.va.wrapping_add(4 * k as u32);
-        matches!(branch(src.words[k], pc, &src.idle), Ok(Some(_)))
-    };
-    let first = if is_branch(0) { 2 } else { 1 }.min(segment(src, 0));
+    // The instructions before `checked` fit (`first` to start); `was`: as of
+    // the word before.
+    let (mut checked, mut was, mut first) = (0, 0, 1);
     while k < src.words.len() && k < MAX_LEN {
         let i = src.words[k];
         let pc = src.va.wrapping_add(4 * k as u32);
-        if k > 0 {
-            // Out here unless this instruction (and its delay slot) fits.
-            let need = if is_branch(k) { 2 } else { 1 };
+        if k == checked {
+            // Out here unless the instructions up to the next check fit.
+            // (A branch is not cut from its delay slot.)
+            let need = match segment(src, k).max(1) {
+                n if n == SEGMENT + 1 => n,
+                n => n.min(SEGMENT),
+            };
+            checked = k + need;
+            if k == 0 {
+                first = need;
+            }
+        }
+        if k > 0 && checked != was {
+            let need = checked - k;
             g.code
                 .local_get(LEFT)
-                .i32_const(ran as i32 + need)
+                .i32_const(ran as i32 + need as i32)
                 .op(op::I32_LT_U)
+                .hint(false)
                 .if_();
             g.set_pc(pc);
-            g.code.i32_const(ran as i32).op(op::RETURN).op(op::END);
+            g.left_after(ran);
+            g.code.op(op::RETURN).op(op::END);
         }
+        was = checked;
         let b = match branch(i, pc, &src.idle) {
             Err(()) => break,
             Ok(None) => {
@@ -1338,7 +1596,7 @@ pub fn compile(src: &Source, exec: u32, layout: Layout) -> Option<Compiled> {
                 if let Some(r) = link {
                     g.set_const(r, u64::from(after));
                 }
-                g.code.i32_const(target as i32).local_set(DEST);
+                g.dest = Dest::Const(target);
             }
             Branch::Register { rs, link } => {
                 g.get(rs);
@@ -1347,6 +1605,7 @@ pub fn compile(src: &Source, exec: u32, layout: Layout) -> Option<Compiled> {
                     g.set_const(r, u64::from(after));
                 }
                 g.code.local_get(TARGET).local_set(DEST);
+                g.dest = Dest::Local;
             }
             Branch::If { cond, target, link, .. } => {
                 g.cond(cond);
@@ -1354,36 +1613,35 @@ pub fn compile(src: &Source, exec: u32, layout: Layout) -> Option<Compiled> {
                 if link {
                     g.set_const(31, u64::from(after));
                 }
-                g.code
-                    .i32_const(target as i32)
-                    .i32_const(after as i32)
-                    .local_get(COND)
-                    .op(op::SELECT)
-                    .local_set(DEST);
+                g.dest = Dest::If { target, after };
             }
         }
         match b {
-            Branch::If { likely: true, .. } => {
+            Branch::If {
+                likely: true, target, ..
+            } => {
                 // Taken: the delay slot, then out. Not taken: the slot is
                 // skipped (and takes no time), and the block goes on.
+                let held = g.held;
+                g.dest = Dest::Const(target);
                 g.code.local_get(COND).if_();
                 g.instruction(slot, pc + 4, ran + 1, true);
-                g.set_pc_dest();
-                g.code.i32_const(ran as i32 + 2).op(op::RETURN).op(op::END);
+                g.leave(ran + 2, 1);
+                g.code.op(op::END);
+                g.held = held;
                 ran += 1;
             }
-            Branch::If { .. } => {
+            Branch::If { target, .. } => {
                 g.instruction(slot, pc + 4, ran + 1, true);
+                g.dest = Dest::Const(target);
                 g.code.local_get(COND).if_();
-                g.set_pc_dest();
-                g.code.i32_const(ran as i32 + 2).op(op::RETURN).op(op::END);
+                g.leave(ran + 2, 1);
+                g.code.op(op::END);
                 ran += 2;
             }
             _ => {
                 g.instruction(slot, pc + 4, ran + 1, true);
-                g.set_pc_dest();
-                g.code.i32_const(ran as i32 + 2);
-                ran += 2;
+                g.leave(ran + 2, 0);
                 ended = true;
             }
         }
@@ -1396,15 +1654,25 @@ pub fn compile(src: &Source, exec: u32, layout: Layout) -> Option<Compiled> {
         return None;
     }
     if !ended {
-        g.set_pc(src.va.wrapping_add(4 * k as u32));
-        g.code.i32_const(ran as i32);
+        let next = src.va.wrapping_add(4 * k as u32);
+        if stops(src.words[k - 1]) {
+            g.set_pc(next);
+            g.left_after(ran);
+            g.code.op(op::RETURN);
+        } else {
+            g.dest = Dest::Const(next);
+            g.leave(ran, 0);
+        }
     }
     g.code.op(op::END);
-    let locals = if g.vu0 {
+    g.out();
+    g.code.op(op::END);
+    let mut locals = if vu0 {
         vec![(MACRO_I32_LOCALS, I32), (MACRO_V128_LOCALS, V128_TYPE), (2, F64)]
     } else {
-        vec![(6, I32)]
+        vec![(PLAIN - 3, I32)]
     };
+    locals.push((g.kept.len() as u32, I64));
     Some(Compiled {
         code: g.code,
         locals,

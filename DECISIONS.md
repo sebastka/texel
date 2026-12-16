@@ -1191,3 +1191,130 @@ R-Type Final's attract movie, the last file on its disc, goes black after its in
 
 - **The drive at the end, as PCSX2's.** A read starting past the disc's last sector is refused (error 0x30, after a rotation; PCSX2's `cdvdReadErrorHandler`); one running past it gives its sectors up to the end, then stops with error 0x32, the outermost track reached (`cdvdReadInterrupt`). Before, the sectors past the end came as zeros with error 0x01 and the read went on to its end.
 - **Diagnostics.** The drive's state line shows the read-ahead (sectors buffered, cycles to the next).
+
+## D145. The EE's waits, found and skipped
+
+D142 ended on the EE running fewer instructions. Counted over the library, many games spend most of the EE's time waiting in loops of their own, which neither the kernel's idle loop nor the polls of INTC_STAT cover: reading Count until enough of it passed (Kya), adding the time passed to a clock while a flag stays (Killzone), polling a semaphore through the kernel (R-Type Final), reading a timer (DBZ Budokai, MX vs ATV), counting in an idle thread (Ico), counting down a timeout (Rayman Raving Rabbids). `ee/wait.rs` finds such loops as they run, with no list of games or addresses, and lets the time pass without running them.
+
+- **What a wait is.** From one place in the loop, the machine after a few passes is the one the last two alone give, at their times: the passes before do not matter (one that changes nothing and does not read the time needs none). Passes are tried with the interpreter and undone. A pass that does more than compute, use memory, read a few hardware registers and call the kernel is not one.
+- **Counted passes.** A loop may also move values on by the same amount each pass. These are followed through a pass: they may be moved, added, stored and compared, nothing else. Each comparison must come out the same at the first pass and the last one checked, both its sides having moved in a straight line, so it came out the same in between. The machine after any number of passes is then known.
+- **Leaving it.** The hardware registers and memory the loop reads change only between slices, so they are compared there. When one changes, an interrupt line changes, the loop would be left, or the run ends, the machine is put where it would be: the last passes are run, up to the very cycle. Timers are computed for the time they are read at, past or to come.
+- **The limit.** That a loop reading the time is not left is checked by passes at times further and further ahead (at most 65,536 cycles), not at every one: a loop left only during a short moment of Count would be missed. None was seen.
+- **The same machine.** Skipped or not, the same save state, byte for byte: 54 states from across the library, 2 seconds each (the boot example's `WAITS=1`). Two bugs were found this way: a check that looked one pass too late, and a trial pass leaving the loop whose writes were not undone.
+- **Only with the compiler.** The interpreter in browsers runs every pass, so `check-ps2-compiler.mjs` compares the two.
+
+## D146. Path 3 does not wait for VU1
+
+Games streaming textures through path 3 between VU1's batches (Kya, GTA San Andreas, Grooverider) made the emulation worker wait for VU1's worker at each texture, about a hundred times a field: the GIF data VU1 sends must reach the GS before the texture. With both workers (D140), only its place in the GIF's stream is needed.
+
+- **Placed, not awaited.** At path 3's data, the batch queued for VU1 is sent and its mark (`rec::VU1`) put in the stream (`Vu1Queue::place`). Its other records are read at the next sync. Every batch has run by the vertical blank's sync, before the frame's message, so the GS worker still finds the data in its pipe.
+- **Only when the EE cannot tell.** VU1's data may hold the GS's SIGNAL, FINISH or LABEL. Reading their registers syncs first; their interrupts would come late, so the emulation worker waits as before unless IMR masks them, or when path 3 writes one of the three itself. Of 54 states, Kya and the two Midnight Clubs leave them unmasked (Kya handles FINISH's interrupt, and gains nothing here).
+- **Checked.** The benchmark page's check (both workers against an emulator drawing in its own worker), 300 frames, a state loaded, a reset: the same save states in GTA San Andreas, Grooverider, Nightfire, MX vs ATV and Kya. GTA San Andreas in Chromium: 16 to 21.5 frames a second.
+- **Tried, and left out.** The EE's hot blocks compiled again into one module, in the order they run (Jak II has 80,000 blocks in over a thousand modules, and calling one takes 48 ns there against 6 in Nightfire): no difference.
+
+## D147. The GPU's batches end on the pages really shared
+
+A batch of primitives ends when the next one reads what the batch writes, or the reverse (the GPU runs pixels in no order). Memory was compared as ranges: what a primitive writes went from the frame or depth buffer's first word to the last row of pages it draws. Rayman Revolution keeps textures in the unused part of its depth buffer: nearly each of its primitives ended a batch, and drew from a snapshot of all GS memory, 3,500 times a frame.
+
+- **Pages.** Each primitive has the set of GS memory pages (512, a bit each) its box covers in the frame and depth buffers; each texture those of its texels, over all its levels, within its region when CLAMP has one. Batches end, and snapshots are taken, where these sets meet. 8-bit and 4-bit textures in a word's top bits are counted at their real size (a 32-bit texture's), which the ranges took too small.
+- **Texels sampled.** Where a whole texture is in the way, the pages the primitive samples, from its vertices' coordinates, are tried instead: Jak II's font is declared 256×1024 and reaches the frame buffer, its text uses the top of it.
+- **Checked.** The GPU's GS memory has the same hash as before in 54 states from across the library, 2 seconds each, and differs from the software GS by the same number of words in 12 games. Rayman Revolution in Chromium: 3,500 to 46 batches a frame, 22.6 to 54.9 frames a second. GTA III: 139,725 to 8,677 batches in those 2 seconds; Midnight Club 3: 261,245 to 15,231.
+
+## D148. Compiled EE blocks start where code does
+
+Blocks checked before each instruction that it still fitted in the slice (512 instructions), and left there when not. The next slice then started in the middle of the block, at any instruction, and that place soon got a block of its own: the rest of one already compiled. Jak II had 79,000 blocks, GTA San Andreas 116,000 and still compiling; most of their code, cold in the caches each time, was copies of other blocks' ends. Calling a block took 48 ns in Jak II, against 6 in Nightfire.
+
+- **A check a segment.** A block checks once for each straight piece of code, up to a branch and its delay slot, 8 instructions at most. The slice's last few instructions are the interpreter's (16 and 32 instructions: the same speed).
+- **Blocks start after a jump,** after another block's end, or after an instruction only the interpreter runs; not where a slice ended. From there, the interpreter goes on to the next jump.
+- **Code watched whole.** A block watched only the memory of its first instructions for changes; now all of it.
+- **Checked.** Compiled against interpreted in WebAssembly: the same state each second in 12 games, 5 seconds each. Blocks: 7,800 in Jak II, 15,000 in San Andreas. In Chromium: Jak II 20.6 to 24.2 frames a second, Jak and Daxter 25 to 32, Nightfire 21.5 to 22.8, San Andreas 21.8 to 52.
+
+## D149. Compiled memory accesses read one table
+
+Each load or store compiled to a test for the fixed windows, another for the page table being current, the page table's entry and flags, a range test for RAM, for writes the bitmap of lines with compiled code, then a second way for the scratchpad: most of a block's machine code.
+
+- **A table of places.** For each 4 KiB page of the address space, for reads and for writes: what to add to the address to get the byte's own in the emulator's memory, RAM or scratchpad; 0 leaves it to the interpreter. An access is the table's entry, a test, and the access.
+- **Kept right** because a block never goes on past an instruction that changes the mapping (all of COP0's end it): the table is compared with the mapping before a block runs, and made again when it changed. A unit test compares every page of the address space with `translate`.
+- **Pages with compiled code** are the interpreter's for writes, whole pages rather than 64-byte lines; a page whose code is all gone is written directly again.
+- **Checked.** Compiled against interpreted in WebAssembly: the same state each second in 16 games, 5 seconds each. In Chromium, 2 to 9% faster in 8 games: San Andreas 52 to 57 frames a second, Jak and Daxter 32.5 to 35, Jak X 26.2 to 28.5, Nightfire 22.7 to 24.6.
+
+## D150. VU programs keep flags and registers until needed
+
+With the EE faster (D148, D149), Jak II was limited by VU1's worker, busy all the time, most of it in compiled programs. Each arithmetic instruction computed all of MAC's flags, and took its operands through the PS2's float rules again, though they came from instructions that had done it.
+
+- **Flags.** An instruction keeps its raw result, and what status's sticky bits need of all of them: signs ORed, the largest magnitudes, lanes never zero ANDed, denormals ORed. MAC and status are worked out where something reads them, or at the program's end; they now cross blocks in locals. Lanes an instruction does not write count as 1.0: no flags.
+- **The flag history** (D135) is stored at a block's end only if one of the next four instructions, in the blocks it goes to, may read it, or if the program may end by then. A program that runs too long goes to the interpreter four instructions earlier, which writes the history again.
+- **Operands.** The lanes known to follow the float rules (results, VF0, what is moved from those) are used as they are. The rules themselves: 6 operations instead of 10, with integer minimum and comparison.
+- **Registers** stay in locals within a block, and are still written to memory at once. Only the halves with lanes written are computed, lanes are merged with shuffles (blends) instead of masks, and the constants are in locals, set once: browsers build a vector constant at each use.
+- **Checked.** The fuzzer: 120,000 programs, the same state every time. VU1 compiled against interpreted in 12 games, 5 seconds each: the same state every second. In Chromium: Jak II 24.5 to 28.5 frames a second, GTA III 39 to 44, Kya 17 to 18.7; the others, limited by the EE, the same or slightly faster.
+
+## D151. Compiled EE blocks go on with the next one
+
+Compiled blocks are short, 8 to 19 instructions on average, and after each the emulator looked up the next and called it: up to a quarter of the emulation worker's time in Nightfire.
+
+- **Tail calls.** A block's way out looks up the next one in the dispatch cache itself, and goes on with it by a tail call (`return_call_indirect`) if it is there, for this mapping, and fits in what is left of the slice. 27 to 106 instructions run per call now. Browsers without tail calls (checked once, with a module of 26 bytes) return after each block as before.
+- **What the loop in between checked** holds still: while the EE is looked at for a wait (D145), no block goes on (`Ee::chain`); an instruction left to the interpreter stops the block after a change of mapping, a poll, or a write to compiled code (which now takes effect at once, as interpreted); the idle loop's addresses leave the dispatch cache, as time passes there without running it.
+- **The IPU's bits** are read 64 at a time: 128-bit shifts are slow in WebAssembly. 1.5 to 5% faster in games playing a movie.
+- **Checked.** Compiled against interpreted in WebAssembly: the same state each second in 16 games, 5 seconds each. In Chromium: Nightfire 25.3 to 27.6 frames a second, Jak X and San Andreas 2 to 3% faster, the others within 1.5%. In Firefox: Nightfire 21 to 24, San Andreas 50.7 to 53.5, Jak II the same.
+- **Tried, no gain:** ways into a block at each of its checks, so that a slice ending inside one goes on compiled. The interpreter's part fell from 6.9 to 4.8% of the instructions in Jak II, and the speed did not change.
+
+## D152. Fewer waits for VU1, and its data moved in bulk
+
+- **Signals expected, not feared.** With FINISH's interrupt unmasked, path 3's data waited for VU1 (D146) in case VU1's own data held a FINISH: 7,600 times a second in Kya, which sends one a field. The quadword writing SIGNAL, FINISH or LABEL comes through VIF1, where the emulation worker sees it (the register's number, then zeros): path 3 waits only when the data queued since the last sync has one. Should a signal ever come without (VU1 making it itself, or keeping it from before), it is late once, until the next sync, and path 3 waits each time from then on. In Kya and the two Midnight Clubs, all 350 signals in 2 seconds were announced so. Kya in Chromium: 20.4 to 24.6 frames a second.
+- **VIF1's DMA** copies its quadwords from RAM at once, not one by one through the bus. The memory FIFO too, which Midnight Club 3 sends everything through: 17.8 million calls a second with four words each. Midnight Club 3: 17.2 to 21.2 frames a second, Midnight Club II 53 to 60, San Andreas 60 to 62.
+- **VU1's data in the GS worker** is no longer moved to the buffer's start at each batch taken (VU1 may be megabytes ahead): Jak II 28.5 to 31 frames a second.
+- **Checked.** The same states as before in all 54, 2 seconds each. Both workers against an emulator drawing in its own worker: the same save states in Jak II, Kya and Midnight Club 3, with a state loaded and a reset.
+
+## D153. EE blocks smaller where they run
+
+- **Measured.** The emulation worker spent 48% of its cycles in Jak II waiting for instructions (hardware counters): the blocks' machine code did not fit the processor's caches. A typical block had 900 bytes it ran and 1,900 for what almost never happens (the interpreter behind each load and store), mixed together.
+- **Branch hints** (WebAssembly's `metadata.code.branch_hint` section, `Code::hint`) say which side is likely: browsers lay the other at the function's end. One without support ignores the section.
+- **Registers in locals.** The memory is shared between workers, so that browsers keep every load of it, even of what was stored just before. A block now keeps the lower 64 bits of the registers it read or wrote in locals (`Gen::held`), and still writes memory at once: nothing is to be put back where a block stops. Alone this gained nothing (every block declared 32 locals, and the fallbacks were still in the way).
+- **A branch's target** is worked out where the block leaves or the interpreter needs it, no longer at each branch (`Dest`).
+- **Frames a second in Chromium:** Nightfire 27.7 to 30, San Andreas 60.5 to 64, Midnight Club 3 21.2 to 22.3; Jak II and Kya the same, VU1 being their limit. The same states compiled and interpreted in 18 games, 5 seconds each.
+- **Tried, no gain:** V8 optimising blocks sooner, or all from the start (slower).
+
+## D154. UNPACK in one loop for nearly every case
+
+- VIF1's data went through one loop only as whole vectors, unmasked, with nothing added. Masks, the row added (STMOD 1), V3 formats and skipping writes (CL > WL) each went a vector at a time through the general path: 14% of VU1's worker in Jak II and Kya. All of these now go through `Vif::unpack_fast`, the mask worked out once for its four rows; filling (WL > CL) and the row accumulated stay in the general path.
+- Kya 24.6 to 28 frames a second in Chromium, Jak II 31.4 to 32.5, Midnight Club 3 22.2 to 22.7. Checked against the word-by-word path (random formats, cycles, modes and masks, in chunks up to 90 words), and the same states in all 54, 2 seconds each.
+
+## D155. The IOP's blocks without the PlayStation's timing
+
+- **No cycles counted.** The IOP's time is its instructions' count (D103), but its CPU still counted the PlayStation's cycles: the instruction cache, memory's and the multiplier's waits, at each instruction, interpreted or compiled. Nothing read them. `CpuBus::TIMED` turns them off for the IOP; the PlayStation's CPU is as it was.
+- **Checks by segment.** Its blocks checked the slice's end after each instruction, and now before each segment of 8 (as the EE's, D148), the instructions counted when compiling. A load or store tests for RAM with one mask; the scratchpad goes through the interpreter.
+- **Blocks start where code does.** A slice ending amid a block had the next one start there, and a block compiled from there: 8,971 blocks in Jak II, now 2,058.
+- **Frames a second in Chromium:** San Andreas 61 to 66, Jak X 32.3 to 34.6, Kya 27.6 to 29, Nightfire 29.8 to 31; Jak II and the Midnight Clubs within 2%. The same states compiled and interpreted in 18 games, 5 seconds each.
+- **Blocks chained.** With WebAssembly's tail calls they go on in one another as the EE's do (D151), through a table of 4,096 slots (`Slot`: the block's address, and its pages' write counts when its code was checked), which `Jit::call` looks at before its map too. A small gain: Midnight Club II 64.2 to 66.2, Jak X 35.2 to 36, Midnight Club 3 22.9 to 23.2, the others the same. Checked as above.
+
+## D156. The IPU's bits kept in hand
+
+- The bit reader (`ipu::Bits`) took its 64-bit words from the input's queue at each read, two or three times a coefficient; it now keeps the last two. The colour conversion works out what a chroma sample adds once for its four pixels.
+- Chromium: R-Type Final 29.2 to 30.6 frames a second, Jak X 35.4 to 37, Nightfire 29.8 to 31.3, Driver: Parallel Lines 38 to 39.9. The same states in all 54, 4 seconds each.
+- Firefox, since D151: Jak II 22.9 to 24.2, Nightfire 24 to 26.
+
+## D157. More of the EE compiled: products, unaligned doublewords, MFC0
+
+- Compiled blocks called the interpreter for MULT and MULTU (both pipelines), MFHI1 to MTLO1, MFSA, MTSA, LDL, LDR, SDL and SDR: up to 2% of a game's instructions, each costing many times a compiled one, the registers kept in locals (D153) lost at each. All compiled now.
+- **MFC0** ended its block, as every COP0 instruction. It changes nothing that stops one (interrupts are looked at between slices): blocks go on after it, and a register that time does not change (all but Random, Count, Cause, the debug and performance counters') is read in the block. 5.9% of Kya's instructions, about 1% of Nightfire's and Jak X's.
+- Chromium: Nightfire 31.1 to 35.1 frames a second, Jak X 36.5 to 39.2, R-Type Final 29.7 to 31.2, Midnight Club 3 23.2 to 24; Jak II and Kya the same. The same states compiled and interpreted in 18 games, 5 seconds each.
+
+## D158. Kya: signals told from values, and the GPU's primitives found by tile
+
+- **Fewer false signals.** D152 took any 0x60 to 0x62 followed by zeros in VIF1's data for a write of SIGNAL, FINISH or LABEL. Most were a value, not a register: 0x60 to TEX1, in many textures' setup. The words two before and two after tell (`vu1q::signal_data`): there they are registers' numbers. Kya's emulation worker waited 23% of its time for VU1, now 0.2%. Firefox: 25.7 to 29.6 frames a second; Chromium: no faster, the GPU being its limit there.
+- **Primitives by tile.** Each pixel of a batch's area went through all the batch's primitives (256), comparing its place with each one's box. Each group of 8×8 pixels now finds first which primitives meet it, a bit each, and its pixels go through those only, in the same order. Batches can then be larger, 1,024 primitives: 45% of Kya's ended for being full.
+- Kya in Chromium: 28.5 to 39.3 frames a second (43,089 to 26,308 batches in 2 seconds), Jak II 32.7 to 33.9; the others the same, the GPU not being their limit. The GPU's GS memory has the same hash in all 54 states, 2 seconds each; both workers against one, the same save states in Kya.
+
+## D159. The EE's memory table kept when ERL changes
+
+- Midnight Club 3 sets and clears Status.ERL all the time, for a few instructions. ERL unmaps kuseg, so compiled code's table (`jit::direct`) was made again at each change: 10,780 times in the measure, 24,076 pages each, 6% of the emulation worker's time. The table is now the mapping without ERL, and the interpreter runs everything while ERL is set. 23.9 to 25.0 frames a second; the other games measured do not change.
+- VIF1's data is searched for signals (D152) sixteen words at a time: Kya 2% faster.
+- Tried, no gain: finding a VU program again without comparing its code, by the KiB of micro memory that changed.
+- Tried, no gain: fetching the interpreter's instructions from RAM directly, its diagnostics behind one test.
+- Left: a slice's last instructions (up to 8) and the next one's first, until a jump, are the interpreter's: about 13 in each slice of 512 in Midnight Club 3, some 30 in Jak II. The interpreter is about 8% of the emulation worker's time in Jak II. Blocks that can be entered at their later segments would run them, but could keep no register in a local from one segment to the next (D153).
+
+## D160. VU programs optimised sooner in Firefox
+
+- Firefox runs every WebAssembly function in its baseline compiler first. It optimises a function once a counter, set from the function's size, runs out (at most 127 less for each call or loop turn), and one function at a time in the whole process (SpiderMonkey's `WasmHeuristics.h`, `HelperThreadState.h`). In Jak II the VU1 worker was the limit there, 73% of it in VU programs, and the emulation worker waited for it a third of its time; not so in Chromium.
+- A VU program called without a VU now only turns in its dispatch loop, and `install` calls it so once, for enough turns to use the counter up. Firefox: Jak II 23.6 to 25.8 frames a second, Midnight Club 3 20.7 to 21.5 (means of two runs each); Kya and Nightfire the same. Chromium: the same.
+- What is left there: with Firefox's baseline compiler off (`javascript.options.wasm_baselinejit`), Jak II ran at 31.8, before this change. The EE's blocks (thousands, in one queue) and the core itself are the likely rest, not measured apart. Fewer, larger or better chosen functions to optimise would be the way.

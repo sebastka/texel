@@ -108,6 +108,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::var("EIELOG").is_ok() {
         ps2.ee.eie_log = Some(Vec::new());
     }
+    // WAITS=1: the EE's waits skipped, as in browsers (`ee::Waits`).
+    ps2.ee.waits.on = std::env::var("WAITS").is_ok_and(|v| v == "1");
     // PCCOUNT=path: how many times each EE instruction ran, saved there
     // at the end (address and count, a line each).
     if std::env::var("PCCOUNT").is_ok() {
@@ -473,6 +475,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         for x in (a..b).step_by(4) {
             println!("  {:08X}: {:08X}", 0x8000_0000 | x, ps2.bus.read32(x));
         }
+    }
+    if ps2.ee.waits.on {
+        println!("EE waits: {:?} of {} cycles", ps2.ee.waits.stats, ps2.ee.cycles);
     }
     // IOPRAM=path: the IOP's memory, saved there (to disassemble);
     // EERAM=path: the EE's.

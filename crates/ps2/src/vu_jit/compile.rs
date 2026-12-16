@@ -55,7 +55,12 @@ mod simd {
     pub const AND: u32 = 0x4E;
     pub const OR: u32 = 0x50;
     pub const XOR: u32 = 0x51;
+    pub const ANDNOT: u32 = 0x4F;
     pub const BITSELECT: u32 = 0x52;
+    pub const ANY_TRUE: u32 = 0x53;
+    pub const I32X4_ALL_TRUE: u32 = 0xA3;
+    pub const I32X4_MIN_S: u32 = 0xB6;
+    pub const I32X4_MAX_S: u32 = 0xB8;
     pub const I32X4_BITMASK: u32 = 0xA4;
     pub const I32X4_SHR_S: u32 = 0xAC;
     pub const I32X4_SUB: u32 = 0xB1;
@@ -106,13 +111,40 @@ const VB_V: u32 = 20;
 const CYC: u32 = 21;
 const QP: u32 = 22;
 const XQ: u32 = 23;
-/// MAC and status as the block's upper instructions leave them, kept here
-/// until something can see them (`flush_flags`): the last instruction's
-/// flags (MAC's, the lanes written), and all of theirs since (ORed, for
-/// status's sticky bits).
+/// Scratch for MAC's flags and status's.
 const LASTF: u32 = 24;
 const ACCF: u32 = 25;
 const PROGRAM_I32_LOCALS: u32 = 7;
+/// More v128 locals, in programs only. An upper instruction's raw result
+/// (1.0 in the lanes it does not write: no flags), its magnitude, and
+/// which lanes are not zero or denormal: for its flags, once committed.
+const VRAW: u32 = 26;
+const VMAG: u32 = 27;
+const VNZ: u32 = 28;
+/// MAC and status as the block's upper instructions leave them, kept here
+/// until something can see them (`flush_flags`): the last instruction's raw
+/// result; and for status's sticky bits, all of theirs since: signs (ORed),
+/// the largest magnitudes, lanes never zero (ANDed), denormals (ORed).
+const LAST: u32 = 29;
+const ACC_S: u32 = 30;
+const ACC_M: u32 = 31;
+const ACC_N: u32 = 32;
+const ACC_U: u32 = 33;
+/// MADD's halves.
+const VP: u32 = 34;
+/// The constants of `KONSTS`, set once: browsers build one at each use.
+const KONST: u32 = 35;
+const KONSTS: [i32; 6] = [ABS, MAX, DENORMAL, SIGN, EXP, ONE];
+const PROGRAM_V128_LOCALS: u32 = 9 + KONSTS.len() as u32 + 1 + 2 * 33;
+/// `rz`'s: f64s' bits down to an f32's mantissa.
+const KONST_RZ: u32 = KONST + KONSTS.len() as u32;
+/// The VF registers and ACC as the block loaded or wrote them (memory is
+/// written at once too), and sanitized.
+const REG: u32 = KONST_RZ + 1;
+const REG_CLEAN: u32 = REG + 33;
+/// Whether LAST and ACC_* hold flags from the blocks before.
+const HELD: u32 = REG_CLEAN + 33;
+const RZ: [i32; 4] = [0xE000_0000_u32 as i32, -1, 0xE000_0000_u32 as i32, -1];
 
 /// The helper's type index (see `VuBackend::helper_index`).
 const HELPER_TYPE: u32 = 1;
@@ -123,6 +155,24 @@ const MAX_INSTRUCTIONS: usize = 4096;
 const SIGN: i32 = i32::MIN;
 const EXP: i32 = 0x7F80_0000;
 const MAX: i32 = 0x7F7F_FFFF;
+const ABS: i32 = i32::MAX;
+/// The largest denormal.
+const DENORMAL: i32 = 0x007F_FFFF;
+const ONE: i32 = 0x3F80_0000;
+
+/// ACC's place in `Emitter::clean`.
+const ACC: usize = 32;
+/// Where VF register `r`, or ACC, is in the `Vu`.
+fn reg_at(r: usize) -> u32 {
+    if r == ACC { field(offset_of!(Vu, acc)) } else { vf(r) }
+}
+
+/// What is known of the registers before a block: VF0 only.
+const UNKNOWN: [u8; 33] = {
+    let mut c = [0; 33];
+    c[0] = 0xF;
+    c
+};
 
 /// A compiled program: its module, and the instructions it was compiled
 /// from (PC, the 64-bit word), to check it against micro memory.
@@ -277,6 +327,28 @@ fn blocks(micro: &[u8], start: u32, entries: &[u32], wrap: u32) -> Vec<Block> {
     out
 }
 
+/// Whether one of the next `n` instructions run after `end` reads flags, or
+/// the program ends, stops or goes anywhere before `n` have.
+fn needed_after(
+    end: &End,
+    n: u32,
+    blocks: &[Block],
+    index: &BTreeMap<u32, u32>,
+    reads_flags: &impl Fn(u32) -> bool,
+) -> bool {
+    let from = |pc: u32| {
+        let Some(&k) = index.get(&pc) else { return true };
+        let b = &blocks[k as usize];
+        (0..b.len.min(n)).any(|j| reads_flags(b.start + j))
+            || (b.len < n && needed_after(&b.end, n - b.len, blocks, index, reads_flags))
+    };
+    match *end {
+        End::Goto(t) => from(t),
+        End::Cond { target, next } => from(target) || from(next),
+        End::Computed | End::Done(_) | End::Stop(_) => true,
+    }
+}
+
 /// Compiles the program at `start` (in 64-bit units) of a VU's micro memory,
 /// for a data memory of `qwords` quadwords (1024 for VU1, 256 for VU0).
 /// `helper`: the function-table index of `helpers::lower`; `entries`: more
@@ -298,7 +370,13 @@ pub fn compile(micro: &[u8], start: u32, entries: &[u32], qwords: u32, helper: u
         pipe: Pipe::new(true),
         at: 0,
         history: true,
-        flags_pending: false,
+        flags_pending: 0,
+        flags_before: false,
+        held: [false; 33],
+        held_clean: [false; 33],
+        clean: UNKNOWN,
+        up_clean: 0xF,
+        i_known: None,
     };
     let mut words = Vec::new();
     let n = blocks.len() as u32;
@@ -307,13 +385,27 @@ pub fn compile(micro: &[u8], start: u32, entries: &[u32], qwords: u32, helper: u
 
     // PC = start, N = 0; the cycle count and Q's pending result in locals;
     // the dispatch loop.
-    e.code.i32_const(start as i32).local_set(PC);
+    // Without a VU, no block: the stop, as many times as `data` says, and
+    // nothing done (`VuBackend::install` has it optimised so).
+    e.code
+        .i32_const(start as i32)
+        .i32_const(-1)
+        .local_get(VU)
+        .op(op::SELECT)
+        .local_set(PC);
     e.code.i32_const(0).local_set(N);
     e.load_vu_i32(field(offset_of!(Vu, cycle)));
     e.code.local_set(CYC);
     e.load_vu_i32(field(offset_of!(Vu, pending_q) + offset_of!(PendingQ, left)));
     e.code.local_tee(T0).i32_const(0).op(op::I32_NE).local_set(QP);
     e.code.local_get(CYC).local_get(T0).op(op::I32_ADD).local_set(XQ);
+    for (k, v) in KONSTS.into_iter().enumerate() {
+        e.v128_const([v; 4]);
+        e.code.local_set(KONST + k as u32);
+    }
+    e.v128_const(RZ);
+    e.code.local_set(KONST_RZ);
+    e.no_flags_held();
     e.code.op(LOOP).op(0x40);
     e.code.block(); // the stop
     for _ in 0..n {
@@ -326,6 +418,12 @@ pub fn compile(micro: &[u8], start: u32, entries: &[u32], qwords: u32, helper: u
         uleb(&mut e.code.bytes, u64::from(index.get(&pc).copied().unwrap_or(n)));
     }
     uleb(&mut e.code.bytes, u64::from(n));
+    // The flags of the instructions a flag instruction may read (the four
+    // before it) go to the history, and those of the program's last four.
+    let reads_flags = |at: u32| {
+        let w = word_at(micro, at & wrap);
+        (w >> 32) as u32 & (1 << 31) == 0 && matches!(w as u32 >> 25, 0x10 | 0x12..=0x14 | 0x16..=0x18 | 0x1A..=0x1C)
+    };
     for (k, b) in blocks.iter().enumerate() {
         e.code.op(op::END);
         let k = k as u32;
@@ -334,11 +432,16 @@ pub fn compile(micro: &[u8], start: u32, entries: &[u32], qwords: u32, helper: u
         let (stop, dispatch) = (n - 1 - k, n - k);
         // Nothing known of the pipeline from before the block.
         e.pipe = Pipe::new(true);
+        e.forget_registers();
+        e.i_known = None;
+        e.flags_before = true;
         // Too many instructions for the program's budget: the
-        // interpreter's (which ends it where it should).
+        // interpreter's (which ends it where it should), with four left at
+        // least: the flag history may miss instructions nothing reads
+        // (`needed_after`), and those write all of it again.
         e.code
             .local_get(N)
-            .i32_const((MAX_STEPS as u32).saturating_sub(b.len) as i32)
+            .i32_const((MAX_STEPS as u32).saturating_sub(b.len + 4) as i32)
             .op(op::I32_GT_U);
         e.code
             .if_()
@@ -351,18 +454,12 @@ pub fn compile(micro: &[u8], start: u32, entries: &[u32], qwords: u32, helper: u
             End::Stop(at) => Some(at),
             _ => None,
         };
-        // The flags of the instructions a flag instruction may read (the
-        // four before it), and of the block's last four (read after it).
-        let reads_flags = |at: u32| {
-            let w = word_at(micro, at & wrap);
-            (w >> 32) as u32 & (1 << 31) == 0
-                && matches!(w as u32 >> 25, 0x10 | 0x12..=0x14 | 0x16..=0x18 | 0x1A..=0x1C)
-        };
         for k in 0..b.len {
             let w = word_at(micro, pc);
             words.push((pc, w));
             e.at = k;
-            e.history = k + 4 >= b.len || (1..=4).any(|j| k + j < b.len && reads_flags(pc + j));
+            e.history = (1..=4).any(|j| k + j < b.len && reads_flags(pc + j))
+                || (k + 4 >= b.len && needed_after(&b.end, k + 5 - b.len, &blocks, &index, &reads_flags));
             let (upper, lower) = ((w >> 32) as u32, w as u32);
             let ibit = upper & (1 << 31) != 0;
             // A conditional branch first: the VI register the instruction
@@ -399,7 +496,7 @@ pub fn compile(micro: &[u8], start: u32, entries: &[u32], qwords: u32, helper: u
             e.instruction(pc, w);
             pc = (pc + 1) & wrap;
         }
-        e.flush_flags();
+        e.flags_out();
         e.rebase();
         if b.len != 0 {
             e.code.local_get(N).i32_const(b.len as i32).op(op::I32_ADD).local_set(N);
@@ -426,6 +523,8 @@ pub fn compile(micro: &[u8], start: u32, entries: &[u32], qwords: u32, helper: u
                 e.code.local_set(PC).br(dispatch);
             }
             End::Done(after) => {
+                e.flags_before = true;
+                e.flush_flags();
                 e.pipeline_out();
                 e.store_i32(field(offset_of!(Vu, pc)), |c| {
                     c.i32_const(after as i32);
@@ -441,7 +540,17 @@ pub fn compile(micro: &[u8], start: u32, entries: &[u32], qwords: u32, helper: u
         }
     }
     e.code.op(op::END);
+    e.code.local_get(VU).op(op::I32_EQZ).if_();
+    e.code
+        .local_get(DATA)
+        .i32_const(1)
+        .op(op::I32_SUB)
+        .local_tee(DATA)
+        .br_if(1);
+    e.code.i32_const(0).op(op::RETURN).op(op::END);
     // The stop: the interpreter goes on from PC.
+    e.flags_before = true;
+    e.flush_flags();
     e.pipeline_out();
     e.store_i32(field(offset_of!(Vu, pc)), |c| {
         c.local_get(PC);
@@ -471,7 +580,13 @@ pub fn compile(micro: &[u8], start: u32, entries: &[u32], qwords: u32, helper: u
     ];
     let module = wasm::module(
         &types,
-        &[(I32_LOCALS, I32), (V128_LOCALS, V128), (PROGRAM_I32_LOCALS, I32)],
+        &[
+            (I32_LOCALS, I32),
+            (V128_LOCALS, V128),
+            (PROGRAM_I32_LOCALS, I32),
+            (PROGRAM_V128_LOCALS, V128),
+            (1, I32),
+        ],
         &e.code,
         "vu.program",
     );
@@ -516,7 +631,13 @@ pub(crate) fn macro_upper(code: &mut Code, instr: u32, vu: u32) -> bool {
         pipe: Pipe::new(false),
         at: 0,
         history: true,
-        flags_pending: false,
+        flags_pending: 0,
+        flags_before: false,
+        held: [false; 33],
+        held_clean: [false; 33],
+        clean: UNKNOWN,
+        up_clean: 0xF,
+        i_known: None,
     };
     if let Some((reg, mask, flags)) = e.upper(instr) {
         e.commit(reg, mask, flags);
@@ -542,8 +663,22 @@ struct Emitter {
     /// `Vu::flag_history` (where something may read them: see `compile`).
     at: u32,
     history: bool,
-    /// LASTF and ACCF hold flags not in `Vu::mac` and `status` yet.
-    flags_pending: bool,
+    /// The block's instructions whose flags are in LAST and ACC_*, not in
+    /// `Vu::mac` and `status` yet; and whether there may be others' from the
+    /// blocks before (HELD says).
+    flags_pending: u32,
+    flags_before: bool,
+    /// The registers whose value REG and REG_CLEAN hold.
+    held: [bool; 33],
+    held_clean: [bool; 33],
+    /// The lanes (x: bit 3) of each VF register and ACC known to be as
+    /// `sanitize` leaves them, within a block: results are, data loaded may
+    /// not be.
+    clean: [u8; 33],
+    /// The lanes of the upper result to commit that are clean.
+    up_clean: u8,
+    /// I's bits, when the block set it.
+    i_known: Option<i32>,
 }
 
 /// Q's pending result (`Vu::pending_q`), as the compiler knows it.
@@ -629,7 +764,12 @@ impl Emitter {
     }
 
     fn splat_i32(&mut self, v: i32) {
-        self.v128_const([v; 4]);
+        match KONSTS.iter().position(|&k| k == v) {
+            Some(k) if self.pipe.on => {
+                self.code.local_get(KONST + k as u32);
+            }
+            _ => self.v128_const([v; 4]),
+        }
     }
 
     /// A shuffle of the 32-bit lanes of two vectors (0-3 the first's, 4-7
@@ -645,32 +785,72 @@ impl Emitter {
 
     /// The two f32x4 on the stack, `a` `op` `b` (an f64x2 operation),
     /// rounded toward zero as `vu::rz` does: two lanes at a time in f64
-    /// (exact), the mantissa cut to the f32's, then converted. Uses VX,
-    /// VY and VZ.
-    fn rz_binary(&mut self, op64: u32) {
+    /// (exact), the mantissa cut to the f32's, then converted. Only the
+    /// halves with lanes of `mask` (the others' are anything). Uses VX, VY
+    /// and VZ.
+    fn rz_binary(&mut self, op64: u32, mask: u32) {
         self.code.local_set(VZ).local_set(VY);
-        for half in 0..2 {
-            for v in [VY, VZ] {
-                self.code.local_get(v);
-                if half == 1 {
-                    self.code.local_get(v);
-                    self.shuffle([2, 3, 2, 3]);
-                }
-                self.simd(simd::F64X2_PROMOTE_LOW_F32X4);
-            }
-            self.simd(op64);
-            self.rz_demote();
-            if half == 0 {
-                self.code.local_set(VX);
-            }
+        self.halves(mask, |e, high| {
+            e.promote(VY, high);
+            e.promote(VZ, high);
+            e.simd(op64);
+            e.rz_demote();
+        });
+    }
+
+    /// ACC and the second operand on the stack: ACC `op` VS * it, each step
+    /// rounded as `rz_binary` does (in programs only). Uses VP, VX, VY and VZ.
+    fn rz_madd(&mut self, op64: u32, mask: u32) {
+        self.code.local_set(VZ).local_set(VP);
+        self.halves(mask, |e, high| {
+            e.promote(VP, high);
+            e.promote(VS, high);
+            e.promote(VZ, high);
+            e.simd(simd::F64X2_MUL);
+            e.rz_demote();
+            e.simd(simd::F64X2_PROMOTE_LOW_F32X4);
+            e.simd(op64);
+            e.rz_demote();
+        });
+    }
+
+    /// The vector whose lanes 0 and 1 (then 2 and 3) `half` pushes, in lanes
+    /// 0 and 1, for the halves `mask` has lanes of.
+    fn halves(&mut self, mask: u32, half: impl Fn(&mut Self, bool)) {
+        if mask & 3 == 0 {
+            half(self, false);
+            return;
         }
+        if mask & 0xC == 0 {
+            half(self, true);
+            self.code.local_tee(VX).local_get(VX);
+            self.shuffle([0, 1, 0, 1]);
+            return;
+        }
+        half(self, false);
+        self.code.local_set(VX);
+        half(self, true);
         self.halves_joined();
+    }
+
+    /// `local`'s lanes 0 and 1, or 2 and 3, as f64s.
+    fn promote(&mut self, local: u32, high: bool) {
+        self.code.local_get(local);
+        if high {
+            self.code.local_get(local);
+            self.shuffle([2, 3, 2, 3]);
+        }
+        self.simd(simd::F64X2_PROMOTE_LOW_F32X4);
     }
 
     /// The f64x2 on the stack, its mantissas cut to f32's, as f32s in
     /// lanes 0 and 1.
     fn rz_demote(&mut self) {
-        self.v128_const([0xE000_0000_u32 as i32, -1, 0xE000_0000_u32 as i32, -1]);
+        if self.pipe.on {
+            self.code.local_get(KONST_RZ);
+        } else {
+            self.v128_const(RZ);
+        }
         self.simd(simd::AND);
         self.simd(simd::F32X4_DEMOTE_F64X2_ZERO);
     }
@@ -682,6 +862,13 @@ impl Emitter {
         self.shuffle([0, 1, 4, 5]);
     }
 
+    /// Of the two vectors on the stack, the first's lanes `mask` selects,
+    /// the second's others.
+    fn blend(&mut self, mask: u32) {
+        let l = |k: u8| if mask & (8 >> k) != 0 { k } else { k + 4 };
+        self.shuffle([l(0), l(1), l(2), l(3)]);
+    }
+
     fn lane_op(&mut self, opcode: u32, lane: u32) {
         self.simd(opcode);
         self.code.bytes.push(lane as u8);
@@ -690,6 +877,49 @@ impl Emitter {
     fn load_vu_v128(&mut self, offset: u32) {
         self.code.local_get(self.vu);
         self.simd_mem(simd::LOAD, offset);
+    }
+
+    /// Pushes VF register `r`, or ACC, as it is.
+    fn load_reg(&mut self, r: usize) {
+        if !self.pipe.on {
+            self.load_vu_v128(reg_at(r));
+        } else if self.held[r] {
+            self.code.local_get(REG + r as u32);
+        } else {
+            self.load_vu_v128(reg_at(r));
+            self.code.local_tee(REG + r as u32);
+            self.held[r] = true;
+        }
+    }
+
+    /// Stores the vector `value` pushes into VF register `r`, or ACC, in the
+    /// lanes `mask` selects; those of `clean` are as `sanitize` leaves them.
+    fn store_reg(&mut self, r: usize, mask: u32, clean: u8, value: impl FnOnce(&mut Self)) {
+        if mask == 0 || r == 0 {
+            return;
+        }
+        self.code.local_get(self.vu);
+        value(self);
+        if mask != 0xF {
+            self.load_reg(r);
+            self.blend(mask);
+        }
+        if self.pipe.on {
+            self.code.local_tee(REG + r as u32);
+            self.held[r] = true;
+            self.held_clean[r] = false;
+        }
+        self.simd_mem(simd::STORE, reg_at(r));
+        let m = mask as u8;
+        self.clean[r] = (self.clean[r] & !m) | (clean & m);
+    }
+
+    /// Nothing is known of the registers: before a block, and after the
+    /// interpreter's instructions.
+    fn forget_registers(&mut self) {
+        self.clean = UNKNOWN;
+        self.held = [false; 33];
+        self.held_clean = [false; 33];
     }
 
     fn load_vu_i32(&mut self, offset: u32) {
@@ -722,31 +952,24 @@ impl Emitter {
     }
 
     /// The vector on the stack, the PS2's way: the largest exponent is
-    /// ±max, denormals are ±0 (`val`, and `res`'s value).
+    /// ±max, denormals are ±0 (`val`, and `res`'s value). Leaves its
+    /// magnitude in VY, and its lanes not zero or denormal in VZ.
     fn sanitize(&mut self) {
-        self.code.local_set(VX);
-        // sign
-        self.code.local_get(VX);
-        self.splat_i32(SIGN);
+        self.code.local_tee(VX);
+        self.splat_i32(ABS);
         self.simd(simd::AND);
         self.code.local_tee(VY);
         self.splat_i32(MAX);
-        self.simd(simd::OR);
-        self.code.local_get(VX);
-        self.code.local_get(VX);
-        self.splat_i32(EXP);
-        self.simd(simd::AND);
-        self.code.local_tee(VZ);
-        self.splat_i32(EXP);
-        self.simd(simd::I32X4_EQ);
-        self.simd(simd::BITSELECT);
-        self.code.local_set(VX);
+        self.simd(simd::I32X4_MIN_S);
         self.code.local_get(VY);
+        self.splat_i32(DENORMAL);
+        self.simd(simd::I32X4_GT_S);
+        self.code.local_tee(VZ);
+        self.simd(simd::AND);
         self.code.local_get(VX);
-        self.code.local_get(VZ);
-        self.splat_i32(0);
-        self.simd(simd::I32X4_EQ);
-        self.simd(simd::BITSELECT);
+        self.splat_i32(SIGN);
+        self.simd(simd::AND);
+        self.simd(simd::OR);
     }
 
     /// The flags of the raw result in VX (before `sanitize`): MAC's 16
@@ -789,10 +1012,21 @@ impl Emitter {
         self.code.local_set(FLAGS);
     }
 
-    /// Pushes a VF register, sanitized.
-    fn operand_vf(&mut self, r: usize) {
-        self.load_vu_v128(vf(r));
-        self.sanitize();
+    /// Pushes a VF register or ACC, sanitized, for an instruction that uses its
+    /// lanes `need`.
+    fn operand_vf(&mut self, r: usize, need: u32) {
+        if self.held_clean[r] {
+            self.code.local_get(REG_CLEAN + r as u32);
+            return;
+        }
+        self.load_reg(r);
+        if u32::from(self.clean[r]) & need != need {
+            self.sanitize();
+            if self.pipe.on {
+                self.code.local_tee(REG_CLEAN + r as u32);
+                self.held_clean[r] = true;
+            }
+        }
     }
 
     /// Pushes a 32-bit register (Q, I) on four lanes, sanitized.
@@ -806,9 +1040,8 @@ impl Emitter {
         match src {
             Src::T => self.code.local_get(VT),
             Src::Lane(k) => {
-                self.code.local_get(VT);
-                self.lane_op(simd::F32X4_EXTRACT, k);
-                self.simd(simd::F32X4_SPLAT);
+                self.code.local_get(VT).local_get(VT);
+                self.shuffle([k as u8; 4]);
                 &mut self.code
             }
             Src::Q => {
@@ -817,7 +1050,17 @@ impl Emitter {
                 &mut self.code
             }
             Src::I => {
-                self.operand_scalar(field(offset_of!(Vu, i)));
+                match self.i_known {
+                    Some(v) => {
+                        let v = match v & EXP {
+                            EXP => v & SIGN | MAX,
+                            0 => v & SIGN,
+                            _ => v,
+                        };
+                        self.v128_const([v; 4]);
+                    }
+                    None => self.operand_scalar(field(offset_of!(Vu, i))),
+                }
                 &mut self.code
             }
         };
@@ -825,90 +1068,96 @@ impl Emitter {
 
     /// An arithmetic upper instruction: its result into VUP (sanitized) and
     /// its flags into FLAGS.
-    fn arith(&mut self, op: Op, src: Src) {
+    fn arith(&mut self, op: Op, src: Src, mask: u32) {
         match op {
             Op::Add | Op::Sub | Op::Mul => {
                 self.code.local_get(VS);
                 self.operand(src);
-                self.rz_binary(match op {
-                    Op::Add => simd::F64X2_ADD,
-                    Op::Sub => simd::F64X2_SUB,
-                    _ => simd::F64X2_MUL,
-                });
+                self.rz_binary(
+                    match op {
+                        Op::Add => simd::F64X2_ADD,
+                        Op::Sub => simd::F64X2_SUB,
+                        _ => simd::F64X2_MUL,
+                    },
+                    mask,
+                );
             }
             Op::Madd | Op::Msub => {
-                self.load_vu_v128(field(offset_of!(Vu, acc)));
-                self.sanitize();
-                self.code.local_get(VS);
-                self.operand(src);
-                self.rz_binary(simd::F64X2_MUL);
-                self.rz_binary(if matches!(op, Op::Madd) {
+                let then = if matches!(op, Op::Madd) {
                     simd::F64X2_ADD
                 } else {
                     simd::F64X2_SUB
-                });
+                };
+                self.operand_vf(ACC, mask);
+                if self.pipe.on {
+                    self.operand(src);
+                    self.rz_madd(then, mask);
+                } else {
+                    self.code.local_get(VS);
+                    self.operand(src);
+                    self.rz_binary(simd::F64X2_MUL, mask);
+                    self.rz_binary(then, mask);
+                }
             }
         }
-        self.result_with_flags();
+        self.result_with_flags(mask);
     }
 
-    /// The raw result on the stack: its flags into FLAGS, its value
-    /// (sanitized) into VUP.
-    fn result_with_flags(&mut self) {
-        self.code.local_tee(VUP);
-        self.code.local_set(VX);
-        self.mac_flags();
-        self.code.local_get(VUP);
-        self.sanitize();
-        self.code.local_set(VUP);
-    }
-
-    /// A lane mask (all ones in the lanes `mask` selects: x is bit 3).
-    fn lane_mask(&mut self, mask: u32) {
-        let l = |k: u32| if mask & (8 >> k) != 0 { -1 } else { 0 };
-        self.v128_const([l(0), l(1), l(2), l(3)]);
-    }
-
-    /// Stores the vector `value` pushes into the VU's vector at `offset`,
-    /// in the lanes `mask` selects.
-    fn store_masked(&mut self, offset: u32, mask: u32, value: impl FnOnce(&mut Self)) {
-        if mask == 0 {
-            return;
-        }
-        self.code.local_get(self.vu);
-        value(self);
+    /// The raw result on the stack, of an instruction writing the lanes
+    /// `mask`: its value (sanitized) into VUP, and what its flags come from
+    /// into VRAW, VMAG and VNZ (in macro mode, its flags into FLAGS).
+    fn result_with_flags(&mut self, mask: u32) {
         if mask != 0xF {
-            self.load_vu_v128(offset);
-            self.lane_mask(mask);
-            self.simd(simd::BITSELECT);
+            self.splat_i32(ONE);
+            self.blend(mask);
         }
-        self.simd_mem(simd::STORE, offset);
+        if self.pipe.on {
+            self.code.local_tee(VRAW);
+            self.sanitize();
+            self.code.local_set(VUP);
+            self.code.local_get(VY).local_set(VMAG);
+            self.code.local_get(VZ).local_set(VNZ);
+        } else {
+            self.code.local_tee(VUP);
+            self.code.local_set(VX);
+            self.mac_flags();
+            self.code.local_get(VUP);
+            self.sanitize();
+            self.code.local_set(VUP);
+        }
     }
 
     /// Commits the upper result in VUP: to a VF register (None: ACC),
     /// with its flags (from FLAGS) when it has them.
     fn commit(&mut self, reg: Option<usize>, mask: u32, flags: bool) {
-        match reg {
-            Some(0) => {}
-            Some(r) => self.store_masked(vf(r), mask, |e| {
-                e.code.local_get(VUP);
-            }),
-            None => self.store_masked(field(offset_of!(Vu, acc)), mask, |e| {
-                e.code.local_get(VUP);
-            }),
-        }
+        let clean = self.up_clean;
+        self.store_reg(reg.unwrap_or(ACC), mask, clean, |e| {
+            e.code.local_get(VUP);
+        });
         if flags && self.pipe.on {
             // Kept for `flush_flags`.
-            self.code
-                .local_get(FLAGS)
-                .i32_const((mask * 0x1111) as i32)
-                .op(op::I32_AND)
-                .local_tee(LASTF);
-            if self.flags_pending {
-                self.code.local_get(ACCF).op(op::I32_OR);
+            self.code.local_get(VRAW).local_set(LAST);
+            let first = self.flags_pending == 0 && !self.flags_before;
+            for (acc, new, opcode) in [
+                (ACC_S, VRAW, simd::OR),
+                (ACC_M, VMAG, simd::I32X4_MAX_S),
+                (ACC_N, VNZ, simd::AND),
+            ] {
+                self.code.local_get(new);
+                if !first {
+                    self.code.local_get(acc);
+                    self.simd(opcode);
+                }
+                self.code.local_set(acc);
             }
-            self.code.local_set(ACCF);
-            self.flags_pending = true;
+            self.code.local_get(VMAG).local_get(VNZ);
+            self.simd(simd::ANDNOT);
+            if !first {
+                self.code.local_get(ACC_U);
+                self.simd(simd::OR);
+            }
+            self.code.local_set(ACC_U);
+            self.flags_pending += 1;
         } else if flags {
             // MAC: the lanes written only; status: its four bits, sticky
             // ones too.
@@ -966,24 +1215,77 @@ impl Emitter {
         }
     }
 
-    /// The flags kept in LASTF and ACCF (`commit`) into `Vu::mac` and
+    /// The flags kept in LAST and ACC_* (`commit`) into `Vu::mac` and
     /// `status`: before what reads or writes them, and at the block's end.
+    /// Uses FLAGS, VX, VY and VZ.
     fn flush_flags(&mut self) {
-        if !self.flags_pending {
-            return;
+        let pending = std::mem::take(&mut self.flags_pending);
+        let before = std::mem::take(&mut self.flags_before);
+        match (pending, before) {
+            (0, false) => {}
+            (0, true) => {
+                self.code.local_get(HELD).if_();
+                self.flush_held(false);
+                self.code.op(op::END);
+            }
+            _ => self.flush_held(pending == 1 && !before),
         }
-        self.flags_pending = false;
+    }
+
+    /// At a block's end: the flags stay held, for the next ones.
+    fn flags_out(&mut self) {
+        if self.flags_pending != 0 {
+            self.code.i32_const(1).local_set(HELD);
+            self.flags_pending = 0;
+        } else if !self.flags_before {
+            self.no_flags_held();
+        }
+    }
+
+    /// LAST and ACC_* hold no flags: ACC_* as none would leave them.
+    fn no_flags_held(&mut self) {
+        self.code.i32_const(0).local_set(HELD);
+        for (acc, v) in [(ACC_S, 0), (ACC_M, 0), (ACC_N, -1), (ACC_U, 0)] {
+            self.v128_const([v; 4]);
+            self.code.local_set(acc);
+        }
+    }
+
+    /// `flush_flags`, for flags held (`one`: of one instruction).
+    fn flush_held(&mut self, one: bool) {
+        self.code.local_get(LAST).local_set(VX);
+        self.mac_flags();
         self.store_i32(field(offset_of!(Vu, mac)), |c| {
-            c.local_get(LASTF);
+            c.local_get(FLAGS);
         });
+        self.any_flags(FLAGS);
+        self.code.local_tee(LASTF);
+        // One instruction: its own flags are all the sticky ones.
+        if !one {
+            self.code.local_get(ACC_N);
+            self.simd(simd::I32X4_ALL_TRUE);
+            self.code.op(op::I32_EQZ);
+            self.code.local_get(ACC_S);
+            self.simd(simd::I32X4_BITMASK);
+            self.code.i32_const(0).op(op::I32_NE);
+            self.code.i32_const(1).op(op::I32_SHL).op(op::I32_OR);
+            self.code.local_get(ACC_U);
+            self.simd(simd::ANY_TRUE);
+            self.code.i32_const(2).op(op::I32_SHL).op(op::I32_OR);
+            self.code.local_get(ACC_M);
+            self.splat_i32(MAX);
+            self.simd(simd::I32X4_GT_S);
+            self.simd(simd::ANY_TRUE);
+            self.code.i32_const(3).op(op::I32_SHL).op(op::I32_OR);
+            self.code.op(op::I32_OR);
+        }
+        self.code.local_set(ACCF);
         let status = field(offset_of!(Vu, status));
         self.code.local_get(self.vu);
         self.load_vu_i32(status);
         self.code.i32_const(0xFF0).op(op::I32_AND);
-        self.any_flags(LASTF);
-        self.code.op(op::I32_OR);
-        self.any_flags(ACCF);
-        self.code.i32_const(6).op(op::I32_SHL).op(op::I32_OR);
+        self.code.local_get(LASTF).op(op::I32_OR);
+        self.code.local_get(ACCF).i32_const(6).op(op::I32_SHL).op(op::I32_OR);
         self.code.mem(op::I32_STORE, 2, status);
     }
 
@@ -1001,12 +1303,14 @@ impl Emitter {
             self.stall_for_q();
         }
         // The upper instruction's result (committed after the lower one).
+        self.up_clean = 0xF;
         let commit = self.upper(upper);
         if upper & (1 << 31) != 0 {
             // I bit: the lower word is I's new value.
             self.store_i32(field(offset_of!(Vu, i)), |c| {
                 c.i32_const(lower as i32);
             });
+            self.i_known = Some(lower as i32);
         } else {
             self.lower(lower, pc);
         }
@@ -1300,7 +1604,7 @@ impl Emitter {
             0x2C => (Op::Sub, Src::T, Some(fd)),
             0x2D => (Op::Msub, Src::T, Some(fd)),
             0x2E => {
-                self.cross(fs, ft, true);
+                self.cross(fs, ft, true, mask);
                 return Some((Some(fd), mask, true));
             }
             0x2F => return self.minmax(fs, ft, Src::T, fd, mask, false),
@@ -1310,16 +1614,22 @@ impl Emitter {
             }
             _ => return None,
         };
-        self.operands(fs, ft);
-        self.arith(op_, src);
+        self.operands(fs, ft, src, mask);
+        self.arith(op_, src, mask);
         Some((to, mask, true))
     }
 
-    /// VS and VT: fs and ft, sanitized.
-    fn operands(&mut self, fs: usize, ft: usize) {
-        self.operand_vf(fs);
+    /// VS and VT: fs and ft, sanitized, for an operation on the lanes `mask`
+    /// with `src` second.
+    fn operands(&mut self, fs: usize, ft: usize, src: Src, mask: u32) {
+        self.operand_vf(fs, mask);
         self.code.local_set(VS);
-        self.operand_vf(ft);
+        let need = match src {
+            Src::T => mask,
+            Src::Lane(k) => 8 >> k,
+            Src::Q | Src::I => return,
+        };
+        self.operand_vf(ft, need);
         self.code.local_set(VT);
     }
 
@@ -1335,12 +1645,17 @@ impl Emitter {
         mask: u32,
         max: bool,
     ) -> Option<(Option<usize>, u32, bool)> {
-        self.load_vu_v128(vf(fs));
+        self.up_clean = match src {
+            Src::T => self.clean[fs] & self.clean[ft],
+            Src::Lane(k) if self.clean[ft] & (8 >> k) != 0 => self.clean[fs],
+            _ => 0,
+        };
+        self.load_reg(fs);
         self.code.local_set(VS);
         match src {
-            Src::T => self.load_vu_v128(vf(ft)),
+            Src::T => self.load_reg(ft),
             Src::Lane(k) => {
-                self.load_vu_v128(vf(ft));
+                self.load_reg(ft);
                 self.lane_op(simd::F32X4_EXTRACT, k);
                 self.simd(simd::F32X4_SPLAT);
             }
@@ -1381,25 +1696,24 @@ impl Emitter {
 
     /// OPMSUB (ACC - cross) and OPMULA (the cross product): fs.yzx * ft.zxy,
     /// w 0.
-    fn cross(&mut self, fs: usize, ft: usize, sub: bool) {
-        self.operands(fs, ft);
+    fn cross(&mut self, fs: usize, ft: usize, sub: bool, mask: u32) {
+        self.operands(fs, ft, Src::T, 0xF);
         if sub {
-            self.load_vu_v128(field(offset_of!(Vu, acc)));
-            self.sanitize();
+            self.operand_vf(ACC, mask);
         }
         self.code.local_get(VS).local_get(VS);
         self.shuffle([1, 2, 0, 3]);
         self.code.local_get(VT).local_get(VT);
         self.shuffle([2, 0, 1, 3]);
-        self.rz_binary(simd::F64X2_MUL);
+        self.rz_binary(simd::F64X2_MUL, mask);
         self.code.op(op::I32_CONST);
         wasm::sleb(&mut self.code.bytes, 0);
         self.code.op(F32_REINTERPRET_I32);
         self.lane_op(simd::F32X4_REPLACE, 3);
         if sub {
-            self.rz_binary(simd::F64X2_SUB);
+            self.rz_binary(simd::F64X2_SUB, mask);
         }
-        self.result_with_flags();
+        self.result_with_flags(mask);
     }
 
     fn upper_special(&mut self, op: u32, mask: u32, ft: usize, fs: usize) -> Option<(Option<usize>, u32, bool)> {
@@ -1413,7 +1727,7 @@ impl Emitter {
             0x10..=0x13 => {
                 // In f64 (exact: a power of two), rounded toward zero.
                 let scale = [1.0f64, 16.0, 4096.0, 32768.0][bc as usize];
-                self.load_vu_v128(vf(fs));
+                self.load_reg(fs);
                 self.code.local_set(VZ);
                 for half in 0..2 {
                     self.code.local_get(VZ);
@@ -1438,7 +1752,8 @@ impl Emitter {
             // FTOI0/4/12/15: truncating, saturating.
             0x14..=0x17 => {
                 let scale = [1.0f32, 16.0, 4096.0, 32768.0][bc as usize];
-                self.operand_vf(fs);
+                self.operand_vf(fs, mask);
+                self.up_clean = 0;
                 self.splat_i32(scale.to_bits() as i32);
                 self.simd(simd::F32X4_MUL);
                 self.simd(simd::I32X4_TRUNC_SAT_F32X4_S);
@@ -1449,7 +1764,8 @@ impl Emitter {
             0x1C => (Op::Mul, Src::Q),
             // ABS: fs's raw bits, without the sign.
             0x1D => {
-                self.load_vu_v128(vf(fs));
+                self.up_clean = self.clean[fs];
+                self.load_reg(fs);
                 self.splat_i32(0x7FFF_FFFF);
                 self.simd(simd::AND);
                 self.code.local_set(VUP);
@@ -1474,20 +1790,20 @@ impl Emitter {
             0x2C => (Op::Sub, Src::T),
             0x2D => (Op::Msub, Src::T),
             0x2E => {
-                self.cross(fs, ft, false);
+                self.cross(fs, ft, false, mask);
                 return Some((None, mask, true));
             }
             _ => return None,
         };
-        self.operands(fs, ft);
-        self.arith(op_, src);
+        self.operands(fs, ft, src, mask);
+        self.arith(op_, src, mask);
         Some((None, mask, true))
     }
 
     /// CLIP: fs.xyz against ±|ft.w|; six new bits under the old ones, at
     /// once (the lower instruction sees them).
     fn clip(&mut self, fs: usize, ft: usize) {
-        self.operands(fs, ft);
+        self.operands(fs, ft, Src::T, 0xF);
         // W = |ft.w| on four lanes.
         self.code.local_get(VT);
         self.lane_op(simd::F32X4_EXTRACT, 3);
@@ -1549,7 +1865,7 @@ impl Emitter {
         if ft == 0 {
             return;
         }
-        self.store_masked(vf(ft), mask, |e| {
+        self.store_reg(ft, mask, 0, |e| {
             e.code.local_get(T0);
             e.simd_mem(simd::LOAD, 0);
         });
@@ -1567,8 +1883,7 @@ impl Emitter {
         if mask != 0xF {
             self.code.local_get(T0);
             self.simd_mem(simd::LOAD, 0);
-            self.lane_mask(mask);
-            self.simd(simd::BITSELECT);
+            self.blend(mask);
         }
         self.simd_mem(simd::STORE, 0);
     }
@@ -1661,7 +1976,7 @@ impl Emitter {
             0x01 => {
                 let fs = ((instr >> 11) & 31) as usize;
                 self.vi_plus(it, imm11);
-                self.store_q(mask, |e| e.load_vu_v128(vf(fs)));
+                self.store_q(mask, |e| e.load_reg(fs));
             }
             // ILW: the lane's low halfword; ISW: VI it on the lanes.
             0x04 => {
@@ -1879,12 +2194,17 @@ impl Emitter {
         let ftf = (instr >> 23) & 3;
         match op_ {
             // MOVE, MR32
-            0x30 if ft != 0 => self.store_masked(vf(ft), mask, |e| e.load_vu_v128(vf(fs))),
-            0x31 if ft != 0 => self.store_masked(vf(ft), mask, |e| {
-                e.load_vu_v128(vf(fs));
-                e.code.local_tee(VX).local_get(VX);
-                e.shuffle([1, 2, 3, 0]);
-            }),
+            0x30 if ft != 0 => {
+                self.store_reg(ft, mask, self.clean[fs], |e| e.load_reg(fs));
+            }
+            0x31 if ft != 0 => {
+                let c = self.clean[fs];
+                self.store_reg(ft, mask, c << 1 | c >> 3, |e| {
+                    e.load_reg(fs);
+                    e.code.local_tee(VX).local_get(VX);
+                    e.shuffle([1, 2, 3, 0]);
+                });
+            }
             0x30 | 0x31 => {}
             // LQI, SQI, LQD, SQD
             0x34 => {
@@ -1896,7 +2216,7 @@ impl Emitter {
             0x35 => {
                 self.load_vi(it);
                 self.qaddr();
-                self.store_q(mask, |e| e.load_vu_v128(vf(fs)));
+                self.store_q(mask, |e| e.load_reg(fs));
                 self.inc_vi(it, 1);
             }
             0x36 => {
@@ -1909,7 +2229,7 @@ impl Emitter {
                 self.inc_vi(it, -1);
                 self.load_vi(it);
                 self.qaddr();
-                self.store_q(mask, |e| e.load_vu_v128(vf(fs)));
+                self.store_q(mask, |e| e.load_reg(fs));
             }
             0x38..=0x3A => self.divide(op_, fs, ft, fsf, ftf),
             0x3B => self.wait_q(),
@@ -1917,10 +2237,12 @@ impl Emitter {
             0x3C => self.set_vi(it, |e| {
                 e.load_vu_i32(vf(fs) + 4 * fsf);
             }),
-            0x3D if ft != 0 => self.store_masked(vf(ft), mask, |e| {
-                e.load_vi_signed(is);
-                e.simd(simd::I32X4_SPLAT);
-            }),
+            0x3D if ft != 0 => {
+                self.store_reg(ft, mask, 0, |e| {
+                    e.load_vi_signed(is);
+                    e.simd(simd::I32X4_SPLAT);
+                });
+            }
             0x3D => {}
             // ILWR, ISWR
             0x3E => {
@@ -1968,6 +2290,8 @@ impl Emitter {
     /// The interpreter runs the lower instruction (its pc as it has it).
     fn helper(&mut self, instr: u32, pc: u32) {
         self.flush_flags();
+        // It may write a VF register.
+        self.forget_registers();
         let next = pc.wrapping_add(1) & self.wrap;
         // The cycle it runs at (P's latency counts from it).
         let now = self.pipe.now;
