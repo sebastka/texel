@@ -1345,3 +1345,8 @@ Compiled blocks are short, 8 to 19 instructions on average, and after each the e
 - A primitive that reads, as its texture, memory it draws into reads a copy of GS memory taken before its batch. All 4 MB were copied each time: 28 times a frame for Jak II's Dolby logo, 170 times (713 MB) in play. Now only the pages such primitives can read are, runs of them up to 32 pages apart joined: a few pages more cost less than another dispatch (without joining, Jak II went from 170 dispatches to 616).
 - A frame's copies: Jak II 713 to 33 MB, Kya 254 to 20, Midnight Club 3 66 to 16. GS memory the same in 54 states.
 - Natively, a frame submitted and drawn: Jak II 16.4 to 15.2 ms, Kya 18.6 to 18.1, Midnight Club 3 5.3 to 5.2, on a fast graphics card. In the browsers, the frame rates are the same there: the GPU is not the limit. Slower GPUs may gain more; not measured.
+
+## D165. The GS worker not split in two
+
+- D162 and D163 took the GS worker for Jak II's limit in Firefox, busy 98% of the time. It is busy, but the others hardly wait for it. Measured with its work taken out (nothing set up or drawn, VU1's data not read), so the most any split could give: Jak II once warm 27.9 to 28.5 frames a second, Kya 35.2 to 37.4, Midnight Club 3 21.9 to 22.2. Not worth another thread.
+- The limit is the emulation worker. In Jak II, 11% of its time goes to the interpreter at the ends of the EE's slices (D153's note).
