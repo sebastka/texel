@@ -1318,3 +1318,18 @@ Compiled blocks are short, 8 to 19 instructions on average, and after each the e
 - Firefox runs every WebAssembly function in its baseline compiler first. It optimises a function once a counter, set from the function's size, runs out (at most 127 less for each call or loop turn), and one function at a time in the whole process (SpiderMonkey's `WasmHeuristics.h`, `HelperThreadState.h`). In Jak II the VU1 worker was the limit there, 73% of it in VU programs, and the emulation worker waited for it a third of its time; not so in Chromium.
 - A VU program called without a VU now only turns in its dispatch loop, and `install` calls it so once, for enough turns to use the counter up. Firefox: Jak II 23.6 to 25.8 frames a second, Midnight Club 3 20.7 to 21.5 (means of two runs each); Kya and Nightfire the same. Chromium: the same.
 - What is left there: with Firefox's baseline compiler off (`javascript.options.wasm_baselinejit`), Jak II ran at 31.8, before this change. The EE's blocks (thousands, in one queue) and the core itself are the likely rest, not measured apart. Fewer, larger or better chosen functions to optimise would be the way.
+
+## D161. VU programs in functions of about 400 instructions
+
+- Replaces D160's call without a VU. A compiled VU program was one function, up to 890 KB in Jak II: Firefox optimises function by function, the larger the later, so a program ran for long in baseline code. Its blocks are now grouped by address, about 400 instructions to a function, a loop shorter than that kept whole where it can be; the exported function goes from one group's to another's. A group's function loads the program's state from memory and stores it back when it leaves.
+- Firefox, the first half minute: Jak II 26.5 to about 28 frames a second; Midnight Club 3 and Kya the same. Once warm (900 frames before measuring), the same as before, 25.5: the gain is in warming up only. Chromium: the same.
+- Smaller groups (64 or 160 instructions) took Jak II from 34.6 to 30-32 in Chromium: too many exits from one function to another.
+- D160's guess about the rest was wrong. The EE's blocks do not wait in a queue: the threads that optimise are nearly idle. Calling EE blocks early in the same way gained nothing (Jak II 27.9 with, 27.3 to 28.0 without). And once warm, Firefox as it comes (25.8) is faster than with its baseline compiler off (23.2).
+
+## D162. The GPU's uploads through mapped buffers, in Firefox
+
+- Once warm, Jak II's limit in Firefox is the GS worker, busy 98% of the time, and `writeBuffer` was 18.6% of it. In Firefox a frame's primitives, data and jobs are now written to a buffer already mapped, which the GPU copies to theirs; it is mapped again when the GPU is done, and used for a later frame.
+- Firefox (means of two runs): Jak II once warm 25.2 to 27.3 frames a second, Kya 29.8 to 34.3, Midnight Club 3 21.5 to 21.9, Nightfire the same.
+- Not in Chromium: with it there, Kya went from 39.8 to 31.4. It keeps `writeBuffer`, at the same speed as before.
+- What is left in that worker: setting the primitives up (16%), taking VU1's data out of its pipe (13%), then the GIF and the GS's registers.
+- Tried without gain in Firefox, and left out: working out only the attribute planes the shader reads (setup 6 to 10% faster natively, the same pictures in 54 states, but no more frames); starting again at the beginning of the buffer that holds VU1's data once it is empty.

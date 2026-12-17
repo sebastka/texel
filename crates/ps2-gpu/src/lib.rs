@@ -17,6 +17,8 @@ pub use wgpu;
 use texel_ps2::gs::{Command, DrawRegs, Privileged};
 use wgpu::util::DeviceExt;
 
+use std::sync::{Arc, Mutex};
+
 use prims::{PRIM_WORDS, Pages, Prim, REG_WORDS, Written};
 
 /// GS local memory, in 32-bit words.
@@ -83,6 +85,10 @@ pub struct GpuGs {
     jobs: Vec<u32>,
     /// Upload buffers kept from run to run: primitives, data, jobs.
     uploads: [Option<wgpu::Buffer>; 3],
+    /// Writes go through buffers mapped already (`Staging`), not
+    /// `write_buffer`: for Firefox.
+    pub staged: bool,
+    staging: Staging,
     /// Batches ended by a primitive reading what the batch writes, writing
     /// what it reads, or writing what it writes through another layout; and
     /// by size (diagnostics).
@@ -91,6 +97,47 @@ pub struct GpuGs {
     pub adapter: String,
     /// Where pictures are shown, if anywhere.
     output: Option<Output>,
+}
+
+/// Buffers to write through, mapped again once the GPU has read them: in
+/// Firefox, `write_buffer` took a fifth of the GS worker's time.
+#[derive(Default)]
+struct Staging {
+    /// Those mapped.
+    ready: Arc<Mutex<Vec<wgpu::Buffer>>>,
+    /// The one the commands being encoded read.
+    used: Option<wgpu::Buffer>,
+}
+
+impl Staging {
+    /// A mapped buffer of `size` bytes at least.
+    fn take(&mut self, device: &wgpu::Device, size: u64) -> wgpu::Buffer {
+        let mut ready = self.ready.lock().expect("not poisoned");
+        while let Some(b) = ready.pop() {
+            if b.size() >= size {
+                return b;
+            }
+            // Too small by now: a larger one in its place.
+            b.destroy();
+        }
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("staging"),
+            size: size.next_power_of_two().max(1 << 20),
+            usage: wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: true,
+        })
+    }
+
+    /// Once its commands are submitted: mapped again when they are done.
+    fn give_back(&mut self) {
+        let Some(buffer) = self.used.take() else { return };
+        let (ready, b) = (self.ready.clone(), buffer.clone());
+        buffer.map_async(wgpu::MapMode::Write, .., move |mapped| {
+            if mapped.is_ok() {
+                ready.lock().expect("not poisoned").push(b);
+            }
+        });
+    }
 }
 
 impl GpuGs {
@@ -232,6 +279,8 @@ impl GpuGs {
             dispatches: Vec::new(),
             jobs: Vec::new(),
             uploads: [None, None, None],
+            staged: false,
+            staging: Staging::default(),
             adapter,
             output: None,
         }
@@ -402,15 +451,18 @@ impl GpuGs {
             }
         }
         let storage = wgpu::BufferUsages::STORAGE;
-        let prims = self.upload(0, "prims", storage, prims);
-        let data = self.upload(1, "data", storage, data);
+        let prims_buffer = self.upload(0, "prims", storage, prims);
+        let data_buffer = self.upload(1, "data", storage, data);
         let jobs_buffer = self.upload(2, "jobs", wgpu::BufferUsages::UNIFORM, &jobs);
-        self.jobs = jobs;
-        let jobs = jobs_buffer;
-        let bind = self.bind_group(&prims, &jobs, &data);
+        let bind = self.bind_group(&prims_buffer, &jobs_buffer, &data_buffer);
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("gs") });
+        self.write(
+            &mut encoder,
+            &[(&prims_buffer, prims), (&data_buffer, data), (&jobs_buffer, &jobs)],
+        );
+        self.jobs = jobs;
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("gs"),
@@ -429,10 +481,11 @@ impl GpuGs {
             }
         }
         self.queue.submit([encoder.finish()]);
+        self.staging.give_back();
     }
 
-    /// Writes `words` to upload buffer `slot` (kept from run to run, grown
-    /// when too small: no buffer made, and no copy, each frame).
+    /// Upload buffer `slot`, for `words` (kept from run to run, grown when
+    /// too small: no buffer made each frame).
     fn upload(&mut self, slot: usize, label: &str, usage: wgpu::BufferUsages, words: &[u32]) -> wgpu::Buffer {
         // Bindings may not be empty. (The GPU's words are little-endian, as
         // WebAssembly's and the hosts'.)
@@ -445,11 +498,38 @@ impl GpuGs {
                 mapped_at_creation: false,
             }));
         }
-        let buffer = self.uploads[slot].clone().expect("made above");
-        if !words.is_empty() {
-            self.queue.write_buffer(&buffer, 0, bytemuck::cast_slice(words));
+        self.uploads[slot].clone().expect("made above")
+    }
+
+    /// Writes each buffer's words, before what `encoder` does next; when
+    /// `staged`, through a buffer mapped already, copied on the GPU from
+    /// there.
+    fn write(&mut self, encoder: &mut wgpu::CommandEncoder, writes: &[(&wgpu::Buffer, &[u32])]) {
+        if !self.staged {
+            for (buffer, words) in writes.iter().filter(|w| !w.1.is_empty()) {
+                self.queue.write_buffer(buffer, 0, bytemuck::cast_slice(words));
+            }
+            return;
         }
-        buffer
+        let size: u64 = writes.iter().map(|w| 4 * w.1.len() as u64).sum();
+        let staging = self.staging.take(&self.device, size);
+        {
+            let mut view = staging.get_mapped_range_mut(..size).expect("mapped");
+            let mut at = 0;
+            for (_, words) in writes {
+                let n = 4 * words.len();
+                view.slice(at..at + n).copy_from_slice(bytemuck::cast_slice(words));
+                at += n;
+            }
+        }
+        staging.unmap();
+        let mut at = 0;
+        for (buffer, words) in writes.iter().filter(|w| !w.1.is_empty()) {
+            let n = 4 * words.len() as u64;
+            encoder.copy_buffer_to_buffer(&staging, at, buffer, 0, n);
+            at += n;
+        }
+        self.staging.used = Some(staging);
     }
 
     fn bind_group(&self, prims: &wgpu::Buffer, jobs: &wgpu::Buffer, data: &wgpu::Buffer) -> wgpu::BindGroup {
@@ -698,7 +778,7 @@ impl GpuGs {
 
 /// A buffer's mapping: done (and whether it worked), and who waits.
 #[derive(Default)]
-struct Mapped(std::sync::Arc<std::sync::Mutex<(Option<bool>, Option<std::task::Waker>)>>);
+struct Mapped(Arc<Mutex<(Option<bool>, Option<std::task::Waker>)>>);
 
 impl std::future::Future for Mapped {
     type Output = bool;

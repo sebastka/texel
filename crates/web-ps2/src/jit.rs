@@ -201,13 +201,7 @@ extern "C" fn exec(ee: *mut Ee, bus: *mut Bus, instr: u32, pc: u32, flags: u32) 
 
 impl VuBackend for WebBackend {
     fn install(&mut self, module: &[u8]) -> Option<u32> {
-        let func = self.install_now(module)?;
-        use std::ptr::null_mut;
-        // SAFETY: as in `call`; without a VU, a program returns at once.
-        let program = unsafe { std::mem::transmute::<usize, Program>(func as usize) };
-        let turns = std::ptr::without_provenance_mut((3 * module.len()).max(7000));
-        program(null_mut(), turns, null_mut(), null_mut());
-        Some(func)
+        self.install_now(module)
     }
 
     fn release(&mut self, func: u32) {

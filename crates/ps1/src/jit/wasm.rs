@@ -267,6 +267,14 @@ pub fn module_of(types: &[FuncType], funcs: &[(&[(u32, u8)], &Code)], label: &st
     encode(types, funcs, |k| format!("b{k}"), label)
 }
 
+/// A module of several functions, all of type 0, calling one another: the
+/// last one exported as `entry`, the others as `g0`, `g1` and so on.
+pub fn module_entry(types: &[FuncType], funcs: &[(&[(u32, u8)], &Code)], entry: &str, label: &str) -> Vec<u8> {
+    let last = funcs.len() - 1;
+    let export = |k| if k == last { entry.into() } else { format!("g{k}") };
+    encode(types, funcs, export, label)
+}
+
 /// The module: the types, the memory and the table imported from `env`,
 /// the functions (all of type 0) exported by `export`'s names, each named
 /// `label` in the name section.

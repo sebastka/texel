@@ -198,9 +198,10 @@ impl Ps2Emulator {
     #[wasm_bindgen(js_name = withGpu)]
     pub async fn with_gpu(bios: Vec<u8>, canvas: web_sys::OffscreenCanvas) -> Result<Ps2Emulator, JsError> {
         let mut emu = Self::new(&bios)?;
-        let gpu = texel_ps2_gpu::GpuGs::with_surface(texel_ps2_gpu::wgpu::SurfaceTarget::OffscreenCanvas(canvas))
+        let mut gpu = texel_ps2_gpu::GpuGs::with_surface(texel_ps2_gpu::wgpu::SurfaceTarget::OffscreenCanvas(canvas))
             .await
             .map_err(|e| JsError::new(&e))?;
+        gpu.staged = firefox();
         emu.ps2.bus.gs.rendering = Rendering::Record;
         emu.gpu = Some(gpu);
         Ok(emu)
@@ -905,6 +906,12 @@ impl Default for Vu1Worker {
     }
 }
 
+/// Whether this is Firefox (SpiderMonkey's own error type is there).
+#[cfg(target_arch = "wasm32")]
+fn firefox() -> bool {
+    js_sys::Reflect::has(&js_sys::global(), &"InternalError".into()).unwrap_or(false)
+}
+
 /// The GS on the GPU, in a worker of its own (see `Ps2Emulator::setGsWorker`):
 /// draws each frame the emulation worker recorded, and shows the pictures on
 /// its canvas.
@@ -937,9 +944,10 @@ impl GsWorker {
     /// On the GPU, showing pictures on `canvas` (which must have no context
     /// yet): fails without WebGPU.
     pub async fn create(canvas: web_sys::OffscreenCanvas) -> Result<GsWorker, JsError> {
-        let gpu = texel_ps2_gpu::GpuGs::with_surface(texel_ps2_gpu::wgpu::SurfaceTarget::OffscreenCanvas(canvas))
+        let mut gpu = texel_ps2_gpu::GpuGs::with_surface(texel_ps2_gpu::wgpu::SurfaceTarget::OffscreenCanvas(canvas))
             .await
             .map_err(|e| JsError::new(&e))?;
+        gpu.staged = firefox();
         Ok(Self {
             gpu,
             privileged: Default::default(),
