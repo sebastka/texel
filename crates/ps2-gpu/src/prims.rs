@@ -31,7 +31,10 @@ pub struct Prim {
     pub reads: Option<Pages>,
 }
 
-/// Pages of GS memory (512, of 2048 words), a bit each.
+/// Words in a page of GS memory.
+pub const PAGE_WORDS: u32 = 2048;
+
+/// Pages of GS memory (512, of `PAGE_WORDS` words), a bit each.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Pages([u64; 8]);
 
@@ -45,6 +48,22 @@ impl Pages {
         for (a, b) in self.0.iter_mut().zip(&o.0) {
             *a |= b;
         }
+    }
+
+    /// Its pages as runs (the first, and how many), those up to `gap` pages
+    /// apart joined, with the pages between them.
+    pub fn runs(&self, gap: u32) -> impl Iterator<Item = (u32, u32)> + '_ {
+        let has = |page: u32| page < 512 && self.0[page as usize / 64] >> (page % 64) & 1 != 0;
+        let mut at = 0;
+        std::iter::from_fn(move || {
+            let first = (at..512).find(|&p| has(p))?;
+            let mut last = first;
+            while let Some(next) = (last + 1..=last + 1 + gap).find(|&p| has(p)) {
+                last = next;
+            }
+            at = last + 1;
+            Some((first, at - first))
+        })
     }
 
     pub fn overlaps(&self, o: &Self) -> bool {
@@ -679,6 +698,17 @@ fn triangle(e: &Env, v: &[Vertex], words: &mut [u32; PRIM_WORDS]) -> Option<[i32
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runs_of_pages() {
+        let mut p = Pages::default();
+        assert_eq!(p.runs(0).count(), 0);
+        for page in [0, 1, 63, 64, 65, 200, 511] {
+            p.add(page);
+        }
+        assert_eq!(p.runs(0).collect::<Vec<_>>(), [(0, 2), (63, 3), (200, 1), (511, 1)]);
+        assert_eq!(p.runs(61).collect::<Vec<_>>(), [(0, 66), (200, 1), (511, 1)]);
+    }
 
     /// A texture within its page reaches the next one only when its blocks
     /// do.

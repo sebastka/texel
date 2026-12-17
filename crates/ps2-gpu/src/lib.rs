@@ -19,7 +19,7 @@ use wgpu::util::DeviceExt;
 
 use std::sync::{Arc, Mutex};
 
-use prims::{PRIM_WORDS, Pages, Prim, REG_WORDS, Written};
+use prims::{PAGE_WORDS, PRIM_WORDS, Pages, Prim, REG_WORDS, Written};
 
 /// GS local memory, in 32-bit words.
 const VRAM_WORDS: u64 = 1024 * 1024;
@@ -825,8 +825,9 @@ struct Batch {
     reads: Pages,
     /// CLUT loads before its draw: slot, the slot it starts from, TEX0.
     cluts: Vec<[u32; 4]>,
-    /// A primitive reads the snapshot: GS memory copied before the draw.
-    snapshot: bool,
+    /// What its primitives read of the snapshot: GS memory copied before
+    /// the draw.
+    snapshot: Pages,
 }
 
 impl Batch {
@@ -859,7 +860,9 @@ impl Batch {
 
     fn add(&mut self, p: &Prim) {
         self.count += 1;
-        self.snapshot |= p.prim & prims::PRIM_SNAPSHOT != 0;
+        if let (true, Some(r)) = (p.prim & prims::PRIM_SNAPSHOT != 0, &p.reads) {
+            self.snapshot.join(r);
+        }
         self.area = Some(match self.area {
             None => p.bbox,
             Some(a) => [
@@ -886,14 +889,16 @@ impl Batch {
         // The snapshot is GS memory as the batch begins: as before its
         // primitives that read it (none reads what one before it in the
         // batch writes: see `conflicts`).
-        if self.snapshot && self.count > 0 {
+        // Only the pages they can read: all 4 MB each time was most of the
+        // GPU's work in some games. (A few pages more cost less than another
+        // dispatch.)
+        for (first, count) in self.snapshot.runs(32) {
             let mut job = Job::default();
-            job.words[..2].copy_from_slice(&[0, VRAM_WORDS as u32]);
-            let groups = (VRAM_WORDS as u32).div_ceil(64);
+            job.words[..2].copy_from_slice(&[first * PAGE_WORDS, count * PAGE_WORDS]);
             dispatches.push(Dispatch {
                 kernel: Kernel::Snapshot,
                 job,
-                groups: (groups.min(65535), groups.div_ceil(65535)),
+                groups: (count * PAGE_WORDS / 64, 1),
             });
         }
         if !self.cluts.is_empty() {

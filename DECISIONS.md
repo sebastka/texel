@@ -1339,3 +1339,9 @@ Compiled blocks are short, 8 to 19 instructions on average, and after each the e
 - wgpu's view of a mapped buffer is a copy in the browser: the whole range is copied to WebAssembly's memory, then back once written. D162's writes now go straight into the browser's own mapping (`Buffer::as_webgpu`). Firefox (means of two runs each, alternated): Jak II once warm 27.5 to 27.9 frames a second, Kya 34.2 to 35.0, Midnight Club 3 21.75 to 22.0.
 - Tried without gain, and left out: primitives as a head of 4 words and a body of only what each needs. Jak II draws about 43,000 primitives a frame (of 83,000 sent: the others cover no pixel), 8.3 MB at 48 words each, about 5.7 MB packed so. The pictures were the same in 54 states, and the frame rates too, in Firefox and in Chromium.
 - So the amount uploaded is no longer what limits the GS worker: its time goes to setting primitives up (17%), taking VU1's data (13%), the GIF and the GS's registers (25%) and images (9%).
+
+## D164. The snapshot of GS memory: only the pages read
+
+- A primitive that reads, as its texture, memory it draws into reads a copy of GS memory taken before its batch. All 4 MB were copied each time: 28 times a frame for Jak II's Dolby logo, 170 times (713 MB) in play. Now only the pages such primitives can read are, runs of them up to 32 pages apart joined: a few pages more cost less than another dispatch (without joining, Jak II went from 170 dispatches to 616).
+- A frame's copies: Jak II 713 to 33 MB, Kya 254 to 20, Midnight Club 3 66 to 16. GS memory the same in 54 states.
+- Natively, a frame submitted and drawn: Jak II 16.4 to 15.2 ms, Kya 18.6 to 18.1, Midnight Club 3 5.3 to 5.2, on a fast graphics card. In the browsers, the frame rates are the same there: the GPU is not the limit. Slower GPUs may gain more; not measured.
