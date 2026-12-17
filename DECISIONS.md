@@ -1333,3 +1333,9 @@ Compiled blocks are short, 8 to 19 instructions on average, and after each the e
 - Not in Chromium: with it there, Kya went from 39.8 to 31.4. It keeps `writeBuffer`, at the same speed as before.
 - What is left in that worker: setting the primitives up (16%), taking VU1's data out of its pipe (13%), then the GIF and the GS's registers.
 - Tried without gain in Firefox, and left out: working out only the attribute planes the shader reads (setup 6 to 10% faster natively, the same pictures in 54 states, but no more frames); starting again at the beginning of the buffer that holds VU1's data once it is empty.
+
+## D163. Uploads straight into the browser's mapping
+
+- wgpu's view of a mapped buffer is a copy in the browser: the whole range is copied to WebAssembly's memory, then back once written. D162's writes now go straight into the browser's own mapping (`Buffer::as_webgpu`). Firefox (means of two runs each, alternated): Jak II once warm 27.5 to 27.9 frames a second, Kya 34.2 to 35.0, Midnight Club 3 21.75 to 22.0.
+- Tried without gain, and left out: primitives as a head of 4 words and a body of only what each needs. Jak II draws about 43,000 primitives a frame (of 83,000 sent: the others cover no pixel), 8.3 MB at 48 words each, about 5.7 MB packed so. The pictures were the same in 54 states, and the frame rates too, in Firefox and in Chromium.
+- So the amount uploaded is no longer what limits the GS worker: its time goes to setting primitives up (17%), taking VU1's data (13%), the GIF and the GS's registers (25%) and images (9%).

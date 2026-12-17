@@ -21,6 +21,9 @@ version = "=31.0.1"
 default-features = false
 features = ["wgsl", "std", "vulkan", "metal", "dx12"]
 
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys = "0.3.107"
+
 [target.'cfg(target_arch = "wasm32")'.dependencies.wgpu]
 version = "=31.0.1"
 default-features = false

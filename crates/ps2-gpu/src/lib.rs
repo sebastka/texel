@@ -513,15 +513,7 @@ impl GpuGs {
         }
         let size: u64 = writes.iter().map(|w| 4 * w.1.len() as u64).sum();
         let staging = self.staging.take(&self.device, size);
-        {
-            let mut view = staging.get_mapped_range_mut(..size).expect("mapped");
-            let mut at = 0;
-            for (_, words) in writes {
-                let n = 4 * words.len();
-                view.slice(at..at + n).copy_from_slice(bytemuck::cast_slice(words));
-                at += n;
-            }
-        }
+        fill(&staging, writes);
         staging.unmap();
         let mut at = 0;
         for (buffer, words) in writes.iter().filter(|w| !w.1.is_empty()) {
@@ -773,6 +765,33 @@ impl GpuGs {
             h as usize,
             words.iter().flat_map(|v| v.to_le_bytes()).collect(),
         ))
+    }
+}
+
+/// Writes each list's words into a mapped buffer, one after the other.
+#[cfg(not(target_arch = "wasm32"))]
+fn fill(mapped: &wgpu::Buffer, writes: &[(&wgpu::Buffer, &[u32])]) {
+    let mut view = mapped.get_mapped_range_mut(..).expect("mapped");
+    let mut at = 0;
+    for (_, words) in writes {
+        let n = 4 * words.len();
+        view.slice(at..at + n).copy_from_slice(bytemuck::cast_slice(words));
+        at += n;
+    }
+}
+
+/// Writes each list's words into a mapped buffer, one after the other:
+/// straight into the browser's own mapping (wgpu's view of it would be
+/// copied here first, then back).
+#[cfg(target_arch = "wasm32")]
+fn fill(mapped: &wgpu::Buffer, writes: &[(&wgpu::Buffer, &[u32])]) {
+    let buffer = mapped.as_webgpu().expect("WebGPU");
+    let range = js_sys::Uint32Array::new(&buffer.get_mapped_range().expect("mapped"));
+    let mut at = 0;
+    for (_, words) in writes {
+        let n = words.len() as u32;
+        range.subarray(at, at + n).copy_from(words);
+        at += n;
     }
 }
 
