@@ -5,9 +5,9 @@
 //!
 //! The interpreter stays the reference, and runs what is not compiled:
 //! code run once (a block is compiled when it runs the second time), delay
-//! slots the EE stops in, blocks that would run past the end of a slice. So
-//! timing, exceptions and interrupts are the interpreter's exactly, and a
-//! console runs the same with blocks compiled or not.
+//! slots the EE stops in, the few slices that end within a block. So timing,
+//! exceptions and interrupts are the interpreter's exactly, and a console
+//! runs the same with blocks compiled or not.
 //!
 //! Blocks go to the browser in batches (`BATCH` to a module, see `flush`),
 //! compiled in the background: until their module is ready, they stay
@@ -22,7 +22,7 @@ pub mod wasm;
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
-use super::Ee;
+use super::{Ee, NOWHERE};
 use crate::bus::{Bus, CODE_LINE};
 
 use compile::SEGMENT;
@@ -36,6 +36,10 @@ const BLOCK_TYPE: u32 = 0;
 /// `Ee::chain` while blocks must return to `Ee::run` (never a mapping's:
 /// those count up from 0).
 const NO_CHAIN: u32 = u32::MAX;
+
+/// Instructions a slice may run past its end, at most, to where a jump
+/// lands (`Ee::run`): more than most blocks have.
+pub(super) const EXTRA: u64 = 80;
 
 /// Runs a block before compiling it this many times.
 const HOT: u32 = 2;
@@ -314,36 +318,67 @@ fn compilable(pa: u32) -> bool {
 }
 
 impl Ee {
-    /// Runs `cycles` instructions, compiled where they can be. In the idle
-    /// loop, or polling INTC_STAT, the rest of the time passes without
-    /// running it.
+    /// Runs a slice of `cycles` instructions, compiled where they can be. In
+    /// the idle loop, or polling INTC_STAT, the rest of the time passes
+    /// without running it.
+    ///
+    /// The slice ends where a jump lands (`landed`), its first at `cycles`
+    /// or after, `EXTRA` later at most: where a compiled block ends, and the
+    /// next slice starts with one. What ran too many is taken off the next
+    /// (`debt`). The interpreter stops at the same places, so that a game
+    /// runs the same compiled or not. (But right before an interrupt's
+    /// latency ends: there, after `cycles` exactly.)
     pub fn run(&mut self, bus: &mut Bus, cycles: u64) {
+        let extra = if self.intc_watch {
+            0
+        } else if self.debt >= cycles {
+            self.debt -= cycles;
+            return;
+        } else {
+            EXTRA
+        };
+        let owed = if extra == 0 { 0 } else { std::mem::take(&mut self.debt) };
+        self.debt += self.run_slice(bus, cycles - owed, extra);
+    }
+
+    /// Runs `cycles` instructions and up to `extra` more, until a jump
+    /// lands: how many more.
+    fn run_slice(&mut self, bus: &mut Bus, cycles: u64, extra: u64) -> u64 {
         if self.waits.on {
-            if self.hold(bus, cycles) {
-                return;
+            if let Some(over) = self.hold(bus, cycles, extra) {
+                return over;
             }
             self.look();
         }
+        let mut left = cycles + extra;
         let Some(mut jit) = self.jit.take() else {
-            for k in 0..cycles {
+            while left > extra || (left > 0 && !self.landed()) {
                 if self.idling() || std::mem::take(&mut self.polling) {
-                    self.skip(cycles - k);
-                    return;
+                    self.skip(left.saturating_sub(extra));
+                    left = left.min(extra);
+                    break;
                 }
                 // After a jump, where a block would start.
-                if self.waits.watching() && self.jumped() && self.looked(bus) && self.hold(bus, cycles - k) {
-                    return;
+                if self.waits.watching()
+                    && left > extra
+                    && self.jumped()
+                    && self.looked(bus)
+                    && let Some(over) = self.hold(bus, left - extra, extra)
+                {
+                    return over;
                 }
                 self.step(bus);
+                left -= 1;
             }
-            return;
+            self.rest();
+            return extra - left;
         };
-        let mut left = cycles;
-        // Whether the EE is where a block may start: not where a slice ended,
-        // or a block for want of time (each such place would get a block of
-        // its own, the rest of one that is there already).
-        let mut natural = false;
-        while left > 0 {
+        // Whether the EE is where a block may start: not where a block ended
+        // for want of time (each such place would get a block of its own,
+        // the rest of one that is there already), nor a slice that landed
+        // nowhere.
+        let mut natural = self.jumped();
+        while left > extra || (left > 0 && !self.landed()) {
             if self.idling() || std::mem::take(&mut self.polling) {
                 // No block goes on with the idle loop: time passes here.
                 if let Some((a, b)) = self.idle {
@@ -354,11 +389,18 @@ impl Ee {
                         }
                     }
                 }
-                self.skip(left);
+                self.skip(left.saturating_sub(extra));
+                left = left.min(extra);
                 break;
             }
-            if self.waits.watching() && self.jumped() && self.looked(bus) && self.hold(bus, left) {
-                break;
+            if self.waits.watching()
+                && left > extra
+                && self.jumped()
+                && self.looked(bus)
+                && let Some(over) = self.hold(bus, left - extra, extra)
+            {
+                self.jit = Some(jit);
+                return over;
             }
             if bus.code_written() {
                 jit.invalidate(&mut self.cop0, bus);
@@ -391,6 +433,8 @@ impl Ee {
             }
         }
         self.jit = Some(jit);
+        self.rest();
+        extra - left
     }
 
     /// Runs the block at pc if it is compiled and fits in `left` cycles
@@ -524,6 +568,8 @@ impl Ee {
         } else {
             self.cop0.mapping()
         };
+        // Blocks end with a jump (`landed`), unless they say otherwise.
+        (self.current_pc, self.in_delay) = (NOWHERE, true);
         let n = self.block_left - jit.backend.call(func, self, bus, self.block_left);
         self.catch_up(n);
         self.counted = 0;
@@ -541,7 +587,7 @@ impl Ee {
 }
 
 pub mod helpers {
-    use super::super::Ee;
+    use super::super::{Ee, NOWHERE};
     use crate::bus::Bus;
 
     /// Runs one instruction of a compiled block through the interpreter:
@@ -558,8 +604,12 @@ pub mod helpers {
         ee.in_delay = flags & 1 != 0;
         ee.delay_pending = false;
         ee.execute(instr, bus);
-        u32::from(
-            ee.pc != p || ee.next_pc != n || ee.delay_pending || ee.polling || ee.pending_di || bus.code_written(),
-        )
+        let stop =
+            ee.pc != p || ee.next_pc != n || ee.delay_pending || ee.polling || ee.pending_di || bus.code_written();
+        if !stop {
+            // As `call_block` left them.
+            (ee.current_pc, ee.in_delay) = (NOWHERE, true);
+        }
+        u32::from(stop)
     }
 }

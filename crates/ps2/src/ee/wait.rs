@@ -27,7 +27,7 @@
 
 use std::collections::HashMap;
 
-use super::{Ee, cop0};
+use super::{Ee, NOWHERE, cop0};
 use crate::bus::{Bus, RAM_SIZE, SCRATCHPAD};
 
 /// A pass's instructions, at most.
@@ -90,6 +90,9 @@ struct Log {
     registers: Vec<(u32, u32, u64)>,
     /// The timers whose counts it read, a bit each.
     timers: u8,
+    /// Where a slice may end in it (`Ee::landed`): after how many of its
+    /// instructions.
+    landings: Vec<u32>,
     /// What it did with the counters (see `Counters`).
     counters: Option<Counters>,
     /// Its instructions: how many, and their addresses' hash.
@@ -317,6 +320,11 @@ pub struct Waits {
     counts: [(u64, [u32; 4]); 16],
     /// The last slice's, in `counts`.
     latest: usize,
+    /// When it was due to start: `Ee::debt` before it did.
+    due: u64,
+    /// Passes run again up to now (`Ee::settle`): none reads a count to
+    /// come.
+    settling: bool,
     /// Places found not to be waits: until which cycle not to try them
     /// again, and how long they were set aside.
     refused: HashMap<u32, (u64, u64)>,
@@ -341,20 +349,23 @@ impl Waits {
         self.rest = self.every;
     }
 
-    /// A slice starts at `cycle`: the timers' counts until the next.
-    pub fn slice(&mut self, cycle: u64, bus: &Bus) {
+    /// A slice starts at `cycle`, `debt` after it was due: the timers'
+    /// counts until the next.
+    pub fn slice(&mut self, cycle: u64, debt: u64, bus: &Bus) {
         if self.on {
+            self.due = cycle - debt;
             self.latest = (self.latest + 1) % self.counts.len();
             self.counts[self.latest] = (cycle, bus.timers.counts());
         }
     }
 
-    /// A timer's count at `cycle`, of the last slices or to come.
+    /// A timer's count at `cycle`, of the last slices or to come (those
+    /// start when due or a little later: none is taken too old).
     fn count(&self, bus: &Bus, timer: usize, cycle: u64) -> u32 {
         let (now, counts) = &self.counts[self.latest];
         if cycle >= *now {
-            let slices = (cycle - now) / crate::SLICE;
-            return if slices == 0 {
+            let slices = (cycle - self.due) / crate::SLICE;
+            return if slices == 0 || self.settling {
                 counts[timer]
             } else {
                 bus.timer_after(timer, slices * crate::SLICE)
@@ -581,6 +592,9 @@ impl Ee {
             self.land_di(di);
         } else {
             self.step(bus);
+        }
+        if self.landed() {
+            log.landings.push(log.steps);
         }
         true
     }
@@ -840,12 +854,21 @@ impl Ee {
         Some(())
     }
 
-    /// In a wait, whether the next `cycles` only let time pass: they have
-    /// then. Else the machine is where it would be, out of the wait.
-    pub(super) fn hold(&mut self, bus: &mut Bus, cycles: u64) -> bool {
-        let Some(mut w) = self.waits.active.take() else {
-            return false;
-        };
+    /// In a wait, whether the next `cycles` only let time pass, up to where
+    /// the loop would end the slice (`run`), `extra` later at most: they have
+    /// then, and how many more. Else the machine is where it would be, out
+    /// of the wait.
+    pub(super) fn hold(&mut self, bus: &mut Bus, cycles: u64, extra: u64) -> Option<u64> {
+        let mut w = self.waits.active.take()?;
+        let pass = u64::from(w.log.steps);
+        let at = (self.cycles + cycles - w.regs.cycles) % pass;
+        let over = w
+            .log
+            .landings
+            .iter()
+            .map(|&l| (u64::from(l) + pass - at) % pass)
+            .fold(extra, u64::min);
+        let cycles = cycles + over;
         let end = self.cycles + cycles;
         let mut holds = !self.intc_watch
             && w.log.memory.iter().all(|m| load(bus, m.0) == m.1)
@@ -878,7 +901,7 @@ impl Ee {
         } else {
             self.settle(bus);
         }
-        holds
+        holds.then_some(over)
     }
 
     /// Out of the wait, if in one: the machine as it is now, the passes
@@ -904,8 +927,16 @@ impl Ee {
             store(bus, m.0, m.1);
         }
         self.put(bus, &w.regs, &w.log, w.steps.as_ref(), passes.saturating_sub(w.depth));
+        if passes > 0 {
+            // At the anchor as the last pass left it.
+            self.in_delay = w.log.landings.contains(&w.log.steps);
+            self.current_pc = NOWHERE;
+        }
         let mut log = Log::default();
+        self.waits.settling = true;
         while self.cycles < now && self.pass_step(bus, &mut log, &w.log.registers) {}
+        self.waits.settling = false;
+        self.rest();
         debug_assert_eq!(self.cycles, now);
         self.flush_ticks();
         for &(quad, old, new) in &changed {
@@ -956,6 +987,25 @@ impl Ee {
     /// last instruction ran elsewhere than right before.
     pub(super) fn jumped(&self) -> bool {
         !self.delay_pending && !self.pending_di && self.pc != self.current_pc.wrapping_add(4)
+    }
+
+    /// Whether the last instruction was the delay slot of a jump taken (or
+    /// an exception in one): where a slice may end (`run`). Compiled code
+    /// tells it too, by `in_delay` (`call_block`).
+    #[inline]
+    pub(super) fn landed(&self) -> bool {
+        self.in_delay && self.jumped()
+    }
+
+    /// Between slices, whatever ran the last: `current_pc` and `in_delay` as
+    /// `landed` and `jumped` need them, no more.
+    pub(super) fn rest(&mut self) {
+        self.current_pc = if self.landed() {
+            self.pc
+        } else {
+            self.pc.wrapping_sub(4)
+        };
+        self.in_delay = false;
     }
 
     /// The EE went somewhere, a look under way: whether it is in a wait
@@ -1017,7 +1067,7 @@ mod tests {
         ee.gpr[16] = u128::from(DATA);
         ee.waits.on = on;
         for k in 0..slices {
-            ee.waits.slice(ee.cycles, &bus);
+            ee.waits.slice(ee.cycles, ee.debt, &bus);
             ee.run(&mut bus, 512);
             bus.advance(512);
             event(k, &mut ee, &mut bus);
@@ -1045,6 +1095,39 @@ mod tests {
                 b.3
             );
         }
+    }
+
+    /// Slices end where a jump lands, at their last instruction or after;
+    /// what ran too many comes off the next. Without a jump, they end
+    /// `EXTRA` after.
+    #[test]
+    fn slices_end_where_jumps_land() {
+        let slices = |code: &[u32], n: u32| {
+            let mut bus = Bus::new(&[0; 64]);
+            for (k, w) in code.iter().enumerate() {
+                bus.write32((CODE & 0x1FFF_FFFF) + 4 * k as u32, *w);
+            }
+            let mut ee = Ee::new();
+            ee.cop0.regs[cop0::STATUS] = 0;
+            (ee.pc, ee.next_pc) = (CODE, CODE + 4);
+            (0..n)
+                .map(|k| {
+                    ee.run(&mut bus, 512);
+                    assert_eq!(ee.cycles - ee.debt, 512 * u64::from(k + 1));
+                    (ee.debt, ee.pc)
+                })
+                .collect::<Vec<_>>()
+        };
+        // Passes of 7: 74 of them are 518, 147 are 1029, 220 are 1540.
+        let add = i(0x09, 17, 17, 1);
+        let turn = [add, add, add, add, add, i(0x04, 0, 0, -6), 0];
+        assert_eq!(slices(&turn, 3), [(6, CODE), (5, CODE), (4, CODE)]);
+        // A branch to right after its delay slot is no place to end at.
+        let mut straight = vec![add; 2000];
+        straight[520] = i(0x04, 0, 0, 1);
+        let extra = super::super::jit::EXTRA;
+        let end = |k: u64| CODE + 4 * (512 * k + extra) as u32;
+        assert_eq!(slices(&straight, 2), [(extra, end(1)), (extra, end(2))]);
     }
 
     /// Until Count has gone 40,000 up, read in the loop before it is tested;

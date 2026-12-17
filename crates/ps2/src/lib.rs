@@ -106,7 +106,7 @@ fn osd_config(zone: u8) -> u32 {
 /// off, the controller as reset, no configuration, VU0 idle, and no padding
 /// under way.
 const STATE_MAGIC: &[u8; 8] = b"TEXELPS2";
-const STATE_VERSION: u32 = 9;
+const STATE_VERSION: u32 = 10;
 
 #[derive(serde::Serialize)]
 struct StateRef<'a> {
@@ -196,7 +196,8 @@ impl Ps2 {
         let cdvd = &self.bus.iop.cdvd;
         core = postcard::to_extend(&(cdvd.spindle, cdvd.ahead, cdvd.ahead_in, cdvd.rotation), core)
             .expect("serialising to memory cannot fail");
-        core = postcard::to_extend(&self.bus.iop.dma.sif0_held, core).expect("serialising to memory cannot fail");
+        core = postcard::to_extend(&(self.bus.iop.dma.sif0_held, self.ee.debt), core)
+            .expect("serialising to memory cannot fail");
         core.extend_from_slice(&fnv1a(&self.bus.bios).to_le_bytes());
         core
     }
@@ -308,7 +309,13 @@ impl Ps2 {
                             format8 = true;
                             // Format 9: SIF0's end held (`IopBus::pump_sif0`).
                             if !more.is_empty() {
-                                new.bus.iop.dma.sif0_held = postcard::from_bytes(more).map_err(|e| e.to_string())?;
+                                let more;
+                                (new.bus.iop.dma.sif0_held, more) =
+                                    postcard::take_from_bytes(rest).map_err(|e| e.to_string())?;
+                                // Format 10: the EE's slice's end.
+                                if !more.is_empty() {
+                                    new.ee.debt = postcard::from_bytes(more).map_err(|e| e.to_string())?;
+                                }
                             }
                         }
                     }
@@ -432,13 +439,16 @@ impl Ps2 {
     /// only between epochs (`sif::ToIop`, `sif::ToEe`). Their only other
     /// link is time, which each counts.
     pub fn run(&mut self, cycles: u64) {
-        let end = self.ee.cycles + cycles;
+        // (By slices: the EE may be a few instructions ahead of them.)
+        let end = self.ee.cycles - self.ee.debt + cycles;
         if self.bus.iop_link.is_none() {
             self.bus.sif.resume(&mut self.bus.iop.sif);
             self.iop_clock = IopClock::from(&self.bus);
         }
-        while self.ee.cycles < end {
-            let slices = (end - self.ee.cycles).div_ceil(SLICE).min(sif::EPOCH as u64) as u32;
+        while self.ee.cycles - self.ee.debt < end {
+            let slices = (end + self.ee.debt - self.ee.cycles)
+                .div_ceil(SLICE)
+                .min(sif::EPOCH as u64) as u32;
             let input = std::mem::take(&mut self.input);
             let msg = self.bus.sif.give(slices, self.bus.timing(), input);
             self.iop_send(&msg);
@@ -498,7 +508,7 @@ impl Ps2 {
     /// A slice of the EE's (with VU0, the DMA, the timers and the video
     /// timing).
     fn ee_slice(&mut self) {
-        self.ee.waits.slice(self.ee.cycles, &self.bus);
+        self.ee.waits.slice(self.ee.cycles, self.ee.debt, &self.bus);
         let mut left = SLICE;
         if self.bus.intc.fresh != 0 {
             // A vertical blank's interrupt, taken right after the next
@@ -994,6 +1004,26 @@ mod tests {
         let mut other = Ps2::new(&counting_bios());
         other.load_state(&v5).unwrap();
         assert_eq!(other.bus.iop.dma.sif0_padding(), (0, [0; 4], [0; 4], 0));
+    }
+
+    /// What the EE ran past its last slice comes back with the state (format
+    /// 10); a state of format 9 (without it) loads with nothing owed.
+    #[test]
+    fn states_keep_the_slices_debt() {
+        let mut ps2 = Ps2::new(&counting_bios());
+        ps2.ee.debt = 7;
+        let mut other = Ps2::new(&counting_bios());
+        other.load_state(&ps2.save_state()).unwrap();
+        assert_eq!(other.ee.debt, 7);
+
+        // Format 9: up to SIF0's end held. (The debt is a byte, before the
+        // BIOS's hash.)
+        let mut core = ps2.save_core();
+        assert_eq!(core.remove(core.len() - 9), 7);
+        let mut v9 = Ps2::pack_state(&core, &ps2.bus.gs.mem.words, ps2.bus.gs.clut());
+        v9[8..12].copy_from_slice(&9u32.to_le_bytes());
+        other.load_state(&v9).unwrap();
+        assert_eq!(other.ee.debt, 0);
     }
 
     /// A console whose EE runs EELOAD, with its boot target and the test

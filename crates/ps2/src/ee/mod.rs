@@ -37,6 +37,10 @@ pub enum Exception {
 
 pub const RESET_VECTOR: u32 = 0xBFC0_0000;
 
+/// `Ee::current_pc` after an instruction unknown, elsewhere than right before
+/// `pc` (no instruction is at an odd address).
+const NOWHERE: u32 = 1;
+
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct Ee {
     pub gpr: [u128; 32],
@@ -96,6 +100,10 @@ pub struct Ee {
     /// Compiles code to WebAssembly (in browsers), when set.
     #[serde(skip)]
     pub jit: Option<Box<jit::Jit>>,
+    /// Instructions run past the end of the last slice (`run`), taken off
+    /// the next. Saved after the machine (see `Ps2::save_core`).
+    #[serde(skip)]
+    pub(crate) debt: u64,
     /// Instructions of the running compiled block already counted.
     counted: u32,
     /// The instructions left when compiled code was called (`jit`).
@@ -200,6 +208,7 @@ impl Ee {
             cycles: 0,
             unticked: 0,
             jit: None,
+            debt: 0,
             counted: 0,
             block_left: 0,
             chain: 0,

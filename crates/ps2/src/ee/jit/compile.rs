@@ -16,7 +16,7 @@ use std::mem::offset_of;
 
 use super::super::Ee;
 use super::wasm::{self, Code, FuncType, I32, op};
-use super::{BLOCK_TYPE, EXEC_TYPE, SLOTS, Slot};
+use super::{BLOCK_TYPE, EXEC_TYPE, EXTRA, SLOTS, Slot};
 use crate::vu_jit::{MACRO_I32_LOCALS, MACRO_V128_LOCALS, V128_TYPE, macro_upper};
 
 /// Instructions in a block, at most (its delay slot not counted).
@@ -564,11 +564,48 @@ impl Gen {
         self.code.local_set(LEFT).br(depth);
     }
 
-    /// The way out: the block at DEST goes on from here if it is in the
-    /// dispatch cache, for this mapping, and may start with what is left to
-    /// run (`Ee::run`'s own conditions; the others cannot change within a
-    /// block, or `exec` stops it). Else back to `Ee::run`.
+    /// Tells `Ee::run` that the block ends elsewhere than where a jump lands
+    /// (`Ee::landed`).
+    fn not_landed(&mut self) {
+        self.code
+            .local_get(EE)
+            .i32_const(0)
+            .mem(op::I32_STORE8, 0, field(offset_of!(Ee, in_delay)));
+    }
+
+    /// Out of the block at `pc`, after `ran` of its instructions, where no
+    /// jump lands.
+    fn stop_at(&mut self, pc: u32, ran: u32) {
+        self.not_landed();
+        self.set_pc(pc);
+        self.left_after(ran);
+        self.code.op(op::RETURN);
+    }
+
+    /// A jump taken to `target`, as `leave`; a slice does not end there when
+    /// it is right `after` the jump.
+    fn land(&mut self, target: u32, after: u32, ran: u32, depth: u32) {
+        if target == after {
+            self.stop_at(target, ran);
+        } else {
+            self.dest = Dest::Const(target);
+            self.leave(ran, depth);
+        }
+    }
+
+    /// The way out, where a jump lands: to the next block (`go_on`), else
+    /// back to `Ee::run`.
     fn out(&mut self) {
+        self.go_on();
+        self.set_pc_dest();
+        self.code.local_get(LEFT);
+    }
+
+    /// The block at DEST goes on from here if it is in the dispatch cache,
+    /// for this mapping, the slice does not end here, and it may start with
+    /// what is left to run (`Ee::run`'s own conditions; the others cannot
+    /// change within a block, or `exec` stops it).
+    fn go_on(&mut self) {
         if let Some(slots) = self.places.slots {
             let at = |o: usize| slots + o as u32;
             self.code
@@ -595,6 +632,10 @@ impl Gen {
                 .op(op::I32_GT_U)
                 .op(op::I32_EQZ)
                 .op(op::I32_AND)
+                .local_get(LEFT)
+                .i32_const(EXTRA as i32)
+                .op(op::I32_GT_U)
+                .op(op::I32_AND)
                 .hint(true)
                 .if_();
             self.code
@@ -606,8 +647,6 @@ impl Gen {
                 .return_call_indirect(BLOCK_TYPE)
                 .op(op::END);
         }
-        self.set_pc_dest();
-        self.code.local_get(LEFT);
     }
 
     /// The PS2 float on the stack (its bits, i32) as an f64, as
@@ -1564,9 +1603,8 @@ pub fn compile(src: &Source, exec: u32, places: Places) -> Option<Compiled> {
                 .op(op::I32_LT_U)
                 .hint(false)
                 .if_();
-            g.set_pc(pc);
-            g.left_after(ran);
-            g.code.op(op::RETURN).op(op::END);
+            g.stop_at(pc, ran);
+            g.code.op(op::END);
         }
         was = checked;
         let b = match branch(i, pc, &src.idle) {
@@ -1626,21 +1664,33 @@ pub fn compile(src: &Source, exec: u32, places: Places) -> Option<Compiled> {
                 g.dest = Dest::Const(target);
                 g.code.local_get(COND).if_();
                 g.instruction(slot, pc + 4, ran + 1, true);
-                g.leave(ran + 2, 1);
+                g.land(target, after, ran + 2, 1);
                 g.code.op(op::END);
                 g.held = held;
                 ran += 1;
             }
             Branch::If { target, .. } => {
                 g.instruction(slot, pc + 4, ran + 1, true);
-                g.dest = Dest::Const(target);
                 g.code.local_get(COND).if_();
-                g.leave(ran + 2, 1);
+                g.land(target, after, ran + 2, 1);
                 g.code.op(op::END);
                 ran += 2;
             }
-            _ => {
+            Branch::Jump { target, .. } => {
                 g.instruction(slot, pc + 4, ran + 1, true);
+                g.land(target, after, ran + 2, 0);
+                ended = true;
+            }
+            Branch::Register { .. } => {
+                g.instruction(slot, pc + 4, ran + 1, true);
+                g.code
+                    .local_get(DEST)
+                    .i32_const(after as i32)
+                    .op(op::I32_EQ)
+                    .hint(false)
+                    .if_();
+                g.stop_at(after, ran + 2);
+                g.code.op(op::END);
                 g.leave(ran + 2, 0);
                 ended = true;
             }
@@ -1656,12 +1706,14 @@ pub fn compile(src: &Source, exec: u32, places: Places) -> Option<Compiled> {
     if !ended {
         let next = src.va.wrapping_add(4 * k as u32);
         if stops(src.words[k - 1]) {
-            g.set_pc(next);
-            g.left_after(ran);
-            g.code.op(op::RETURN);
+            g.stop_at(next, ran);
         } else {
             g.dest = Dest::Const(next);
-            g.leave(ran, 0);
+            g.put_dest();
+            g.left_after(ran);
+            g.code.local_set(LEFT);
+            g.go_on();
+            g.stop_at(next, 0);
         }
     }
     g.code.op(op::END);

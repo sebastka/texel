@@ -1311,7 +1311,7 @@ Compiled blocks are short, 8 to 19 instructions on average, and after each the e
 - VIF1's data is searched for signals (D152) sixteen words at a time: Kya 2% faster.
 - Tried, no gain: finding a VU program again without comparing its code, by the KiB of micro memory that changed.
 - Tried, no gain: fetching the interpreter's instructions from RAM directly, its diagnostics behind one test.
-- Left: a slice's last instructions (up to 8) and the next one's first, until a jump, are the interpreter's: about 13 in each slice of 512 in Midnight Club 3, some 30 in Jak II. The interpreter is about 8% of the emulation worker's time in Jak II. Blocks that can be entered at their later segments would run them, but could keep no register in a local from one segment to the next (D153).
+- Left (until D166): a slice's last instructions (up to 8) and the next one's first, until a jump, are the interpreter's: about 13 in each slice of 512 in Midnight Club 3, some 30 in Jak II. The interpreter is about 8% of the emulation worker's time in Jak II. Blocks that can be entered at their later segments would run them, but could keep no register in a local from one segment to the next (D153).
 
 ## D160. VU programs optimised sooner in Firefox
 
@@ -1350,3 +1350,14 @@ Compiled blocks are short, 8 to 19 instructions on average, and after each the e
 
 - D162 and D163 took the GS worker for Jak II's limit in Firefox, busy 98% of the time. It is busy, but the others hardly wait for it. Measured with its work taken out (nothing set up or drawn, VU1's data not read), so the most any split could give: Jak II once warm 27.9 to 28.5 frames a second, Kya 35.2 to 37.4, Midnight Club 3 21.9 to 22.2. Not worth another thread.
 - The limit is the emulation worker. In Jak II, 11% of its time goes to the interpreter at the ends of the EE's slices (D153's note).
+
+## D166. The EE's slices end where a jump lands
+
+A slice ended after 512 instructions exactly, mostly in the middle of a compiled block: its last instructions, and the next slice's first until a jump, were the interpreter's. In Jak II that was about 30 of the 512, and 11% of the emulation worker's time.
+
+- **The rule.** A slice ends where a jump lands, the first at its 512th instruction or after, and 80 later at most. What ran too many comes off the next slice, so that the EE keeps its time against the rest of the console. A block ends there too, and the next slice starts with one.
+- **The same compiled or not.** The interpreter stops at the same places: where a slice ends depends on the game's code alone, as saved states and netplay need. The loops skipped as waits end theirs where running them would. A branch to the instruction right after its delay slot does not count as a jump, in either.
+- **Saved states** keep what is owed to the next slice (format 10). Older ones load, with nothing owed.
+- **Timing.** Interrupts may be seen up to 80 instructions later than before (D50: up to 512), which changes every game's timing a little.
+- **Checked.** Compiled against interpreted in WebAssembly: the same state each second in 20 games, 3 or 4 seconds each. Waits skipped against run: the same state in all 54, 3 seconds each. Saved, loaded and run on: the same in Chromium and Firefox (3 games). The library, 53 games booted for a minute before and after: the same screens, moving pictures a frame or so apart in a few (Killzone ran out of the test's time in both, after about 25 seconds).
+- **Frames a second,** before and after, in Chromium: Jak and Daxter 40.5 to 44.8, Grooverider 82.3 to 86.9, Midnight Club 3 25.2 to 26.3, Kya 39.2 to 40.2, Jak II 34.6 to 34.9. In Firefox: Jak and Daxter 36.7 to 39.3, Midnight Club 3 22.1 to 23.3, Kya 34.8 to 35.7, Jak II the same (28).
