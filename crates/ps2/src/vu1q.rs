@@ -2,8 +2,9 @@
 //! run), its DIRECT data (path 2, kept in order with VU1's XGKICKs), and
 //! the programs the EE starts, wait here in order; they run when something
 //! needs what VU1 and the GIF and GS own (`Bus::sync_vu1`): the EE or a DMA
-//! touching VU1's memory, the GIF's path 3, the GS's registers, the
-//! vertical blank (the frame's picture is the GS's then), a save state.
+//! touching VU1's memory, the GIF's path 3, the GS's registers, a save state.
+//! The vertical blank does not wait for VU1: its place in the stream is
+//! kept (`Vu1Queue::pass_blank`), VU1 at most `BEHIND` of them late.
 //!
 //! Those points depend on the EE's side only, so a run is the same each
 //! time. What VU1 sends the GS reaches it then rather than when the program
@@ -12,8 +13,9 @@
 //!
 //! With a `Vu1Backend`, the queue is a stream of bytes (VIF1's words, the
 //! EE's starts and resets), handed to another thread or worker as it is: a
-//! `Vu1Engine` there runs a VIF1 and VU1 of its own while the EE goes on, and what VU1 sent the GIF comes back as records (runs of
-//! quadwords by path) the sync passes to the real GIF and GS, in order.
+//! `Vu1Engine` there runs a VIF1 and VU1 of its own while the EE goes on,
+//! and what VU1 sent the GIF comes back as records (runs of quadwords by
+//! path) the sync passes to the real GIF and GS, in order.
 //! VU1's state comes back when the EE side reads VU1's memory or saves;
 //! the EE side's writes to it go to the engine too. Without a backend, VU1
 //! runs at once on the bus's VU1 (nothing else sees it before a sync), its
@@ -23,7 +25,7 @@
 
 use crate::gif::Gif;
 use crate::gs::Gs;
-use crate::vif::{Direct, Vif, VuSink};
+use crate::vif::{Direct, Third, Vif, VuSink};
 use crate::vu::Vu;
 
 /// VU1's micro memory, in bytes.
@@ -34,8 +36,8 @@ const BATCH: usize = 64 * 1024;
 
 /// Operations.
 mod op {
-    /// A program the EE starts: u8 flags (1: pc, 2: itop, 4: top), then those given (u32
-    /// pc, u16 itop, u16 top).
+    /// A program the EE starts: u8 flags (1: pc, 2: itop, 4: top), then those
+    /// given (u32 pc, u16 itop, u16 top).
     pub const START: u8 = 4;
     pub const RESET: u8 = 6;
     /// The EE side's write to VU1's memory: u32 offset in its window
@@ -61,8 +63,8 @@ mod rec {
     /// VU1's state: u32 n, n bytes (postcard).
     pub const STATE: u8 = 3;
     /// The GS's SIGNAL, FINISH or LABEL written by VU1's GIF data, when
-    /// that data goes to the GS directly (`Vu1Engine::set_split`): u8
-    /// register, u64 value.
+    /// that data goes to the GS directly (`Vu1Engine::set_split`): u8 path,
+    /// u8 register, u64 value.
     pub const REG: u8 = 4;
     /// In a forwarded stream: the GIF data of VU1's engine's batches
     /// `first` to `upto` (u32 each, counted from 1) goes here; batches
@@ -158,9 +160,9 @@ impl Stream {
         self.tag(rec::KICK_END);
     }
 
-    pub(crate) fn reg(&mut self, r: u8, v: u64) {
+    pub(crate) fn reg(&mut self, path: usize, r: u8, v: u64) {
         self.tag(rec::REG);
-        self.buf.push(r);
+        self.put(&[path as u8, r]);
         self.put(&v.to_le_bytes());
     }
 
@@ -265,11 +267,11 @@ fn execute(ops: &[u8], vu: &mut Vu, gif: &mut Gif, gs: &mut Gs, vif: &mut Vif, w
     }
 }
 
-/// Whether VIF words may hold a quadword writing SIGNAL, FINISH or LABEL: the
-/// register's number, then zeros. Not a value alike written to another
+/// Whether the VIF words in `range` may hold a quadword writing SIGNAL, FINISH
+/// or LABEL: the register's number, then zeros. Not a value alike written to another
 /// register (TEX1's 0x60, in every texture's setup): registers' numbers come
 /// two words before it (the last quadword's, or a tag's) and after it.
-fn signal_data(words: &[u32]) -> bool {
+fn signal_data(words: &[u32], range: std::ops::Range<usize>) -> bool {
     let register = |at: usize| {
         words
             .get(at..at + 2)
@@ -281,16 +283,18 @@ fn signal_data(words: &[u32]) -> bool {
             && !(k >= 2 && register(k - 2) && register(k + 2))
     };
     // Sixteen words at once first: few have such a number.
-    words.chunks(16).enumerate().any(|(c, chunk)| {
+    let start = range.start;
+    words[range].chunks(16).enumerate().any(|(c, chunk)| {
         chunk.iter().fold(false, |any, w| any | (w.wrapping_sub(0x60) <= 2))
-            && (16 * c..16 * c + chunk.len()).any(signal)
+            && (0..chunk.len()).any(|k| signal(start + 16 * c + k))
     })
 }
 
 /// Passes what an engine recorded to the real GIF and GS, and VU1's state
 /// to `vu`. Whether the GS's SIGNAL, FINISH or LABEL were among it, apart
-/// (`rec::REG`: an engine whose data goes to the GS elsewhere).
-fn replay(records: &[u8], vu: &mut Vu, gif: &mut Gif, gs: &mut Gs) -> bool {
+/// (`rec::REG`: an engine whose data goes to the GS elsewhere), on path 1.
+/// The first `applied` on path 2 were written already (`Vu1Queue::signal`).
+fn replay(records: &[u8], vu: &mut Vu, gif: &mut Gif, gs: &mut Gs, mut applied: usize) -> bool {
     let mut r = Reader(records);
     let mut signals = false;
     while !r.0.is_empty() {
@@ -306,9 +310,15 @@ fn replay(records: &[u8], vu: &mut Vu, gif: &mut Gif, gs: &mut Gs) -> bool {
                 install(vu, postcard::from_bytes(r.bytes(n)).expect("a state from the engine"));
             }
             rec::REG => {
+                let path = r.u8();
                 let reg = r.u8();
-                gs.write_reg(reg, r.u64());
-                signals = true;
+                let value = r.u64();
+                signals |= path == 0;
+                if path == 1 && applied > 0 {
+                    applied -= 1;
+                } else {
+                    gs.write_reg(reg, value);
+                }
             }
             rec::VU1 => {
                 let first = r.u32();
@@ -383,6 +393,10 @@ pub trait Vu1Backend {
     fn places(&self) -> bool {
         false
     }
+
+    /// Waits for the batches sent as of the call `BEHIND` calls ago to have
+    /// run. `wait` still gives their records.
+    fn catch_up(&mut self) {}
 
     /// What the last `wait` gave was dropped (a state loaded).
     fn dropped(&mut self) {}
@@ -576,6 +590,16 @@ impl Vu1Backend for Thread {
     }
 }
 
+/// How many vertical blanks VU1 may be behind the EE (`Vu1Backend::catch_up`):
+/// a game drawing every other field sends its work in one, and goes through
+/// the next in no time.
+pub const BEHIND: usize = 2;
+
+/// Vertical blanks VU1's work goes past without being waited for, in a row
+/// (`Vu1Queue::pass_blank`): its records do not pile up, and a signal VU1
+/// made unforeseen (`Vu1Queue::may_signal`) is not late for long.
+const BLANKS: u32 = 32;
+
 /// Why the queue ran.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Why {
@@ -615,9 +639,15 @@ pub struct Stats {
 }
 
 pub struct Vu1Queue {
-    /// The VIF data queued since the last sync may have VU1 or the GIF write
-    /// the GS's SIGNAL, FINISH or LABEL (see `may_signal`); and whether they
-    /// once were without.
+    /// With a backend: path 2's packets, followed in DIRECT's data as the
+    /// engine's GIF does, and the GS's SIGNAL, FINISH and LABEL written there
+    /// since the last sync: those not written yet here, and how many were
+    /// (`signal`).
+    path2: Gif,
+    signals: Vec<(u8, u64)>,
+    signaled: usize,
+    /// UNPACK's data queued since the last sync may have VU1 write them
+    /// (see `may_signal`); and whether it once did without.
     signal_data: bool,
     unforeseen: bool,
     /// With a backend: the operations not sent yet, encoded.
@@ -625,6 +655,8 @@ pub struct Vu1Queue {
     backend: Option<Box<dyn Vu1Backend>>,
     /// Batches sent whose records were not replayed yet.
     sent: bool,
+    /// Vertical blanks since the last sync (`pass_blank`).
+    blanks: u32,
     /// The engine ran something since VU1's state was last brought back
     /// (the bus's copy is behind).
     behind: bool,
@@ -647,7 +679,11 @@ impl Default for Vu1Queue {
             ops: Stream::default(),
             backend: None,
             sent: false,
+            blanks: 0,
             behind: false,
+            path2: Gif::default(),
+            signals: Vec::new(),
+            signaled: 0,
             signal_data: false,
             unforeseen: false,
             gif,
@@ -725,7 +761,6 @@ impl Vu1Queue {
         };
         vif.held.extend_from_slice(&words[took..]);
         if self.backend.is_some() && took > 0 {
-            self.signal_data |= signal_data(&words[..took]);
             self.begin();
             self.ops.elements(op::VIF, 0, 0, 0, &[], took as u32);
             // In one go: a transfer's words (a word at a time, the buffer
@@ -760,6 +795,8 @@ impl Vu1Queue {
         }
         self.ops.take();
         self.sent = false;
+        self.signals.clear();
+        self.signaled = 0;
         Some(b)
     }
 
@@ -773,6 +810,7 @@ impl Vu1Queue {
             self.gif.set_forward(false);
             return;
         }
+        self.path2 = gif.follower();
         let state = postcard::to_stdvec(&(vu, gif, vif)).expect("serialising to memory cannot fail");
         if self.is_empty() {
             self.since = self.now;
@@ -834,6 +872,7 @@ impl Vu1Queue {
         if self.is_empty() && !report {
             return;
         }
+        self.blanks = 0;
         self.stats.syncs[why as usize] += 1;
         self.stats.window += self.now - self.since;
         #[cfg(not(target_arch = "wasm32"))]
@@ -852,7 +891,8 @@ impl Vu1Queue {
         };
         #[cfg(not(target_arch = "wasm32"))]
         let replaying = std::time::Instant::now();
-        let signals = replay(&records, vu, gif, gs);
+        let signals = replay(&records, vu, gif, gs, std::mem::take(&mut self.signaled));
+        self.signals.clear();
         self.unforeseen |= signals && !self.signal_data;
         self.signal_data = false;
         // The buffer, for the next ones.
@@ -868,14 +908,28 @@ impl Vu1Queue {
         }
     }
 
-    /// Whether VU1's work since the last sync may write the GS's SIGNAL,
-    /// FINISH or LABEL: the quadword doing it (A+D: the data, then the
-    /// register's number) comes through VIF1, so it is in what was queued;
-    /// unless VU1 makes it, or keeps it from before: once seen, always
-    /// expected. (Kya: Dark Lineage sends a FINISH a field, and waits for
-    /// its interrupt, among 150 textures on path 3.)
+    /// Whether VU1's programs since the last sync may have the GIF write the
+    /// GS's SIGNAL, FINISH or LABEL (path 1; `signal` does path 2's): the
+    /// quadword doing it (A+D: the data, then the register's number) comes
+    /// through VIF1, so it is in what was queued; unless VU1 makes it, or
+    /// keeps it from before: once seen, always expected.
     pub fn may_signal(&self) -> bool {
         self.signal_data || self.unforeseen
+    }
+
+    /// What the EE could see of the work queued, without waiting for it: the
+    /// GS's SIGNAL, FINISH and LABEL written by path 2's data, which came
+    /// through here. False, nothing done: VU1 may write them too (or its
+    /// data does not go to the GS directly), and the caller runs the queue.
+    pub fn signal(&mut self, gs: &mut Gs) -> bool {
+        if self.may_signal() || !self.backend.as_ref().is_some_and(|b| b.places()) {
+            return false;
+        }
+        self.signaled += self.signals.len();
+        for (r, v) in self.signals.drain(..) {
+            gs.write_reg(r, v);
+        }
+        true
     }
 
     /// What comes next on the GIF's path 3 goes after what is queued:
@@ -888,6 +942,21 @@ impl Vu1Queue {
         self.send();
         if let Some((first, upto)) = self.backend.as_mut().and_then(|b| b.place()) {
             gif.forward_vu1(first, upto);
+        }
+        true
+    }
+
+    /// At a vertical blank: what is queued is sent, and placed in the GIF's
+    /// stream (`place`); only the work of `BEHIND` vertical blanks before
+    /// is waited for, so that VU1 runs beside the EE all along. Else (false),
+    /// the caller runs it.
+    pub fn pass_blank(&mut self, gif: &mut Gif) -> bool {
+        if self.blanks >= BLANKS || !self.place(gif) {
+            return false;
+        }
+        self.blanks += 1;
+        if let Some(b) = self.backend.as_mut() {
+            b.catch_up();
         }
         true
     }
@@ -980,6 +1049,31 @@ impl VuSink for Feed<'_> {
         if self.q.backend.is_none() {
             self.q.begin();
             self.q.here(self.vu).direct(q);
+        } else {
+            self.direct_run(&std::array::from_fn::<u32, 4, _>(|k| (q >> (32 * k)) as u32));
+        }
+    }
+
+    fn direct_run(&mut self, words: &[u32]) {
+        if self.q.backend.is_none() {
+            for q in words.as_chunks::<4>().0 {
+                self.direct(q.iter().rev().fold(0u128, |a, &x| a << 32 | u128::from(x)));
+            }
+        } else {
+            let signals = &mut self.q.signals;
+            self.q.path2.follow_words(1, words, &mut |r, v| signals.push((r, v)));
+        }
+    }
+
+    fn unpacked(&mut self, words: &[u32], range: std::ops::Range<usize>, third: Third) {
+        if self.q.backend.is_some() && !self.q.signal_data {
+            self.q.signal_data = match third {
+                // (What follows not there yet: it may be.)
+                Third::At(first) => (first..range.end)
+                    .step_by(4)
+                    .any(|k| matches!(words[k], 0x60..=0x62) && words.get(k + 1).is_none_or(|&w| w == 0)),
+                Third::Any => signal_data(words, range),
+            };
         }
     }
 }
@@ -998,16 +1092,17 @@ mod tests {
 
     #[test]
     fn signals_are_told_from_values() {
+        let has = |words: &[u32]| signal_data(words, 0..words.len());
         // A tag (A+D), TEX1_1's value 0x60, then XYZ2's.
         let tex1 = [0x8002, 0x1000_0000, 0xE, 0, 0x60, 0, 0x14, 0, 7, 0, 5, 0];
-        assert!(!signal_data(&tex1));
+        assert!(!has(&tex1));
         // FINISH, whatever its value; at the end of what came, or its
         // value or what follows not there yet.
         let finish = [0x8001, 0x1000_0000, 0xE, 0, 0x61, 0, 0x61, 0];
-        assert!(signal_data(&finish));
-        assert!(signal_data(&finish[..7]) && signal_data(&finish[6..]));
-        assert!(signal_data(&[0x8001, 0x1000_0000, 0xE, 0, 0, 0, 0x61, 0, 0x14, 0]));
-        assert!(signal_data(&[0x60, 0, 0x14, 0]));
+        assert!(has(&finish));
+        assert!(has(&finish[..7]) && has(&finish[6..]));
+        assert!(has(&[0x8001, 0x1000_0000, 0xE, 0, 0, 0, 0x61, 0, 0x14, 0]));
+        assert!(has(&[0x60, 0, 0x14, 0]));
     }
 
     /// VIF1 code: a program (it kicks the packet at 0x10, then the one at
@@ -1129,6 +1224,84 @@ mod tests {
             }
             records
         }
+    }
+
+    /// An engine that only runs when waited for, its data placed before: as
+    /// VU1's worker, as late as can be.
+    struct Late {
+        engine: Vu1Engine,
+        batches: Vec<Vec<u8>>,
+        waits: std::rc::Rc<std::cell::Cell<u32>>,
+    }
+
+    impl Vu1Backend for Late {
+        fn send(&mut self, batch: Vec<u8>) {
+            self.batches.push(batch);
+        }
+        fn wait(&mut self) -> Vec<u8> {
+            self.waits.set(self.waits.get() + 1);
+            self.batches.drain(..).flat_map(|b| self.engine.process(&b)).collect()
+        }
+        fn places(&self) -> bool {
+            true
+        }
+    }
+
+    /// The GS's signals in path 2's data reach the EE side without waiting for
+    /// VU1, once each; those UNPACK's data may hold wait for it.
+    #[test]
+    fn path2_signals_do_not_wait() {
+        let (mut vu, mut gif, mut gs, mut vif) = (Vu::new(1), Gif::default(), Gs::default(), Vif::new(1));
+        gif.set_forward(true);
+        let waits = std::rc::Rc::default();
+        let mut engine = Vu1Engine::default();
+        engine.set_split(true);
+        let backend = Late {
+            engine,
+            batches: Vec::new(),
+            waits: std::rc::Rc::clone(&waits),
+        };
+        let mut q = Vu1Queue::default();
+        q.set_backend(Some(Box::new(backend)), &vu, &gif, &vif);
+        // DIRECT: a tag (A+D), then SIGNAL; FINISH. In pieces of 3 words.
+        let direct = |id: u32| {
+            let tag = [0x8002, 0x1000_0000, 0xE, 0];
+            [&[code(0x50, 0, 3)][..], &tag, &[id, 0xFF, 0x60, 0], &[0, 0, 0x61, 0]].concat()
+        };
+        let mut send = |q: &mut Vu1Queue, words: &[u32]| {
+            for part in words.chunks(3) {
+                q.vif1(&mut vif, &mut vu, part);
+            }
+        };
+        send(&mut q, &direct(5));
+        assert!(q.signal(&mut gs) && q.pass_blank(&mut gif));
+        assert_eq!((gs.read64(0x1000) & 3, gs.read64(0x1080)), (3, 5));
+        assert_eq!(waits.get(), 0);
+        // The EE clears them: the engine's records do not set them again,
+        // but for the one not seen yet.
+        gs.write64(0x1000, 3);
+        let mut vu = Vu::new(1);
+        q.run(&mut vu, &mut gif, &mut gs, Why::Gif);
+        assert_eq!((gs.read64(0x1000) & 3, waits.get()), (0, 1));
+        send(&mut q, &direct(6));
+        assert!(q.signal(&mut gs));
+        gs.write64(0x1000, 3);
+        send(&mut q, &direct(7));
+        q.run(&mut vu, &mut gif, &mut gs, Why::Gif);
+        assert_eq!((gs.read64(0x1000) & 3, gs.read64(0x1080)), (3, 7));
+        // The same data through VU1's memory (UNPACK V4-32).
+        gs.write64(0x1000, 3);
+        let unpack = [&[code(0x6C, 3, 0)][..], &direct(8)[1..]].concat();
+        send(&mut q, &unpack);
+        assert!(!q.signal(&mut gs));
+        q.run(&mut vu, &mut gif, &mut gs, Why::Gs);
+        assert_eq!(gs.read64(0x1000) & 3, 0, "no program sent it");
+        // Register numbers are third elements: not a value alike (TEX1's,
+        // what follows its register's number not zeros), nor bytes.
+        let tex1 = [0x8001, 0x1000_0000, 0xE, 0, 0x60, 0, 0x14, 0xFFFF_8044];
+        send(&mut q, &[&[code(0x6C, 2, 0)][..], &tex1].concat());
+        send(&mut q, &[code(0x6E, 2, 0), 0x61, 0]);
+        assert!(q.signal(&mut gs));
     }
 
     /// With the GS elsewhere, VU1's GIF data going there directly (split)

@@ -390,6 +390,16 @@ pub struct Flags {
     pub clip: u32,
 }
 
+/// P's pending result (`Vu::pending_p`): whether one is, the value, the cycle
+/// it lands at; zeros when none is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub(crate) struct PendingP {
+    pub on: u32,
+    pub value: u32,
+    pub at: u32,
+}
+
 /// Q's next value and the instructions left before it lands (0: none
 /// pending). Saved as an `Option` (as states had it).
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -460,7 +470,7 @@ pub struct Vu {
     /// An EFU result not in P yet, and the cycle it lands at (see
     /// `special2`); within a program only (it lands when the program ends).
     #[serde(skip)]
-    pub(crate) pending_p: Option<(u32, u32)>,
+    pub(crate) pending_p: PendingP,
     /// Cycles run (instructions and stalls), and when each VF register's
     /// pending result is ready, with the lanes it writes: an instruction
     /// reading one sooner stalls, the hardware's way, which Q's latency
@@ -578,7 +588,7 @@ impl Vu {
             top: 0,
             itop: 0,
             pending_q: PendingQ::default(),
-            pending_p: None,
+            pending_p: PendingP::default(),
             cycle: 0,
             vf_ready: [0; 32],
             vf_mask: [0; 32],
@@ -704,7 +714,7 @@ impl Vu {
     pub fn snapshot(&self) -> Vec<u8> {
         let extra = (
             self.flag_ready,
-            self.pending_p,
+            (self.pending_p.on != 0).then_some((self.pending_p.value, self.pending_p.at)),
             self.cycle,
             self.vf_ready,
             self.vf_mask,
@@ -720,7 +730,7 @@ impl Vu {
         let (mut vu, extra): (Self, Extra) = postcard::from_bytes(bytes).map_err(|e| e.to_string())?;
         let (flag_ready, pending_p, cycle, vf_ready, vf_mask, (reg, value), runaways) = extra;
         vu.flag_ready = flag_ready;
-        vu.pending_p = pending_p;
+        vu.pending_p = pending_p.map_or(PendingP::default(), |(value, at)| PendingP { on: 1, value, at });
         vu.cycle = cycle;
         vu.vf_ready = vf_ready;
         vu.vf_mask = vf_mask;
@@ -804,11 +814,10 @@ impl Vu {
     /// The pending EFU result lands in P: when its cycle has come, or at
     /// once (`now`: WAITP, the next EFU operation, the program's end).
     fn land_p(&mut self, now: bool) {
-        if let Some((value, at)) = self.pending_p
-            && (now || self.cycle.wrapping_sub(at) as i32 >= 0)
-        {
-            self.p = value;
-            self.pending_p = None;
+        let p = self.pending_p;
+        if p.on != 0 && (now || self.cycle.wrapping_sub(p.at) as i32 >= 0) {
+            self.p = p.value;
+            self.pending_p = PendingP::default();
         }
     }
 
@@ -1440,7 +1449,11 @@ impl Vu {
                 let Some(p) = efu(op, vfs, vfs[fsf]) else {
                     return;
                 };
-                self.pending_p = Some((p, self.cycle.wrapping_add(latency)));
+                self.pending_p = PendingP {
+                    on: 1,
+                    value: p,
+                    at: self.cycle.wrapping_add(latency),
+                };
             }
             _ => {}
         }

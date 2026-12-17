@@ -358,7 +358,10 @@ impl Bus {
         self.frame_pos += cycles;
         if before < vblank_start && self.frame_pos >= vblank_start {
             self.intc.raise(Interrupt::VblankStart);
-            self.sync_vu1(Why::VBlank);
+            let hidden = self.vu1q.signal(&mut self.gs) || self.signals_masked();
+            if !(hidden && self.vu1q.pass_blank(&mut self.gif)) {
+                self.sync_vu1(Why::VBlank);
+            }
             self.gs.vblank();
         }
         if self.frame_pos >= frame_cycles {
@@ -609,8 +612,8 @@ impl Bus {
     fn io_read(&mut self, pa: u32, width: usize) -> u128 {
         match pa {
             0x1200_0000..0x1200_2000 => {
-                self.sync_vu1(Why::Gs);
                 let off = pa - 0x1200_0000;
+                self.sync_gs(off);
                 match width {
                     8 | 16 => u128::from(self.gs.read64(off & !7)),
                     _ => u128::from(self.gs.read32(off & !3) >> ((off & 3) * 8)),
@@ -653,8 +656,8 @@ impl Bus {
     fn io_write(&mut self, pa: u32, width: usize, value: u128) {
         match pa {
             0x1200_0000..0x1200_2000 => {
-                self.sync_vu1(Why::Gs);
                 let off = pa - 0x1200_0000;
+                self.sync_gs(off);
                 match width {
                     8 | 16 => self.gs.write64(off & !7, value as u64),
                     _ => self.gs.write32(off & !3, (value as u32) << ((off & 3) * 8)),
@@ -1578,17 +1581,34 @@ impl Bus {
 
     /// A quadword on the GIF's path 3, after VU1's queued work: run first, or
     /// only placed before it (`Vu1Queue::place`) when the EE cannot tell.
-    /// It could from the GS's SIGNAL and FINISH in VU1's data, late: their
-    /// interrupts must be masked (what reads them otherwise syncs first) or
-    /// none be expected, and path 3 not write them too.
+    /// It could from the GS's SIGNAL and FINISH in VU1's data, late: they must
+    /// be known already (`Vu1Queue::signal`), or their interrupts be masked
+    /// (what reads them otherwise syncs first) and path 3 not write them too.
     fn path3(&mut self, q: u128) {
-        const MASKED: u64 = 1 << 8 | 1 << 9;
-        let masked = self.gs.privileged.imr & MASKED == MASKED;
-        let placed = !self.gif.signals(2, q) && (masked || !self.vu1q.may_signal()) && self.vu1q.place(&mut self.gif);
-        if !placed {
+        let hidden = self.vu1q.signal(&mut self.gs) || (self.signals_masked() && !self.gif.signals(2, q));
+        if !(hidden && self.vu1q.place(&mut self.gif)) {
             self.sync_vu1(Why::Gif);
         }
         self.gif.write(2, q, &mut self.gs);
+    }
+
+    /// Before the EE reads or writes the GS's privileged register at `offset`.
+    /// Of them, VU1's data changes CSR and SIGLBLID alone (SIGNAL, FINISH,
+    /// LABEL), and IMR decides of their interrupts: the display's registers
+    /// wait for nothing, unless an interrupt may come.
+    fn sync_gs(&mut self, offset: u32) {
+        let display = offset < 0x100 && self.signals_masked();
+        if !display && !self.vu1q.signal(&mut self.gs) {
+            self.sync_vu1(Why::Gs);
+        }
+    }
+
+    /// Whether the GS's SIGNAL and FINISH raise no interrupt: the EE cannot
+    /// tell then when VU1's data wrote them, unless it looks (which syncs
+    /// first, as unmasking them does).
+    fn signals_masked(&self) -> bool {
+        const MASKED: u64 = 1 << 8 | 1 << 9;
+        self.gs.privileged.imr & MASKED == MASKED
     }
 
     /// Runs VU1's queued work (see `vu1q`): before anything reads or

@@ -120,24 +120,36 @@ impl Gif {
     /// GS's SIGNAL, FINISH and LABEL writes found going to `out` as `REG`
     /// records (`vu1q`): VU1's engine, its data going to the GS directly.
     pub(crate) fn scan(&mut self, path: usize, bytes: &[u8], out: &mut crate::vu1q::Stream) {
-        self.follow_bytes(path, bytes, &mut |r, v| out.reg(r, v));
+        self.follow_bytes(path, bytes, &mut |r, v| out.reg(path, r, v));
+    }
+
+    /// As `scan`, quadwords as words, each write given to `ad`.
+    pub(crate) fn follow_words(&mut self, path: usize, words: &[u32], ad: &mut impl FnMut(u8, u64)) {
+        let qwords = words.as_chunks::<4>().0;
+        let q = |k: usize| qwords[k].iter().rev().fold(0u128, |a, &x| a << 32 | u128::from(x));
+        self.follow_run(path, qwords.len(), q, ad);
     }
 
     fn follow_bytes(&mut self, path: usize, bytes: &[u8], ad: &mut impl FnMut(u8, u64)) {
         let qwords = bytes.as_chunks::<16>().0;
+        self.follow_run(path, qwords.len(), |k| u128::from_le_bytes(qwords[k]), ad);
+    }
+
+    /// Follows `len` quadwords on a path, `q` giving each.
+    fn follow_run(&mut self, path: usize, len: usize, q: impl Fn(usize) -> u128, ad: &mut impl FnMut(u8, u64)) {
         self.path = path;
-        self.qwords[path] += qwords.len() as u64;
+        self.qwords[path] += len as u64;
         let mut k = 0;
-        while k < qwords.len() {
+        while k < len {
             let p = &mut self.paths[path];
             if p.nloop != 0 && p.format >= 2 {
                 // IMAGE data, passed whole.
-                let n = (p.nloop as usize).min(qwords.len() - k);
+                let n = (p.nloop as usize).min(len - k);
                 p.nloop -= n as u32;
                 k += n;
                 continue;
             }
-            self.follow(path, u128::from_le_bytes(qwords[k]), ad);
+            self.follow(path, q(k), ad);
             k += 1;
         }
     }

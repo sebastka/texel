@@ -79,13 +79,13 @@ fn loads_stores_and_the_interpreter() {
         i(0x1F, 29, 8, 16),
         // A load to r0: the interpreter's.
         i(0x23, 29, 0, 4),
-        // DIV and PMADDH: the interpreter's.
+        // DIV: the interpreter's; PMADDH.
         r(4, 5, 0, 0, 0x1A),
         (0x1C << 26) | r(4, 5, 6, 0x10, 0x09),
     ];
     let c = compiled(words);
     // The loads and stores compile (with the interpreter for slow paths).
-    assert_eq!((c.words, c.native), (16, 13));
+    assert_eq!((c.words, c.native), (16, 14));
 }
 
 #[test]
@@ -109,13 +109,18 @@ fn products_and_unaligned_doublewords() {
         i(0x1B, 29, 8, 0),
         i(0x2C, 29, 8, 7),
         i(0x2D, 29, 8, 0),
+        // LWL, LWR, SWL, SWR.
+        i(0x22, 29, 8, 3),
+        i(0x26, 29, 8, 0),
+        i(0x2A, 29, 8, 3),
+        i(0x2E, 29, 8, 0),
         // MFC0 of Status; of Count: the interpreter's. Neither ends it.
         (0x10 << 26) | r(0, 8, 12, 0, 0),
         (0x10 << 26) | r(0, 8, 9, 0, 0),
         i(0x09, 8, 8, 1),
     ];
     let c = compiled(words);
-    assert_eq!((c.words, c.native), (17, 16));
+    assert_eq!((c.words, c.native), (21, 20));
 }
 
 #[test]
@@ -192,11 +197,18 @@ fn mmi_instructions() {
     for funct in [0x34, 0x36, 0x37, 0x3C, 0x3E, 0x3F] {
         words.push(mmi(funct, 7));
     }
+    // PMADDH, PMSUBH, PMULTH; PMFHL.LW, UW, LH, SH.
+    words.extend([0x10, 0x14, 0x1C].map(|sa| mmi(0x09, sa)));
+    words.extend([0, 1, 3, 4].map(|sa| mmi(0x30, sa)));
     let n = words.len() as u32;
-    // PADDSW, PMADDH, PMFHL: the interpreter's.
-    words.extend([mmi(0x08, 0x10), mmi(0x09, 0x10), mmi(0x30, 0)]);
-    let c = compiled(words);
-    assert_eq!((c.words, c.native), (n + 3, n));
+    // PADDSW, PMFHL.SLW: the interpreter's.
+    words.extend([mmi(0x08, 0x10), mmi(0x30, 2)]);
+    let (mut total, mut native) = (0, 0);
+    for chunk in words.chunks(32) {
+        let c = compiled(chunk.to_vec());
+        (total, native) = (total + c.words, native + c.native);
+    }
+    assert_eq!((total, native), (n + 2, n));
 }
 
 #[test]
@@ -209,11 +221,15 @@ fn fpu_instructions() {
     .to_vec();
     // CVT.S.W.
     words.push((0x11 << 26) | (0x14 << 21) | (1 << 11) | (3 << 6) | 0x20);
-    let n = words.len() as u32;
-    // DIV, SQRT, RSQRT, MAX, MIN: the interpreter's.
-    words.extend([single(0x03), single(0x04), single(0x16), single(0x28), single(0x29)]);
+    // DIV, SQRT, RSQRT, MAX, MIN.
+    words.extend([0x03, 0x04, 0x16, 0x28, 0x29].map(single));
+    // CFC1, CTC1 of FCR31; of FCR0: the interpreter's.
+    let n = words.len() as u32 + 2;
+    for (rs, rd) in [(2, 31), (6, 31), (2, 0)] {
+        words.push((0x11 << 26) | (rs << 21) | (2 << 16) | (rd << 11));
+    }
     let c = compiled(words);
-    assert_eq!((c.words, c.native), (n + 5, n));
+    assert_eq!((c.words, c.native), (n + 1, n));
 }
 
 #[test]
@@ -236,6 +252,11 @@ fn every_branch() {
         let c = compiled(words);
         // A branch first: it runs with its delay slot.
         assert_eq!((c.words, c.first), (4, 2));
+    }
+    // BC1F, BC1T, BC1FL, BC1TL.
+    for rt in 0..4 {
+        let c = compiled(vec![i(0x11, 8, rt, rel(0, 3)), nop, nop]);
+        assert_eq!((c.words, c.first), (3, 2));
     }
     for rt in [0x00, 0x01, 0x02, 0x03, 0x10, 0x11, 0x12, 0x13] {
         let c = compiled(vec![i(0x01, 4, rt, rel(0, 3)), nop, nop]);

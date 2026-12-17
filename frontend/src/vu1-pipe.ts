@@ -110,11 +110,12 @@ export class Pipe {
 /** Pipe sizes: batches are about 64 KiB; records can be ten times that.
  * VU1's GIF data, when it goes to the GS worker directly, waits there for
  * the frame that places it (up to a few frames' worth). */
-export const OPS_BYTES = 4 << 20;
+export const OPS_BYTES = 8 << 20;
 export const RECORDS_BYTES = 16 << 20;
 export const GS_DATA_BYTES = 64 << 20;
 
-/** The emulation worker's end: the core's `setVu1Worker(send, wait)`. */
+/** The emulation worker's end: the core's `setVu1Worker(send, wait)`, with
+ * `wait` given its argument. */
 export class Vu1Link {
   readonly ops: Pipe;
   readonly records: Pipe;
@@ -150,14 +151,21 @@ export class Vu1Link {
   }
 
   /** Every batch sent run: their records, in order (valid until the next
-   * call: the core copies them at once). */
-  wait(): Uint8Array {
+   * call: the core copies them at once). With `upto`, the first `upto`
+   * batches run, nothing given: the next call without it gives their
+   * records too. */
+  wait(upto?: number): Uint8Array {
     const started = performance.now();
     for (;;) {
       const seen = this.records.signal();
       this.check();
       this.drain();
-      if (Atomics.load(this.records.h, DONE) === this.sent) {
+      const done = Atomics.load(this.records.h, DONE);
+      if (upto !== undefined && ((done - upto) | 0) >= 0) {
+        this.waitMs += performance.now() - started;
+        return this.got.subarray(0, 0);
+      }
+      if (done === this.sent) {
         // Each batch's records are written before it counts as done.
         this.drain();
         break;

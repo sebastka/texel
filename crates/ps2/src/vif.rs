@@ -17,6 +17,15 @@ use crate::gif::Gif;
 use crate::gs::Gs;
 use crate::vu::Vu;
 
+/// Where UNPACK's data has its vectors' third elements.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Third {
+    /// V4-32: the word given, and every fourth from there.
+    At(usize),
+    /// Anywhere (the other 32-bit formats).
+    Any,
+}
+
 /// What a VIF does to its VU, and the GIF (VIF1's DIRECT).
 pub trait VuSink {
     /// Sets the lanes given (x first) of data quadword `qaddr` (wrapped).
@@ -37,6 +46,17 @@ pub trait VuSink {
     fn start(&mut self, pc: Option<u32>, itop: u16, top: Option<u16>);
     /// A DIRECT quadword, to the GIF's path 2.
     fn direct(&mut self, q: u128);
+    /// DIRECT's words, whole quadwords.
+    fn direct_run(&mut self, words: &[u32]) {
+        if self.values() {
+            for q in words.as_chunks::<4>().0 {
+                self.direct(q.iter().rev().fold(0u128, |a, &x| a << 32 | u128::from(x)));
+            }
+        }
+    }
+    /// The words of `words` in `range` are UNPACK's data, in which a vector's
+    /// third element may be (a register's number, for the GIF).
+    fn unpacked(&mut self, _words: &[u32], _range: std::ops::Range<usize>, _third: Third) {}
     /// Whether UNPACK's values, MPG's and DIRECT's words are wanted (else
     /// the VIF only counts them: another VIF takes them).
     fn values(&self) -> bool {
@@ -242,13 +262,22 @@ impl Vif {
             }
             // UNPACK's data, vectors at a time, from the words themselves.
             if matches!(self.pending, Pending::Unpack(_)) && self.bytes.is_empty() {
+                let third = self.third(i);
                 let n = self.unpack_words(&words[i..], vu);
                 if n > 0 {
+                    if let Some(third) = third {
+                        vu.unpacked(words, i..i + n, third);
+                    }
                     i += n;
                     self.qpos = ((usize::from(self.qpos) + n) % 4) as u8;
                     self.check_stall();
                     continue;
                 }
+            }
+            if matches!(self.pending, Pending::Unpack(_))
+                && let Some(third) = self.third(i)
+            {
+                vu.unpacked(words, i..i + 1, third);
             }
             self.word(words[i], vu);
             self.qpos = (self.qpos + 1) % 4;
@@ -359,12 +388,7 @@ impl Vif {
                 if k == 0 {
                     return 0;
                 }
-                if vu.values() {
-                    for q in words[..k].as_chunks::<4>().0 {
-                        let q = q.iter().rev().fold(0u128, |a, &x| a << 32 | u128::from(x));
-                        vu.direct(q);
-                    }
-                }
+                vu.direct_run(&words[..k]);
                 self.pending = if left as usize > k {
                     Pending::Direct(left - k as u32)
                 } else {
@@ -535,6 +559,17 @@ impl Vif {
         }
         self.calls += 1;
         vu.start(pc, self.itops as u16, top);
+    }
+
+    /// Where the vectors' third elements are from word `at` on, the next of
+    /// UNPACK's data. None for smaller elements: nothing to write a register
+    /// with, but coordinates and colours like its number.
+    fn third(&self, at: usize) -> Option<Third> {
+        match self.format() {
+            (4, 32) => Some(Third::At(at + (6 - self.bytes.len() / 4 % 4) % 4)),
+            (_, 32) => Some(Third::Any),
+            _ => None,
+        }
     }
 
     // --- UNPACK ------------------------------------------------------------------

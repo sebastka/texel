@@ -1350,6 +1350,7 @@ Compiled blocks are short, 8 to 19 instructions on average, and after each the e
 
 - D162 and D163 took the GS worker for Jak II's limit in Firefox, busy 98% of the time. It is busy, but the others hardly wait for it. Measured with its work taken out (nothing set up or drawn, VU1's data not read), so the most any split could give: Jak II once warm 27.9 to 28.5 frames a second, Kya 35.2 to 37.4, Midnight Club 3 21.9 to 22.2. Not worth another thread.
 - The limit is the emulation worker. In Jak II, 11% of its time goes to the interpreter at the ends of the EE's slices (D153's note).
+- Corrected by D167: that holds for Firefox once warm. In Chromium, and in Firefox while it warms up, Jak II's limit is VU1's worker.
 
 ## D166. The EE's slices end where a jump lands
 
@@ -1361,3 +1362,28 @@ A slice ended after 512 instructions exactly, mostly in the middle of a compiled
 - **Timing.** Interrupts may be seen up to 80 instructions later than before (D50: up to 512), which changes every game's timing a little.
 - **Checked.** Compiled against interpreted in WebAssembly: the same state each second in 20 games, 3 or 4 seconds each. Waits skipped against run: the same state in all 54, 3 seconds each. Saved, loaded and run on: the same in Chromium and Firefox (3 games). The library, 53 games booted for a minute before and after: the same screens, moving pictures a frame or so apart in a few (Killzone ran out of the test's time in both, after about 25 seconds).
 - **Frames a second,** before and after, in Chromium: Jak and Daxter 40.5 to 44.8, Grooverider 82.3 to 86.9, Midnight Club 3 25.2 to 26.3, Kya 39.2 to 40.2, Jak II 34.6 to 34.9. In Firefox: Jak and Daxter 36.7 to 39.3, Midnight Club 3 22.1 to 23.3, Kya 34.8 to 35.7, Jak II the same (28).
+
+## D167. The vertical blank does not wait for VU1
+
+At each vertical blank the emulation worker waited for VU1's worker to finish everything sent, so that the GS had the whole frame: 6 ms a field in Midnight Club 3, 6.5 in GTA III, 4 in Jak II. A slow frame of VU1's could not be made up for by a quick one.
+
+- **The rule.** At the vertical blank, VU1's work is sent and its place in the GIF's stream kept, without waiting. VU1 may be 2 vertical blanks late at most, and everything is waited for every 32.
+- **Signals.** What the EE can see of VU1's output is the GS's SIGNAL, FINISH and LABEL. Those in VIF1's DIRECT data (path 2) are now followed on the EE's side and applied at the same points as before, without waiting for VU1. Data unpacked to VU1's memory that may hold one (path 1) still waits. Whether it may is told from the register number's place in the quadword, with zero after it: looser rules gave false alarms in San Andreas, Grooverider and NBA Street.
+- **The GS's registers.** The display's do not need VU1, as long as SIGNAL and FINISH are masked. Without that condition, Kya's state changed.
+- **Checked.** The same state as before in all 54, 3 seconds each. No signal of VU1's came unforeseen in the 54, 8 seconds each. Saved, loaded and run on: the same in Chromium and Firefox (12 games).
+- **Frames a second,** before and after, in Chromium: GTA III 58.9 to 84.4, Midnight Club II 66.6 to 80.1, Midnight Club 3 26.2 to 30.9, Nightfire 66.8 to 74.7, Rayman Revolution 100.8 to 115.1, Enthusia 123.5 to 138.7. In Firefox: GTA III 54.5 to 72.9, Midnight Club II 62.0 to 69.8, Midnight Club 3 24.1 to 27.9. Games that the emulation worker limits (Kya, Grooverider) are the same, and so is Jak II, where VU1 itself is too slow (D168).
+
+## D168. The EFU's common functions compiled
+
+- With D167's waits gone, Jak II's limit in Chromium was VU1's worker, busy 96% of the time. Its programs left about 150,000 instructions a field to the interpreter, nearly all MFP, ERLENG and ELENG (a vector's length, and one over it). Those three, ESADD and WAITP are now compiled. The rest of the EFU, XGKICK and the random numbers are still the interpreter's: the games measured use them little, XGKICK apart.
+- The results are the interpreter's to the bit: f64s, each step cut as the PS2 does, P's latency included.
+- The pipe to VU1's worker is 8 MB instead of 4: the emulation worker waited for room in it. 16 MB gave no more.
+- **Checked.** 320,000 random programs the same compiled and interpreted, the fuzzer now making values whose squares are at the edges of the range (a limit put wrong on purpose was found in 18 of 60,000; 2 before). The same state each second in 8 games, 4 seconds each. Saved, loaded and run on: the same in Chromium and Firefox (6 games).
+- **Jak II,** frames a second, in Chromium: 35.2 to 36.8 with the functions compiled, about 37 with the pipe too; VU1's time a frame 27.3 to 24.7 ms. In Firefox: about 31 before and after. Jak and Daxter and Grooverider: the same, VU1 is not their limit.
+
+## D169. The EE's instructions still interpreted inside blocks
+
+- Compiled blocks left up to 139,000 instructions a field to the interpreter in Jak II, 123,000 in Jak and Daxter, 46,000 in Kya. Counted by instruction, most were PMADDH, PMULTH and PMFHL (Jak's), the branches on the FPU's condition (over half of Kya's), DIV.S, MAX.S and MIN.S, and the unaligned words (LWL, LWR, SWL, SWR).
+- **Now compiled:** those, with PMSUBH, SQRT.S, RSQRT.S, CFC1 and CTC1. A division by zero or the root of a negative number, which set flags, are still the interpreter's, as are PMFHL.SLW and VU0's lower instructions in macro mode. Blocks now go on past a branch on the FPU's condition.
+- **Checked.** 160,000 random blocks of these instructions, on registers at the edges of their ranges, the same compiled and interpreted (a fuzzer made for this and not kept; it found a rounding put wrong on purpose in 2,755 blocks of 20,000). The same state each second in 12 games, 4 seconds each. Saved, loaded and run on: the same in Chromium and Firefox (6 games).
+- **Frames a second,** before and after. Chromium (means of two runs): Jak and Daxter 45.3 to 48.7, Midnight Club 3 31.2 to 31.9; Kya and Jak II the same (VU1 is Jak II's limit there). Firefox (one run each): Jak II 31.4 to 33.4, Jak and Daxter 39.7 to 42.1, Kya 36.9 to 38.1, Midnight Club 3 27.6 to 28.5.

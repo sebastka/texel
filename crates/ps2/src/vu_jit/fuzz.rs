@@ -33,14 +33,18 @@ impl Rng {
     }
 
     /// A float as the VU sees them: mostly ordinary values, some zeros,
-    /// denormals, the largest exponent, raw bits.
+    /// denormals, the largest exponent, raw bits, and some whose squares are
+    /// at the edges of the range.
     fn float(&mut self) -> u32 {
-        match self.below(10) {
+        match self.below(12) {
             0 => 0,
             1 => 0x8000_0000,
             2 => self.below(0x80_0000) | (self.below(2) << 31),
             3 => 0x7F80_0000 | self.below(0x80_0000) | (self.below(2) << 31),
             4 => (self.next() >> 32) as u32,
+            // Squares about the smallest and the largest number.
+            5 => (62 + self.below(4)) << 23 | self.below(0x80_0000) | (self.below(2) << 31),
+            6 => (189 + self.below(4)) << 23 | self.below(0x80_0000) | (self.below(2) << 31),
             _ => {
                 let v = (self.below(20_000) as f32 - 10_000.0) / (1 + self.below(100)) as f32;
                 v.to_bits()

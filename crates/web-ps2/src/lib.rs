@@ -247,7 +247,8 @@ impl Ps2Emulator {
 
     /// Runs VU1 in another worker from now on: `send(batch)` hands it a
     /// batch of operations (a Uint8Array), `wait()` waits for those sent
-    /// to have run and returns what they recorded (see `vu1-pipe.ts`).
+    /// to have run and returns what they recorded, `wait(upto)` for the
+    /// first `upto` only, returning nothing (see `vu1-pipe.ts`).
     /// `direct`: VU1's worker sends its GIF data to the GS worker itself
     /// (`Vu1Worker::setSplit`), which needs one (`setGsWorker` first).
     #[wasm_bindgen(js_name = setVu1Worker)]
@@ -262,6 +263,7 @@ impl Ps2Emulator {
             direct,
             sent: 0,
             given: 0,
+            before: [0; texel_ps2::vu1q::BEHIND],
         };
         b.vu1q.set_backend(Some(Box::new(backend)), &b.vu1, &b.gif, &b.vif1);
     }
@@ -648,6 +650,8 @@ struct JsVu1 {
     direct: bool,
     sent: u32,
     given: u32,
+    /// Those sent as of the last calls to `catch_up`, the oldest first.
+    before: [u32; texel_ps2::vu1q::BEHIND],
 }
 
 impl texel_ps2::vu1q::Vu1Backend for JsVu1 {
@@ -692,6 +696,15 @@ impl texel_ps2::vu1q::Vu1Backend for JsVu1 {
         let placed = self.direct && self.sent != self.given;
         self.given = self.sent;
         placed.then_some((first, self.sent))
+    }
+
+    fn catch_up(&mut self) {
+        let upto = self.before[0];
+        self.before.rotate_left(1);
+        self.before[texel_ps2::vu1q::BEHIND - 1] = self.sent;
+        self.wait
+            .call1(&JsValue::NULL, &JsValue::from(upto))
+            .expect("VU1's worker stopped");
     }
 
     fn dropped(&mut self) {

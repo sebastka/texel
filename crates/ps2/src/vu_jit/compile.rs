@@ -17,13 +17,14 @@
 //! with the PS2's float rules and its MAC flags), the lower instruction,
 //! the upper's result committed, the flags recorded for the flag
 //! instructions four later. Most lower instructions are compiled; the rare
-//! ones (the EFU, XGKICK, the random numbers) call the interpreter's.
+//! ones (most of the EFU's, XGKICK, the random numbers) call the
+//! interpreter's.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::mem::offset_of;
 
 use crate::ee::jit::wasm::{self, Code, FuncType, I32, op, uleb};
-use crate::vu::{Flags, MAX_STEPS, PendingQ, Vu};
+use crate::vu::{Flags, MAX_STEPS, PendingP, PendingQ, Vu};
 
 const V128: u8 = 0x7B;
 
@@ -69,6 +70,16 @@ mod simd {
     pub const F32X4_NEG: u32 = 0xE1;
     pub const F32X4_DEMOTE_F64X2_ZERO: u32 = 0x5E;
     pub const F64X2_PROMOTE_LOW_F32X4: u32 = 0x5F;
+    pub const I32X4_EXTRACT: u32 = 0x1B;
+    pub const F64X2_GE: u32 = 0x4C;
+    pub const I64X2_EXTEND_LOW_I32X4_U: u32 = 0xC9;
+    pub const I64X2_EXTEND_HIGH_I32X4_U: u32 = 0xCA;
+    pub const I64X2_SHL: u32 = 0xCB;
+    pub const I64X2_SHR_U: u32 = 0xCD;
+    pub const I64X2_ADD: u32 = 0xCE;
+    pub const F64X2_SQRT: u32 = 0xEF;
+    pub const F64X2_DIV: u32 = 0xF3;
+    pub const F64X2_MIN: u32 = 0xF4;
     pub const F64X2_ADD: u32 = 0xF0;
     pub const F64X2_SUB: u32 = 0xF1;
     pub const F64X2_MUL: u32 = 0xF2;
@@ -797,6 +808,8 @@ struct Pipe {
     /// and `vf_mask`, ready by CYC + 3 at the latest.
     known: [Option<(u32, u8)>; 32],
     q: QState,
+    /// No EFU result is pending (`Vu::pending_p`), that is known.
+    p_landed: bool,
 }
 
 impl Pipe {
@@ -806,6 +819,7 @@ impl Pipe {
             now: 0,
             known: [None; 32],
             q: QState::Locals,
+            p_landed: false,
         }
     }
 }
@@ -2350,7 +2364,21 @@ impl Emitter {
                     e.simd(simd::I32X4_SPLAT);
                 });
             }
-            // XTOP, XITOP (MFP is the interpreter's: P's pending result).
+            // MFP: P, its pending result landed if due.
+            0x64 => {
+                self.land_p(false);
+                if ft != 0 {
+                    self.store_reg(ft, mask, 0, |e| {
+                        e.load_vu_i32(field(offset_of!(Vu, p)));
+                        e.simd(simd::I32X4_SPLAT);
+                    });
+                }
+            }
+            // WAITP.
+            0x7B => self.land_p(true),
+            // ESADD, ELENG, ERLENG: most of what programs ask of the EFU.
+            0x70 | 0x72 | 0x73 => self.efu_squares(op_, fs),
+            // XTOP, XITOP.
             0x68 => self.set_vi(it, |e| {
                 e.code
                     .local_get(e.vu)
@@ -2361,8 +2389,13 @@ impl Emitter {
                     .local_get(e.vu)
                     .mem(op::I32_LOAD16_U, 1, field(offset_of!(Vu, itop)));
             }),
-            // The random numbers, MFP, XGKICK, the EFU: the interpreter's.
-            0x40..=0x43 | 0x64 | 0x6C | 0x70..=0x7E => self.helper(instr, pc),
+            // The random numbers, XGKICK, the rest of the EFU: the
+            // interpreter's.
+            0x40..=0x43 | 0x6C => self.helper(instr, pc),
+            0x71 | 0x74..=0x7A | 0x7C..=0x7E => {
+                self.helper(instr, pc);
+                self.pipe.p_landed = false;
+            }
             _ => {}
         }
     }
@@ -2390,6 +2423,146 @@ impl Emitter {
         self.code.local_get(self.vu).local_get(GIF).local_get(GS);
         self.code.i32_const(instr as i32).i32_const(next as i32);
         self.code.i32_const(self.helper as i32).call_indirect(HELPER_TYPE);
+    }
+
+    /// The interpreter's `Vu::land_p`: the EFU's pending result lands in P,
+    /// at once (`now`) or if its cycle has come.
+    fn land_p(&mut self, now: bool) {
+        if self.pipe.p_landed {
+            return;
+        }
+        let pending = offset_of!(Vu, pending_p);
+        let [on, value, at] = [
+            offset_of!(PendingP, on),
+            offset_of!(PendingP, value),
+            offset_of!(PendingP, at),
+        ]
+        .map(|o| field(pending + o));
+        self.load_vu_i32(on);
+        self.code.if_();
+        if !now {
+            self.cyc_plus(self.pipe.now);
+            self.load_vu_i32(at);
+            self.code.op(op::I32_SUB).i32_const(0).op(op::I32_GE_S).if_();
+        }
+        let vu = self.vu;
+        self.store_i32(field(offset_of!(Vu, p)), |c| {
+            c.local_get(vu).mem(op::I32_LOAD, 2, value);
+        });
+        for o in [on, value, at] {
+            self.store_i32(o, |c| {
+                c.i32_const(0);
+            });
+        }
+        if !now {
+            self.code.op(op::END);
+        }
+        self.code.op(op::END);
+        self.pipe.p_landed = now;
+    }
+
+    /// ESADD, ELENG, ERLENG: x² + y² + z² of VF `fs`, its square root, or one
+    /// over that, pending for P, to the bit as `vu::efu` has them. In f64s,
+    /// two at a time, each step rounded toward zero (square root and
+    /// quotient first to nearest).
+    fn efu_squares(&mut self, op_: u32, fs: usize) {
+        // f64s by their upper halves (the lower ones 0).
+        let pair = |upper: u32| [0, upper as i32, 0, upper as i32];
+        self.land_p(true);
+        // |x|, |y|, |z| as f64s: the exponent moved to its new bias. Zeros and
+        // denormals become less than 2^-126, and their squares 0 below.
+        self.load_reg(fs);
+        self.splat_i32(ABS);
+        self.simd(simd::AND);
+        self.code.local_set(VZ);
+        for (half, to) in [
+            (simd::I64X2_EXTEND_LOW_I32X4_U, VX),
+            (simd::I64X2_EXTEND_HIGH_I32X4_U, VY),
+        ] {
+            self.code.local_get(VZ);
+            self.simd(half);
+            self.code.i32_const(29);
+            self.simd(simd::I64X2_SHL);
+            self.v128_const(pair(896 << 20));
+            self.simd(simd::I64X2_ADD);
+            self.code.local_tee(to).local_get(to);
+            self.simd(simd::F64X2_MUL);
+            self.code.local_get(KONST_RZ);
+            self.simd(simd::AND);
+            // Below the smallest exponent: 0.
+            self.code.local_tee(to).local_get(to);
+            self.v128_const(pair((1023 - 126) << 20));
+            self.simd(simd::F64X2_GE);
+            self.simd(simd::AND);
+            self.code.local_set(to);
+        }
+        // (x² + y²) + z², at most the largest number (a square or a sum
+        // beyond it would be that, and so would what it is added to).
+        self.code.local_get(VX).local_get(VX).local_get(VX);
+        self.shuffle([2, 3, 0, 1]);
+        self.simd(simd::F64X2_ADD);
+        self.code.local_get(KONST_RZ);
+        self.simd(simd::AND);
+        self.code.local_get(VY);
+        self.simd(simd::F64X2_ADD);
+        self.code.local_get(KONST_RZ);
+        self.simd(simd::AND);
+        self.v128_const([RZ[0], 0x47FF_FFFF, RZ[0], 0x47FF_FFFF]);
+        self.simd(simd::F64X2_MIN);
+        self.code.local_tee(VX);
+        self.lane_op(simd::I32X4_EXTRACT, 1);
+        self.code.local_set(T0);
+        self.code.local_get(VX);
+        if op_ != 0x70 {
+            self.simd(simd::F64X2_SQRT);
+            self.nearest_f64();
+        }
+        if op_ == 0x73 {
+            self.code.local_get(KONST_RZ);
+            self.simd(simd::AND);
+            self.code.local_set(VX);
+            self.v128_const(pair(1023 << 20));
+            self.code.local_get(VX);
+            self.simd(simd::F64X2_DIV);
+            self.nearest_f64();
+        }
+        // As an f32's bits (within its range), unless the sum is 0.
+        self.code.i32_const(29);
+        self.simd(simd::I64X2_SHR_U);
+        self.lane_op(simd::I32X4_EXTRACT, 0);
+        self.code.i32_const((896u32 << 23) as i32).op(op::I32_SUB);
+        self.code.i32_const(if op_ == 0x73 { ABS } else { 0 });
+        self.code.local_get(T0).op(op::SELECT).local_set(T1);
+        let pending = offset_of!(Vu, pending_p);
+        self.store_i32(field(pending + offset_of!(PendingP, on)), |c| {
+            c.i32_const(1);
+        });
+        self.store_i32(field(pending + offset_of!(PendingP, value)), |c| {
+            c.local_get(T1);
+        });
+        let latency = match op_ {
+            0x70 => 11,
+            0x72 => 18,
+            _ => 24,
+        };
+        self.code.local_get(self.vu);
+        self.cyc_plus(self.pipe.now + latency);
+        self.code
+            .mem(op::I32_STORE, 2, field(pending + offset_of!(PendingP, at)));
+        self.pipe.p_landed = false;
+    }
+
+    /// The f64s on the stack rounded to an f32's mantissa, to nearest
+    /// (`fpu::nearest`; the bits below are for the caller to cut). Uses VZ.
+    fn nearest_f64(&mut self) {
+        self.code.local_tee(VZ).local_get(VZ);
+        self.code.i32_const(29);
+        self.simd(simd::I64X2_SHR_U);
+        self.v128_const([1, 0, 1, 0]);
+        self.simd(simd::AND);
+        self.simd(simd::I64X2_ADD);
+        self.v128_const([0x0FFF_FFFF, 0, 0x0FFF_FFFF, 0]);
+        self.simd(simd::I64X2_ADD);
     }
 
     /// The scalar (i32 bits) on the stack, sanitized.

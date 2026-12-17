@@ -10,7 +10,7 @@ use super::{Ee, sext32};
 /// FCR0: implementation and revision.
 const FCR0: u32 = 0x2E30;
 /// FCR31: the condition bit.
-const C: u32 = 1 << 23;
+pub const C: u32 = 1 << 23;
 /// FCR31's flags, and their sticky copies: invalid (I), divide by zero
 /// (D), overflow (O), underflow (U, never set: ps2autotests' fcr).
 pub const I: u32 = 1 << 17;
@@ -21,8 +21,8 @@ pub const SI: u32 = 1 << 6;
 pub const SD: u32 = 1 << 5;
 pub const SO: u32 = 1 << 4;
 /// FCR31's bits that always read 1, and those written.
-const FCR31_ONES: u32 = 0x0100_0001;
-const FCR31_WRITTEN: u32 = 0x0083_C078;
+pub const FCR31_ONES: u32 = 0x0100_0001;
+pub const FCR31_WRITTEN: u32 = 0x0083_C078;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Fpu {

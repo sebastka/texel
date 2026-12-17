@@ -17,6 +17,7 @@ use std::mem::offset_of;
 use super::super::Ee;
 use super::wasm::{self, Code, FuncType, I32, op};
 use super::{BLOCK_TYPE, EXEC_TYPE, EXTRA, SLOTS, Slot};
+use crate::ee::fpu;
 use crate::vu_jit::{MACRO_I32_LOCALS, MACRO_V128_LOCALS, V128_TYPE, macro_upper};
 
 /// Instructions in a block, at most (its delay slot not counted).
@@ -31,6 +32,12 @@ const F64_LE: u8 = 0x65;
 const F64_ADD: u8 = 0xA0;
 const F64_SUB: u8 = 0xA1;
 const F64_MUL: u8 = 0xA2;
+const F64_DIV: u8 = 0xA3;
+const F64_NE: u8 = 0x62;
+const F64_GT: u8 = 0x64;
+const F64_GE: u8 = 0x66;
+const F64_ABS: u8 = 0x99;
+const F64_SQRT: u8 = 0x9F;
 const F64_CONVERT_I32_S: u8 = 0xB7;
 const I64_REINTERPRET_F64: u8 = 0xBD;
 const F64_REINTERPRET_I64: u8 = 0xBF;
@@ -56,6 +63,7 @@ mod simd {
     pub const I8X16_SUB: u32 = 0x71;
     pub const I8X16_SUB_SAT_S: u32 = 0x72;
     pub const I8X16_SUB_SAT_U: u32 = 0x73;
+    pub const I16X8_NARROW_I32X4_S: u32 = 0x85;
     pub const I16X8_SHL: u32 = 0x8B;
     pub const I16X8_SHR_S: u32 = 0x8C;
     pub const I16X8_SHR_U: u32 = 0x8D;
@@ -74,6 +82,8 @@ mod simd {
     pub const I32X4_SUB: u32 = 0xB1;
     pub const I32X4_MIN_S: u32 = 0xB6;
     pub const I32X4_MAX_S: u32 = 0xB8;
+    pub const I32X4_EXTMUL_LOW_I16X8_S: u32 = 0xBC;
+    pub const I32X4_EXTMUL_HIGH_I16X8_S: u32 = 0xBD;
 }
 
 /// What rd gets, for an MMI instruction compiled: from rs and rt (an
@@ -289,6 +299,8 @@ enum Cond {
     Gtz(u32),
     Ltz(u32),
     Gez(u32),
+    /// The FPU's condition (FCR31's C) is this.
+    Fpu(bool),
 }
 
 fn sext16(v: u32) -> u32 {
@@ -354,6 +366,13 @@ fn branch(i: u32, pc: u32, idle: &[u32]) -> Result<Option<Branch>, ()> {
                 link: false,
             }
         }
+        // BC1F, BC1T, BC1FL, BC1TL.
+        0x11 if rs == 0x08 && rt < 4 => Branch::If {
+            cond: Cond::Fpu(rt & 1 != 0),
+            target: rel,
+            likely: rt & 2 != 0,
+            link: false,
+        },
         _ => return Ok(None),
     };
     Ok(Some(b))
@@ -375,8 +394,11 @@ const fn field(offset: usize) -> u32 {
 
 /// FPU register `f`, in the `Ee`.
 fn fpr(f: u32) -> u32 {
-    (offset_of!(Ee, fpu) + offset_of!(super::super::fpu::Fpu, fpr) + 4 * f as usize) as u32
+    (offset_of!(Ee, fpu) + offset_of!(fpu::Fpu, fpr) + 4 * f as usize) as u32
 }
+
+/// FCR31, in the `Ee`.
+const FCR31: u32 = (offset_of!(Ee, fpu) + offset_of!(fpu::Fpu, fcr31)) as u32;
 
 /// VU0's VF register `v`, in the `Bus`.
 fn vf(v: u32) -> u32 {
@@ -749,12 +771,11 @@ impl Gen {
     /// FCR31's O and U cleared, O and SO set if the last `f64_to_ps2` went
     /// beyond the largest exponent (PA above 255).
     fn fpu_overflow_flags(&mut self) {
-        let fcr31 = (offset_of!(Ee, fpu) + offset_of!(super::super::fpu::Fpu, fcr31)) as u32;
-        let (o, u, so) = (super::super::fpu::O, super::super::fpu::U, super::super::fpu::SO);
+        let (o, u, so) = (fpu::O, fpu::U, fpu::SO);
         self.code
             .local_get(EE)
             .local_get(EE)
-            .mem(op::I32_LOAD, 2, fcr31)
+            .mem(op::I32_LOAD, 2, FCR31)
             .i32_const(!(o | u) as i32)
             .op(op::I32_AND)
             .i32_const((o | so) as i32)
@@ -764,19 +785,17 @@ impl Gen {
             .op(op::I32_GT_S)
             .op(op::SELECT)
             .op(op::I32_OR)
-            .mem(op::I32_STORE, 2, fcr31);
+            .mem(op::I32_STORE, 2, FCR31);
     }
 
     /// COP1's single-precision instructions, as `Ee::fpu_single` does them
-    /// (its f32 arithmetic is these WebAssembly instructions); false for
-    /// MAX and MIN (whose ±0 Rust's may order otherwise) and the rest.
+    /// (its f32 arithmetic is these WebAssembly instructions); false for the
+    /// divisions (`divide`) and the rest.
     fn fpu_single(&mut self, i: u32) -> bool {
         let ft = (i >> 16) & 31;
         let fs = (i >> 11) & 31;
         let fd = (i >> 6) & 31;
-        let acc = (offset_of!(Ee, fpu) + offset_of!(super::super::fpu::Fpu, acc)) as u32;
-        let fcr31 = (offset_of!(Ee, fpu) + offset_of!(super::super::fpu::Fpu, fcr31)) as u32;
-        const C: i32 = 1 << 23;
+        let acc = (offset_of!(Ee, fpu) + offset_of!(fpu::Fpu, acc)) as u32;
         let funct = i & 0x3F;
         match funct {
             // ADD, SUB, MUL; ADDA, SUBA, MULA.
@@ -786,9 +805,6 @@ impl Gen {
                 self.code.op([F64_ADD, F64_SUB, F64_MUL][(funct & 3) as usize]);
                 self.fpu_result(if funct < 0x18 { fpr(fd) } else { acc }, true);
             }
-            // DIV, SQRT (rounded to nearest, with FCR31's I and D): the
-            // interpreter's.
-            0x03 | 0x04 => return false,
             // ABS, MOV, NEG: the bits.
             0x05..=0x07 => {
                 self.code.local_get(EE).local_get(EE).mem(op::I32_LOAD, 2, fpr(fs));
@@ -803,8 +819,27 @@ impl Gen {
                 }
                 self.code.mem(op::I32_STORE, 2, fpr(fd));
             }
-            // RSQRT: the interpreter's (as DIV).
-            0x16 => return false,
+            // MAX, MIN: the bits ordered as signed numbers, -0 below +0.
+            0x28 | 0x29 => {
+                self.code.local_get(EE);
+                for (f, to) in [(fs, TMP), (ft, PA)] {
+                    self.code.local_get(EE).mem(op::I32_LOAD, 2, fpr(f)).local_tee(to);
+                }
+                for from in [TMP, PA] {
+                    self.code
+                        .local_get(from)
+                        .local_get(from)
+                        .i32_const(31)
+                        .op(op::I32_SHR_S)
+                        .i32_const(1)
+                        .op(op::I32_SHR_U)
+                        .op(op::I32_XOR);
+                }
+                self.code
+                    .op(if funct == 0x28 { op::I32_GT_S } else { op::I32_LT_S })
+                    .op(op::SELECT)
+                    .mem(op::I32_STORE, 2, fpr(fd));
+            }
             // MADD, MSUB (to fd); MADDA, MSUBA (to ACC): ACC ± fs×ft, the
             // product as the PS2 has it; one beyond ±max is the result
             // (negated for MSUB).
@@ -839,8 +874,8 @@ impl Gen {
             }
             // C.F; C.EQ, C.LT, C.LE: the PS2's values (as f64s) ordered.
             0x30 | 0x32 | 0x34 | 0x36 => {
-                self.code.local_get(EE).local_get(EE).mem(op::I32_LOAD, 2, fcr31);
-                self.code.i32_const(!C).op(op::I32_AND);
+                self.code.local_get(EE).local_get(EE).mem(op::I32_LOAD, 2, FCR31);
+                self.code.i32_const(!fpu::C as i32).op(op::I32_AND);
                 if funct != 0x30 {
                     self.fpu_operand(fpr(fs));
                     self.fpu_operand(fpr(ft));
@@ -851,11 +886,84 @@ impl Gen {
                     });
                     self.code.i32_const(23).op(op::I32_SHL).op(op::I32_OR);
                 }
-                self.code.mem(op::I32_STORE, 2, fcr31);
+                self.code.mem(op::I32_STORE, 2, FCR31);
             }
             _ => return false,
         }
         true
+    }
+
+    /// Compiles DIV, SQRT and RSQRT (rounded to nearest) for operands that
+    /// set no flag; the others (a divisor of 0, the root of a negative
+    /// number) are the interpreter's. False if `i` is not one.
+    fn divide(&mut self, i: u32, pc: u32, index: u32, slot: bool) -> bool {
+        let funct = i & 0x3F;
+        if i >> 21 != 0x11 << 5 | 0x10 || !matches!(funct, 0x03 | 0x04 | 0x16) {
+            return false;
+        }
+        let (ft, fs, fd) = ((i >> 16) & 31, (i >> 11) & 31, (i >> 6) & 31);
+        self.fpu_operand(fpr(ft));
+        self.code
+            .local_tee(COND_F)
+            .i64_const(0)
+            .op(F64_REINTERPRET_I64)
+            .op(match funct {
+                0x03 => F64_NE,
+                0x04 => F64_GE,
+                _ => F64_GT,
+            })
+            .hint(true)
+            .if_();
+        let held = self.held;
+        self.code
+            .local_get(EE)
+            .local_get(EE)
+            .mem(op::I32_LOAD, 2, FCR31)
+            .i32_const(!(fpu::I | fpu::D) as i32)
+            .op(op::I32_AND)
+            .mem(op::I32_STORE, 2, FCR31);
+        if funct != 0x03 {
+            self.code.local_get(COND_F).op(F64_ABS).op(F64_SQRT);
+            self.nearest();
+            if funct == 0x16 {
+                // The root as the PS2 has it: always within its range.
+                self.code
+                    .op(I64_REINTERPRET_F64)
+                    .i64_const(!0x1FFF_FFFF)
+                    .op(op::I64_AND)
+                    .op(F64_REINTERPRET_I64)
+                    .local_set(COND_F);
+            }
+        }
+        if funct != 0x04 {
+            self.fpu_operand(fpr(fs));
+            self.code.local_get(COND_F).op(F64_DIV);
+            self.nearest();
+        }
+        self.fpu_result(fpr(fd), false);
+        self.code.op(op::ELSE);
+        self.exec(i, pc, index, slot);
+        self.held = held;
+        self.code.op(op::END);
+        true
+    }
+
+    /// The f64 on the stack rounded to the PS2's precision, to nearest, as
+    /// `fpu::nearest` does (the bits below are for `f64_to_ps2` to cut).
+    fn nearest(&mut self) {
+        self.code
+            .local_tee(RES_F)
+            .op(I64_REINTERPRET_F64)
+            .i64_const(0x0FFF_FFFF)
+            .op(op::I64_ADD)
+            .local_get(RES_F)
+            .op(I64_REINTERPRET_F64)
+            .i64_const(29)
+            .op(op::I64_SHR_U)
+            .i64_const(1)
+            .op(op::I64_AND)
+            .op(op::I64_ADD)
+            .op(F64_REINTERPRET_I64);
     }
 
     /// CVT.S.W: fs's integer, as a float.
@@ -891,7 +999,7 @@ impl Gen {
         let rd = (i >> 11) & 31;
         let sa = (i >> 6) & 31;
         let Some(op) = mmi_op(i & 0x3F, sa) else {
-            return false;
+            return self.mmi_hi_lo(i);
         };
         use MmiOp::{Binary, Shift, Shuffle};
         if rd == 0 {
@@ -929,11 +1037,95 @@ impl Gen {
         true
     }
 
+    /// Pushes the 128 bits at `offset` in the `Ee`.
+    fn load128(&mut self, offset: usize) {
+        self.code.local_get(EE);
+        self.simd(simd::LOAD);
+        wasm::uleb(&mut self.code.bytes, 4);
+        wasm::uleb(&mut self.code.bytes, offset as u64);
+    }
+
+    /// Stores the vector on the stack there (the `Ee` pushed before it).
+    fn store128(&mut self, offset: usize) {
+        self.simd(simd::STORE);
+        wasm::uleb(&mut self.code.bytes, 4);
+        wasm::uleb(&mut self.code.bytes, offset as u64);
+    }
+
+    /// A shuffle of lanes of `size` bytes: 0 on the first vector's, then the
+    /// second's.
+    fn shuffle(&mut self, size: usize, map: &[u8]) {
+        let n = (16 / size) as u8;
+        let map: Vec<(u8, u8)> = map.iter().map(|&l| (l / n, l % n)).collect();
+        self.simd(simd::SHUFFLE);
+        self.code.bytes.extend_from_slice(&lanes_of(size, &map));
+    }
+
+    /// Compiles PMULTH, PMADDH and PMSUBH, and PMFHL but for its saturated
+    /// doublewords (SLW); false for the others.
+    fn mmi_hi_lo(&mut self, i: u32) -> bool {
+        let (rs, rt, rd, sa) = ((i >> 21) & 31, (i >> 16) & 31, (i >> 11) & 31, (i >> 6) & 31);
+        let (lo, hi) = (offset_of!(Ee, lo), offset_of!(Ee, hi));
+        // rd from LO and HI, in one shuffle of words.
+        let words: Option<[u8; 4]> = match (i & 0x3F, sa) {
+            (0x09, 0x10 | 0x14 | 0x1C) => {
+                // The halves' products (added to, taken from) LO's words: 0, 1,
+                // 4 and 5; HI's: 2, 3, 6 and 7.
+                for (at, map) in [(lo, [0, 1, 4, 5]), (hi, [2, 3, 6, 7])] {
+                    self.code.local_get(EE);
+                    if sa != 0x1C {
+                        self.load128(at);
+                    }
+                    for o in [simd::I32X4_EXTMUL_LOW_I16X8_S, simd::I32X4_EXTMUL_HIGH_I16X8_S] {
+                        self.get128(rs);
+                        self.get128(rt);
+                        self.simd(o);
+                    }
+                    self.shuffle(4, &map);
+                    match sa {
+                        0x10 => self.simd(simd::I32X4_ADD),
+                        0x14 => self.simd(simd::I32X4_SUB),
+                        _ => {}
+                    }
+                    self.store128(at);
+                }
+                Some([0, 4, 2, 6])
+            }
+            // LW, UW; LH; SH.
+            (0x30, 0) => Some([0, 4, 2, 6]),
+            (0x30, 1) => Some([1, 5, 3, 7]),
+            (0x30, 3 | 4) => None,
+            _ => return false,
+        };
+        if rd == 0 {
+            return true;
+        }
+        self.code.local_get(EE);
+        self.load128(lo);
+        self.load128(hi);
+        match words {
+            Some(map) => self.shuffle(4, &map),
+            None if sa == 3 => self.shuffle(2, &[0, 2, 8, 10, 4, 6, 12, 14]),
+            None => {
+                self.shuffle(4, &[0, 1, 4, 5]);
+                self.load128(lo);
+                self.load128(hi);
+                self.shuffle(4, &[2, 3, 6, 7]);
+                self.simd(simd::I16X8_NARROW_I32X4_S);
+            }
+        }
+        self.store128(gpr(rd) as usize);
+        self.held &= !(1 << rd);
+        true
+    }
+
     /// Compiles `i` if it is an integer instruction, else runs it through
     /// the interpreter.
     fn instruction(&mut self, i: u32, pc: u32, index: u32, slot: bool) {
         if self.memory(i, pc, index, slot)
             || self.unaligned(i, pc, index, slot)
+            || self.unaligned_word(i, pc, index, slot)
+            || self.divide(i, pc, index, slot)
             || self.native(i)
             || (i >> 26 == 0x1C && self.mmi(i))
         {
@@ -1035,20 +1227,7 @@ impl Gen {
             return false;
         }
         self.hold(rt);
-        self.get(rs);
-        self.code
-            .op(op::I32_WRAP_I64)
-            .i32_const(sext16(i & 0xFFFF) as i32)
-            .op(op::I32_ADD)
-            .local_tee(VA)
-            .i32_const(12)
-            .op(op::I32_SHR_U)
-            .i32_const(3)
-            .op(op::I32_SHL)
-            .mem(op::I32_LOAD, 2, self.places.direct + if write { 4 } else { 0 })
-            .local_tee(PA)
-            .hint(true)
-            .if_();
+        self.if_direct(rs, i, write);
         let held = self.held;
         let (double, shift, reg) = (self.local(DOUBLE), self.local(SHIFT), self.local(rt));
         self.code
@@ -1101,6 +1280,130 @@ impl Gen {
             self.code.mem(op::I64_STORE, 3, 0);
         } else {
             self.code.local_tee(reg).mem(op::I64_STORE, 3, gpr(rt));
+        }
+        self.code.op(op::ELSE);
+        self.exec(i, pc, index, slot);
+        self.held = held;
+        if !write {
+            self.held &= !(1 << rt);
+            self.hold(rt);
+        }
+        self.code.op(op::END);
+        true
+    }
+
+    /// The start of an unaligned access: VA its address, and, if its page is
+    /// in memory's places, PA where that is.
+    fn if_direct(&mut self, rs: u32, i: u32, write: bool) {
+        self.get(rs);
+        self.code
+            .op(op::I32_WRAP_I64)
+            .i32_const(sext16(i & 0xFFFF) as i32)
+            .op(op::I32_ADD)
+            .local_tee(VA)
+            .i32_const(12)
+            .op(op::I32_SHR_U)
+            .i32_const(3)
+            .op(op::I32_SHL)
+            .mem(op::I32_LOAD, 2, self.places.direct + if write { 4 } else { 0 })
+            .local_tee(PA)
+            .hint(true)
+            .if_();
+    }
+
+    /// Compiles LWL, LWR, SWL and SWR, as `unaligned`.
+    fn unaligned_word(&mut self, i: u32, pc: u32, index: u32, slot: bool) -> bool {
+        let (rs, rt) = ((i >> 21) & 31, (i >> 16) & 31);
+        let (left, write) = match i >> 26 {
+            0x22 => (true, false),
+            0x26 => (false, false),
+            0x2A => (true, true),
+            0x2E => (false, true),
+            _ => return false,
+        };
+        if rt == 0 {
+            return false;
+        }
+        self.hold(rt);
+        self.if_direct(rs, i, write);
+        let held = self.held;
+        // PA: the word's place; VA: the shift, in bits.
+        self.code
+            .local_get(PA)
+            .local_get(VA)
+            .i32_const(-4)
+            .op(op::I32_AND)
+            .op(op::I32_ADD)
+            .local_set(PA);
+        self.code
+            .local_get(VA)
+            .i32_const(3)
+            .op(op::I32_AND)
+            .i32_const(3)
+            .op(op::I32_SHL)
+            .local_set(VA);
+        // Shifted up or down by the shift, or by 24 less it.
+        let by = |g: &mut Self, o: u8, rest: bool| {
+            if rest {
+                g.code.i32_const(24).local_get(VA).op(op::I32_SUB);
+            } else {
+                g.code.local_get(VA);
+            }
+            g.code.op(o);
+        };
+        let word = |g: &mut Self| {
+            g.code.local_get(PA).mem(op::I32_LOAD, 2, 0);
+        };
+        let reg = |g: &mut Self| {
+            g.get(rt);
+            g.code.op(op::I32_WRAP_I64);
+        };
+        // What stays, of the register (loads) or the word (stores).
+        if write {
+            self.code.local_get(PA);
+            word(self);
+        } else {
+            reg(self);
+        }
+        let (mask, o) = if left == write {
+            (0xFFFF_FF00_u32, op::I32_SHL)
+        } else {
+            (0x00FF_FFFF, op::I32_SHR_U)
+        };
+        self.code.i32_const(mask as i32);
+        by(self, o, !left);
+        self.code.op(op::I32_AND);
+        // And the other's bytes.
+        if write {
+            reg(self);
+        } else {
+            word(self);
+        }
+        by(self, if left == write { op::I32_SHR_U } else { op::I32_SHL }, left);
+        self.code.op(op::I32_OR);
+        if write {
+            self.code.mem(op::I32_STORE, 2, 0);
+        } else if left {
+            self.code.local_set(TMP);
+            self.set(rt, |g| {
+                g.code.local_get(TMP).op(op::I64_EXTEND_I32_S);
+            });
+        } else {
+            // LWR keeps the upper 32 bits, unless it loads the whole word.
+            self.code.local_set(TMP);
+            self.set(rt, |g| {
+                g.get(rt);
+                g.code
+                    .i64_const(0xFFFF_FFFF_0000_0000_u64 as i64)
+                    .op(op::I64_AND)
+                    .local_get(TMP)
+                    .op(op::I64_EXTEND_I32_U)
+                    .op(op::I64_OR)
+                    .local_get(TMP)
+                    .op(op::I64_EXTEND_I32_S)
+                    .local_get(VA)
+                    .op(op::SELECT);
+            });
         }
         self.code.op(op::ELSE);
         self.exec(i, pc, index, slot);
@@ -1419,6 +1722,25 @@ impl Gen {
                 self.get(rt);
                 self.code.op(op::I32_WRAP_I64).mem(op::I32_STORE, 2, fpr(rd));
             }
+            // CFC1 of FCR31, CTC1 to it (to the others: nothing).
+            0x11 if rs == 0x02 && rd >= 16 => self.set(rt, |g| {
+                g.code
+                    .local_get(EE)
+                    .mem(op::I64_LOAD32_S, 2, FCR31)
+                    .i64_const(i64::from(fpu::FCR31_ONES))
+                    .op(op::I64_OR);
+            }),
+            0x11 if rs == 0x06 => {
+                if rd >= 16 {
+                    self.code.local_get(EE);
+                    self.get(rt);
+                    self.code
+                        .op(op::I32_WRAP_I64)
+                        .i32_const(fpu::FCR31_WRITTEN as i32)
+                        .op(op::I32_AND)
+                        .mem(op::I32_STORE, 2, FCR31);
+                }
+            }
             // QMFC2, QMTC2 (VF0 keeps its value).
             0x12 if rs == 0x01 => {
                 if rt != 0 {
@@ -1480,6 +1802,16 @@ impl Gen {
                     Cond::Ltz(_) => op::I64_LT_S,
                     _ => op::I64_GE_S,
                 });
+            }
+            Cond::Fpu(set) => {
+                self.code
+                    .local_get(EE)
+                    .mem(op::I32_LOAD, 2, FCR31)
+                    .i32_const(fpu::C as i32)
+                    .op(op::I32_AND);
+                if !set {
+                    self.code.op(op::I32_EQZ);
+                }
             }
         }
     }

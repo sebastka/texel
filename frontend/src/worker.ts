@@ -258,7 +258,7 @@ async function startVu1Worker(ps2emu: Ps2Emulator) {
   const link = new Vu1Link(ops, records);
   ps2emu.setVu1Worker(
     (batch: Uint8Array) => link.send(batch),
-    () => link.wait(),
+    (upto?: number) => link.wait(upto),
     gsData !== undefined,
   );
 }

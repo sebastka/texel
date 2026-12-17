@@ -49,7 +49,7 @@ async function run(inWorker) {
     link = new Vu1Link(ops, records);
     emu.setVu1Worker(
       (batch) => link.send(batch),
-      () => link.wait(),
+      (upto) => link.wait(upto),
     );
   }
   const hashes = [];
