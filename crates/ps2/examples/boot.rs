@@ -288,6 +288,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             p.tty = true;
         }
     }
+    // VUDUMP=dir: VU1's programs kicking most, compiled (see the end).
+    let vu_dump = std::env::var("VUDUMP").ok();
+    if vu_dump.is_some() {
+        ps2.bus.vu1.kicks = Some(Vec::new());
+    }
     // SPLIT=1: the IOP's side apart (`texel_ps2::Loopback`), joined again
     // at the end: the state reached must be the same.
     // SPLIT=2: on a thread of its own (`threaded`), as in a browser
@@ -389,6 +394,76 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ps2.join_iop(machine);
     }
     ps2.settle();
+    // VUDUMP: each program's kicks counted, the eight most kicking
+    // compiled as VU1's worker would (prog-<start>.wasm), and VU1's code.
+    if let Some(dir) = &vu_dump {
+        ps2.bus.sync_vu1(texel_ps2::vu1q::Why::VuMemory);
+        let mut by_start = std::collections::HashMap::<u32, u64>::new();
+        let mut by_pc = std::collections::BTreeMap::<(u32, u32), u64>::new();
+        for k in ps2.bus.vu1.kicks.take().unwrap_or_default() {
+            *by_start.entry(k.start).or_default() += 1;
+            *by_pc.entry((k.start, k.pc)).or_default() += 1;
+        }
+        for ((start, pc), n) in &by_pc {
+            println!("VU1 kick from {start:#06x} at {pc:#06x}: {n}");
+        }
+        let mut top: Vec<_> = by_start.into_iter().collect();
+        top.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
+        std::fs::create_dir_all(dir)?;
+        std::fs::write(format!("{dir}/micro.bin"), &ps2.bus.vu1.micro)?;
+        let qwords = (ps2.bus.vu1.data.len() / 16) as u32;
+        for &(start, n) in top.iter().take(8) {
+            let c = texel_ps2::vu_jit::compile(&ps2.bus.vu1.micro, start, &[], qwords, 0);
+            println!(
+                "VU1 program {start:#06x}: {n} kicks, {}",
+                c.as_ref().map_or("not compiled".into(), |c| format!(
+                    "{} instructions, {} bytes",
+                    c.words.len(),
+                    c.module.len()
+                ))
+            );
+            if let Some(c) = c {
+                std::fs::write(format!("{dir}/prog-{start:04x}.wasm"), &c.module)?;
+            }
+        }
+    }
+    // EEDUMP=dir (with PCCOUNT): the blocks at the 48 most run entries
+    // (instructions run more often than the one before them), compiled
+    // into one module, `ee.wasm` there; their addresses in `ee.txt`.
+    if let (Ok(dir), Some(counts)) = (std::env::var("EEDUMP"), &ps2.ee.pc_counts) {
+        std::fs::create_dir_all(&dir)?;
+        let mut entries: Vec<(u64, u32)> = counts
+            .iter()
+            .filter(|&(&pc, &n)| counts.get(&pc.wrapping_sub(4)).copied().unwrap_or(0) < n)
+            .map(|(&pc, &n)| (n, pc))
+            .collect();
+        entries.sort_unstable_by(|a, b| b.cmp(a));
+        let places = texel_ps2::ee::jit::Places {
+            direct: 0x10_0000,
+            slots: Some(0x20_0000),
+        };
+        let mut blocks = Vec::new();
+        let mut list = String::new();
+        for &(n, va) in entries.iter().take(48) {
+            let Ok(pa) = ps2.ee.cop0.translate(va, false) else {
+                continue;
+            };
+            let count = ((va | 0xFFF).wrapping_add(1).wrapping_sub(va) / 4).min(texel_ps2::ee::jit::MAX_LEN as u32 + 1);
+            let words = (0..count).map(|k| ps2.bus.read32(pa + 4 * k)).collect();
+            let src = texel_ps2::ee::jit::Source {
+                va,
+                words,
+                idle: Vec::new(),
+            };
+            if let Some(c) = texel_ps2::ee::jit::compile(&src, 0, places) {
+                list.push_str(&format!("{} {va:08x} {n} {} words\n", blocks.len(), c.words));
+                blocks.push(c);
+            }
+        }
+        let refs: Vec<_> = blocks.iter().collect();
+        std::fs::write(format!("{dir}/ee.wasm"), texel_ps2::ee::jit::batch(&refs))?;
+        std::fs::write(format!("{dir}/ee.txt"), list)?;
+    }
     let hash = ps2.save_state().iter().fold(0xCBF2_9CE4_8422_2325u64, |h, &b| {
         (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01B3)
     });

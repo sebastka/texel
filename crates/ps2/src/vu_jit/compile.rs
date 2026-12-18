@@ -182,6 +182,10 @@ const ABS: i32 = i32::MAX;
 const DENORMAL: i32 = 0x007F_FFFF;
 const ONE: i32 = 0x3F80_0000;
 
+/// Which flags go to the history (`Emitter::history`).
+const HISTORY_CLIP: u8 = 1;
+const HISTORY_ALL: u8 = 3;
+
 /// ACC's place in `Emitter::clean`.
 const ACC: usize = 32;
 /// Where VF register `r`, or ACC, is in the `Vu`.
@@ -356,18 +360,24 @@ fn needed_after(
     n: u32,
     blocks: &[Block],
     index: &BTreeMap<u32, u32>,
-    reads_flags: &impl Fn(u32) -> bool,
-) -> bool {
+    flags_read: &impl Fn(u32) -> u8,
+) -> u8 {
     let from = |pc: u32| {
-        let Some(&k) = index.get(&pc) else { return true };
+        let Some(&k) = index.get(&pc) else {
+            return HISTORY_ALL;
+        };
         let b = &blocks[k as usize];
-        (0..b.len.min(n)).any(|j| reads_flags(b.start + j))
-            || (b.len < n && needed_after(&b.end, n - b.len, blocks, index, reads_flags))
+        let here = (0..b.len.min(n)).fold(0, |h, j| h | flags_read(b.start + j));
+        if b.len < n {
+            here | needed_after(&b.end, n - b.len, blocks, index, flags_read)
+        } else {
+            here
+        }
     };
     match *end {
         End::Goto(t) => from(t),
-        End::Cond { target, next } => from(target) || from(next),
-        End::Computed | End::Done(_) | End::Stop(_) => true,
+        End::Cond { target, next } => from(target) | from(next),
+        End::Computed | End::Done(_) | End::Stop(_) => HISTORY_ALL,
     }
 }
 
@@ -467,7 +477,7 @@ pub fn compile(micro: &[u8], start: u32, entries: &[u32], qwords: u32, helper: u
             cond_early: false,
             pipe: Pipe::new(true),
             at: 0,
-            history: true,
+            history: HISTORY_ALL,
             flags_pending: 0,
             flags_before: false,
             held: [false; 33],
@@ -522,10 +532,17 @@ pub fn compile(micro: &[u8], start: u32, entries: &[u32], qwords: u32, helper: u
         uleb(&mut e.code.bytes, u64::from(n));
         // The flags of the instructions a flag instruction may read (the four
         // before it) go to the history, and those of the program's last four.
-        let reads_flags = |at: u32| {
+        // FCEQ, FCAND, FCOR and FCGET read only the clip flag's.
+        let flags_read = |at: u32| {
             let w = word_at(micro, at & wrap);
-            (w >> 32) as u32 & (1 << 31) == 0
-                && matches!(w as u32 >> 25, 0x10 | 0x12..=0x14 | 0x16..=0x18 | 0x1A..=0x1C)
+            if (w >> 32) as u32 & (1 << 31) != 0 {
+                return 0;
+            }
+            match w as u32 >> 25 {
+                0x10 | 0x12 | 0x13 | 0x1C => HISTORY_CLIP,
+                0x14 | 0x16..=0x18 | 0x1A | 0x1B => HISTORY_ALL,
+                _ => 0,
+            }
         };
         for (k, b) in group.iter().map(|&b| &blocks[b]).enumerate() {
             e.code.op(op::END);
@@ -563,8 +580,15 @@ pub fn compile(micro: &[u8], start: u32, entries: &[u32], qwords: u32, helper: u
                 let w = word_at(micro, pc);
                 words.push((pc, w));
                 e.at = k;
-                e.history = (1..=4).any(|j| k + j < b.len && reads_flags(pc + j))
-                    || (k + 4 >= b.len && needed_after(&b.end, k + 5 - b.len, &blocks, &index, &reads_flags));
+                // Read in its block, then (its last four) in those after.
+                let inside = (1..=4)
+                    .filter(|&j| k + j < b.len)
+                    .fold(0, |h, j| h | flags_read(pc + j));
+                e.history = if k + 4 >= b.len {
+                    inside | needed_after(&b.end, k + 5 - b.len, &blocks, &index, &flags_read)
+                } else {
+                    inside
+                };
                 let (upper, lower) = ((w >> 32) as u32, w as u32);
                 let ibit = upper & (1 << 31) != 0;
                 // A conditional branch first: the VI register the instruction
@@ -729,7 +753,7 @@ pub(crate) fn macro_upper(code: &mut Code, instr: u32, vu: u32) -> bool {
         cond_early: false,
         pipe: Pipe::new(false),
         at: 0,
-        history: true,
+        history: HISTORY_ALL,
         flags_pending: 0,
         flags_before: false,
         held: [false; 33],
@@ -758,10 +782,12 @@ struct Emitter {
     cond_early: bool,
     pipe: Pipe,
     /// The instruction's place in its block (the instructions run, `N`,
-    /// are counted at the block's end), and whether its flags go to
-    /// `Vu::flag_history` (where something may read them: see `compile`).
+    /// are counted at the block's end), and which of its flags go to
+    /// `Vu::flag_history` (where something may read them: see `compile`):
+    /// `HISTORY_ALL`, `HISTORY_CLIP` (only clip-flag instructions read it),
+    /// or none.
     at: u32,
-    history: bool,
+    history: u8,
     /// The block's instructions whose flags are in LAST and ACC_*, not in
     /// `Vu::mac` and `status` yet; and whether there may be others' from the
     /// blocks before (HELD says).
@@ -805,8 +831,13 @@ struct Pipe {
     now: u32,
     /// The VF results written since CYC was set: the cycle (after CYC)
     /// they are ready at, their lanes. The others' are in `Vu::vf_ready`
-    /// and `vf_mask`, ready by CYC + 3 at the latest.
+    /// and `vf_mask`, ready by `bound`.
     known: [Option<(u32, u8)>; 32],
+    /// For the others: the cycle (after CYC) they are ready by at the
+    /// latest (3 for those written before the block; after a stall worked
+    /// out at run time, where those known then were ready by). Read before
+    /// then, they are checked at run time (`Vu::vf_ready`).
+    bound: [u32; 32],
     q: QState,
     /// No EFU result is pending (`Vu::pending_p`), that is known.
     p_landed: bool,
@@ -818,6 +849,7 @@ impl Pipe {
             on,
             now: 0,
             known: [None; 32],
+            bound: [3; 32],
             q: QState::Locals,
             p_landed: false,
         }
@@ -1421,8 +1453,10 @@ impl Emitter {
         }
         // The flags, for the flag instructions four cycles later: slot
         // n % 4, and the cycle they are ready at (`Vu::flag_ready`).
-        if self.history {
-            self.history_out();
+        match self.history {
+            0 => {}
+            HISTORY_CLIP => self.history_clip_out(),
+            _ => self.history_out(),
         }
     }
 
@@ -1452,6 +1486,27 @@ impl Emitter {
             self.load_vu_i32(field(from));
             self.code.mem(op::I32_STORE, 2, history + field(f));
         }
+        self.n_now();
+        self.code.i32_const(3).op(op::I32_AND).i32_const(4).op(op::I32_MUL);
+        self.code.local_get(self.vu).op(op::I32_ADD);
+        self.cyc_plus(self.pipe.now + 4);
+        self.code.mem(op::I32_STORE, 2, field(offset_of!(Vu, flag_ready)));
+    }
+
+    /// `history_out` for clip-flag instructions only: the clip flag to
+    /// its slot (MAC's and status's there are not read; the block's last
+    /// four instructions write all of each slot again).
+    fn history_clip_out(&mut self) {
+        let size = std::mem::size_of::<Flags>() as i32;
+        self.n_now();
+        self.code.i32_const(3).op(op::I32_AND).i32_const(size).op(op::I32_MUL);
+        self.code.local_get(self.vu).op(op::I32_ADD);
+        self.load_vu_i32(field(offset_of!(Vu, clip)));
+        self.code.mem(
+            op::I32_STORE,
+            2,
+            field(offset_of!(Vu, flag_history)) + field(offset_of!(Flags, clip)),
+        );
         self.n_now();
         self.code.i32_const(3).op(op::I32_AND).i32_const(4).op(op::I32_MUL);
         self.code.local_get(self.vu).op(op::I32_ADD);
@@ -1490,7 +1545,7 @@ impl Emitter {
                         known = known.max(ready.saturating_sub(start));
                     }
                 }
-                None if start < 3 => before.push((r as u32, m)),
+                None if start < self.pipe.bound[r] => before.push((r as u32, m)),
                 None => {}
             }
         }
@@ -1534,6 +1589,13 @@ impl Emitter {
     fn rebase(&mut self) {
         let ready = field(offset_of!(Vu, vf_ready));
         let masks = field(offset_of!(Vu, vf_mask));
+        // Ready by then at the latest, after CYC moves to now (and any wait
+        // worked out at run time after: it only brings them nearer).
+        let now = self.pipe.now;
+        for r in 1..32 {
+            let by = self.pipe.known[r].map_or(self.pipe.bound[r], |(at, _)| at);
+            self.pipe.bound[r] = by.saturating_sub(now);
+        }
         for r in 1..32 {
             if let Some((at, m)) = self.pipe.known[r].take() {
                 let r = r as u32;

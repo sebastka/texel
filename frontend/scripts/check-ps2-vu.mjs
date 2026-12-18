@@ -12,6 +12,7 @@
 // second to save at, 40 by default), and saves the state there; the next
 // runs start from it. The GS draws nothing (GFX=1: in software).
 // INTERPRETED_ONLY=1 or COMPILED_ONLY=1: one console only.
+// WASM_DIR: the wasm-bindgen output to test (default src/wasm).
 import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
@@ -20,7 +21,7 @@ if (!statePath) {
   console.error("usage: node scripts/check-ps2-vu.mjs PS2-BIOS DISC.iso START.state [SECONDS]");
   process.exit(2);
 }
-const dir = fileURLToPath(new URL("../src/wasm/", import.meta.url));
+const dir = process.env.WASM_DIR ? `${process.env.WASM_DIR}/` : fileURLToPath(new URL("../src/wasm/", import.meta.url));
 const mod = await import(`${dir}texel_web_ps2.js`);
 await mod.default({ module_or_path: readFileSync(`${dir}texel_web_ps2_bg.wasm`) });
 const bios = readFileSync(biosPath);
