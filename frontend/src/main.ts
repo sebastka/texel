@@ -1437,6 +1437,14 @@ function fastToggle() {
   return button;
 }
 
+/** The player's status line: one line (see .status), all of it in its
+ * title; errors wrap, to be read whole. */
+function showStatus(status: HTMLElement, text: string, error = text.startsWith("Error")) {
+  status.textContent = text;
+  status.title = text;
+  status.classList.toggle("error", error);
+}
+
 /** A PlayStation game in the player, with the user's memory `cards` (the
  * game's last ones when not given); `roomGame`: the room's, for a guest
  * (the host's game becomes the room's when it starts one in a room). */
@@ -1689,7 +1697,7 @@ function renderPlayer(id: string, biosId: string, roomGame = false, cards: Slots
     ),
   );
   player = new Player(screen, {
-    onStatus: (s) => (status.textContent = s),
+    onStatus: (s) => showStatus(status, s),
     onPause: (p) => (pause.textContent = p ? "Resume" : "Pause"),
     onStateSaved: () => {
       if (!statesPanel.hidden) void renderStates();
@@ -1749,7 +1757,7 @@ function renderPlayer(id: string, biosId: string, roomGame = false, cards: Slots
       if (room?.isHost && room.state === "open") room.load({ game: id, bios: biosId, codes: null });
       return done;
     },
-    (e: unknown) => (status.textContent = String(e)),
+    (e: unknown) => showStatus(status, String(e), true),
   );
 }
 
@@ -1804,13 +1812,17 @@ function renderConsole(biosId: string, game?: Game, cards: Slots | null = null) 
           "details.controls",
           { open: true },
           h("summary", {}, "Controls"),
-          controlsDiagram(),
+          controlsDiagram(platform),
           platform === "ps2"
             ? h(
                 "p.controls-notes",
                 {},
-                "The PlayStation 2 is in progress: its browser runs, and games start, but many do not get far yet. " +
-                  "In a game, F5 saves a state to slot 1 and F9 loads it.",
+                "The PlayStation 2 is in progress: its browser runs, and games start, but many do not get far yet. ",
+                ...(game
+                  ? [h("span.keycap-inline", {}, "F5"), " saves a state to slot 1, ", h("span.keycap-inline", {}, "F9"), " loads it. "]
+                  : []),
+                "Gamepads work too, with the standard layout: their sticks are the DualShock 2's, pressed in for L3 and R3, " +
+                  "and their Home button is the Analog button. Buttons read as fully pressed (games asking how hard get 255).",
               )
             : h(
                 "p.controls-notes",
@@ -1823,7 +1835,7 @@ function renderConsole(biosId: string, game?: Game, cards: Slots | null = null) 
     ),
   );
   player = new Player(screen, {
-    onStatus: (s) => (status.textContent = s),
+    onStatus: (s) => showStatus(status, s),
     onPause: (p) => (pause.textContent = p ? "Resume" : "Pause"),
     onStateSaved: () => {
       if (states && !states.panel.hidden) void states.render();
@@ -1837,7 +1849,7 @@ function renderConsole(biosId: string, game?: Game, cards: Slots | null = null) 
   const p = player;
   void api.game(game.id).then(
     (detail) => p.startConsole(platform, biosId, cards ?? detail.lastCards, detail),
-    (e: unknown) => (status.textContent = `Cannot load the game: ${String(e)}`),
+    (e: unknown) => showStatus(status, `Cannot load the game: ${String(e)}`, true),
   );
 }
 

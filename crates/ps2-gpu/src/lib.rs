@@ -366,14 +366,16 @@ impl GpuGs {
                     y,
                     w,
                     first,
+                    count,
                     data: pixels,
                 } => {
                     batch.flush(&mut dispatches, &mut data, &mut self.batches);
                     let offset = data.len() as u32;
                     data.extend_from_slice(pixels);
-                    let count = pixels.len() as u32;
+                    let count = *count;
+                    let bits = texel_ps2::gs::mem::bits(*psm);
                     let mut job = Job::default();
-                    job.words[..12].copy_from_slice(&[offset, count, *first, *w, *bp, *bw, *psm, 0, *x, *y, 0, 0]);
+                    job.words[..12].copy_from_slice(&[offset, count, *first, *w, *bp, *bw, *psm, bits, *x, *y, 0, 0]);
                     // Up to 65535 groups of 64 along x, then rows of them.
                     let groups = count.div_ceil(64);
                     dispatches.push(Dispatch {

@@ -110,6 +110,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     // WAITS=1: the EE's waits skipped, as in browsers (`ee::Waits`).
     ps2.ee.waits.on = std::env::var("WAITS").is_ok_and(|v| v == "1");
+    // IOPWAITS=1: the IOP's waits alone.
+    ps2.iop_waits.on = ps2.ee.waits.on || std::env::var("IOPWAITS").is_ok_and(|v| v == "1");
     // PCCOUNT=path: how many times each EE instruction ran, saved there
     // at the end (address and count, a line each).
     if std::env::var("PCCOUNT").is_ok() {
@@ -478,6 +480,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if ps2.ee.waits.on {
         println!("EE waits: {:?} of {} cycles", ps2.ee.waits.stats, ps2.ee.cycles);
+    }
+    if ps2.iop_waits.on {
+        println!("IOP waits: {:?}", ps2.iop_waits.stats);
     }
     // IOPRAM=path: the IOP's memory, saved there (to disassemble);
     // EERAM=path: the EE's.

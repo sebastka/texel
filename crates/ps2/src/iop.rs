@@ -162,8 +162,27 @@ impl Timers {
         }
     }
 
+    /// The counts, as read now.
+    pub(crate) fn counts(&self) -> [u32; 6] {
+        std::array::from_fn(|i| self.t[i].count as u32)
+    }
+
+    /// Timer `index`'s count after `cycles` more IOP cycles and `hblanks`
+    /// more lines, when it reaches neither its target nor its end meanwhile
+    /// (then the same in any steps `advance` takes there); else `None`.
+    pub(crate) fn count_after(&self, index: usize, cycles: u64, hblanks: u64) -> Option<u32> {
+        let t = &self.t[index];
+        let ticks = match t.divider(index) {
+            Some(d) => (t.remainder + cycles) / d,
+            None => hblanks,
+        };
+        let after = t.count + ticks;
+        let reached = t.target > t.count && t.target <= after;
+        (!reached && after < Timer::width(index)).then_some(after as u32)
+    }
+
     /// The timer at an address, and the register (0: count, 4: mode, 8: target).
-    fn select(pa: u32) -> Option<(usize, u32)> {
+    pub(crate) fn select(pa: u32) -> Option<(usize, u32)> {
         match pa {
             0x1F80_1100..0x1F80_1130 => Some((((pa - 0x1F80_1100) >> 4) as usize, pa & 0xC)),
             0x1F80_1480..0x1F80_14B0 => Some((3 + ((pa - 0x1F80_1480) >> 4) as usize, pa & 0xC)),

@@ -215,6 +215,7 @@ impl Ps2Emulator {
         self.compiler = on;
         self.ps2.ee.jit = None;
         self.ps2.ee.waits.on = on;
+        self.ps2.iop_waits.on = on;
         self.ps2.iop_jit = None;
         #[cfg(target_arch = "wasm32")]
         if on {

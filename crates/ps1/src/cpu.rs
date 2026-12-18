@@ -321,6 +321,19 @@ impl Cpu {
         }
     }
 
+    /// Whether `o` is the same machine between instructions, but for time
+    /// (the cycles counted, when results are ready) and diagnostics: what
+    /// the next instructions would see and leave the same (the PS2's IOP's
+    /// waits compare passes so, see its `iop_wait`).
+    pub fn same_as(&self, o: &Cpu) -> bool {
+        (self.pc, self.next_pc, self.load, self.hi, self.lo, self.branch)
+            == (o.pc, o.next_pc, o.load, o.hi, o.lo, o.branch)
+            && self.regs == o.regs
+            && (self.sr, self.cause, self.epc, self.bad_vaddr, self.debug)
+                == (o.sr, o.cause, o.epc, o.bad_vaddr, o.debug)
+            && self.icache == o.icache
+    }
+
     /// A general-purpose register, for diagnostics.
     pub fn reg(&self, i: usize) -> u32 {
         self.regs[i & 31]

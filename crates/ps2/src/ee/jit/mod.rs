@@ -127,7 +127,7 @@ pub struct Stats {
 /// Hashes block addresses: one multiplication (the default hasher is made
 /// to resist attacks, and slow).
 #[derive(Default)]
-struct AddressHasher(u64);
+pub(crate) struct AddressHasher(u64);
 
 impl Hasher for AddressHasher {
     fn finish(&self) -> u64 {
@@ -145,7 +145,8 @@ impl Hasher for AddressHasher {
     }
 }
 
-type Map<V> = HashMap<u32, V, BuildHasherDefault<AddressHasher>>;
+/// A map by address, hashed cheaply (also the IOP's waits').
+pub(crate) type Map<V> = HashMap<u32, V, BuildHasherDefault<AddressHasher>>;
 
 /// A compiled block in the dispatch cache (`len`: the instructions it
 /// needs left to start), and the mapping it was looked up with.

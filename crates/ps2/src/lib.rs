@@ -16,6 +16,7 @@ pub mod gs;
 pub mod intc;
 pub mod iop;
 pub mod iop_printf;
+pub mod iop_wait;
 
 /// The PlayStation's core, whose CPU is the IOP (and whose compiler compiles
 /// it, see `Ps2::iop_jit`).
@@ -72,6 +73,9 @@ pub struct Ps2 {
     #[serde(skip)]
     pub iop_jit: Option<Box<texel_ps1::jit::Jit<iop::IopBus>>>,
     slices: u64,
+    /// The IOP's waits (see `iop_wait`): none between runs.
+    #[serde(skip)]
+    pub iop_waits: iop_wait::Waits,
     /// The IOP's count of time (see `IopClock`), when it runs here.
     #[serde(skip)]
     iop_clock: IopClock,
@@ -159,6 +163,7 @@ impl Ps2 {
             iop_printf: None,
             iop_jit: None,
             slices: 0,
+            iop_waits: iop_wait::Waits::default(),
             iop_clock: IopClock::default(),
             iop_reply: None,
             input: Vec::new(),
@@ -491,6 +496,7 @@ impl Ps2 {
             printf: &mut self.iop_printf,
             ran: &mut self.iop_ran,
             slices: &mut self.slices,
+            waits: &mut self.iop_waits,
         };
         self.iop_reply = Some(side.epoch(msg));
     }
@@ -558,6 +564,7 @@ pub struct IopMachine {
     pub ran: u64,
     printf: Option<iop_printf::IopPrintf>,
     slices: u64,
+    pub waits: iop_wait::Waits,
 }
 
 /// The IOP's side apart, run in turn (each epoch as its message comes,
@@ -660,6 +667,7 @@ impl IopMachine {
             printf: &mut self.printf,
             ran: &mut self.ran,
             slices: &mut self.slices,
+            waits: &mut self.waits,
         }
     }
 }
@@ -678,6 +686,7 @@ impl Ps2 {
             ran: self.iop_ran,
             printf: self.iop_printf.take(),
             slices: self.slices,
+            waits: std::mem::take(&mut self.iop_waits),
         };
         // What the EE's side still reads there: the console's region.
         self.bus.iop.cdvd.region = machine.bus.cdvd.region.clone();
@@ -695,6 +704,7 @@ impl Ps2 {
         self.iop_ran = machine.ran;
         self.iop_printf = machine.printf;
         self.slices = machine.slices;
+        self.iop_waits = machine.waits;
         self.bus.sif.settle(&mut self.bus.iop.sif);
     }
 }
@@ -713,6 +723,7 @@ pub struct IopSide<'a> {
     pub printf: &'a mut Option<iop_printf::IopPrintf>,
     pub ran: &'a mut u64,
     pub slices: &'a mut u64,
+    pub waits: &'a mut iop_wait::Waits,
 }
 
 impl IopSide<'_> {
@@ -734,6 +745,10 @@ impl IopSide<'_> {
             self.bus.sif.now = k;
             self.slice(msg.timing);
         }
+        // The run's last exchange: out of any wait (none between runs).
+        if msg.slices == 0 {
+            self.settle(*self.slices + 1);
+        }
         let mut reply = self.bus.sif.give();
         for (k, pad) in self.bus.sio2.pads.iter().enumerate().take(2) {
             reply.pads[k] = (pad.analog, pad.rumble);
@@ -745,56 +760,30 @@ impl IopSide<'_> {
     /// through the SIF, its timers and the video timing's interrupts;
     /// `timing`: the frame's, as `Bus::timing` gives it.
     fn slice(&mut self, timing: (u64, u64, u64)) {
-        *self.budget += (SLICE / iop::IOP_CLOCK_DIVIDER) as i64;
-        let mut first = true;
         // Counted with diagnostics off too: it is saved.
         *self.slices += 1;
+        let now = *self.slices;
         if let Some(p) = self.printf {
             if self.slices.is_multiple_of(20_000) {
                 p.scan(&self.bus.ram);
             }
             p.now = *self.slices;
         }
-        while *self.budget > 0 {
-            // Compiled blocks, after the slice's first step (which may
-            // take an interrupt and find the idle loop): the rest of the
-            // budget, at most, as the steps below would run it (one
-            // after the other: nothing else runs between steps).
-            if !first
-                && self.printf.is_none()
-                && let Some(jit) = self.jit
-            {
-                self.bus.pending = 0;
-                self.bus.deadline = (*self.budget).min(i64::from(u32::MAX)) as u32;
-                if jit.run_chained(self.cpu, self.bus, |_| true) {
-                    let n = self.bus.pending;
-                    *self.ran += u64::from(n);
-                    *self.budget -= i64::from(n);
-                    continue;
-                }
-            }
-            self.bus.pc = self.cpu.pc;
-            if let Some(p) = self.printf {
-                p.check(self.cpu, &self.bus.ram);
-            }
-            // A cycle an instruction: the PlayStation's memory waits
-            // (`Cpu::step`'s count) would make the IOP about four times
-            // slower in its kernel's interrupt paths, and starve its
-            // low-priority threads under heavy RPC traffic (Jak X's
-            // ISO thread behind DBCMAN's pad server; see D103).
-            let next = self.cpu.pc.wrapping_add(4);
-            self.cpu.step(self.bus);
-            if let Some(jit) = self.jit {
-                jit.natural = self.cpu.pc != next;
-            }
-            *self.ran += 1;
-            *self.budget -= 1;
-            // After a first step (which takes a pending interrupt), the
-            // idle loop's time passes without running it.
-            if first && self.idle() {
-                *self.budget = (*self.budget).min(0);
-            }
-            first = false;
+        // In a wait, its passes not run; or looking for one, one by one.
+        let (held, looking, watch) = if self.waits.on {
+            self.wait_slice(now, timing)
+        } else {
+            (false, false, false)
+        };
+        if !held {
+            *self.budget += (SLICE / iop::IOP_CLOCK_DIVIDER) as i64;
+        }
+        // Looking for a wait, or one found before: the IOP watched where
+        // it goes (apart: the usual way is as it was without waits).
+        if watch {
+            self.run_watched(now, timing, looking);
+        } else {
+            self.run_budget::<false>(now, timing, false);
         }
         while self.bus.pump_sif1() | self.bus.pump_sif0() {}
         let (cycles, hblanks, blank) = self.clock.advance(SLICE, timing);
@@ -807,9 +796,83 @@ impl IopSide<'_> {
         }
     }
 
+    /// The slice's budget run, wait looked for (`run_budget`).
+    #[inline(never)]
+    fn run_watched(&mut self, now: u64, timing: (u64, u64, u64), looking: bool) {
+        self.run_budget::<true>(now, timing, looking);
+    }
+
+    /// Runs the IOP for the slice's budget; `WATCH`: where it goes looked
+    /// at for a wait (`looking`: its instructions run one by one).
+    #[inline(always)]
+    fn run_budget<const WATCH: bool>(&mut self, now: u64, timing: (u64, u64, u64), looking: bool) {
+        let mut first = true;
+        while *self.budget > 0 {
+            // Compiled blocks, after the slice's first step (which may
+            // take an interrupt and find the idle loop): the rest of the
+            // budget, at most, as the steps below would run it (one
+            // after the other: nothing else runs between steps). Not
+            // while looking for a wait (stopped at the last one's anchor).
+            if !first
+                && !(WATCH && looking)
+                && self.printf.is_none()
+                && let Some(jit) = self.jit
+            {
+                self.bus.pending = 0;
+                self.bus.deadline = (*self.budget).min(i64::from(u32::MAX)) as u32;
+                let ran = if WATCH {
+                    chained_apart(jit, self.cpu, self.bus)
+                } else {
+                    jit.run_chained(self.cpu, self.bus, |_| true)
+                };
+                if ran {
+                    let n = self.bus.pending;
+                    *self.ran += u64::from(n);
+                    *self.budget -= i64::from(n);
+                    continue;
+                }
+            }
+            if WATCH && self.at_known(now, timing) {
+                break;
+            }
+            self.bus.pc = self.cpu.pc;
+            if let Some(p) = self.printf {
+                p.check(self.cpu, &self.bus.ram);
+            }
+            // A cycle an instruction: the PlayStation's memory waits
+            // (`Cpu::step`'s count) would make the IOP about four times
+            // slower in its kernel's interrupt paths, and starve its
+            // low-priority threads under heavy RPC traffic (Jak X's
+            // ISO thread behind DBCMAN's pad server; see D103).
+            let next = self.cpu.pc.wrapping_add(4);
+            if WATCH {
+                step_apart(self.cpu, self.bus);
+            } else {
+                self.cpu.step(self.bus);
+            }
+            if let Some(jit) = self.jit {
+                jit.natural = self.cpu.pc != next;
+            }
+            *self.ran += 1;
+            *self.budget -= 1;
+            // After a first step (which takes a pending interrupt), the
+            // idle loop's time passes without running it.
+            if first && self.idle() {
+                *self.budget = (*self.budget).min(0);
+                self.waits.idled = true;
+            }
+            first = false;
+            // Where a jump took it: a wait's anchor, maybe.
+            if WATCH && self.cpu.pc != next && self.looked(now, timing) {
+                break;
+            }
+        }
+    }
+
     /// The EE reaching into the IOP's side: its RAM (at 0x1C000000), the
     /// CDVD's registers (bytes).
     pub fn access(&mut self, access: sif::Access) -> u128 {
+        self.settle(*self.slices + 1);
         match access {
             sif::Access::Read { pa, width } if (0x1F40_2000..0x1F40_2040).contains(&pa) => (0..u32::from(width).min(4))
                 .fold(0u128, |acc, i| {
@@ -848,6 +911,19 @@ impl IopSide<'_> {
         let to_itself = 0x0800_0000 | ((jump & 0x0FFF_FFFF) >> 2);
         self.bus.fetch(jump) == to_itself && self.bus.fetch(jump.wrapping_add(4)) == 0
     }
+}
+
+/// The IOP's step and compiled run, for `IopSide::run_watched`: apart, so
+/// that the usual way has them inlined as it had (the step through another
+/// bus type: compiled apart).
+#[inline(never)]
+fn step_apart(cpu: &mut Cpu, bus: &mut iop::IopBus) {
+    cpu.step(&mut iop_wait::Watched(bus));
+}
+
+#[inline(never)]
+fn chained_apart(jit: &mut texel_ps1::jit::Jit<iop::IopBus>, cpu: &mut Cpu, bus: &mut iop::IopBus) -> bool {
+    jit.run_chained(cpu, bus, |_| true)
 }
 
 /// The IOP's count of time, apart from the EE's (`Bus::advance`) and kept

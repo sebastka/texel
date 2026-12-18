@@ -577,17 +577,9 @@ impl Gs {
                 && !(bpp == 32 && (dpsm == psm::CT24 || dpsm == psm::Z24))
                 && (h - t.y) * w - t.x >= n
             {
-                let mask = if bpp == 32 {
-                    u128::from(u32::MAX)
-                } else {
-                    (1u128 << bpp) - 1
-                };
-                let mut pixels = [0u32; 32];
-                for (k, p) in pixels[..n as usize].iter_mut().enumerate() {
-                    *p = ((q >> (bpp as usize * k)) & mask) as u32;
-                }
                 let index = t.y * w + t.x;
-                self.record_pixels((dbp, dbw, dpsm, dx, dy, w), index, pixels[..n as usize].iter().copied());
+                let words = (0..4).map(|k| (q >> (32 * k)) as u32);
+                self.record_words((dbp, dbw, dpsm, dx, dy, w), index, words);
                 let t = &mut self.transfer;
                 t.x += n;
                 while t.x >= w {
@@ -635,17 +627,14 @@ impl Gs {
                 continue;
             }
             let n = 128 / bpp;
-            let mask = if bpp == 32 {
-                u128::from(u32::MAX)
-            } else {
-                (1u128 << bpp) - 1
-            };
             let index = t.y * w + t.x;
-            let pixels = qwords[k..k + m].iter().flat_map(|q| {
-                let q = u128::from_le_bytes(*q);
-                (0..n).map(move |j| ((q >> (bpp * j)) & mask) as u32)
-            });
-            self.record_pixels((dbp, dbw, dpsm, dx, dy, w), index, pixels);
+            let words = qwords[k..k + m]
+                .as_flattened()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| u32::from_le_bytes(*b));
+            self.record_words((dbp, dbw, dpsm, dx, dy, w), index, words);
             // Where `write_image` leaves it after each: still under way
             // (`fits` counted whole quadwords left).
             let t = &mut self.transfer;
@@ -688,13 +677,8 @@ impl Gs {
             && (h - t.y) * w - t.x >= n
         {
             let index = t.y * w + t.x;
-            let mask = if bpp == 32 {
-                u64::from(u32::MAX)
-            } else {
-                (1u64 << bpp) - 1
-            };
-            let values = (0..n).map(|k| ((data >> (bpp * k)) & mask) as u32);
-            self.record_pixels((dbp, dbw, dpsm, dx, dy, w), index, values);
+            let words = [data as u32, (data >> 32) as u32].into_iter();
+            self.record_words((dbp, dbw, dpsm, dx, dy, w), index, words);
             let t = &mut self.transfer;
             t.x += n;
             while t.x >= w {

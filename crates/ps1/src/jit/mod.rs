@@ -230,6 +230,8 @@ pub struct Jit<B: JitBus = Bus> {
     pub natural: bool,
     /// Where blocks find one another (`JitBus::FLAT`).
     slots: Box<[Slot]>,
+    /// Where compiled code stops, its block not run (`set_stop`).
+    stop: Option<u32>,
     pub stats: Stats,
 }
 
@@ -243,7 +245,24 @@ impl<B: JitBus> Jit<B> {
             this_frame: 0,
             natural: true,
             slots: vec![NO_SLOT; SLOTS].into_boxed_slice(),
+            stop: None,
             stats: Stats::default(),
+        }
+    }
+
+    /// Compiled code stops at `pc` (a block's first instruction), the CPU
+    /// left there for its caller to look at (the PS2's IOP: whether it
+    /// waits there, see its `iop_wait`); `None`: nowhere.
+    pub fn set_stop(&mut self, pc: Option<u32>) {
+        if self.stop == pc {
+            return;
+        }
+        self.stop = pc;
+        if let Some(pc) = pc {
+            let slot = &mut self.slots[slot_of(pc)];
+            if slot.pc == pc {
+                *slot = NO_SLOT;
+            }
         }
     }
 
@@ -263,7 +282,9 @@ impl<B: JitBus> Jit<B> {
 
     /// Runs the block at the CPU's pc, if there is one it may start
     /// (compiling it when it is hot): whether it ran. Its cycles are in
-    /// `bus.pending` then, as `step`'s would be.
+    /// `bus.pending` then, as `step`'s would be. (Inlined where it is
+    /// called: the PS2's IOP has two ways to `run_chained`.)
+    #[inline(always)]
     pub fn run(&mut self, cpu: &mut Cpu, bus: &mut B) -> bool {
         let Some(cause) = cpu.plain_start(bus.irq_active()) else {
             return false;
@@ -366,6 +387,9 @@ impl<B: JitBus> Jit<B> {
     /// may run (`cause`: the CPU's, see `Cpu::plain_start`): whether it
     /// ran; `None`: no block compiled there.
     fn call(&mut self, cpu: &mut Cpu, bus: &mut B, pc: u32, cause: u32) -> Option<bool> {
+        if self.stop == Some(pc) {
+            return None;
+        }
         if B::FLAT {
             let slot = self.slots[slot_of(pc)];
             if slot.pc == pc {

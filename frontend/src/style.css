@@ -155,10 +155,24 @@ nav {
   gap: 6px;
 }
 
+/* The player's status (fps, time per frame...): one line whatever its
+ * length, which changes every second. Its room in the bar is fixed (it
+ * takes what the buttons leave, at least 26ch), so the buttons wrap the
+ * same way whatever it says, and the screen under the bar stays put. The
+ * whole text is in its title when cut. */
 .status {
   color: var(--muted);
   font-variant-numeric: tabular-nums;
-  min-width: 10ch;
+  flex: 1 1 0;
+  min-width: min(100%, 26ch);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Errors are read whole: the game has stopped anyway. */
+.status.error {
+  white-space: normal;
 }
 
 button,
@@ -882,6 +896,22 @@ table.tracks td {
   stroke-width: 1.5;
 }
 
+.controls-diagram .pad-stick-well {
+  fill: var(--surface);
+  stroke: var(--border);
+  stroke-width: 1.5;
+}
+
+.controls-diagram .pad-stick {
+  fill: var(--surface-2);
+  stroke: var(--border);
+  stroke-width: 1.5;
+}
+
+.controls-diagram .pad-led {
+  fill: #e0605b;
+}
+
 .controls-diagram .pad-arrow {
   fill: var(--muted);
 }
@@ -1168,27 +1198,29 @@ input.switch:disabled {
 
 /* --- Player layout ----------------------------------------------------------------- */
 
-/* The screen and its controls, with the room's chat on the right (below
- * the screen on narrow screens). */
+/* The screen and its controls, with the room's chat on the right when
+ * there is one shown (below the screen on narrow screens). Players without
+ * a chat (the PlayStation 2's, the consoles') have no .room-side at all:
+ * one column, not a hidden one's room. */
 .player-body {
   display: grid;
-  grid-template-columns: minmax(0, calc((100vh - 170px) * 4 / 3)) 300px;
+  grid-template-columns: minmax(0, calc((100vh - 170px) * 4 / 3));
   grid-template-areas:
-    "stage side"
-    "controls side"
-    "codes side";
+    "stage"
+    "controls"
+    "codes";
   justify-content: center;
   align-items: start;
   gap: 10px 16px;
   width: 100%;
 }
 
-.player-body:has(> .room-side[hidden]) {
-  grid-template-columns: minmax(0, calc((100vh - 170px) * 4 / 3));
+.player-body:has(> .room-side:not([hidden])) {
+  grid-template-columns: minmax(0, calc((100vh - 170px) * 4 / 3)) 300px;
   grid-template-areas:
-    "stage"
-    "controls"
-    "codes";
+    "stage side"
+    "controls side"
+    "codes side";
 }
 
 .player-body > .controls {
@@ -1253,7 +1285,7 @@ input.switch:disabled {
 
 @media (max-width: 1000px) {
   .player-body,
-  .player-body:has(> .room-side[hidden]) {
+  .player-body:has(> .room-side:not([hidden])) {
     grid-template-columns: minmax(0, 1fr);
     grid-template-areas:
       "stage"

@@ -677,7 +677,8 @@ fn draw(
 }
 
 // Host to local transfer: job.a = (data offset, count, first pixel, w),
-// job.b = (bp, bw, psm, 0), job.c = (x, y, 0, 0).
+// job.b = (bp, bw, psm, bits a pixel), job.c = (x, y, 0, 0). The pixels
+// packed as they came: 4, 8, 16 or 32 bits each, from the words' low bits.
 @compute @workgroup_size(64)
 fn pixels(@builtin(global_invocation_id) id: vec3<u32>) {
     let n = id.x + id.y * 65535u * 64u;
@@ -686,7 +687,11 @@ fn pixels(@builtin(global_invocation_id) id: vec3<u32>) {
     let w = max(job.a.w, 1u);
     let x = (job.c.x + index % w) % 2048u;
     let y = (job.c.y + index / w) % 2048u;
-    mem_write(job.b.z, job.b.x, job.b.y, x, y, data[job.a.x + n]);
+    let bits = job.b.w;
+    let at = n * bits;
+    var v = data[job.a.x + (at >> 5u)];
+    if (bits < 32u) { v = (v >> (at & 31u)) & ((1u << bits) - 1u); }
+    mem_write(job.b.z, job.b.x, job.b.y, x, y, v);
 }
 
 // Local to local: job.a = (sbp, sbw, spsm, w), job.b = (dbp, dbw, dpsm, h),

@@ -86,10 +86,11 @@ impl Recording {
                     y,
                     w,
                     first,
+                    count,
                     data,
                 } => {
                     out.push(TAG_PIXELS);
-                    u32s(out, &[*bp, *bw, *psm, *x, *y, *w, *first, data.len() as u32]);
+                    u32s(out, &[*bp, *bw, *psm, *x, *y, *w, *first, *count, data.len() as u32]);
                     u32s(out, data);
                 }
                 Command::Copy {
@@ -160,7 +161,7 @@ impl Recording {
                     }
                 }
                 TAG_PIXELS => {
-                    let [bp, bw, psm, x, y, w, first, len] = r.u32s::<8>()?;
+                    let [bp, bw, psm, x, y, w, first, count, len] = r.u32s::<9>()?;
                     let len = len as usize;
                     if r.0.len() < 4 * len {
                         return None;
@@ -180,6 +181,7 @@ impl Recording {
                         y,
                         w,
                         first,
+                        count,
                         data,
                     }
                 }
@@ -387,7 +389,9 @@ pub enum Command {
         vertices: Vertices,
     },
     /// Pixels written by a host to local transfer, in raster order over a
-    /// rectangle, from pixel `first` of it.
+    /// rectangle, from pixel `first` of it: `count` of them, packed as they
+    /// came, `bits(psm)` bits each from the words' low bits up (a 4-bit
+    /// texture an eighth of the words one a pixel would take).
     Pixels {
         bp: u32,
         bw: u32,
@@ -396,6 +400,7 @@ pub enum Command {
         y: u32,
         w: u32,
         first: u32,
+        count: u32,
         data: Vec<u32>,
     },
     /// A local to local transfer.
@@ -462,33 +467,69 @@ impl Gs {
         index: u32,
         values: impl Iterator<Item = u32>,
     ) {
-        let (bp, bw, psm, x, y, w) = target;
-        if let Some(Command::Pixels {
-            bp: b,
-            bw: bwl,
-            psm: p,
-            x: xl,
-            y: yl,
-            w: wl,
-            first,
-            data,
-        }) = self.commands.last_mut()
-            && (*b, *bwl, *p, *xl, *yl, *wl) == (bp, bw, psm, x, y, w)
-            && *first + data.len() as u32 == index
-        {
-            data.extend(values);
+        let bits = super::mem::bits(target.2);
+        let mask = if bits == 32 { u32::MAX } else { (1 << bits) - 1 };
+        let (count, data) = self.pixels_at(target, index);
+        for v in values {
+            let at = *count * bits;
+            if at.is_multiple_of(32) {
+                data.push(v & mask);
+            } else {
+                *data.last_mut().expect("a word begun") |= (v & mask) << (at % 32);
+            }
+            *count += 1;
+        }
+    }
+
+    /// Records transferred words, packed as they came (`bits(psm)` bits a
+    /// pixel), from pixel `index` on: copied as they are while the pixels
+    /// before them filled whole words, as they do but after a transfer's
+    /// odd pixel (in 24 bits, or a lone one).
+    pub(super) fn record_words(
+        &mut self,
+        target: (u32, u32, u32, u32, u32, u32),
+        index: u32,
+        words: impl Iterator<Item = u32> + Clone,
+    ) {
+        let bits = super::mem::bits(target.2);
+        let (count, data) = self.pixels_at(target, index);
+        if (*count * bits).is_multiple_of(32) {
+            let before = data.len();
+            data.extend(words.clone());
+            *count += (data.len() - before) as u32 * (32 / bits);
             return;
         }
-        self.commands.push(Command::Pixels {
-            bp,
-            bw,
-            psm,
-            x,
-            y,
-            w,
-            first: index,
-            data: values.collect(),
-        });
+        let mask = if bits == 32 { u32::MAX } else { (1 << bits) - 1 };
+        let values = words.flat_map(move |w| (0..32 / bits).map(move |k| (w >> (bits * k)) & mask));
+        self.record_pixels(target, index, values);
+    }
+
+    /// The last command's pixel count and words when pixel `index` of
+    /// `target` continues it, else a new command's.
+    fn pixels_at(&mut self, target: (u32, u32, u32, u32, u32, u32), index: u32) -> (&mut u32, &mut Vec<u32>) {
+        let (bp, bw, psm, x, y, w) = target;
+        let continues = matches!(
+            self.commands.last(),
+            Some(Command::Pixels { bp: b, bw: bwl, psm: p, x: xl, y: yl, w: wl, first, count, .. })
+                if (*b, *bwl, *p, *xl, *yl, *wl) == (bp, bw, psm, x, y, w) && *first + *count == index
+        );
+        if !continues {
+            self.commands.push(Command::Pixels {
+                bp,
+                bw,
+                psm,
+                x,
+                y,
+                w,
+                first: index,
+                count: 0,
+                data: Vec::new(),
+            });
+        }
+        match self.commands.last_mut() {
+            Some(Command::Pixels { count, data, .. }) => (count, data),
+            _ => unreachable!("pixels just found or pushed"),
+        }
     }
 
     /// Commands recorded so far (diagnostics).
@@ -542,6 +583,70 @@ impl Gs {
 mod tests {
     use super::*;
 
+    /// Pixels recorded one at a time, a run at a time or as packed words,
+    /// at any pixel of a word: packed back as they would be one at a time,
+    /// in every size (a new command where they do not continue the last).
+    #[test]
+    fn pixels_packed_as_they_came() {
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move |n: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % u64::from(n)) as u32
+        };
+        for psm in [0x00, 0x01, 0x02, 0x13, 0x14, 0x1B, 0x24, 0x2C, 0x31] {
+            let bits = super::super::mem::bits(psm);
+            let mask = if bits == 32 { u32::MAX } else { (1 << bits) - 1 };
+            for _ in 0..200 {
+                let mut gs = Gs::default();
+                let target = (5, 2, psm, 3, 4, 64);
+                let mut expected = Vec::new();
+                let first = next(100);
+                let mut index = first;
+                for _ in 0..next(12) + 1 {
+                    let before = expected.len();
+                    match next(3) {
+                        0 => {
+                            let v = next(u32::MAX);
+                            gs.record_pixel(target, index, v);
+                            expected.push(v & mask);
+                        }
+                        1 => {
+                            let vs: Vec<u32> = (0..next(9)).map(|_| next(u32::MAX)).collect();
+                            gs.record_pixels(target, index, vs.iter().copied());
+                            expected.extend(vs.iter().map(|v| v & mask));
+                        }
+                        _ => {
+                            let ws: Vec<u32> = (0..next(6)).map(|_| next(u32::MAX) ^ next(4) << 30).collect();
+                            gs.record_words(target, index, ws.iter().copied());
+                            for w in &ws {
+                                expected.extend((0..32 / bits).map(|k| (w >> (bits * k)) & mask));
+                            }
+                        }
+                    }
+                    index += (expected.len() - before) as u32;
+                }
+                // Elsewhere: a command of its own.
+                gs.record_pixel(target, index + 1, 1);
+                let commands = gs.take_commands().commands;
+                let Some(Command::Pixels {
+                    first: f, count, data, ..
+                }) = commands.first()
+                else {
+                    panic!("pixels recorded");
+                };
+                assert_eq!((*f, *count as usize), (first, expected.len()), "{psm:#x}");
+                let back: Vec<u32> = (0..*count)
+                    .map(|n| (data[(n * bits / 32) as usize] >> (n * bits % 32)) & mask)
+                    .collect();
+                assert_eq!(back, expected, "{psm:#x}");
+                assert_eq!(data.len(), (expected.len() * bits as usize).div_ceil(32), "{psm:#x}");
+                assert_eq!(commands.len(), 2, "{psm:#x}");
+            }
+        }
+    }
+
     /// What `encode` writes, `decode` reads back the same: every kind of
     /// command, and the register sets.
     #[test]
@@ -582,6 +687,7 @@ mod tests {
                 y: 5,
                 w: 6,
                 first: 7,
+                count: 24,
                 data: vec![8, 9, u32::MAX],
             },
             Command::Copy {
