@@ -481,6 +481,9 @@ pub struct Vu {
     pub(crate) vf_ready: [u32; 32],
     #[serde(skip)]
     pub(crate) vf_mask: [u32; 32],
+    /// `cycle` when `vf_ready` was last brought near it (`run_here`).
+    #[serde(skip)]
+    vf_since: u32,
     branch: Option<u32>,
     /// The VI register the last instruction wrote, and its value before:
     /// a conditional branch right after it still reads that one (the
@@ -592,6 +595,7 @@ impl Vu {
             cycle: 0,
             vf_ready: [0; 32],
             vf_mask: [0; 32],
+            vf_since: 0,
             branch: None,
             vi_before: ViBefore::default(),
             paused: None,
@@ -617,8 +621,16 @@ impl Vu {
         (self.data.len() / 16) as u32
     }
 
+    /// Quadword `qaddr`'s byte offset, wrapped: data memory is 4 or 16 KiB,
+    /// a power of two (a mask, not a division: VIF's UNPACKs write
+    /// megabytes a frame).
+    fn q_at(&self, qaddr: u32) -> usize {
+        debug_assert!(self.qwords().is_power_of_two());
+        ((qaddr & (self.qwords() - 1)) * 16) as usize
+    }
+
     pub fn read_q(&self, qaddr: u32) -> [u32; 4] {
-        let at = ((qaddr % self.qwords()) * 16) as usize;
+        let at = self.q_at(qaddr);
         std::array::from_fn(|k| {
             u32::from_le_bytes(self.data[at + 4 * k..at + 4 * k + 4].try_into().unwrap_or_default())
         })
@@ -627,13 +639,13 @@ impl Vu {
     /// Lane `k` (0: x) of data quadword `qaddr`.
     #[inline]
     pub fn write_lane(&mut self, qaddr: u32, k: usize, v: u32) {
-        let at = ((qaddr % self.qwords()) * 16) as usize + 4 * k;
+        let at = self.q_at(qaddr) + 4 * k;
         self.data[at..at + 4].copy_from_slice(&v.to_le_bytes());
     }
 
     /// A whole data quadword (wrapped).
     pub fn write_vec(&mut self, qaddr: u32, v: [u32; 4]) {
-        let at = ((qaddr % self.qwords()) * 16) as usize;
+        let at = self.q_at(qaddr);
         let mut b = [0u8; 16];
         for (k, w) in v.iter().enumerate() {
             b[4 * k..4 * k + 4].copy_from_slice(&w.to_le_bytes());
@@ -642,7 +654,7 @@ impl Vu {
     }
 
     pub fn write_q(&mut self, qaddr: u32, v: [u32; 4], mask: u32) {
-        let at = ((qaddr % self.qwords()) * 16) as usize;
+        let at = self.q_at(qaddr);
         for (k, w) in v.iter().enumerate() {
             if mask & (8 >> k) != 0 {
                 self.data[at + 4 * k..at + 4 * k + 4].copy_from_slice(&w.to_le_bytes());
@@ -751,6 +763,17 @@ impl Vu {
         }
         self.pc = pc & self.wrap();
         self.start = self.pc;
+        // Once every 2^30 cycles, the results ready long ago made ready
+        // now: 2^31 cycles on, the count wrapping, one would seem pending
+        // again and stall about as long (a program is far shorter).
+        if self.cycle.wrapping_sub(self.vf_since) >= 1 << 30 {
+            for r in 1..32 {
+                if (self.vf_ready[r].wrapping_sub(self.cycle) as i32) < 0 {
+                    self.vf_ready[r] = self.cycle;
+                }
+            }
+            self.vf_since = self.cycle;
+        }
         self.kicked = 0;
         self.trace.clear();
         self.trace_snapshot.clear();
@@ -1577,6 +1600,29 @@ mod tests {
         assert_eq!(vu.vf[3], f([11.0, 22.0, 33.0, 44.0]));
         assert_eq!(vu.vf[4], f([10.0, 20.0, 30.0, 40.0]));
         assert_eq!(vu.steps, 3);
+    }
+
+    /// A result ready long ago stays ready: 2^31 cycles on, the cycle
+    /// count wrapped, the pair reading it does not stall (`run_here`).
+    #[test]
+    fn results_ready_long_ago_stay_ready() {
+        // ADD.xyzw vf3, vf1, vf2 (E bit), then a NOP in the delay slot.
+        let add = (0xF << 21) | (2 << 16) | (1 << 11) | (3 << 6) | 0x28 | E;
+        let mut vu = run(&[(add, LNOP), (NOP, LNOP)], |vu| {
+            vu.cycle = 1000;
+            vu.vf_ready[1] = 1004;
+            vu.vf_mask[1] = 0xF;
+        });
+        // Pending then: the pair waited for it.
+        assert_eq!(vu.cycle, 1000 + 4 + 2);
+        let (mut gif, mut gs) = (Gif::default(), Gs::default());
+        for _ in 0..3 {
+            // Other programs ran meanwhile: 2^30 cycles, then as many again.
+            vu.cycle = vu.cycle.wrapping_add((1 << 30) + 7);
+            let before = vu.cycle;
+            vu.run(0, &mut gif, &mut gs);
+            assert_eq!(vu.cycle.wrapping_sub(before), 2);
+        }
     }
 
     #[test]

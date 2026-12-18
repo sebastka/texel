@@ -29,7 +29,10 @@ scope.onmessage = (e: MessageEvent<ToVu1>) => {
       // through it).
       scope.postMessage("ready");
       // Blocks this worker for good: it waits on the pipe between batches.
-      serve(ops, records, (batch) => vu1.process(batch), gsData ? { pipe: gsData, last: () => vu1.gsData() } : undefined);
+      serve(ops, records, (batch) => vu1.process(batch), gsData ? { pipe: gsData, last: () => vu1.gsData() } : undefined, {
+        room: (length) => vu1.room(length),
+        run: (length) => vu1.processRoom(length),
+      });
     })
     .catch((err: unknown) => {
       fail(records);

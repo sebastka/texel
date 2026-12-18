@@ -604,6 +604,61 @@ impl Gs {
         self.write_reg(reg::HWREG, (q >> 64) as u64);
     }
 
+    /// `write_image` for each quadword, the whole ones that fit recorded
+    /// in one go (the same commands: megabytes a second of path 3's
+    /// textures in Kya).
+    pub(crate) fn write_images(&mut self, qwords: &[[u8; 16]]) {
+        let mut k = 0;
+        while k < qwords.len() {
+            let fast = self.transfer.active
+                && self.transfer_log.is_none()
+                && self.reg_log.is_none()
+                && !self.rendering.software()
+                && self.rendering.records();
+            let (dbp, dbw, dpsm, dx, dy, w, h) = self.transfer_target();
+            let bpp = bits(dpsm);
+            let t = &self.transfer;
+            let fits = if fast
+                && w > 0
+                && h > 0
+                && matches!(bpp, 4 | 8 | 16 | 32)
+                && !(bpp == 32 && (dpsm == psm::CT24 || dpsm == psm::Z24))
+            {
+                (((h - t.y) * w - t.x) / (128 / bpp)) as usize
+            } else {
+                0
+            };
+            let m = fits.min(qwords.len() - k);
+            if m == 0 {
+                self.write_image(u128::from_le_bytes(qwords[k]));
+                k += 1;
+                continue;
+            }
+            let n = 128 / bpp;
+            let mask = if bpp == 32 {
+                u128::from(u32::MAX)
+            } else {
+                (1u128 << bpp) - 1
+            };
+            let index = t.y * w + t.x;
+            let pixels = qwords[k..k + m].iter().flat_map(|q| {
+                let q = u128::from_le_bytes(*q);
+                (0..n).map(move |j| ((q >> (bpp * j)) & mask) as u32)
+            });
+            self.record_pixels((dbp, dbw, dpsm, dx, dy, w), index, pixels);
+            // Where `write_image` leaves it after each: still under way
+            // (`fits` counted whole quadwords left).
+            let t = &mut self.transfer;
+            let x = t.x + m as u32 * n;
+            t.y += x / w;
+            t.x = x % w;
+            if t.y >= h {
+                t.active = false;
+            }
+            k += m;
+        }
+    }
+
     fn hwreg(&mut self, data: u64) {
         if !self.transfer.active {
             return;

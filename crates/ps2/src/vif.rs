@@ -97,7 +97,7 @@ impl VuSink for Direct<'_> {
     }
 
     fn write_micro(&mut self, at: u32, word: u32) {
-        let at = at as usize % self.vu.micro.len();
+        let at = at as usize & (self.vu.micro.len() - 1);
         self.vu.micro[at..at + 4].copy_from_slice(&word.to_le_bytes());
         self.vu.micro_gen += 1;
     }
@@ -368,14 +368,16 @@ impl Vif {
                 if k == 0 {
                     return 0;
                 }
-                let len = vu.micro_len();
+                // Micro memory is 4 or 16 KiB: wrapped with a mask.
+                let wrap = vu.micro_len() - 1;
+                debug_assert!(vu.micro_len().is_power_of_two());
                 if vu.values() {
                     for (j, &w) in words[..k].iter().enumerate() {
-                        vu.write_micro((at + 4 * j as u32) % len, w);
+                        vu.write_micro((at + 4 * j as u32) & wrap, w);
                     }
                 }
                 // As word by word: the address wrapped before each word.
-                let last = (at + 4 * (k as u32 - 1)) % len;
+                let last = (at + 4 * (k as u32 - 1)) & wrap;
                 self.pending = if left as usize > k {
                     Pending::Mpg(left - k as u32, last + 4)
                 } else {

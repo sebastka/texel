@@ -99,8 +99,39 @@ impl Gif {
     /// Quadwords on a path, as bytes (from VU1's engine).
     pub(crate) fn write_bytes(&mut self, path: usize, bytes: &[u8], gs: &mut Gs) {
         let Some(f) = self.forward.as_mut() else {
-            for q in bytes.as_chunks::<16>().0 {
-                self.write(path, u128::from_le_bytes(*q), gs);
+            let qwords = bytes.as_chunks::<16>().0;
+            let mut k = 0;
+            while k < qwords.len() {
+                // PACKED data, not recorded: the packet's quadwords in this
+                // run in one loop, as `write` takes them (megabytes a
+                // frame from VU1, in the GS's worker).
+                let p = self.paths[path];
+                if p.nloop != 0 && p.format == 0 && self.capture.is_none() {
+                    let n = ((p.nloop * p.nreg - p.index) as usize).min(qwords.len() - k);
+                    self.path = path;
+                    self.qwords[path] += n as u64;
+                    for q in &qwords[k..k + n] {
+                        let p = &mut self.paths[path];
+                        let desc = ((p.regs >> (4 * p.index)) & 15) as u8;
+                        Self::advance(p);
+                        self.packed(desc, u128::from_le_bytes(*q), gs);
+                    }
+                    k += n;
+                    continue;
+                }
+                // IMAGE data, not recorded: the packet's in this run, as
+                // `write` takes them.
+                if p.nloop != 0 && p.format >= 2 && self.capture.is_none() {
+                    let n = (p.nloop as usize).min(qwords.len() - k);
+                    self.path = path;
+                    self.qwords[path] += n as u64;
+                    self.paths[path].nloop -= n as u32;
+                    gs.write_images(&qwords[k..k + n]);
+                    k += n;
+                    continue;
+                }
+                self.write(path, u128::from_le_bytes(qwords[k]), gs);
+                k += 1;
             }
             return;
         };
@@ -146,6 +177,14 @@ impl Gif {
                 // IMAGE data, passed whole.
                 let n = (p.nloop as usize).min(len - k);
                 p.nloop -= n as u32;
+                k += n;
+                continue;
+            }
+            if p.nloop != 0 && p.format == 0 && !(0..p.nreg).any(|i| (p.regs >> (4 * i)) & 15 == 0xE) {
+                // PACKED data without A+D: nothing to see in it, passed
+                // whole too (megabytes a frame from VU1).
+                let n = (p.nloop as usize * p.nreg as usize - p.index as usize).min(len - k);
+                Self::advance_by(p, n as u32);
                 k += n;
                 continue;
             }
@@ -336,6 +375,13 @@ impl Gif {
         }
     }
 
+    /// `advance` `n` times, in PACKED mode (`n` within the packet).
+    fn advance_by(p: &mut Path, n: u32) {
+        let left = p.nloop * p.nreg - p.index - n;
+        p.nloop = left.div_ceil(p.nreg);
+        p.index = p.nloop * p.nreg - left;
+    }
+
     /// A PACKED register write.
     fn packed(&mut self, desc: u8, q: u128, gs: &mut Gs) {
         let w = |k: u32| ((q >> (32 * k)) as u32) as u64;
@@ -441,6 +487,124 @@ impl Gif {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Following a stream in runs (PACKED data without A+D skipped whole)
+    /// sees the same A+D writes, and leaves the same paths, as following it
+    /// a quadword at a time; and so does sending it to a GS in runs.
+    #[test]
+    fn follow_runs_as_quadwords() {
+        let mut seed = 7u64;
+        let mut rnd = |n: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) % n
+        };
+        for _ in 0..2000 {
+            let mut stream: Vec<u128> = Vec::new();
+            for _ in 0..1 + rnd(6) {
+                let nloop = rnd(5) as u128;
+                let format = [0, 0, 0, 1, 2][rnd(5) as usize] as u128;
+                let nreg = rnd(16) as u128;
+                let mut regs = 0u128;
+                for i in 0..16 {
+                    let r = if rnd(6) == 0 { 0xE } else { rnd(14) as u128 + 1 };
+                    regs |= r << (4 * i);
+                }
+                stream.push(nloop | format << 58 | nreg << 60 | regs << 64);
+                let n = match format {
+                    0 => nloop * if nreg == 0 { 16 } else { nreg },
+                    1 => (nloop * if nreg == 0 { 16 } else { nreg }).div_ceil(2),
+                    _ => nloop,
+                };
+                for _ in 0..n {
+                    let r = [reg::SIGNAL, reg::FINISH, reg::LABEL, 0x10][rnd(4) as usize];
+                    stream.push(u128::from(r) << 64 | u128::from(rnd(1 << 30)));
+                }
+            }
+            let (mut one, mut runs) = (Gif::default(), Gif::default());
+            let (mut seen_one, mut seen_runs) = (Vec::new(), Vec::new());
+            for &q in &stream {
+                one.follow(0, q, &mut |r, v| seen_one.push((r, v)));
+            }
+            let mut k = 0;
+            while k < stream.len() {
+                let n = (1 + rnd(9) as usize).min(stream.len() - k);
+                let bytes: Vec<u8> = stream[k..k + n].iter().flat_map(|q| q.to_le_bytes()).collect();
+                runs.follow_bytes(0, &bytes, &mut |r, v| seen_runs.push((r, v)));
+                k += n;
+            }
+            assert_eq!(seen_one, seen_runs);
+            // Sent to a GS: the same, in runs or a quadword at a time.
+            let (mut gif_one, mut gif_runs) = (Gif::default(), Gif::default());
+            let (mut gs_one, mut gs_runs) = (Gs::default(), Gs::default());
+            for &q in &stream {
+                gif_one.write(0, q, &mut gs_one);
+            }
+            let mut k = 0;
+            while k < stream.len() {
+                let n = (1 + rnd(9) as usize).min(stream.len() - k);
+                let bytes: Vec<u8> = stream[k..k + n].iter().flat_map(|q| q.to_le_bytes()).collect();
+                gif_runs.write_bytes(0, &bytes, &mut gs_runs);
+                k += n;
+            }
+            let state = |gif: &Gif, gs: &Gs| postcard::to_stdvec(&(gif, gs)).expect("to memory");
+            assert!(state(&gif_one, &gs_one) == state(&gif_runs, &gs_runs));
+            let (a, b) = (one.paths[0], runs.paths[0]);
+            assert_eq!(
+                (a.nloop, a.nreg, a.regs, a.format, a.index, a.eop),
+                (b.nloop, b.nreg, b.regs, b.format, b.index, b.eop)
+            );
+        }
+    }
+
+    /// Image data sent to a recording GS in runs (`Gs::write_images`)
+    /// records the same pixels, and leaves the same transfer, as a quadword
+    /// at a time: transfers of every width, in packets cut anywhere, some
+    /// longer than the transfer.
+    #[test]
+    fn images_in_runs_as_quadwords() {
+        let mut seed = 11u64;
+        let mut rnd = |n: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) % n
+        };
+        for _ in 0..1000 {
+            let psm = [0x00u64, 0x01, 0x02, 0x0A, 0x13, 0x14][rnd(6) as usize];
+            let (w, h) = (1 + rnd(40), 1 + rnd(12));
+            let ad = |r: u8, v: u64| u128::from(r) << 64 | u128::from(v);
+            let mut stream = vec![
+                4 | 1u128 << 60 | 0xEu128 << 64,
+                ad(reg::BITBLTBUF, rnd(64) << 32 | (1 + rnd(4)) << 48 | psm << 56),
+                ad(reg::TRXPOS, rnd(64) << 32 | rnd(64) << 48),
+                ad(reg::TRXREG, w | h << 32),
+                ad(reg::TRXDIR, 0),
+            ];
+            for _ in 0..1 + rnd(4) {
+                let nloop = 1 + rnd(40);
+                stream.push(u128::from(nloop) | 2u128 << 58);
+                for _ in 0..nloop {
+                    stream.push(u128::from(rnd(1 << 62)) << 64 | u128::from(rnd(1 << 62)) << 2);
+                }
+            }
+            let mut gs_one = Gs::default();
+            gs_one.rendering = crate::gs::Rendering::Record;
+            let mut gs_runs = Gs::default();
+            gs_runs.rendering = crate::gs::Rendering::Record;
+            let (mut gif_one, mut gif_runs) = (Gif::default(), Gif::default());
+            for &q in &stream {
+                gif_one.write(0, q, &mut gs_one);
+            }
+            let mut k = 0;
+            while k < stream.len() {
+                let n = (1 + rnd(30) as usize).min(stream.len() - k);
+                let bytes: Vec<u8> = stream[k..k + n].iter().flat_map(|q| q.to_le_bytes()).collect();
+                gif_runs.write_bytes(0, &bytes, &mut gs_runs);
+                k += n;
+            }
+            let state = |gif: &Gif, gs: &Gs| postcard::to_stdvec(&(gif, gs)).expect("to memory");
+            assert!(state(&gif_one, &gs_one) == state(&gif_runs, &gs_runs));
+            assert_eq!(gs_one.take_commands().commands, gs_runs.take_commands().commands);
+        }
+    }
 
     /// Recording an XGKICK reads only the tags: the same quadwords as
     /// sending them one by one.

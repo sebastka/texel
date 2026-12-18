@@ -437,6 +437,17 @@ impl Bus {
         }
     }
 
+    /// RAM written at `pa`: compiled code from its line is checked again.
+    #[inline]
+    fn wrote_ram(&mut self, pa: u32) {
+        let line = pa / CODE_LINE as u32;
+        let (word, bit) = ((line / 64) as usize, 1u64 << (line % 64));
+        if self.code_lines[word] & bit != 0 {
+            self.code_lines[word] &= !bit;
+            self.written_code.push(line);
+        }
+    }
+
     pub fn read<const N: usize>(&mut self, pa: u32) -> [u8; N] {
         let pa = pa & !(N as u32 - 1);
         if (0x1100_8000..0x1101_0000).contains(&pa) {
@@ -492,12 +503,7 @@ impl Bus {
             ));
         }
         if (pa as usize) < RAM_SIZE {
-            let line = pa / CODE_LINE as u32;
-            let (word, bit) = ((line / 64) as usize, 1u64 << (line % 64));
-            if self.code_lines[word] & bit != 0 {
-                self.code_lines[word] &= !bit;
-                self.written_code.push(line);
-            }
+            self.wrote_ram(pa);
         }
         // The BIOS is read-only.
         if (0x1FC0_0000..0x2000_0000).contains(&pa) {
@@ -754,7 +760,7 @@ impl Bus {
             IPU_CTRL => self.ipu.read_ctrl(),
             IPU_BP => self.ipu.read_bp(),
             IPU_TOP | IPU_TOP_HI => {
-                let mut ipu = std::mem::take(&mut self.ipu);
+                let mut ipu = std::mem::replace(&mut self.ipu, crate::ipu::Ipu::bare());
                 let (top, short) = ipu.read_top(&mut || self.ipu_pull());
                 self.ipu = ipu;
                 if pa == IPU_TOP { top } else { u32::from(short) << 31 }
@@ -1109,7 +1115,7 @@ impl Bus {
     /// Runs the IPU's command as far as its input goes, feeds its input FIFO
     /// from DMA channel 4, drains its output to channel 3; its interrupt.
     fn run_ipu(&mut self) {
-        let mut ipu = std::mem::take(&mut self.ipu);
+        let mut ipu = std::mem::replace(&mut self.ipu, crate::ipu::Ipu::bare());
         if let Some(t) = ipu.trace.as_mut() {
             t.frame = self.frames;
         }
@@ -1385,6 +1391,29 @@ impl Bus {
                 self.vif1_run(base, qwc);
                 continue;
             }
+            // The scratchpad's, to or from memory, in a loop of their own
+            // (not with a diagnostic watching writes).
+            if (ch == 8 || ch == 9)
+                && self.value_watch.is_none()
+                && self.addr_watch.is_none()
+                && self.ipu_watch.is_empty()
+            {
+                let stride = if interleave { (skip, run) } else { (0, 0) };
+                if self.spr_run(ch, base, qwc, stride, &mut in_run) > 0 {
+                    continue;
+                }
+            }
+            // Path 3's from memory (not the memory FIFO's ring), in a
+            // loop of its own.
+            if ch == 2 && self.mfifo_drain().is_none() {
+                let madr = self.reg(base + MADR);
+                if madr & 0x8000_0000 == 0 && Self::dma_address(madr) as usize + 16 * qwc as usize <= RAM_SIZE {
+                    if self.gif_run(base, madr, qwc, chain) {
+                        return;
+                    }
+                    continue;
+                }
+            }
             let madr = self.mfifo_addr(ch, self.reg(base + MADR));
             let mfifo_fill = ch == 8 && self.mfifo_drain().is_some();
             let q = if ch == 8 {
@@ -1452,6 +1481,72 @@ impl Bus {
         {
             self.run_dma(drain);
         }
+    }
+
+    /// The scratchpad's channel `ch` (8: from it, 9: to it): `qwc`
+    /// quadwords between SADR and memory at MADR, as `run_dma`'s loop takes
+    /// them one at a time (megabytes a second in Jak and Daxter), without
+    /// its checks for each. `stride`: interleave mode's (skip, run), and
+    /// `in_run` its count. With the memory FIFO on, channel 8 fills its
+    /// ring. Stops before a quadword out of RAM (the scratchpad's own
+    /// address): how many it moved.
+    fn spr_run(&mut self, ch: u32, base: u32, qwc: u32, stride: (u32, u32), in_run: &mut u32) -> u32 {
+        let (skip, run) = stride;
+        let ring = ch == 8 && self.mfifo_drain().is_some();
+        let (rbor, rbsr) = (self.reg(D_RBOR), self.reg(D_RBSR));
+        let in_ring = |a: u32| if ring { (a & rbsr) | rbor } else { a };
+        let mut madr = self.reg(base + MADR);
+        let mut sadr = self.reg(base + 0x80);
+        let mut done = 0;
+        while done < qwc && in_ring(madr) & 0x8000_0000 == 0 {
+            let at = Self::dma_address(in_ring(madr)) as usize;
+            let s = (sadr & 0x3FF0) as usize;
+            if ch == 8 {
+                let (ram, spr) = (&mut self.ram, &self.scratchpad);
+                ram[at..at + 16].copy_from_slice(&spr[s..s + 16]);
+                self.wrote_ram(at as u32);
+            } else {
+                self.scratchpad[s..s + 16].copy_from_slice(&self.ram[at..at + 16]);
+            }
+            sadr = sadr.wrapping_add(16) & 0x3FF0;
+            madr = in_ring(madr.wrapping_add(16));
+            if run > 0 {
+                *in_run += 1;
+                if *in_run == run {
+                    *in_run = 0;
+                    madr = madr.wrapping_add(16 * skip);
+                }
+            }
+            done += 1;
+        }
+        if done > 0 {
+            self.regs.insert(base + MADR, madr);
+            self.regs.insert(base + QWC, qwc - done);
+            self.regs.insert(base + 0x80, sadr);
+        }
+        done
+    }
+
+    /// Path 3's `qwc` quadwords at `madr` in memory, as `run_dma`'s loop
+    /// takes them one at a time (megabytes a second in Kya), without its
+    /// checks for each: whether a paced path 3 stopped at the end of its
+    /// packet group.
+    fn gif_run(&mut self, base: u32, madr: u32, qwc: u32, chain: bool) -> bool {
+        let start = Self::dma_address(madr) as usize;
+        for k in 0..qwc {
+            let at = start + 16 * k as usize;
+            let q = u128::from_le_bytes(self.ram[at..at + 16].try_into().expect("16 bytes"));
+            let (from, left) = (madr.wrapping_add(16 * k), qwc - k - 1);
+            self.regs.insert(base + MADR, from.wrapping_add(16));
+            self.regs.insert(base + QWC, left);
+            self.gs.dma_source = from;
+            self.path3_seen = true;
+            self.path3(q);
+            if self.path3_paced && self.gif.at_eop(2) && (left != 0 || (chain && !self.chain_end[2])) {
+                return true;
+            }
+        }
+        false
     }
 
     /// `qwc` quadwords from VIF1's MADR, to VIF1 in one call rather than one

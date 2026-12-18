@@ -655,7 +655,7 @@ struct JsVu1 {
 }
 
 impl texel_ps2::vu1q::Vu1Backend for JsVu1 {
-    fn send(&mut self, batch: Vec<u8>) {
+    fn send(&mut self, batch: &mut Vec<u8>) {
         // A view of this module's memory where the batch is, not a copy
         // (an address and a length, as the pictures: no unsafe code):
         // `Vu1Link.send` copies it into the pipe at once and runs no
@@ -854,6 +854,8 @@ fn memory_view(bytes: &[u8]) -> js_sys::Uint8Array {
 #[wasm_bindgen]
 pub struct Vu1Worker {
     engine: texel_ps2::vu1q::Vu1Engine,
+    /// Where the next batch is copied to, straight from the pipe (`room`).
+    input: Vec<u8>,
 }
 
 #[wasm_bindgen]
@@ -862,6 +864,7 @@ impl Vu1Worker {
     pub fn new() -> Vu1Worker {
         Self {
             engine: Default::default(),
+            input: Vec::new(),
         }
     }
 
@@ -885,6 +888,23 @@ impl Vu1Worker {
     /// here meanwhile; valid until the next batch).
     pub fn process(&mut self, batch: &[u8]) -> js_sys::Uint8Array {
         let records = self.engine.process_in_place(batch);
+        memory_view(records)
+    }
+
+    /// Room for a batch of `length` bytes, in this memory: the pipe copies
+    /// it there, then `processRoom` runs it (one copy instead of two,
+    /// megabytes a frame). Valid until the next call into this.
+    pub fn room(&mut self, length: usize) -> js_sys::Uint8Array {
+        if self.input.len() < length {
+            self.input.resize(length, 0);
+        }
+        memory_view(&self.input[..length])
+    }
+
+    /// `process` for the batch `room` holds.
+    #[wasm_bindgen(js_name = processRoom)]
+    pub fn process_room(&mut self, length: usize) -> js_sys::Uint8Array {
+        let records = self.engine.process_in_place(&self.input[..length]);
         memory_view(records)
     }
 
@@ -993,7 +1013,18 @@ impl GsWorker {
                     let data = f
                         .call2(&JsValue::NULL, &first.into(), &upto.into())
                         .map_err(|e| format!("VU1's data: {e:?}"))?;
-                    Ok(data.unchecked_into::<js_sys::Uint8Array>().to_vec())
+                    // The batches' data, in parts (`Vu1Data::take`), copied
+                    // once.
+                    let parts: js_sys::Array = data.unchecked_into();
+                    let parts: Vec<js_sys::Uint8Array> = parts.iter().map(JsCast::unchecked_into).collect();
+                    let mut out = vec![0; parts.iter().map(|p| p.length() as usize).sum()];
+                    let mut at = 0;
+                    for p in &parts {
+                        let n = p.length() as usize;
+                        p.copy_to(&mut out[at..at + n]);
+                        at += n;
+                    }
+                    Ok(out)
                 };
                 texel_ps2::vu1q::replay_forwarded(stream, &mut self.gif, &mut self.gs, &mut vu1)
                     .map_err(|e| JsError::new(&e))?;

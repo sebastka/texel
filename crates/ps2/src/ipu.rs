@@ -813,11 +813,21 @@ impl Trace {
 
 impl Default for Ipu {
     fn default() -> Self {
+        let mut ipu = Self::bare();
+        ipu.dec.iq = [DEFAULT_INTRA.to_vec(), vec![16; 64]];
+        ipu
+    }
+}
+
+impl Ipu {
+    /// An IPU without its quantiser matrices, allocating nothing: to stand
+    /// in for the one running (`Bus::run_ipu`, many times a frame).
+    pub(crate) fn bare() -> Self {
         Self {
             dec: Decoder {
                 ctrl: 0,
                 dc: [128; 3],
-                iq: [DEFAULT_INTRA.to_vec(), vec![16; 64]],
+                iq: [Vec::new(), Vec::new()],
                 vq: [0; 16],
                 th: [0; 2],
             },

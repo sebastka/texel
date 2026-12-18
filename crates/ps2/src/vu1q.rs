@@ -376,8 +376,10 @@ pub fn replay_forwarded(
 /// VU1 elsewhere: runs the batches it is given, in order, while the EE
 /// goes on, and gives back what they recorded.
 pub trait Vu1Backend {
-    /// A batch of operations, to run.
-    fn send(&mut self, batch: Vec<u8>);
+    /// A batch of operations, to run: taken (`std::mem::take`) or copied;
+    /// the queue keeps what is left for its room (a batch is about
+    /// 64 KiB, grown again each time otherwise).
+    fn send(&mut self, batch: &mut Vec<u8>);
     /// Waits for the batches sent to have run: what they recorded, in
     /// order.
     fn wait(&mut self) -> Vec<u8>;
@@ -576,8 +578,8 @@ impl Thread {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Vu1Backend for Thread {
-    fn send(&mut self, batch: Vec<u8>) {
-        self.to.send(batch).expect("VU1's thread stopped");
+    fn send(&mut self, batch: &mut Vec<u8>) {
+        self.to.send(std::mem::take(batch)).expect("VU1's thread stopped");
         self.sent += 1;
     }
 
@@ -722,10 +724,11 @@ impl Vu1Queue {
         if let Some(b) = self.backend.as_mut()
             && !self.ops.is_empty()
         {
-            let batch = self.ops.take();
+            let mut batch = self.ops.take();
             self.stats.bytes += batch.len() as u64;
             self.stats.batches += 1;
-            b.send(batch);
+            b.send(&mut batch);
+            self.ops.reuse(batch);
             self.sent = true;
         }
     }
@@ -1207,8 +1210,8 @@ mod tests {
     }
 
     impl Vu1Backend for Local {
-        fn send(&mut self, batch: Vec<u8>) {
-            let records = self.engine.process_in_place(&batch).to_vec();
+        fn send(&mut self, batch: &mut Vec<u8>) {
+            let records = self.engine.process_in_place(batch).to_vec();
             self.records.extend(records);
             self.sent += 1;
             if self.split {
@@ -1235,8 +1238,8 @@ mod tests {
     }
 
     impl Vu1Backend for Late {
-        fn send(&mut self, batch: Vec<u8>) {
-            self.batches.push(batch);
+        fn send(&mut self, batch: &mut Vec<u8>) {
+            self.batches.push(std::mem::take(batch));
         }
         fn wait(&mut self) -> Vec<u8> {
             self.waits.set(self.waits.get() + 1);
