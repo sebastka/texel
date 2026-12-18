@@ -133,8 +133,8 @@ export function controlsDiagram(model: PadModel = "ps1"): SVGSVGElement {
     el("path", {
       class: "pad-body",
       d: ps2
-        ? "M 250 80 H 470 C 530 80 552 112 557 152 C 566 205 560 252 522 258 C 494 261 476 248 464 238 " +
-          "C 452 229 430 236 360 236 C 290 236 268 229 256 238 C 244 248 226 261 198 258 " +
+        ? "M 250 80 H 470 C 530 80 552 112 557 152 C 566 205 560 252 522 258 C 492 262 474 244 464 230 " +
+          "C 454 218 424 220 360 220 C 296 220 266 218 256 230 C 246 244 228 262 198 258 " +
           "C 160 252 154 205 163 152 C 168 112 190 80 250 80 Z"
         : "M 250 80 H 470 C 530 80 552 112 557 152 C 566 205 560 252 522 258 C 488 262 470 236 456 206 " +
           "C 442 178 410 170 360 170 C 310 170 278 178 264 206 C 250 236 232 262 198 258 " +
@@ -149,15 +149,15 @@ export function controlsDiagram(model: PadModel = "ps1"): SVGSVGElement {
       [417, "R3"],
     ] as const) {
       svg.append(
-        el("circle", { class: "pad-stick-well", cx: x, cy: 198, r: 23 }),
-        el("circle", { class: "pad-stick", cx: x, cy: 198, r: 16 }),
-        el("text", { class: "pad-legend small", x, y: 201, "text-anchor": "middle" }, label),
+        el("circle", { class: "pad-stick-well", cx: x, cy: 186, r: 22 }),
+        el("circle", { class: "pad-stick", cx: x, cy: 186, r: 15 }),
+        el("text", { class: "pad-legend small", x, y: 189, "text-anchor": "middle" }, label),
       );
     }
     svg.append(
-      el("circle", { class: "pad-button", cx: 360, cy: 172, r: 7 }),
-      el("circle", { class: "pad-led", cx: 360, cy: 158, r: 2.5 }),
-      el("text", { class: "pad-legend small", x: 360, y: 190, "text-anchor": "middle" }, "ANALOG"),
+      el("circle", { class: "pad-button", cx: 360, cy: 176, r: 7 }),
+      el("circle", { class: "pad-led", cx: 360, cy: 162, r: 2.5 }),
+      el("text", { class: "pad-legend small", x: 360, y: 196, "text-anchor": "middle" }, "ANALOG"),
     );
   }
 
