@@ -166,10 +166,10 @@ mod tests {
                 for write in [false, true] {
                     let want = match c.translate(va, write) {
                         Ok(pa) if pa < RAM_SIZE as u32 && !(write && bus.has_code(pa / PAGE)) => {
-                            (ram as u32 + pa).wrapping_sub(va)
+                            (ram as u32).wrapping_add(pa).wrapping_sub(va)
                         }
                         Ok(pa) if (SCRATCHPAD..SCRATCHPAD + 0x4000).contains(&pa) => {
-                            (scratchpad as u32 + pa - SCRATCHPAD).wrapping_sub(va)
+                            (scratchpad as u32).wrapping_add(pa - SCRATCHPAD).wrapping_sub(va)
                         }
                         _ => 0,
                     };
