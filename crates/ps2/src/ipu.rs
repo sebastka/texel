@@ -101,6 +101,7 @@ impl<'a> Bits<'a> {
     }
 
     /// The next `n` bits (32 at most), not consumed.
+    #[inline(always)]
     fn peek(&mut self, n: u32) -> Step<u32> {
         if n == 0 {
             return Ok(0);
@@ -126,6 +127,7 @@ impl<'a> Bits<'a> {
 
     /// Has words `at` and `at + 1` in hand: 64 bits at a time, 128-bit
     /// shifts being slow in WebAssembly.
+    #[inline(never)]
     fn load(&mut self, at: u64) {
         let word = |k: usize| {
             let q = self.input.get(k / 2).copied().unwrap_or(0);
@@ -143,7 +145,18 @@ impl<'a> Bits<'a> {
     /// The next `n` bits as `peek`, but when fewer are there (the end of
     /// what was sent), those there, followed by zeros: the bits and how
     /// many are real.
+    #[inline(always)]
     fn peek_partial(&mut self, n: u32) -> Step<(u32, u32)> {
+        if self.pos + u64::from(n) <= self.end {
+            return self.peek(n).map(|v| (v, n));
+        }
+        self.peek_end(n)
+    }
+
+    /// `peek_partial` near the end of what was sent.
+    #[cold]
+    #[inline(never)]
+    fn peek_end(&mut self, n: u32) -> Step<(u32, u32)> {
         match self.peek(n) {
             Err(Halt::Stall) => {
                 let have = (self.input.len() as u64 * 128)
@@ -158,12 +171,14 @@ impl<'a> Bits<'a> {
         }
     }
 
+    #[inline(always)]
     fn skip(&mut self, n: u32) -> Step<()> {
         self.ensure(n)?;
         self.pos += u64::from(n);
         Ok(())
     }
 
+    #[inline(always)]
     fn get(&mut self, n: u32) -> Step<u32> {
         let v = self.peek(n)?;
         self.pos += u64::from(n);
@@ -208,6 +223,7 @@ impl Vlc {
     /// own bits: one at the very end of what was sent decodes without
     /// waiting for more (Sitting Ducks' movies end a transfer on a short
     /// code, and send the next only once the macroblock is out).
+    #[inline(always)]
     fn read(&self, b: &mut Bits) -> Step<Option<(i32, u32)>> {
         let (bits, have) = b.peek_partial(self.bits)?;
         let (len, value) = self.table[bits as usize];
@@ -660,17 +676,26 @@ fn idct(f: &[i32; 64], lo: i32, hi: i32) -> [i32; 64] {
             })
         })
     });
-    // Rows, then columns.
+    // Rows, then columns. Rows of zeros (most of them) are left out of
+    // both: their terms are zeros, which change no sum.
     let mut tmp = [0f64; 64];
+    let mut rows = [0usize; 8];
+    let mut n = 0;
     for v in 0..8 {
+        if f[v * 8..v * 8 + 8].iter().all(|&a| a == 0) {
+            continue;
+        }
+        rows[n] = v;
+        n += 1;
         for x in 0..8 {
             tmp[v * 8 + x] = (0..8).map(|u| c[x][u] * f64::from(f[v * 8 + u])).sum();
         }
     }
+    let rows = &rows[..n];
     let mut out = [0i32; 64];
     for y in 0..8 {
         for x in 0..8 {
-            let s: f64 = (0..8).map(|v| c[y][v] * tmp[v * 8 + x]).sum();
+            let s: f64 = rows.iter().map(|&v| c[y][v] * tmp[v * 8 + x]).sum();
             out[y * 8 + x] = (s.round() as i32).clamp(lo, hi);
         }
     }
@@ -1289,7 +1314,9 @@ impl Decoder {
     /// RGB32 (with alpha by the thresholds) or RGB16 (dithered or not) from
     /// a macroblock's samples.
     fn csc(&self, raw: &Raw8, rgb16: bool, dither: bool, out: &mut Vec<u8>) {
-        out.reserve(if rgb16 { 512 } else { 1024 });
+        // Into a buffer, then the output once.
+        let mut buf = [0u8; 1024];
+        let mut at = 0;
         for y in 0..16 {
             let add: [[i32; 3]; 8] = std::array::from_fn(|x| {
                 let c = (y / 2) * 8 + x;
@@ -1308,12 +1335,15 @@ impl Decoder {
                 if rgb16 {
                     let d = if dither { DITHER[y & 3][x & 3] } else { 0 };
                     let p = pack16(rgbv, a, d);
-                    out.extend_from_slice(&p.to_le_bytes());
+                    buf[at..at + 2].copy_from_slice(&p.to_le_bytes());
+                    at += 2;
                 } else {
-                    out.extend_from_slice(&[rgbv[0] as u8, rgbv[1] as u8, rgbv[2] as u8, a as u8]);
+                    buf[at..at + 4].copy_from_slice(&[rgbv[0] as u8, rgbv[1] as u8, rgbv[2] as u8, a as u8]);
+                    at += 4;
                 }
             }
         }
+        out.extend_from_slice(&buf[..at]);
     }
 }
 

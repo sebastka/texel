@@ -1427,3 +1427,24 @@ D171 left Midnight Club 3, Midnight Club II and Jak II limited by VU1 (its worke
 - **Firefox warming up.** With its baseline compiler off, Firefox ran Jak II at 52 frames a second instead of 38, Jak at 55.5 instead of 47, measured from the 160th frame; from the 900th or 2,000th, within 1 to 5% (D161 found the same). Firefox 162 tiers lazily: a function is optimised once a counter of about 7,500 + 1,000 per byte of its code runs out, at most 127 a call or loop turn (`WasmHeuristics.h`, `BlockSizeToDownwardsStep`; a third of that in modules under 150 KB), so a 50 KB group of a VU program needs some 400,000 calls. The first 10 to 20 seconds after loading are slower in Firefox; not addressed (D160's early calls gained 9% there, D161 replaced them).
 - **Checks.** The VU fuzz check (20,000 cases over the steps, all states compared, `flag_history` included) and the real-program check (`check-ps2-vu.mjs`, which takes `WASM_DIR` now) on MC3, Jak II, MC2 and Kya: the same. The boot example's `VUDUMP=dir` writes the micro memory and the hottest programs compiled, for `wasm-tools print`.
 - **Results**, Chromium / Firefox: MC3 +10% / +4%, MC2 +8% / +8%, Jak II +11% / +3%, Jak +6% / +2%; Kya, R-Type ±1%.
+
+## D173. UNPACK straight into VU memory, strips without shifts
+
+After D172, Midnight Club 3's VU1 worker spent about 18% of its time unpacking (VIF1's `unpack_words`): V8 compiled it into one large function, its values spilled, every element read with a bounds check. The worker's code is not short of instruction cache (IPC 2.9, few L1i misses): smaller compiled VU programs would not help it.
+
+- **UNPACK straight into VU memory.** Unmasked UNPACKs of the usual shapes (every vector takes data, MODE 0, 1 or 2) are written by `unpack_plain`, a small loop of its own: the data read 64 words at a time into a buffer, each vector stored as one quadword (`VuSink::data`, for VU0 and VU1 when VU1 runs here or in its worker). MODE 2 (the row adds up) came this way too: 12% of MC3's vectors. VU1 busy 0.5 to 0.8 ms less a frame in MC3 and Kya.
+- **Strips and fans.** The GS's next vertices were shifted with `Vec::remove`, a copy of a length known at run time (`memory.copy`, a call in wasm): now moved one by one.
+- **Tried, set aside.** The attribute planes of triangles two at a time (f64x2) in `prims::setup`: the same results, but Kya 16% and Jak II 10% slower in both browsers. Left out. Compiling without bulk memory (`-bulk-memory,-bulk-memory-opt`: copies through compiler-builtins' `memcpy`, though V8's `memory.copy` costs 4.6 ns for 96 bytes against 1.3 ns as six vector loads and stores): 1.5 to 8% slower everywhere. `prims::setup` inlined into `submit`, a primitive's pages read by reference in `Batch` (fewer copies a primitive): ±1%; the references kept.
+- **Checks.** The boot example's end state over the 54 states, against D172's: the same.
+- **Results**, Chromium / Firefox: MC2 +1.7% / +1.0%, MC3 +0.5% / +0.4%, the others within ±1%.
+
+## D174. The IPU's bits read inline, its IDCT without zero rows
+
+R-Type Final's benchmark scene is a movie: the IPU took about 20% of the emulation worker (`Bits::peek` alone 4%, a call for every few bits).
+
+- **Bits read inline.** `peek`, `get`, `skip`, `Vlc::read` and `peek_partial` inline; `peek_partial` checks first whether the bits are there, the end of what was sent handled apart (`peek_end`, as before).
+- **IDCT without zero rows.** Most rows of coefficients are zeros: they are left out of both passes. Their terms are zeros, which change no sum: the same results.
+- **CSC** writes a macroblock into a buffer, then the output once.
+- **Checks.** The IPU's tests; the boot example's end state over the 54 states and after 20 s of R-Type's movie: the same.
+- **Results**, Chromium / Firefox: R-Type +2.1% / +2.3%; Jak, Kya within noise.
+- **Seen, left.** In the movie, a thread waits for work by calling RotateThreadReadyQueue in a loop (0x159280): with the EE's waits skipped (D145), it still runs 300,000 times in 3 s (35 passes between two waits found), about 16% of the EE's instructions with the kernel's thread switches.

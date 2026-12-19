@@ -838,7 +838,7 @@ impl Batch {
     /// not read what the batch writes, write what it reads, or write what it
     /// writes through another layout (another thread's pixel).
     fn conflicts(&self, p: &Prim) -> Option<usize> {
-        let raw = p.reads.is_some_and(|r| self.writes(&r));
+        let raw = p.reads.as_ref().is_some_and(|r| self.writes(r));
         let war = p.writes.iter().flatten().any(|w| self.reads.overlaps(&w.pages));
         let waw = p.writes.iter().flatten().any(|w| {
             self.writes
@@ -874,10 +874,10 @@ impl Batch {
                 a[3].max(p.bbox[3]),
             ],
         });
-        for w in p.writes.into_iter().flatten() {
+        for w in p.writes.iter().flatten() {
             match self.writes.iter_mut().find(|o| o.layout == w.layout) {
                 Some(o) => o.pages.join(&w.pages),
-                None => self.writes.push(w),
+                None => self.writes.push(*w),
             }
         }
         if let Some(r) = &p.reads {

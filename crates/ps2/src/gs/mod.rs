@@ -433,6 +433,17 @@ impl Gs {
                 self.vertices.clear();
                 self.vertices.push(last);
             }
+            // Moved one by one, not shifted (`Vec::remove`'s copy of a
+            // length known at run time is a call in wasm).
+            4 if self.vertices.len() == 3 => {
+                self.vertices[0] = self.vertices[1];
+                self.vertices[1] = self.vertices[2];
+                self.vertices.truncate(2);
+            }
+            5 if self.vertices.len() == 3 => {
+                self.vertices[1] = self.vertices[2];
+                self.vertices.truncate(2);
+            }
             4 => {
                 self.vertices.remove(0);
             }

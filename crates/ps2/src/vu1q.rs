@@ -1026,6 +1026,15 @@ impl VuSink for Feed<'_> {
         }
     }
 
+    fn data(&mut self) -> Option<&mut [u8]> {
+        if self.q.backend.is_none() {
+            self.q.begin();
+            Some(&mut self.vu.data)
+        } else {
+            None
+        }
+    }
+
     fn values(&self) -> bool {
         self.q.backend.is_none()
     }
