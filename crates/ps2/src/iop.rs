@@ -34,6 +34,8 @@ pub mod irq {
     pub const VBLANK_END: u32 = 11;
     pub const SIO2: u32 = 17;
     pub const USB: u32 = crate::usb::IRQ;
+    /// The i.LINK controller (FWRE).
+    pub const ILINK: u32 = 24;
 }
 
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -137,10 +139,70 @@ pub struct Timers {
     /// value, count then), the last ones.
     #[serde(skip)]
     pub log: Option<Vec<(u8, u8, u32, u64)>>,
+    /// IOP cycles already counted in this slice (`early`), which its end
+    /// (`advance`) leaves out.
+    #[serde(skip)]
+    ahead: u64,
+    /// IOP cycles counted (from any start), and the count at which a timer
+    /// next interrupts (`cycles_to_irq`): `None` when to be found again
+    /// (after a write, a timer's interrupt, return or wrap).
+    #[serde(skip)]
+    clock: u64,
+    #[serde(skip)]
+    due: std::cell::Cell<Option<Option<u64>>>,
 }
 
 impl Timers {
     fn advance(&mut self, cycles: u64, hblanks: u64, intc: &mut Intc) {
+        let cycles = cycles.saturating_sub(std::mem::take(&mut self.ahead));
+        self.count(cycles, hblanks, intc);
+    }
+
+    /// Counts `cycles` IOP cycles now, within the slice, as PCSX2 counts its
+    /// IOP timers to the cycle their interrupts come at; the slice's end
+    /// counts the rest.
+    pub(crate) fn early(&mut self, cycles: u64, intc: &mut Intc) {
+        let ahead = self.ahead + cycles;
+        self.count(cycles, 0, intc);
+        self.ahead = ahead;
+    }
+
+    /// IOP cycles until a timer counting them interrupts (its target or its
+    /// end reached, its interrupt on and not spent), if one will.
+    pub(crate) fn cycles_to_irq(&self) -> Option<u64> {
+        let due = self.due.get().unwrap_or_else(|| {
+            let due = self.find_irq().map(|k| self.clock + k);
+            self.due.set(Some(due));
+            due
+        });
+        due.map(|at| at.saturating_sub(self.clock))
+    }
+
+    fn find_irq(&self) -> Option<u64> {
+        let mut first = None::<u64>;
+        for (i, t) in self.t.iter().enumerate() {
+            let Some(d) = t.divider(i) else { continue };
+            if t.fired && t.mode & MODE_REPEAT == 0 {
+                continue;
+            }
+            let mut ticks = None::<u64>;
+            if t.mode & MODE_IRQ_TARGET != 0 && t.target > t.count {
+                ticks = Some(t.target - t.count);
+            }
+            if t.mode & MODE_IRQ_OVERFLOW != 0 {
+                let end = Timer::width(i) - t.count;
+                ticks = Some(ticks.map_or(end, |k| k.min(end)));
+            }
+            if let Some(k) = ticks {
+                let cycles = (k * d).saturating_sub(t.remainder);
+                first = Some(first.map_or(cycles, |f| f.min(cycles)));
+            }
+        }
+        first
+    }
+
+    fn count(&mut self, cycles: u64, hblanks: u64, intc: &mut Intc) {
+        self.clock += cycles;
         for (i, t) in self.t.iter_mut().enumerate() {
             let ticks = match t.divider(i) {
                 Some(d) => {
@@ -151,7 +213,12 @@ impl Timers {
                 }
                 None => hblanks,
             };
-            if t.count_ticks(i, ticks) {
+            let before = t.count;
+            let irq = t.count_ticks(i, ticks);
+            if irq || t.count != before + ticks {
+                self.due.set(None);
+            }
+            if irq {
                 intc.raise(irq::TIMER[i]);
                 if let Some(log) = &mut self.log
                     && i != 4
@@ -212,6 +279,7 @@ impl Timers {
             }
             log.push((index as u8, reg as u8, v, self.t[index].count));
         }
+        self.due.set(None);
         let t = &mut self.t[index];
         match reg {
             0 => t.count = u64::from(v) % Timer::width(index),
@@ -674,6 +742,7 @@ impl IopBus {
             0x1D00_0000..0x1D00_0070 => self.sif.iop_read(pa - 0x1D00_0000),
             0x1F80_8200..0x1F80_8300 => self.sio2.read(pa - 0x1F80_8200),
             0x1F80_1600..0x1F80_1700 => self.usb.read(pa - 0x1F80_1600),
+            crate::ilink::BASE..crate::ilink::END => crate::ilink::read(&self.regs, pa),
             // The expansion bay (DEV9): its revision (the halfword at
             // 0x146E) says a bay, 0x3x, as on every model but the first
             // Japanese ones (PCMCIA, 0x2x); its device's registers (the
@@ -768,6 +837,7 @@ impl IopBus {
                 self.pump_sio2();
             }
             0x1F80_1600..0x1F80_1700 => self.usb.write(pa - 0x1F80_1600, v, &mut self.intc),
+            crate::ilink::BASE..crate::ilink::END => crate::ilink::write(&mut self.regs, pa, v, &mut self.intc),
             // Written 0 to acknowledge.
             0x1F80_1070 => self.intc.stat &= v,
             0x1F80_1074 => {

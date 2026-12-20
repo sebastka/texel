@@ -470,7 +470,7 @@ impl IopSide<'_> {
     fn try_wait(&mut self, now: u64, timing: (u64, u64, u64)) -> bool {
         let anchor = self.cpu.pc;
         let steps = self.waits.stats.steps;
-        if self.waits.refuses(anchor, now) || self.bus.irq_active() || self.cpu.in_delay_slot() {
+        if self.waits.refuses(anchor, now) || self.bus.irq_active() || self.cpu.in_delay_slot() || self.timer_due() {
             return false;
         }
         let start = self.cpu.clone();
@@ -576,6 +576,15 @@ impl IopSide<'_> {
         stays
     }
 
+    /// Whether a timer interrupts within the slice (or the next, from
+    /// within one): no wait then, held or found. Its interrupt comes at its
+    /// cycle, the slice split there (see `IopSide::slice`), where passes
+    /// would take it at the slice's end.
+    fn timer_due(&self) -> bool {
+        let slice = (*self.budget).max(0) + (crate::SLICE / crate::iop::IOP_CLOCK_DIVIDER) as i64;
+        self.bus.timers.cycles_to_irq().is_some_and(|k| (k as i64) < slice)
+    }
+
     /// At the start of slice `now`, in a wait: whether it holds through the
     /// slice (the IOP not run); else the machine is where the passes would
     /// have left it, out of the wait.
@@ -584,8 +593,10 @@ impl IopSide<'_> {
         let Some(mut w) = self.waits.active.take() else {
             return false;
         };
-        let mut holds =
-            !self.bus.irq_active() && timing == w.timing && w.log.memory.iter().all(|m| load(self.bus, m.0) == m.1);
+        let mut holds = !self.bus.irq_active()
+            && !self.timer_due()
+            && timing == w.timing
+            && w.log.memory.iter().all(|m| load(self.bus, m.0) == m.1);
         while holds && now > w.safe {
             let at = w.safe + w.ahead;
             if self.stays(&w, now, at) {

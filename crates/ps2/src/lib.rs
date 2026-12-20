@@ -13,6 +13,7 @@ pub mod ee;
 pub mod elf;
 pub mod gif;
 pub mod gs;
+pub mod ilink;
 pub mod intc;
 pub mod iop;
 pub mod iop_printf;
@@ -778,13 +779,23 @@ impl IopSide<'_> {
         if !held {
             *self.budget += (SLICE / iop::IOP_CLOCK_DIVIDER) as i64;
         }
-        // Looking for a wait, or one found before: the IOP watched where
-        // it goes (apart: the usual way is as it was without waits).
-        if watch {
-            self.run_watched(now, timing, looking);
+        // A timer interrupting within the slice: its cycles run up to it,
+        // the timers counted there, then the rest (PCSX2 raises its IOP
+        // timers' interrupts at their cycle; at the slice's end, Jak and
+        // Daxter's OVERLORD lost a race with its own stack, see D175).
+        let split = if held {
+            None
         } else {
-            self.run_budget::<false>(now, timing, false);
+            self.bus.timers.cycles_to_irq().filter(|&k| (k as i64) < *self.budget)
+        };
+        if let Some(k) = split {
+            let rest = *self.budget - k as i64;
+            *self.budget = k as i64;
+            self.run_part(now, timing, watch, looking);
+            *self.budget += rest;
+            self.bus.timers.early(k, &mut self.bus.intc);
         }
+        self.run_part(now, timing, watch, looking);
         while self.bus.pump_sif1() | self.bus.pump_sif0() {}
         let (cycles, hblanks, blank) = self.clock.advance(SLICE, timing);
         self.bus.advance(cycles, hblanks);
@@ -793,6 +804,18 @@ impl IopSide<'_> {
         }
         if blank & 2 != 0 {
             self.bus.intc.raise(iop::irq::VBLANK_END);
+        }
+    }
+
+    /// Runs the slice's budget, or part of it.
+    #[inline(always)]
+    fn run_part(&mut self, now: u64, timing: (u64, u64, u64), watch: bool, looking: bool) {
+        // Looking for a wait, or one found before: the IOP watched where
+        // it goes (apart: the usual way is as it was without waits).
+        if watch {
+            self.run_watched(now, timing, looking);
+        } else {
+            self.run_budget::<false>(now, timing, false);
         }
     }
 
