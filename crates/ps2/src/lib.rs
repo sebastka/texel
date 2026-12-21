@@ -111,7 +111,7 @@ fn osd_config(zone: u8) -> u32 {
 /// off, the controller as reset, no configuration, VU0 idle, and no padding
 /// under way.
 const STATE_MAGIC: &[u8; 8] = b"TEXELPS2";
-const STATE_VERSION: u32 = 10;
+const STATE_VERSION: u32 = 11;
 
 #[derive(serde::Serialize)]
 struct StateRef<'a> {
@@ -203,6 +203,8 @@ impl Ps2 {
         core = postcard::to_extend(&(cdvd.spindle, cdvd.ahead, cdvd.ahead_in, cdvd.rotation), core)
             .expect("serialising to memory cannot fail");
         core = postcard::to_extend(&(self.bus.iop.dma.sif0_held, self.ee.debt), core)
+            .expect("serialising to memory cannot fail");
+        core = postcard::to_extend(&(self.bus.vu0.t_enabled, self.bus.vu1.t_enabled), core)
             .expect("serialising to memory cannot fail");
         core.extend_from_slice(&fnv1a(&self.bus.bios).to_le_bytes());
         core
@@ -320,7 +322,14 @@ impl Ps2 {
                                     postcard::take_from_bytes(rest).map_err(|e| e.to_string())?;
                                 // Format 10: the EE's slice's end.
                                 if !more.is_empty() {
-                                    new.ee.debt = postcard::from_bytes(more).map_err(|e| e.to_string())?;
+                                    let after;
+                                    (new.ee.debt, after) =
+                                        postcard::take_from_bytes(more).map_err(|e| e.to_string())?;
+                                    // Format 11: FBRST's TE0 and TE1 (D177).
+                                    if !after.is_empty() {
+                                        (new.bus.vu0.t_enabled, new.bus.vu1.t_enabled) =
+                                            postcard::from_bytes(after).map_err(|e| e.to_string())?;
+                                    }
                                 }
                             }
                         }
@@ -353,6 +362,9 @@ impl Ps2 {
             return Err(format!("not a PlayStation 2 disc (it boots {})", cnf.boot));
         }
         self.bus.iop.cdvd.insert(Some(inserted(medium)));
+        let exact = vu::exact_adds_for(&cnf.boot);
+        self.bus.vu0.exact_adds = exact;
+        self.bus.vu1q.feed(&mut self.bus.vu1).exact_adds(exact);
         self.boot = fast_boot.then(|| cnf.boot.clone());
         Ok(cnf)
     }
@@ -1115,14 +1127,35 @@ mod tests {
         other.load_state(&ps2.save_state()).unwrap();
         assert_eq!(other.ee.debt, 7);
 
-        // Format 9: up to SIF0's end held. (The debt is a byte, before the
-        // BIOS's hash.)
+        // Format 9: up to SIF0's end held. (The debt is a byte, then
+        // format 11's two, before the BIOS's hash.)
         let mut core = ps2.save_core();
+        core.drain(core.len() - 10..core.len() - 8);
         assert_eq!(core.remove(core.len() - 9), 7);
         let mut v9 = Ps2::pack_state(&core, &ps2.bus.gs.mem.words, ps2.bus.gs.clut());
         v9[8..12].copy_from_slice(&9u32.to_le_bytes());
         other.load_state(&v9).unwrap();
         assert_eq!(other.ee.debt, 0);
+    }
+
+    /// FBRST's TE bits come back with the state (format 11); a state of
+    /// format 10 (without them) loads with VU0's and VU1's T bits off.
+    #[test]
+    fn states_keep_the_t_bits_on() {
+        let mut ps2 = Ps2::new(&counting_bios());
+        ps2.bus.vu1.t_enabled = true;
+        let mut other = Ps2::new(&counting_bios());
+        other.load_state(&ps2.save_state()).unwrap();
+        assert!(!other.bus.vu0.t_enabled && other.bus.vu1.t_enabled);
+
+        // Format 10: up to the debt (TE0 and TE1 are a byte each, before the
+        // BIOS's hash).
+        let mut core = ps2.save_core();
+        assert_eq!(core.drain(core.len() - 10..core.len() - 8).collect::<Vec<_>>(), [0, 1]);
+        let mut v10 = Ps2::pack_state(&core, &ps2.bus.gs.mem.words, ps2.bus.gs.clut());
+        v10[8..12].copy_from_slice(&10u32.to_le_bytes());
+        other.load_state(&v10).unwrap();
+        assert!(!other.bus.vu1.t_enabled);
     }
 
     /// A console whose EE runs EELOAD, with its boot target and the test

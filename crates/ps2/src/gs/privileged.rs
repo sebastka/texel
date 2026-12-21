@@ -93,6 +93,14 @@ impl Privileged {
         }
     }
 
+    /// Whether IMR, `old` before a write, now lets through an event CSR
+    /// already holds: unmasking it raises its interrupt then (an event
+    /// that came while masked is not lost; PCSX2's `IMRwrite`).
+    pub fn unmasked_pending(&self, old: u64) -> bool {
+        let unmasked = (old & !self.imr) >> 8;
+        self.csr & unmasked & CSR_EVENTS != 0
+    }
+
     /// 32-bit accesses reach either half of a 64-bit register.
     pub fn read32(&self, offset: u32) -> u32 {
         (self.read64(offset & !7) >> ((offset & 4) * 8)) as u32
@@ -125,5 +133,16 @@ mod tests {
         assert_eq!(gs.read64(0x1000) & CSR_VSINT, 0);
         gs.write32(0x0E4, 0x1234);
         assert_eq!(gs.read64(0x0E0), 0x1234_0000_0000);
+        // A SIGNAL while masked: its interrupt comes once unmasked.
+        gs.write64(0x1010, 0xFF00);
+        gs.csr |= CSR_SIGNAL;
+        let old = gs.imr;
+        gs.write64(0x1010, 0xFF00);
+        assert!(!gs.unmasked_pending(old));
+        gs.write64(0x1010, 0xFE00);
+        assert!(gs.unmasked_pending(old));
+        let old = gs.imr;
+        gs.write64(0x1010, 0xFE00);
+        assert!(!gs.unmasked_pending(old));
     }
 }

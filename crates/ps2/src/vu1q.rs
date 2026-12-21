@@ -52,6 +52,10 @@ mod op {
     pub const VIF: u8 = 10;
     /// VIF1's place in its quadword of input (`Vif::qpos`): u8.
     pub const QPOS: u8 = 11;
+    /// FBRST's TE1 (`Vu::t_enabled`): u8.
+    pub const TE: u8 = 12;
+    /// `Vu::exact_adds`: u8.
+    pub const EXACT: u8 = 13;
 }
 
 /// Records, what comes back.
@@ -70,6 +74,9 @@ mod rec {
     /// `first` to `upto` (u32 each, counted from 1) goes here; batches
     /// before `first` are dropped (their records were).
     pub const VU1: u8 = 5;
+    /// A T bit ended VU1's program (`Vu::t_stopped`): the EE side's INTC
+    /// gets VU1's interrupt when this is replayed.
+    pub const T_STOP: u8 = 6;
 }
 
 /// A byte stream of tagged entries, consecutive ones of a kind merged.
@@ -160,6 +167,10 @@ impl Stream {
         self.tag(rec::KICK_END);
     }
 
+    pub(crate) fn t_stop(&mut self) {
+        self.tag(rec::T_STOP);
+    }
+
     pub(crate) fn reg(&mut self, path: usize, r: u8, v: u64) {
         self.tag(rec::REG);
         self.put(&[path as u8, r]);
@@ -206,6 +217,8 @@ impl<'a> Reader<'a> {
 /// (its compiled programs, which check micro memory again).
 fn install(vu: &mut Vu, mut new: Vu) {
     new.jit = vu.jit.take();
+    new.t_enabled = vu.t_enabled;
+    new.exact_adds = vu.exact_adds;
     new.micro_gen = vu.micro_gen + 1;
     *vu = new;
 }
@@ -256,6 +269,8 @@ fn execute(ops: &[u8], vu: &mut Vu, gif: &mut Gif, gs: &mut Gs, vif: &mut Vif, w
                 vif.write(words, &mut d);
             }
             op::QPOS => vif.qpos = r.u8(),
+            op::TE => d.vu.t_enabled = r.u8() != 0,
+            op::EXACT => d.vu.exact_adds = r.u8() != 0,
             op::REPORT => {
                 let state = postcard::to_stdvec(&*d.vu).expect("serialising to memory cannot fail");
                 if let Some(c) = d.gif.capture.as_mut() {
@@ -294,9 +309,10 @@ fn signal_data(words: &[u32], range: std::ops::Range<usize>) -> bool {
 /// to `vu`. Whether the GS's SIGNAL, FINISH or LABEL were among it, apart
 /// (`rec::REG`: an engine whose data goes to the GS elsewhere), on path 1.
 /// The first `applied` on path 2 were written already (`Vu1Queue::signal`).
-fn replay(records: &[u8], vu: &mut Vu, gif: &mut Gif, gs: &mut Gs, mut applied: usize) -> bool {
+fn replay(records: &[u8], vu: &mut Vu, gif: &mut Gif, gs: &mut Gs, mut applied: usize) -> (bool, bool) {
     let mut r = Reader(records);
     let mut signals = false;
+    let mut t_stop = false;
     while !r.0.is_empty() {
         match r.u8() {
             rec::PATH => {
@@ -324,10 +340,11 @@ fn replay(records: &[u8], vu: &mut Vu, gif: &mut Gif, gs: &mut Gs, mut applied: 
                 let first = r.u32();
                 gif.forward_vu1(first, r.u32());
             }
+            rec::T_STOP => t_stop = true,
             t => panic!("VU1 queue: unknown record {t}"),
         }
     }
-    signals
+    (signals, t_stop)
 }
 
 /// Adds to `records` (an engine's, split: see `Vu1Engine::set_split`)
@@ -524,9 +541,11 @@ impl Vu1Engine {
                         follower.scan(path, data, &mut split.rest);
                     }
                     rec::KICK_END => follower.end_kick(),
-                    rec::STATE => {
-                        let n = r.u32() as usize;
-                        r.bytes(n);
+                    rec::STATE | rec::T_STOP => {
+                        if at[0] == rec::STATE {
+                            let n = r.u32() as usize;
+                            r.bytes(n);
+                        }
                         split.rest.put(&at[..at.len() - r.0.len()]);
                         split.rest.run = None;
                         if split.whole {
@@ -614,10 +633,15 @@ pub enum Why {
     VBlank,
     /// A save state (`Ps2::settle`).
     Save,
+    /// VU1's T bits interrupt the EE (FBRST's TE1): its work runs each
+    /// slice, its interrupt then.
+    TBit,
+    /// SIGNAL or FINISH unmasked, and the work queued may write them.
+    Signal,
 }
 
 impl Why {
-    pub const COUNT: usize = 5;
+    pub const COUNT: usize = 7;
 }
 
 /// Counters, for diagnostics: what a VU1 beside the EE could take on.
@@ -648,10 +672,18 @@ pub struct Vu1Queue {
     path2: Gif,
     signals: Vec<(u8, u64)>,
     signaled: usize,
+    /// A T bit ended a VU1 program in what the last syncs replayed
+    /// (`rec::T_STOP`): VU1's interrupt, for the bus to raise.
+    pub t_stopped: bool,
     /// UNPACK's data queued since the last sync may have VU1 write them
     /// (see `may_signal`); and whether it once did without.
     signal_data: bool,
     unforeseen: bool,
+    /// DIRECT's data queued since the last sync writes SIGNAL; VU1's
+    /// programs once did (`Bus::sync_vu1` sees it in CSR).
+    /// Known alike with a backend or without (`signal_queued`).
+    direct_signals: bool,
+    pub vu_signals: bool,
     /// With a backend: the operations not sent yet, encoded.
     ops: Stream,
     backend: Option<Box<dyn Vu1Backend>>,
@@ -686,7 +718,10 @@ impl Default for Vu1Queue {
             path2: Gif::default(),
             signals: Vec::new(),
             signaled: 0,
+            t_stopped: false,
             signal_data: false,
+            direct_signals: false,
+            vu_signals: false,
             unforeseen: false,
             gif,
             gs: Box::default(),
@@ -806,6 +841,7 @@ impl Vu1Queue {
     /// The EE side's VU1 and GIF, now theirs (a state loaded): for the
     /// engine, or for the GIF recording here.
     pub fn load(&mut self, vu: &Vu, gif: &Gif, vif: &Vif) {
+        self.path2 = gif.follower();
         if self.backend.is_none() {
             let capture = self.gif.capture.take();
             self.gif = gif.clone();
@@ -813,7 +849,6 @@ impl Vu1Queue {
             self.gif.set_forward(false);
             return;
         }
-        self.path2 = gif.follower();
         let state = postcard::to_stdvec(&(vu, gif, vif)).expect("serialising to memory cannot fail");
         if self.is_empty() {
             self.since = self.now;
@@ -821,6 +856,10 @@ impl Vu1Queue {
         self.ops.sized(op::LOAD, &state);
         self.ops.tag(op::QPOS);
         self.ops.put(&[vif.qpos]);
+        self.ops.tag(op::TE);
+        self.ops.put(&[u8::from(vu.t_enabled)]);
+        self.ops.tag(op::EXACT);
+        self.ops.put(&[u8::from(vu.exact_adds)]);
         self.behind = false;
         self.end();
     }
@@ -894,10 +933,12 @@ impl Vu1Queue {
         };
         #[cfg(not(target_arch = "wasm32"))]
         let replaying = std::time::Instant::now();
-        let signals = replay(&records, vu, gif, gs, std::mem::take(&mut self.signaled));
+        let (signals, t_stop) = replay(&records, vu, gif, gs, std::mem::take(&mut self.signaled));
+        self.t_stopped |= t_stop;
         self.signals.clear();
         self.unforeseen |= signals && !self.signal_data;
         self.signal_data = false;
+        self.direct_signals = false;
         // The buffer, for the next ones.
         if self.backend.is_none()
             && let Some(c) = self.gif.capture.as_mut()
@@ -918,6 +959,13 @@ impl Vu1Queue {
     /// keeps it from before: once seen, always expected.
     pub fn may_signal(&self) -> bool {
         self.signal_data || self.unforeseen
+    }
+
+    /// Whether the work queued may write the GS's SIGNAL: its DIRECT data
+    /// does, or VU1's programs did before. The same with a backend or
+    /// without: what syncs on it (`Bus::advance`) does at the same points.
+    pub fn signal_queued(&self) -> bool {
+        (self.direct_signals || self.vu_signals) && !self.is_empty()
     }
 
     /// What the EE could see of the work queued, without waiting for it: the
@@ -996,6 +1044,28 @@ impl Feed<'_> {
         }
     }
 
+    /// Whether VU1 adds as the console does (`Vu::exact_adds`).
+    pub fn exact_adds(&mut self, on: bool) {
+        self.vu.exact_adds = on;
+        if self.q.backend.is_some() {
+            self.q.begin();
+            self.q.ops.tag(op::EXACT);
+            self.q.ops.put(&[u8::from(on)]);
+            self.q.end();
+        }
+    }
+
+    /// FBRST: TE1, whether VU1's T bits end its programs and interrupt.
+    pub fn t_enable(&mut self, on: bool) {
+        self.vu.t_enabled = on;
+        if self.q.backend.is_some() {
+            self.q.begin();
+            self.q.ops.tag(op::TE);
+            self.q.ops.put(&[u8::from(on)]);
+            self.q.end();
+        }
+    }
+
     /// FBRST: VU1 reset.
     pub fn reset(&mut self) {
         self.q.begin();
@@ -1059,6 +1129,9 @@ impl VuSink for Feed<'_> {
 
     fn direct(&mut self, q: u128) {
         if self.q.backend.is_none() {
+            let words = std::array::from_fn::<u32, 4, _>(|k| (q >> (32 * k)) as u32);
+            let seen = &mut self.q.direct_signals;
+            self.q.path2.follow_words(1, &words, &mut |r, _| *seen |= r == 0x60);
             self.q.begin();
             self.q.here(self.vu).direct(q);
         } else {
@@ -1074,11 +1147,12 @@ impl VuSink for Feed<'_> {
         } else {
             let signals = &mut self.q.signals;
             self.q.path2.follow_words(1, words, &mut |r, v| signals.push((r, v)));
+            self.q.direct_signals |= self.q.signals.iter().any(|&(r, _)| r == 0x60);
         }
     }
 
     fn unpacked(&mut self, words: &[u32], range: std::ops::Range<usize>, third: Third) {
-        if self.q.backend.is_some() && !self.q.signal_data {
+        if !self.q.signal_data {
             self.q.signal_data = match third {
                 // (What follows not there yet: it may be.)
                 Third::At(first) => (first..range.end)
@@ -1314,6 +1388,47 @@ mod tests {
         send(&mut q, &[&[code(0x6C, 2, 0)][..], &tex1].concat());
         send(&mut q, &[code(0x6E, 2, 0), 0x61, 0]);
         assert!(q.signal(&mut gs));
+    }
+
+    /// A T bit ends VU1's program with FBRST's TE1 on, and its end reaches
+    /// the EE side (`Vu1Queue::t_stopped`) when the queue runs: VU1 here,
+    /// elsewhere, or elsewhere with its GIF data going to the GS directly.
+    #[test]
+    fn t_bits_reach_the_ee_side() {
+        const NOP: (u32, u32) = (0x8000_033C, 0x0000_02FF);
+        // MPG: a T bit, then an E bit; MSCAL 0.
+        let program = |words: &mut Vec<u32>| {
+            words.push(code(0x4A, 3, 0));
+            for upper in [NOP.1 | 1 << 27, NOP.1 | 1 << 30, NOP.1] {
+                words.extend([NOP.0, upper]);
+            }
+            words.push(code(0x14, 0, 0));
+        };
+        for mode in 0..3 {
+            for te in [false, true] {
+                let (mut vu, mut gif, mut gs, mut vif) = (Vu::new(1), Gif::default(), Gs::default(), Vif::new(1));
+                let mut q = Vu1Queue::default();
+                if mode > 0 {
+                    let mut engine = Vu1Engine::default();
+                    engine.set_split(mode == 2);
+                    let backend = Local {
+                        engine,
+                        records: Vec::new(),
+                        data: Data::default(),
+                        split: mode == 2,
+                        sent: 0,
+                        given: 0,
+                    };
+                    q.set_backend(Some(Box::new(backend)), &vu, &gif, &vif);
+                }
+                q.feed(&mut vu).t_enable(te);
+                let mut words = Vec::new();
+                program(&mut words);
+                q.vif1(&mut vif, &mut vu, &words);
+                q.run(&mut vu, &mut gif, &mut gs, Why::TBit);
+                assert_eq!(q.t_stopped, te, "mode {mode}, TE1 {te}");
+            }
+        }
     }
 
     /// With the GS elsewhere, VU1's GIF data going there directly (split)

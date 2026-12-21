@@ -237,13 +237,83 @@ fn rz(v: f64) -> f32 {
     f64::from_bits(v.to_bits() & !0x1FFF_FFFF) as f32
 }
 
+/// Two addends as the VUs' adder takes them: the smaller's mantissa
+/// shifted to the larger's exponent keeps one bit below the larger's last
+/// (a guard bit), the rest dropped (truncated, nothing sticky). Rounding
+/// the exact sum toward zero afterwards then gives the console's result:
+/// the same as the exact sum's when the signs agree, one unit larger in
+/// magnitude when they differ and bits were dropped (Tony Hawk's games
+/// build GIF tags with such sums: one unit less broke their tags).
+///
+/// Done as floats, the same in the compiled code (`Emitter::align`): with
+/// g the guard bit's weight (2^(E - 151), E the larger exponent), each
+/// addend becomes trunc(x / g) * g, exactly (powers of two); the larger
+/// is a multiple of g already. Below 2^-102 (E under 25, where g would be
+/// a denormal and 1 / g beyond the range), g stays 2^-126: such addends
+/// lose their bits below it, which the console keeps.
 #[inline(always)]
-fn add(a: f32, b: f32) -> f32 {
+fn align(a: f32, b: f32) -> (f32, f32) {
+    let e = (a.to_bits() & 0x7F80_0000).max(b.to_bits() & 0x7F80_0000).max(25 << 23);
+    let g = f32::from_bits(e - (24 << 23));
+    let over_g = f32::from_bits((278 << 23) - e);
+    ((a * over_g).trunc() * g, (b * over_g).trunc() * g)
+}
+
+/// The games whose VUs must add as the console does (`Vu::exact_adds`),
+/// by the executable SYSTEM.CNF boots: the Tony Hawk's games, which build
+/// GIF tags with float sums on VU1, and lose their characters in
+/// Underground 2's scenes without VU0's (PCSX2 rounds their VU1 to nearest
+/// instead).
+const EXACT_ADDS: [&str; 28] = [
+    "SCUS_212.95",
+    "SLES_511.30",
+    "SLES_511.31",
+    "SLES_511.32",
+    "SLES_518.48",
+    "SLES_518.51",
+    "SLES_518.52",
+    "SLES_518.53",
+    "SLES_518.54",
+    "SLES_526.21",
+    "SLES_526.22",
+    "SLES_535.34",
+    "SLES_535.35",
+    "SLES_543.89",
+    "SLES_543.90",
+    "SLES_547.14",
+    "SLES_547.15",
+    "SLES_549.63",
+    "SLES_549.64",
+    "SLPM_654.19",
+    "SLUS_205.04",
+    "SLUS_207.31",
+    "SLUS_209.65",
+    "SLUS_212.08",
+    "SLUS_212.95",
+    "SLUS_214.44",
+    "SLUS_214.56",
+    "SLUS_216.16",
+];
+
+/// Whether the game SYSTEM.CNF boots (`cdrom0:\SLES_518.48;1`) needs
+/// `Vu::exact_adds`.
+pub fn exact_adds_for(boot: &str) -> bool {
+    let name = boot.rsplit(['\\', '/', ':']).next().unwrap_or(boot);
+    let name = name.split(';').next().unwrap_or(name).to_ascii_uppercase();
+    EXACT_ADDS.contains(&name.as_str())
+}
+
+/// A sum rounded toward zero; `exact`: as the console's adder computes it
+/// (`align`), for the games that need it (`Vu::exact_adds`).
+#[inline(always)]
+fn add(exact: bool, a: f32, b: f32) -> f32 {
+    let (a, b) = if exact { align(a, b) } else { (a, b) };
     rz(f64::from(a) + f64::from(b))
 }
 
 #[inline(always)]
-fn sub(a: f32, b: f32) -> f32 {
+fn sub(exact: bool, a: f32, b: f32) -> f32 {
+    let (a, b) = if exact { align(a, b) } else { (a, b) };
     rz(f64::from(a) - f64::from(b))
 }
 
@@ -509,6 +579,20 @@ pub struct Vu {
     pub steps: u64,
     #[serde(skip)]
     pub runaways: u64,
+    /// FBRST's TE bit for this VU: a T bit (upper bit 27) ends the program
+    /// after its instruction (after the delay slot, on a branch), and
+    /// `t_stopped` asks the INTC for the VU's interrupt (as PCSX2; the D
+    /// bit, which PCSX2's recompiler leaves alone, is ignored).
+    #[serde(skip)]
+    pub t_enabled: bool,
+    /// Adds and subtracts as the console's adder computes them (`align`),
+    /// for the games that need it (`exact_adds_for`): exact everywhere
+    /// costs the compiled code up to a tenth of its speed. From the disc,
+    /// not saved.
+    #[serde(skip)]
+    pub exact_adds: bool,
+    #[serde(skip)]
+    pub t_stopped: bool,
     /// Where the running program started, and its XGKICKs when set
     /// (diagnostics).
     #[serde(skip)]
@@ -602,6 +686,9 @@ impl Vu {
             kicked: 0,
             steps: 0,
             runaways: 0,
+            t_enabled: false,
+            exact_adds: false,
+            t_stopped: false,
             start: 0,
             kicks: None,
             trace_from: None,
@@ -732,15 +819,25 @@ impl Vu {
             self.vf_mask,
             (self.vi_before.reg, self.vi_before.value),
             self.runaways,
+            self.exact_adds,
         );
         postcard::to_stdvec(&(self, extra)).expect("serialising to memory cannot fail")
     }
 
     /// A VU from `snapshot` (with no compiler).
     pub fn from_snapshot(bytes: &[u8]) -> Result<Self, String> {
-        type Extra = ([u32; 4], Option<(u32, u32)>, u32, [u32; 32], [u32; 32], (u32, u32), u64);
+        type Extra = (
+            [u32; 4],
+            Option<(u32, u32)>,
+            u32,
+            [u32; 32],
+            [u32; 32],
+            (u32, u32),
+            u64,
+            bool,
+        );
         let (mut vu, extra): (Self, Extra) = postcard::from_bytes(bytes).map_err(|e| e.to_string())?;
-        let (flag_ready, pending_p, cycle, vf_ready, vf_mask, (reg, value), runaways) = extra;
+        let (flag_ready, pending_p, cycle, vf_ready, vf_mask, (reg, value), runaways, exact_adds) = extra;
         vu.flag_ready = flag_ready;
         vu.pending_p = pending_p.map_or(PendingP::default(), |(value, at)| PendingP { on: 1, value, at });
         vu.cycle = cycle;
@@ -748,6 +845,7 @@ impl Vu {
         vu.vf_mask = vf_mask;
         vu.vi_before = ViBefore { reg, value };
         vu.runaways = runaways;
+        vu.exact_adds = exact_adds;
         Ok(vu)
     }
 
@@ -912,6 +1010,18 @@ impl Vu {
                 ended = true;
                 break;
             }
+            // T bit, enabled: this instruction is the last (a branch's
+            // delay slot after it).
+            if upper & (1 << 27) != 0 && self.t_enabled {
+                self.t_stopped = true;
+                if self.branch.is_some() {
+                    ending = true;
+                    n += 1;
+                    continue;
+                }
+                ended = true;
+                break;
+            }
             // E bit: the next instruction is the last.
             if upper & (1 << 30) != 0 {
                 ending = true;
@@ -1029,6 +1139,7 @@ impl Vu {
         if instr & 0x7FF == 0x2FF {
             return None;
         }
+        let x = self.exact_adds;
         let mask = (instr >> 21) & 0xF;
         let ft = ((instr >> 16) & 31) as usize;
         let fs = ((instr >> 11) & 31) as usize;
@@ -1053,10 +1164,10 @@ impl Vu {
         };
         let fdr = Some(fd);
         match funct {
-            0x00..=0x03 => to(fdr, lanes(|k| add(s[k], broadcast[k]))),
-            0x04..=0x07 => to(fdr, lanes(|k| sub(s[k], broadcast[k]))),
-            0x08..=0x0B => to(fdr, lanes(|k| add(acc[k], mul(s[k], broadcast[k])))),
-            0x0C..=0x0F => to(fdr, lanes(|k| sub(acc[k], mul(s[k], broadcast[k])))),
+            0x00..=0x03 => to(fdr, lanes(|k| add(x, s[k], broadcast[k]))),
+            0x04..=0x07 => to(fdr, lanes(|k| sub(x, s[k], broadcast[k]))),
+            0x08..=0x0B => to(fdr, lanes(|k| add(x, acc[k], mul(s[k], broadcast[k])))),
+            0x0C..=0x0F => to(fdr, lanes(|k| sub(x, acc[k], mul(s[k], broadcast[k])))),
             0x10..=0x13 => minmax(fd, mask, raw_s, [raw_t[bc]; 4], true),
             0x14..=0x17 => minmax(fd, mask, raw_s, [raw_t[bc]; 4], false),
             0x18..=0x1B => to(fdr, lanes(|k| mul(s[k], broadcast[k]))),
@@ -1064,24 +1175,24 @@ impl Vu {
             0x1D => minmax(fd, mask, raw_s, [self.i; 4], true),
             0x1E => to(fdr, lanes(|k| mul(s[k], iv[k]))),
             0x1F => minmax(fd, mask, raw_s, [self.i; 4], false),
-            0x20 => to(fdr, lanes(|k| add(s[k], q[k]))),
-            0x21 => to(fdr, lanes(|k| add(acc[k], mul(s[k], q[k])))),
-            0x22 => to(fdr, lanes(|k| add(s[k], iv[k]))),
-            0x23 => to(fdr, lanes(|k| add(acc[k], mul(s[k], iv[k])))),
-            0x24 => to(fdr, lanes(|k| sub(s[k], q[k]))),
-            0x25 => to(fdr, lanes(|k| sub(acc[k], mul(s[k], q[k])))),
-            0x26 => to(fdr, lanes(|k| sub(s[k], iv[k]))),
-            0x27 => to(fdr, lanes(|k| sub(acc[k], mul(s[k], iv[k])))),
-            0x28 => to(fdr, lanes(|k| add(s[k], t[k]))),
-            0x29 => to(fdr, lanes(|k| add(acc[k], mul(s[k], t[k])))),
+            0x20 => to(fdr, lanes(|k| add(x, s[k], q[k]))),
+            0x21 => to(fdr, lanes(|k| add(x, acc[k], mul(s[k], q[k])))),
+            0x22 => to(fdr, lanes(|k| add(x, s[k], iv[k]))),
+            0x23 => to(fdr, lanes(|k| add(x, acc[k], mul(s[k], iv[k])))),
+            0x24 => to(fdr, lanes(|k| sub(x, s[k], q[k]))),
+            0x25 => to(fdr, lanes(|k| sub(x, acc[k], mul(s[k], q[k])))),
+            0x26 => to(fdr, lanes(|k| sub(x, s[k], iv[k]))),
+            0x27 => to(fdr, lanes(|k| sub(x, acc[k], mul(s[k], iv[k])))),
+            0x28 => to(fdr, lanes(|k| add(x, s[k], t[k]))),
+            0x29 => to(fdr, lanes(|k| add(x, acc[k], mul(s[k], t[k])))),
             0x2A => to(fdr, lanes(|k| mul(s[k], t[k]))),
             0x2B => minmax(fd, mask, raw_s, raw_t, true),
-            0x2C => to(fdr, lanes(|k| sub(s[k], t[k]))),
-            0x2D => to(fdr, lanes(|k| sub(acc[k], mul(s[k], t[k])))),
+            0x2C => to(fdr, lanes(|k| sub(x, s[k], t[k]))),
+            0x2D => to(fdr, lanes(|k| sub(x, acc[k], mul(s[k], t[k])))),
             0x2E => {
                 // OPMSUB: fd.xyz = ACC.xyz - fs.yzx * ft.zxy.
                 let cross = [mul(s[1], t[2]), mul(s[2], t[0]), mul(s[0], t[1]), 0.0];
-                to(fdr, lanes(|k| sub(acc[k], cross[k])))
+                to(fdr, lanes(|k| sub(x, acc[k], cross[k])))
             }
             0x2F => minmax(fd, mask, raw_s, raw_t, false),
             0x3C..=0x3F => {
@@ -1105,6 +1216,7 @@ impl Vu {
         q: [f32; 4],
         iv: [f32; 4],
     ) -> Option<Commit> {
+        let x = self.exact_adds;
         let bc = (op & 3) as usize;
         let broadcast = [t[bc]; 4];
         let to_acc = |(value, flags): ([u32; 4], u32)| {
@@ -1124,10 +1236,10 @@ impl Vu {
             })
         };
         match op {
-            0x00..=0x03 => to_acc(lanes(|k| add(s[k], broadcast[k]))),
-            0x04..=0x07 => to_acc(lanes(|k| sub(s[k], broadcast[k]))),
-            0x08..=0x0B => to_acc(lanes(|k| add(acc[k], mul(s[k], broadcast[k])))),
-            0x0C..=0x0F => to_acc(lanes(|k| sub(acc[k], mul(s[k], broadcast[k])))),
+            0x00..=0x03 => to_acc(lanes(|k| add(x, s[k], broadcast[k]))),
+            0x04..=0x07 => to_acc(lanes(|k| sub(x, s[k], broadcast[k]))),
+            0x08..=0x0B => to_acc(lanes(|k| add(x, acc[k], mul(s[k], broadcast[k])))),
+            0x0C..=0x0F => to_acc(lanes(|k| sub(x, acc[k], mul(s[k], broadcast[k])))),
             // ITOF0/4/12/15.
             0x10..=0x13 => {
                 let scale = [1.0, 16.0, 4096.0, 32768.0][(op & 3) as usize];
@@ -1160,19 +1272,19 @@ impl Vu {
                 self.clip = ((self.clip << 6) | bits) & 0xFF_FFFF;
                 None
             }
-            0x20 => to_acc(lanes(|k| add(s[k], q[k]))),
-            0x21 => to_acc(lanes(|k| add(acc[k], mul(s[k], q[k])))),
-            0x22 => to_acc(lanes(|k| add(s[k], iv[k]))),
-            0x23 => to_acc(lanes(|k| add(acc[k], mul(s[k], iv[k])))),
-            0x24 => to_acc(lanes(|k| sub(s[k], q[k]))),
-            0x25 => to_acc(lanes(|k| sub(acc[k], mul(s[k], q[k])))),
-            0x26 => to_acc(lanes(|k| sub(s[k], iv[k]))),
-            0x27 => to_acc(lanes(|k| sub(acc[k], mul(s[k], iv[k])))),
-            0x28 => to_acc(lanes(|k| add(s[k], t[k]))),
-            0x29 => to_acc(lanes(|k| add(acc[k], mul(s[k], t[k])))),
+            0x20 => to_acc(lanes(|k| add(x, s[k], q[k]))),
+            0x21 => to_acc(lanes(|k| add(x, acc[k], mul(s[k], q[k])))),
+            0x22 => to_acc(lanes(|k| add(x, s[k], iv[k]))),
+            0x23 => to_acc(lanes(|k| add(x, acc[k], mul(s[k], iv[k])))),
+            0x24 => to_acc(lanes(|k| sub(x, s[k], q[k]))),
+            0x25 => to_acc(lanes(|k| sub(x, acc[k], mul(s[k], q[k])))),
+            0x26 => to_acc(lanes(|k| sub(x, s[k], iv[k]))),
+            0x27 => to_acc(lanes(|k| sub(x, acc[k], mul(s[k], iv[k])))),
+            0x28 => to_acc(lanes(|k| add(x, s[k], t[k]))),
+            0x29 => to_acc(lanes(|k| add(x, acc[k], mul(s[k], t[k])))),
             0x2A => to_acc(lanes(|k| mul(s[k], t[k]))),
-            0x2C => to_acc(lanes(|k| sub(s[k], t[k]))),
-            0x2D => to_acc(lanes(|k| sub(acc[k], mul(s[k], t[k])))),
+            0x2C => to_acc(lanes(|k| sub(x, s[k], t[k]))),
+            0x2D => to_acc(lanes(|k| sub(x, acc[k], mul(s[k], t[k])))),
             0x2E => {
                 // OPMULA: ACC.xyz = fs.yzx * ft.zxy.
                 let cross = [mul(s[1], t[2]), mul(s[2], t[0]), mul(s[0], t[1]), 0.0];
@@ -1487,11 +1599,14 @@ impl Vu {
         let (micro, data) = (std::mem::take(&mut self.micro), std::mem::take(&mut self.data));
         let jit = self.jit.take();
         let generation = self.micro_gen;
+        let exact_adds = self.exact_adds;
         *self = Self::new(self.index);
         self.micro = micro;
         self.data = data;
         self.jit = jit;
         self.micro_gen = generation;
+        // The game's, not the VU's.
+        self.exact_adds = exact_adds;
     }
 
     /// Control registers 16-31 as CFC2 reads them (VU0): R's 23 bits;
@@ -1533,6 +1648,40 @@ impl Vu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exact_adds_for_the_tony_hawks_games() {
+        assert!(exact_adds_for("cdrom0:\\SLES_518.48;1"));
+        assert!(exact_adds_for("cdrom0:\\slus_209.65;1"));
+        assert!(!exact_adds_for("cdrom0:\\SCES_502.94;1"));
+        assert!(!exact_adds_for(""));
+    }
+
+    #[test]
+    fn resets_keep_exact_adds() {
+        let mut vu = Vu::new(1);
+        vu.exact_adds = true;
+        vu.reset();
+        assert!(vu.exact_adds);
+    }
+
+    #[test]
+    fn the_adder_keeps_one_guard_bit() {
+        let f = f32::from_bits;
+        // 1 - 1.5 * 2^-24: the smaller's last bit dropped, 1 - 2^-24 exact
+        // (the exact difference rounded toward zero is a unit lower).
+        assert_eq!(sub(true, 1.0, f(0x33C0_0000)).to_bits(), 0x3F7F_FFFF);
+        assert_eq!(add(true, -1.0, f(0x33C0_0000)).to_bits(), 0xBF7F_FFFF);
+        // Signs alike: as the exact sum, rounded toward zero.
+        assert_eq!(add(true, 1.0, f(0x33C0_0000)).to_bits(), 0x3F80_0000);
+        assert_eq!(add(true, f(0x3F80_0001), f(0x3400_0001)).to_bits(), 0x3F80_0002);
+        // 25 apart or more: the smaller counts for nothing.
+        assert_eq!(sub(true, 1.0, f(0x3300_0001)).to_bits(), 0x3F80_0000);
+        assert_eq!(sub(true, 1.0, 1.0).to_bits(), 0);
+        assert_eq!(sub(true, -0.0, 0.0).to_bits(), 0x8000_0000);
+        // The largest exponent's.
+        assert_eq!(sub(true, f(0x7F7F_FFFF), f(0x6C00_0001)).to_bits(), 0x7F7F_FFFF);
+    }
 
     /// Assembles (upper, lower) pairs into micro memory and runs them.
     fn run(prog: &[(u32, u32)], setup: impl FnOnce(&mut Vu)) -> Vu {

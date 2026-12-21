@@ -99,6 +99,8 @@ pub struct Stats {
 pub struct VuJit {
     backend: Box<dyn VuBackend>,
     starts: HashMap<u32, Start>,
+    /// The `Vu::exact_adds` its programs were compiled for.
+    exact: bool,
     pub stats: Stats,
 }
 
@@ -107,6 +109,7 @@ impl VuJit {
         Self {
             backend,
             starts: HashMap::new(),
+            exact: false,
             stats: Stats::default(),
         }
     }
@@ -114,6 +117,15 @@ impl VuJit {
     /// Runs the program at `vu.pc` compiled, if it is (compiling it when
     /// it is hot): None when the interpreter runs it.
     pub fn run(&mut self, vu: &mut Vu, gif: &mut Gif, gs: &mut Gs) -> Option<Ran> {
+        if vu.exact_adds != self.exact {
+            // Another game: its programs compiled again.
+            for (_, start) in self.starts.drain() {
+                for p in start.programs {
+                    self.backend.release(p.func);
+                }
+            }
+            self.exact = vu.exact_adds;
+        }
         let pc = vu.pc;
         let generation = vu.micro_gen;
         let start = self.starts.entry(pc).or_default();
@@ -152,7 +164,7 @@ impl VuJit {
                 let mut entries = p.entries.clone();
                 entries.push(at);
                 let qwords = (vu.data.len() / 16) as u32;
-                if let Some(c) = compile(&vu.micro, pc, &entries, qwords, self.backend.helper_index())
+                if let Some(c) = compile(&vu.micro, pc, &entries, qwords, self.backend.helper_index(), self.exact)
                     && let Some(func) = self.backend.install(&c.module)
                 {
                     self.stats.compiled += 1;
@@ -178,7 +190,7 @@ impl VuJit {
         }
         start.runs = 0;
         let qwords = (vu.data.len() / 16) as u32;
-        let Some(c) = compile(&vu.micro, pc, &[], qwords, self.backend.helper_index()) else {
+        let Some(c) = compile(&vu.micro, pc, &[], qwords, self.backend.helper_index(), self.exact) else {
             self.stats.failed += 1;
             return None;
         };

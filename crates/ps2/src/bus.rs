@@ -163,8 +163,11 @@ pub struct Bus {
     /// SIF transfers, EE side: the last block of the chain is under way;
     /// the DMA call stack of channel 6.
     sif0_end: bool,
-    /// Source chains: the last block is under way; the call stacks.
+    /// Source chains: the last block is under way. (Their call stacks
+    /// are CHCR's ASP and the channel's ASR0 and ASR1, as on the console.)
     chain_end: [bool; 10],
+    /// Unused: kept so that states keep their format (the call stacks
+    /// were here, empty at each start).
     chain_stack: [Vec<u32>; 10],
     /// EE cycles not yet given to the IOP's timers.
     iop_remainder: u64,
@@ -257,6 +260,9 @@ impl Bus {
         self.iop.transplant(&mut old.iop);
         self.gs.rendering = old.gs.rendering;
         self.gif.set_forward(old.gif.forwards());
+        // The disc stays, and with it how the VUs add.
+        self.vu0.exact_adds = old.vu0.exact_adds;
+        self.vu1.exact_adds = old.vu1.exact_adds;
         // VU1 (elsewhere, or here) goes on from the new state.
         let backend = old.vu1q.take_backend();
         self.vu1q.set_backend(backend, &self.vu1, &self.gif, &self.vif1);
@@ -335,6 +341,14 @@ impl Bus {
     pub fn advance(&mut self, cycles: u64) {
         if self.ipu.busy() || !self.ipu.output.is_empty() || self.reg(IPU_TO) & CHCR_STR != 0 {
             self.run_ipu();
+        }
+        // VU1's work writing an unmasked SIGNAL: at the GS by the slice's
+        // end, as on the console soon after VIF1's DMA, not at the next sync
+        // (up to a frame later; Tony Hawk's Proving Ground). Not FINISH:
+        // games waiting on it each frame (Kya) would wait for VU1's worker
+        // each frame, and a late FINISH broke none seen.
+        if self.gs.privileged.imr & 1 << 8 == 0 && self.vu1q.signal_queued() && !self.vu1q.signal(&mut self.gs) {
+            self.sync_vu1(Why::Signal);
         }
         // What the EE's slice raised (GS, VIFs) goes to INT0 at once; the
         // vertical blanks raised below wait a few cycles (`Intc::fresh`).
@@ -902,6 +916,14 @@ impl Bus {
                         let chain = value >> 2 & 3 == 1;
                         let qwc = self.reg(pa + QWC) & 0xFFFF;
                         self.chain_end[ch as usize] = chain && qwc > 0 && (end_tag || irq);
+                        // A VIF's channel in another mode (2, 3: neither
+                        // normal nor chain) reads tags when it starts with
+                        // no quadwords, else moves them and stops, as
+                        // PCSX2's dmaVIF0/1 (`dma_chain`): Final Fantasy
+                        // XII starts VIF1's memory FIFO drain with 0x14D.
+                        if ch <= 1 && value >> 2 & 3 >= 2 && qwc > 0 {
+                            self.chain_end[ch as usize] = true;
+                        }
                         // Started in normal mode with no quadwords, a
                         // channel moves one, then its count wraps round
                         // and it moves 0xFFFF more (PCSX2's notes, from
@@ -911,7 +933,6 @@ impl Bus {
                         if value >> 2 & 3 == 0 && qwc == 0 && ch != SIF0 && ch != SIF1 {
                             self.regs.insert(pa + QWC, 0x1_0000);
                         }
-                        self.chain_stack[ch as usize].clear();
                         *self.dma_starts.entry((pa, value & 0x4C)).or_insert(0) += 1;
                         match ch {
                             // Moved as the SIF has room (pump_sif).
@@ -977,6 +998,10 @@ const SIF1_BASE: u32 = 0x1000_C400;
 const MADR: u32 = 0x10;
 const QWC: u32 = 0x20;
 const TADR: u32 = 0x30;
+/// A channel's call stack (VIF0, VIF1 and the GIF): the addresses CALL
+/// pushed, ASP (CHCR bits 4-5) of them.
+const ASR0: u32 = 0x40;
+const ASR1: u32 = 0x50;
 
 const IPU_FROM: u32 = 0x1000_B000;
 const IPU_TO: u32 = 0x1000_B400;
@@ -1017,6 +1042,15 @@ impl Bus {
     /// after a start in normal mode with none (see `hw_write32`).
     fn qwc(&self, base: u32) -> u32 {
         self.reg(base + QWC) & 0x1_FFFF
+    }
+
+    /// Whether channel `ch` (VIF0, VIF1, the GIF, the scratchpad's) reads
+    /// tags: chain mode (MOD 1); for the VIFs, any mode but normal (0), as
+    /// PCSX2 starts them in chain mode whenever QWC is 0 (one started with
+    /// quadwords in mode 2 or 3 stops after them: `chain_end`).
+    fn dma_chain(ch: u32, chcr: u32) -> bool {
+        let mode = (chcr >> 2) & 3;
+        mode == 1 || (ch <= 1 && mode >= 2)
     }
 
     fn dma_complete(&mut self, ch: u32) {
@@ -1218,23 +1252,32 @@ impl Bus {
         let past_data = follow(after.wrapping_add(qwc * 16));
         // TADR moves past every tag, REFE included: the kernel turns its
         // last REFE into a REF to append, and restarts without setting TADR.
-        let stack = &mut self.chain_stack[ch as usize];
+        // The call stack: CHCR's ASP counts the addresses in ASR0 and
+        // ASR1 (two at most). It outlives the transfer: a game may stop
+        // its chain at a CALL (IRQ bit, TIE) and restart it at a RET,
+        // which goes on after the CALL (Midnight Club's frames).
+        let mut asp = (chcr >> 4) & 3;
         let (madr, next, mut end) = match id {
             // REFE, CNT, NEXT, REF, REFS, CALL, RET, END.
             0 => (addr, after, true),
             1 => (after, past_data, false),
             2 => (after, addr, false),
             3 | 4 => (addr, after, false),
-            5 => {
-                stack.push(past_data);
+            5 if asp < 2 => {
+                self.regs.insert(base + if asp == 0 { ASR0 } else { ASR1 }, past_data);
+                asp += 1;
                 (after, addr, false)
             }
-            6 => match stack.pop() {
-                Some(ret) => (after, ret, false),
-                None => (after, tadr, true),
-            },
+            6 if asp > 0 => {
+                asp -= 1;
+                (after, self.reg(base + if asp == 0 { ASR0 } else { ASR1 }), false)
+            }
+            // A RET with nothing to return to ends the chain, as END does;
+            // a third CALL too (the stack holds two).
             _ => (after, tadr, true),
         };
+        let chcr = self.reg(base);
+        self.regs.insert(base, (chcr & !0x30) | (asp << 4));
         if lo >> 31 & 1 != 0 && chcr & CHCR_TIE != 0 {
             end = true;
         }
@@ -1351,7 +1394,7 @@ impl Bus {
                 return;
             }
             let chcr = self.reg(base);
-            let chain = (chcr >> 2) & 3 == 1;
+            let chain = Self::dma_chain(ch, chcr);
             let qwc = self.qwc(base);
             if qwc == 0 {
                 if !chain || self.chain_end[ch as usize] {
@@ -1709,7 +1752,17 @@ impl Bus {
     /// Runs VU1's queued work (see `vu1q`): before anything reads or
     /// changes what VU1, the GIF or the GS own.
     pub fn sync_vu1(&mut self, why: Why) {
+        let foreseen = self.vu1q.signal_queued();
+        let csr = self.gs.privileged.csr;
         self.vu1q.run(&mut self.vu1, &mut self.gif, &mut self.gs, why);
+        // SIGNAL set by VU1's work, none in what came for it: its programs
+        // make them (`Vu1Queue::signal_queued`).
+        if !foreseen && !csr & self.gs.privileged.csr & 1 != 0 {
+            self.vu1q.vu_signals = true;
+        }
+        if std::mem::take(&mut self.vu1q.t_stopped) {
+            self.intc.raise(Interrupt::Vu1);
+        }
     }
 
     /// Interrupts from the GS and the VIFs, to the INTC.
@@ -1722,6 +1775,14 @@ impl Bus {
         }
         if std::mem::take(&mut self.vif1.irq) {
             self.intc.raise(Interrupt::Vif1);
+        }
+        if std::mem::take(&mut self.vu0.t_stopped) {
+            self.intc.raise(Interrupt::Vu0);
+        }
+        // VU1's T bits interrupting: its work runs each slice, so that a
+        // program the EE waits on ends (its interrupt raised by the sync).
+        if self.vu1.t_enabled && !self.vu1q.is_empty() {
+            self.sync_vu1(Why::TBit);
         }
     }
 }
@@ -1875,6 +1936,36 @@ mod tests {
             assert_eq!(got, want, "CHCR {chcr:08X}");
             assert_eq!(bus.read32(to_spr) & CHCR_STR, 0);
         }
+    }
+
+    /// A chain stopped at a CALL (its IRQ bit, TIE) and restarted at a RET
+    /// returns after the CALL: the call stack (CHCR's ASP, ASR0) outlives
+    /// the restart (Midnight Club's frames).
+    #[test]
+    fn a_ret_after_a_restart_returns_from_the_call() {
+        let to_spr = CHANNELS[9].0;
+        let mut bus = Bus::new(&[]);
+        bus.write32(D_CTRL, 1);
+        // A CALL of one quadword with its IRQ bit, to 0x3000; after its data, an END of one.
+        bus.write64(0x2000, 1 << 31 | 5 << 28 | 0x3000 << 32 | 1);
+        bus.write128(0x2010, 1);
+        bus.write64(0x2020, 7 << 28 | 1);
+        bus.write128(0x2030, 2);
+        // The handler's RET, with nothing to move.
+        bus.write64(0x4000, 6 << 28);
+        bus.write32(to_spr + TADR, 0x2000);
+        bus.write32(to_spr + 0x80, 0);
+        bus.write32(to_spr, 0x185);
+        assert_eq!(
+            bus.read32(to_spr) & (CHCR_STR | 0x30),
+            0x10,
+            "stopped at the CALL, one address pushed"
+        );
+        bus.write32(to_spr + TADR, 0x4000);
+        let chcr = bus.read32(to_spr);
+        bus.write32(to_spr, chcr | CHCR_STR);
+        assert_eq!([bus.read128(SCRATCHPAD), bus.read128(SCRATCHPAD + 16)], [1, 2]);
+        assert_eq!(bus.read32(to_spr) & (CHCR_STR | 0x30), 0);
     }
 
     /// The scratchpad's outgoing channel in chain mode follows the tags

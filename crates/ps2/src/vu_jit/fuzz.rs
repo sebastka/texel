@@ -173,6 +173,9 @@ pub fn case_without(seed: u64, nops: &[u32]) -> Vu {
         r.next();
     }
     let mut vu = Vu::new(1);
+    // Half the cases add as the console does (by the seed: the random
+    // state the same either way).
+    vu.exact_adds = seed & 1 == 0;
     for vf in &mut vu.vf[1..] {
         *vf = std::array::from_fn(|_| r.float());
     }

@@ -67,6 +67,7 @@ mod simd {
     pub const I32X4_BITMASK: u32 = 0xA4;
     pub const I32X4_SHR_S: u32 = 0xAC;
     pub const I32X4_SUB: u32 = 0xB1;
+    pub const F32X4_TRUNC: u32 = 0x69;
     pub const F32X4_NEG: u32 = 0xE1;
     pub const F32X4_DEMOTE_F64X2_ZERO: u32 = 0x5E;
     pub const F64X2_PROMOTE_LOW_F32X4: u32 = 0x5F;
@@ -147,7 +148,7 @@ const ACC_U: u32 = 33;
 const VP: u32 = 34;
 /// The constants of `KONSTS`, set once: browsers build one at each use.
 const KONST: u32 = 35;
-const KONSTS: [i32; 6] = [ABS, MAX, DENORMAL, SIGN, EXP, ONE];
+const KONSTS: [i32; 9] = [ABS, MAX, DENORMAL, SIGN, EXP, ONE, ALIGN_MIN, ALIGN_OVER, ALIGN_G];
 const PROGRAM_V128_LOCALS: u32 = 9 + KONSTS.len() as u32 + 1 + 2 * 33;
 /// `rz`'s: f64s' bits down to an f32's mantissa.
 const KONST_RZ: u32 = KONST + KONSTS.len() as u32;
@@ -181,6 +182,11 @@ const ABS: i32 = i32::MAX;
 /// The largest denormal.
 const DENORMAL: i32 = 0x007F_FFFF;
 const ONE: i32 = 0x3F80_0000;
+/// `align`'s: the least exponent it scales by; 1 / g's and g's from the
+/// larger exponent (151 - E + 127 and E - 151 + 127, in place).
+const ALIGN_MIN: i32 = 25 << 23;
+const ALIGN_OVER: i32 = (278_u32 << 23) as i32;
+const ALIGN_G: i32 = 24 << 23;
 
 /// Which flags go to the history (`Emitter::history`).
 const HISTORY_CLIP: u8 = 1;
@@ -255,6 +261,8 @@ fn flow(upper: u32, lower: u32, pc: u32, wrap: u32) -> Flow {
 }
 
 const E_BIT: u32 = 1 << 30;
+/// The T bit: left to the interpreter (FBRST may have it end the program).
+const T_BIT: u32 = 1 << 27;
 
 /// A block: its first instruction, how many it runs, and where it goes.
 struct Block {
@@ -305,6 +313,9 @@ fn blocks(micro: &[u8], start: u32, entries: &[u32], wrap: u32) -> Vec<Block> {
             let (upper2, lower2) = ((w2 >> 32) as u32, w2 as u32);
             let f = flow(upper, lower, pc, wrap);
             let f2 = flow(upper2, lower2, next, wrap);
+            if upper & T_BIT != 0 || ((upper & E_BIT != 0 || f != Flow::None) && upper2 & T_BIT != 0) {
+                break End::Stop(pc);
+            }
             if upper & E_BIT != 0 {
                 // This one and the next, then the end: unless a branch is
                 // involved (the interpreter's).
@@ -454,7 +465,8 @@ fn dispatcher(blocks: &[Block], groups: &[Vec<usize>], wrap: u32) -> Code {
 /// for a data memory of `qwords` quadwords (1024 for VU1, 256 for VU0).
 /// `helper`: the function-table index of `helpers::lower`; `entries`: more
 /// PCs to start blocks at (see `blocks`).
-pub fn compile(micro: &[u8], start: u32, entries: &[u32], qwords: u32, helper: u32) -> Option<Compiled> {
+/// `exact`: adds and subtracts as the console computes them (`Vu::exact_adds`).
+pub fn compile(micro: &[u8], start: u32, entries: &[u32], qwords: u32, helper: u32, exact: bool) -> Option<Compiled> {
     let wrap = (micro.len() / 8).max(1) as u32 - 1;
     let start = start & wrap;
     let blocks = blocks(micro, start, entries, wrap);
@@ -472,6 +484,7 @@ pub fn compile(micro: &[u8], start: u32, entries: &[u32], qwords: u32, helper: u
             code: Code::default(),
             vu: VU,
             helper,
+            exact,
             wrap,
             qmask: qwords.max(1) - 1,
             cond_early: false,
@@ -748,6 +761,7 @@ pub(crate) fn macro_upper(code: &mut Code, instr: u32, vu: u32) -> bool {
         code: std::mem::take(code),
         vu,
         helper: 0,
+        exact: false,
         wrap: 0,
         qmask: 0,
         cond_early: false,
@@ -774,6 +788,9 @@ struct Emitter {
     /// The local holding the `Vu`'s address.
     vu: u32,
     helper: u32,
+    /// Adds and subtracts aligned as the console's adder aligns them
+    /// (`Vu::exact_adds`, for a program; macro mode checks it as it runs).
+    exact: bool,
     wrap: u32,
     /// Data addresses wrap at the data memory's size (in quadwords).
     qmask: u32,
@@ -924,6 +941,20 @@ impl Emitter {
     /// and VZ.
     fn rz_binary(&mut self, op64: u32, mask: u32) {
         self.code.local_set(VZ).local_set(VY);
+        if op64 != simd::F64X2_MUL {
+            if self.exact {
+                self.align();
+            } else if !self.pipe.on {
+                // Macro mode: as `Vu::exact_adds` is when it runs (EE
+                // blocks are not compiled again when it changes).
+                self.code
+                    .local_get(self.vu)
+                    .mem(op::I32_LOAD8_U, 0, field(offset_of!(Vu, exact_adds)))
+                    .if_();
+                self.align();
+                self.code.op(op::END);
+            }
+        }
         self.halves(mask, |e, high| {
             e.promote(VY, high);
             e.promote(VZ, high);
@@ -933,7 +964,8 @@ impl Emitter {
     }
 
     /// ACC and the second operand on the stack: ACC `op` VS * it, each step
-    /// rounded as `rz_binary` does (in programs only). Uses VP, VX, VY and VZ.
+    /// rounded as `rz_binary` does (in programs only, adds not exact). Uses
+    /// VP, VX, VY and VZ.
     fn rz_madd(&mut self, op64: u32, mask: u32) {
         self.code.local_set(VZ).local_set(VP);
         self.halves(mask, |e, high| {
@@ -946,6 +978,37 @@ impl Emitter {
             e.simd(op64);
             e.rz_demote();
         });
+    }
+
+    /// VY and VZ, addends, aligned as the VUs' adder aligns them, as
+    /// `vu::align` does: each trunc(x / g) * g, g 2^(E - 151) from the larger
+    /// exponent E (25 at least). Uses VX (g) and VUP (1 / g; free until the
+    /// result).
+    fn align(&mut self) {
+        for v in [VY, VZ] {
+            self.code.local_get(v);
+            self.splat_i32(EXP);
+            self.simd(simd::AND);
+        }
+        self.simd(simd::I32X4_MAX_S);
+        self.splat_i32(ALIGN_MIN);
+        self.simd(simd::I32X4_MAX_S);
+        self.code.local_tee(VX);
+        self.splat_i32(ALIGN_OVER);
+        self.code.local_get(VX);
+        self.simd(simd::I32X4_SUB);
+        self.code.local_set(VUP);
+        self.splat_i32(ALIGN_G);
+        self.simd(simd::I32X4_SUB);
+        self.code.local_set(VX);
+        for v in [VY, VZ] {
+            self.code.local_get(v).local_get(VUP);
+            self.simd(simd::F32X4_MUL);
+            self.simd(simd::F32X4_TRUNC);
+            self.code.local_get(VX);
+            self.simd(simd::F32X4_MUL);
+            self.code.local_set(v);
+        }
     }
 
     /// The vector whose lanes 0 and 1 (then 2 and 3) `half` pushes, in lanes
@@ -1223,10 +1286,11 @@ impl Emitter {
                     simd::F64X2_SUB
                 };
                 self.operand_vf(ACC, mask);
-                if self.pipe.on {
+                if self.pipe.on && !self.exact {
                     self.operand(src);
                     self.rz_madd(then, mask);
                 } else {
+                    // The product rounded, then (exact) aligned with ACC.
                     self.code.local_get(VS);
                     self.operand(src);
                     self.rz_binary(simd::F64X2_MUL, mask);

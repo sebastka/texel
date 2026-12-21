@@ -1041,6 +1041,10 @@ impl Ee {
                     27 => bus.cmsar0 = v & 0xFFFF,
                     // FBRST: bit 1 resets VU0, bit 9 VU1.
                     28 => {
+                        // TE0, TE1: a T bit stops the VU's program and
+                        // interrupts the EE (INTC's VU0, VU1).
+                        bus.vu0.t_enabled = v & 0x8 != 0;
+                        bus.vu1q.feed(&mut bus.vu1).t_enable(v & 0x800 != 0);
                         if v & 2 != 0 {
                             bus.vu0.reset();
                         }

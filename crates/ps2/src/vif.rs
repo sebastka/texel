@@ -122,6 +122,15 @@ impl VuSink for Direct<'_> {
         }
         let pc = pc.unwrap_or(self.vu.pc);
         self.vu.run(pc, self.gif, self.gs);
+        // VU1's queue (its GIF recording): a T bit's end goes with what it
+        // recorded, its interrupt raised where that is replayed
+        // (`Vu1Queue::run`), VU1 here or elsewhere alike.
+        if self.vu.t_stopped
+            && let Some(c) = self.gif.capture.as_mut()
+        {
+            self.vu.t_stopped = false;
+            c.t_stop();
+        }
     }
 
     fn direct(&mut self, q: u128) {

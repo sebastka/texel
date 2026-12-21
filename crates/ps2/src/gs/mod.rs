@@ -239,13 +239,17 @@ impl Gs {
         self.privileged.read64(offset)
     }
     pub fn write64(&mut self, offset: u32, value: u64) {
+        let imr = self.privileged.imr;
         self.privileged.write64(offset, value);
+        self.irq |= self.privileged.unmasked_pending(imr);
     }
     pub fn read32(&self, offset: u32) -> u32 {
         self.privileged.read32(offset)
     }
     pub fn write32(&mut self, offset: u32, value: u32) {
+        let imr = self.privileged.imr;
         self.privileged.write32(offset, value);
+        self.irq |= self.privileged.unmasked_pending(imr);
     }
 
     // --- General registers (through the GIF) --------------------------------

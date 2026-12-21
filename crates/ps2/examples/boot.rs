@@ -289,6 +289,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     // VUDUMP=dir: VU1's programs kicking most, compiled (see the end).
+    // EXACTADDS=1: both VUs add as the console does whatever the disc
+    // (`Vu::exact_adds`; ps2autotests' VU tests, VU0's interpreted).
+    if std::env::var_os("EXACTADDS").is_some() {
+        ps2.bus.vu0.exact_adds = true;
+        ps2.bus.vu1q.feed(&mut ps2.bus.vu1).exact_adds(true);
+    }
     let vu_dump = std::env::var("VUDUMP").ok();
     if vu_dump.is_some() {
         ps2.bus.vu1.kicks = Some(Vec::new());
@@ -413,7 +419,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::fs::write(format!("{dir}/micro.bin"), &ps2.bus.vu1.micro)?;
         let qwords = (ps2.bus.vu1.data.len() / 16) as u32;
         for &(start, n) in top.iter().take(8) {
-            let c = texel_ps2::vu_jit::compile(&ps2.bus.vu1.micro, start, &[], qwords, 0);
+            let c = texel_ps2::vu_jit::compile(&ps2.bus.vu1.micro, start, &[], qwords, 0, ps2.bus.vu1.exact_adds);
             println!(
                 "VU1 program {start:#06x}: {n} kicks, {}",
                 c.as_ref().map_or("not compiled".into(), |c| format!(
