@@ -262,6 +262,9 @@ pub struct Places {
     /// The dispatch cache (`Slot`), for blocks to go on with the next one;
     /// `None`: they return (browsers without tail calls).
     pub slots: Option<u32>,
+    /// VU0's macro-mode adds as the console's adder does them
+    /// (`Vu::exact_adds`).
+    pub exact: bool,
 }
 
 /// A block's code, read from memory: its instructions from `va`; and the
@@ -1757,7 +1760,7 @@ impl Gen {
             // VU0's upper instructions in macro mode.
             0x12 if rs & 0x10 != 0 => {
                 let mut c = Code::default();
-                if !macro_upper(&mut c, i, VU0) {
+                if !macro_upper(&mut c, i, VU0, self.places.exact) {
                     return false;
                 }
                 self.code

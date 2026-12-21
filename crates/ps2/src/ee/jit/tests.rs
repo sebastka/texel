@@ -31,6 +31,7 @@ fn compiled_with(words: Vec<u32>, idle: Vec<u32>) -> super::Compiled {
         Places {
             direct: 0x10_0000,
             slots: Some(0x90_0000),
+            exact: false,
         },
     )
     .expect("a block");

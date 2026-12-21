@@ -243,27 +243,29 @@ fn rz(v: f64) -> f32 {
 /// the exact sum toward zero afterwards then gives the console's result:
 /// the same as the exact sum's when the signs agree, one unit larger in
 /// magnitude when they differ and bits were dropped (Tony Hawk's games
-/// build GIF tags with such sums: one unit less broke their tags).
-///
-/// Done as floats, the same in the compiled code (`Emitter::align`): with
-/// g the guard bit's weight (2^(E - 151), E the larger exponent), each
-/// addend becomes trunc(x / g) * g, exactly (powers of two); the larger
-/// is a multiple of g already. Below 2^-102 (E under 25, where g would be
-/// a denormal and 1 / g beyond the range), g stays 2^-126: such addends
-/// lose their bits below it, which the console keeps.
+/// build GIF tags with such sums: one unit less broke their tags). The
+/// compiled code gets the same results another way (`Emitter::align`).
 #[inline(always)]
 fn align(a: f32, b: f32) -> (f32, f32) {
-    let e = (a.to_bits() & 0x7F80_0000).max(b.to_bits() & 0x7F80_0000).max(25 << 23);
-    let g = f32::from_bits(e - (24 << 23));
-    let over_g = f32::from_bits((278 << 23) - e);
-    ((a * over_g).trunc() * g, (b * over_g).trunc() * g)
+    let cut = |x: f32, d: u32| match d {
+        0 | 1 => x,
+        2..=24 => f32::from_bits(x.to_bits() & !((1 << (d - 1)) - 1)),
+        _ => f32::from_bits(x.to_bits() & 0x8000_0000),
+    };
+    // A denormal's bits weigh as the smallest exponent's (a product may be
+    // one).
+    let (ea, eb) = ((a.to_bits() >> 23 & 0xFF).max(1), (b.to_bits() >> 23 & 0xFF).max(1));
+    if ea >= eb {
+        (a, cut(b, ea - eb))
+    } else {
+        (cut(a, eb - ea), b)
+    }
 }
 
 /// The games whose VUs must add as the console does (`Vu::exact_adds`),
 /// by the executable SYSTEM.CNF boots: the Tony Hawk's games, which build
-/// GIF tags with float sums on VU1, and lose their characters in
-/// Underground 2's scenes without VU0's (PCSX2 rounds their VU1 to nearest
-/// instead).
+/// GIF tags with float sums on VU1 (PCSX2 rounds their VU1 to nearest
+/// instead; VU0 has the same adder).
 const EXACT_ADDS: [&str; 28] = [
     "SCUS_212.95",
     "SLES_511.30",
@@ -1681,6 +1683,10 @@ mod tests {
         assert_eq!(sub(true, -0.0, 0.0).to_bits(), 0x8000_0000);
         // The largest exponent's.
         assert_eq!(sub(true, f(0x7F7F_FFFF), f(0x6C00_0001)).to_bits(), 0x7F7F_FFFF);
+        // Tiny addends (a product may be a denormal): exact too.
+        assert_eq!(sub(true, f(0x0300_0000), f(0x0000_0003)).to_bits(), 0x0300_0000);
+        assert_eq!(sub(true, f(0x0080_0001), f(0x0000_0003)).to_bits(), 0x007F_FFFE);
+        assert_eq!(sub(true, f(0x0100_0000), f(0x0000_0001)).to_bits(), 0x00FF_FFFF);
     }
 
     /// Assembles (upper, lower) pairs into micro memory and runs them.

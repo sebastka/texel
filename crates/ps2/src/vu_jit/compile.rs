@@ -68,6 +68,10 @@ mod simd {
     pub const I32X4_SHR_S: u32 = 0xAC;
     pub const I32X4_SUB: u32 = 0xB1;
     pub const F32X4_TRUNC: u32 = 0x69;
+    pub const I32X4_ADD: u32 = 0xAE;
+    pub const I32X4_SHL: u32 = 0xAB;
+    pub const I32X4_ABS: u32 = 0xA0;
+    pub const I32X4_NEG: u32 = 0xA1;
     pub const F32X4_NEG: u32 = 0xE1;
     pub const F32X4_DEMOTE_F64X2_ZERO: u32 = 0x5E;
     pub const F64X2_PROMOTE_LOW_F32X4: u32 = 0x5F;
@@ -740,9 +744,10 @@ const _: () = assert!(VS == 3 + MACRO_I32_LOCALS && FLAGS < VS && T0 > 5 && T1 >
 
 /// Compiles VU0's upper instruction `instr` as the EE runs it in macro mode
 /// (COP2): its result committed at once, with its flags, as `Vu::macro_upper`
-/// does; on the `Vu` whose address is in local `vu`. False (and nothing
-/// emitted) if it is not one compiled.
-pub(crate) fn macro_upper(code: &mut Code, instr: u32, vu: u32) -> bool {
+/// does; on the `Vu` whose address is in local `vu`, adding as
+/// `Vu::exact_adds` says (`exact`). False (and nothing emitted) if it is not
+/// one compiled.
+pub(crate) fn macro_upper(code: &mut Code, instr: u32, vu: u32, exact: bool) -> bool {
     let funct = instr & 0x3F;
     let compiled = match funct {
         0x00..=0x2F => true,
@@ -761,7 +766,7 @@ pub(crate) fn macro_upper(code: &mut Code, instr: u32, vu: u32) -> bool {
         code: std::mem::take(code),
         vu,
         helper: 0,
-        exact: false,
+        exact,
         wrap: 0,
         qmask: 0,
         cond_early: false,
@@ -789,7 +794,7 @@ struct Emitter {
     vu: u32,
     helper: u32,
     /// Adds and subtracts aligned as the console's adder aligns them
-    /// (`Vu::exact_adds`, for a program; macro mode checks it as it runs).
+    /// (`Vu::exact_adds`, as it was when compiling).
     exact: bool,
     wrap: u32,
     /// Data addresses wrap at the data memory's size (in quadwords).
@@ -941,19 +946,8 @@ impl Emitter {
     /// and VZ.
     fn rz_binary(&mut self, op64: u32, mask: u32) {
         self.code.local_set(VZ).local_set(VY);
-        if op64 != simd::F64X2_MUL {
-            if self.exact {
-                self.align();
-            } else if !self.pipe.on {
-                // Macro mode: as `Vu::exact_adds` is when it runs (EE
-                // blocks are not compiled again when it changes).
-                self.code
-                    .local_get(self.vu)
-                    .mem(op::I32_LOAD8_U, 0, field(offset_of!(Vu, exact_adds)))
-                    .if_();
-                self.align();
-                self.code.op(op::END);
-            }
+        if self.exact && op64 != simd::F64X2_MUL {
+            self.align();
         }
         self.halves(mask, |e, high| {
             e.promote(VY, high);
@@ -980,9 +974,12 @@ impl Emitter {
         });
     }
 
-    /// VY and VZ, addends, aligned as the VUs' adder aligns them, as
-    /// `vu::align` does: each trunc(x / g) * g, g 2^(E - 151) from the larger
-    /// exponent E (25 at least). Uses VX (g) and VUP (1 / g; free until the
+    /// VY and VZ, addends, aligned as the VUs' adder aligns them (as
+    /// `vu::align`). Usually as floats: with g 2^(E - 151) (E the larger
+    /// exponent), each addend becomes trunc(x / g) * g, exactly (powers of
+    /// two; the larger a multiple of g already). Where E is under 25 and an
+    /// addend not zero (rare: g would be a denormal, 1 / g beyond the range),
+    /// with masks instead (`align_masks`). Uses VX and VUP (free until the
     /// result).
     fn align(&mut self) {
         for v in [VY, VZ] {
@@ -991,6 +988,22 @@ impl Emitter {
             self.simd(simd::AND);
         }
         self.simd(simd::I32X4_MAX_S);
+        self.code.local_tee(VX);
+        self.splat_i32(ALIGN_MIN);
+        self.simd(simd::I32X4_LT_S);
+        self.code.local_get(VY).local_get(VZ);
+        self.simd(simd::OR);
+        self.splat_i32(ABS);
+        self.simd(simd::AND);
+        self.v128_const([0; 4]);
+        self.simd(simd::I32X4_NE);
+        self.simd(simd::AND);
+        self.simd(simd::ANY_TRUE);
+        self.code.if_();
+        self.align_masks();
+        self.code.op(op::ELSE);
+        // VX: E (25 at least, for lanes of zeros), VUP: 1 / g, VX: g.
+        self.code.local_get(VX);
         self.splat_i32(ALIGN_MIN);
         self.simd(simd::I32X4_MAX_S);
         self.code.local_tee(VX);
@@ -1007,6 +1020,60 @@ impl Emitter {
             self.simd(simd::F32X4_TRUNC);
             self.code.local_get(VX);
             self.simd(simd::F32X4_MUL);
+            self.code.local_set(v);
+        }
+        self.code.op(op::END);
+    }
+
+    /// `align` with masks, as `vu::align` does it: the smaller addend's
+    /// mantissa bits below the guard bit cleared, -2^(d - 1) (d the
+    /// exponents' distance, a denormal's taken as 1), made through a
+    /// float's exponent (no per-lane shifts); all but its sign when d is 25
+    /// or more. Uses VX.
+    fn align_masks(&mut self) {
+        for v in [VY, VZ] {
+            self.code.local_get(v);
+            self.splat_i32(EXP);
+            self.simd(simd::AND);
+            self.splat_i32(1 << 23);
+            self.simd(simd::I32X4_MAX_S);
+        }
+        self.simd(simd::I32X4_SUB);
+        self.code.i32_const(23);
+        self.simd(simd::I32X4_SHR_S);
+        self.simd(simd::I32X4_ABS);
+        self.code.local_set(VX);
+        self.splat_i32(SIGN);
+        self.code.local_get(VX);
+        self.splat_i32(1);
+        self.simd(simd::I32X4_SUB);
+        self.v128_const([0; 4]);
+        self.simd(simd::I32X4_MAX_S);
+        self.splat_i32(30);
+        self.simd(simd::I32X4_MIN_S);
+        self.splat_i32(127);
+        self.simd(simd::I32X4_ADD);
+        self.code.i32_const(23);
+        self.simd(simd::I32X4_SHL);
+        self.simd(simd::I32X4_TRUNC_SAT_F32X4_S);
+        self.simd(simd::I32X4_NEG);
+        self.code.local_get(VX);
+        self.splat_i32(24);
+        self.simd(simd::I32X4_GT_S);
+        self.simd(simd::BITSELECT);
+        self.code.local_set(VX);
+        // Each addend cut unless its exponent is the larger (a cut one's
+        // stays smaller, so the second test sees the same order).
+        for (v, w) in [(VY, VZ), (VZ, VY)] {
+            self.code.local_get(v).local_get(VX);
+            for x in [v, w] {
+                self.code.local_get(x);
+                self.splat_i32(EXP);
+                self.simd(simd::AND);
+            }
+            self.simd(simd::I32X4_GT_S);
+            self.simd(simd::OR);
+            self.simd(simd::AND);
             self.code.local_set(v);
         }
     }

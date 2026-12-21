@@ -447,6 +447,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let places = texel_ps2::ee::jit::Places {
             direct: 0x10_0000,
             slots: Some(0x20_0000),
+            exact: ps2.bus.vu0.exact_adds,
         };
         let mut blocks = Vec::new();
         let mut list = String::new();

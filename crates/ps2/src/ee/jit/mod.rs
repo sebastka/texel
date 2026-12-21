@@ -198,6 +198,9 @@ pub struct Jit {
     resume: bool,
     /// Blocks compiled in this frame (see `PER_FRAME`).
     this_frame: u32,
+    /// How the blocks' VU0 macro-mode adds add (`Vu::exact_adds`, set with
+    /// the disc, after the BIOS ran compiled).
+    exact: bool,
     pub stats: Stats,
 }
 
@@ -223,6 +226,7 @@ impl Jit {
             next_ticket: 0,
             resume: false,
             this_frame: 0,
+            exact: false,
             stats: Stats::default(),
         }
     }
@@ -286,6 +290,22 @@ impl Jit {
                 }
             }
         }
+    }
+
+    /// Forgets every block, to compile them again adding as `exact` says.
+    /// Those in the browser's hands arrive no longer current
+    /// (`take_ready`).
+    fn forget_all(&mut self, exact: bool) {
+        for (_, entry) in self.blocks.drain() {
+            if let Entry::Compiled { func, .. } = entry {
+                self.backend.release(func);
+                self.stats.invalidated += 1;
+            }
+        }
+        self.lines.clear();
+        self.queue.clear();
+        self.slots.fill(Slot::default());
+        self.exact = exact;
     }
 
     /// Forgets the blocks of the RAM lines written since they were compiled.
@@ -406,6 +426,9 @@ impl Ee {
             if bus.code_written() {
                 jit.invalidate(&mut self.cop0, bus);
             }
+            if bus.vu0.exact_adds != jit.exact {
+                jit.forget_all(bus.vu0.exact_adds);
+            }
             // The dispatch cache first.
             let slot = jit.slots[slot_of(self.pc)];
             if slot.va == self.pc
@@ -522,6 +545,7 @@ impl Ee {
         let places = Places {
             direct: jit.direct.address() as u32,
             slots: jit.backend.tail_calls().then_some(jit.slots.as_ptr() as u32),
+            exact: jit.exact,
         };
         jit.this_frame += 1;
         let compiled = compile(&Source { va, words, idle }, jit.backend.exec_index(), places)?;
