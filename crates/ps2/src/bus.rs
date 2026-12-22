@@ -263,6 +263,8 @@ impl Bus {
         // The disc stays, and with it how the VUs add.
         self.vu0.exact_adds = old.vu0.exact_adds;
         self.vu1.exact_adds = old.vu1.exact_adds;
+        self.vu0.exact_divider = old.vu0.exact_divider;
+        self.vu1.exact_divider = old.vu1.exact_divider;
         // VU1 (elsewhere, or here) goes on from the new state.
         let backend = old.vu1q.take_backend();
         self.vu1q.set_backend(backend, &self.vu1, &self.gif, &self.vif1);

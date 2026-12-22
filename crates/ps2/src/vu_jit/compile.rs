@@ -80,10 +80,10 @@ mod simd {
     pub const I64X2_EXTEND_LOW_I32X4_U: u32 = 0xC9;
     pub const I64X2_EXTEND_HIGH_I32X4_U: u32 = 0xCA;
     pub const I64X2_SHL: u32 = 0xCB;
-    pub const I64X2_SHR_U: u32 = 0xCD;
-    pub const I64X2_ADD: u32 = 0xCE;
     pub const F64X2_SQRT: u32 = 0xEF;
     pub const F64X2_DIV: u32 = 0xF3;
+    pub const I64X2_SHR_U: u32 = 0xCD;
+    pub const I64X2_ADD: u32 = 0xCE;
     pub const F64X2_MIN: u32 = 0xF4;
     pub const F64X2_ADD: u32 = 0xF0;
     pub const F64X2_SUB: u32 = 0xF1;
@@ -175,6 +175,8 @@ const RZ: [i32; 4] = [0xE000_0000_u32 as i32, -1, 0xE000_0000_u32 as i32, -1];
 
 /// The helper's type index (see `VuBackend::helper_index`).
 const HELPER_TYPE: u32 = 1;
+/// The quotient's (see `VuBackend::quotient_index`).
+const QUOTIENT_TYPE: u32 = 2;
 
 /// Instructions compiled per program, at most (the rest is interpreted).
 const MAX_INSTRUCTIONS: usize = 4096;
@@ -467,10 +469,21 @@ fn dispatcher(blocks: &[Block], groups: &[Vec<usize>], wrap: u32) -> Code {
 
 /// Compiles the program at `start` (in 64-bit units) of a VU's micro memory,
 /// for a data memory of `qwords` quadwords (1024 for VU1, 256 for VU0).
-/// `helper`: the function-table index of `helpers::lower`; `entries`: more
-/// PCs to start blocks at (see `blocks`).
-/// `exact`: adds and subtracts as the console computes them (`Vu::exact_adds`).
-pub fn compile(micro: &[u8], start: u32, entries: &[u32], qwords: u32, helper: u32, exact: bool) -> Option<Compiled> {
+/// `helpers`: the function-table indices of `helpers::lower` and
+/// `helpers::quotient`; `entries`: more PCs to start blocks at (see
+/// `blocks`). `exact`: adds and subtracts as the console computes them
+/// (`Vu::exact_adds`); `divider`: DIV, SQRT, RSQRT, ELENG and ERLENG as its
+/// divider and square root unit does (`Vu::exact_divider`).
+#[allow(clippy::too_many_arguments)]
+pub fn compile(
+    micro: &[u8],
+    start: u32,
+    entries: &[u32],
+    qwords: u32,
+    helpers: [u32; 2],
+    exact: bool,
+    divider: bool,
+) -> Option<Compiled> {
     let wrap = (micro.len() / 8).max(1) as u32 - 1;
     let start = start & wrap;
     let blocks = blocks(micro, start, entries, wrap);
@@ -487,8 +500,10 @@ pub fn compile(micro: &[u8], start: u32, entries: &[u32], qwords: u32, helper: u
         let mut e = Emitter {
             code: Code::default(),
             vu: VU,
-            helper,
+            helper: helpers[0],
+            quotient: helpers[1],
             exact,
+            divider,
             wrap,
             qmask: qwords.max(1) - 1,
             cond_early: false,
@@ -719,6 +734,10 @@ pub fn compile(micro: &[u8], start: u32, entries: &[u32], qwords: u32, helper: u
             params: &[I32, I32, I32, I32, I32],
             results: &[],
         },
+        FuncType {
+            params: &[I32, I32, I32],
+            results: &[I32],
+        },
     ];
     let locals = [
         (I32_LOCALS, I32),
@@ -766,7 +785,9 @@ pub(crate) fn macro_upper(code: &mut Code, instr: u32, vu: u32, exact: bool) -> 
         code: std::mem::take(code),
         vu,
         helper: 0,
+        quotient: 0,
         exact,
+        divider: false,
         wrap: 0,
         qmask: 0,
         cond_early: false,
@@ -793,6 +814,10 @@ struct Emitter {
     /// The local holding the `Vu`'s address.
     vu: u32,
     helper: u32,
+    quotient: u32,
+    /// DIV, SQRT, RSQRT, ELENG, ERLENG by the divider and square root
+    /// unit's recurrence (`Vu::exact_divider`, as it was when compiling).
+    divider: bool,
     /// Adds and subtracts aligned as the console's adder aligns them
     /// (`Vu::exact_adds`, as it was when compiling).
     exact: bool,
@@ -2526,7 +2551,8 @@ impl Emitter {
                 self.qaddr();
                 self.store_q(mask, |e| e.load_reg(fs));
             }
-            0x38..=0x3A => self.divide(op_, fs, ft, fsf, ftf),
+            0x38..=0x3A if self.divider => self.divide(op_, fs, ft, fsf, ftf),
+            0x38..=0x3A => self.divide_nearest(op_, fs, ft, fsf, ftf),
             0x3B => self.wait_q(),
             // MTIR: a lane's low 16 bits; MFIR: VI sign-extended.
             0x3C => self.set_vi(it, |e| {
@@ -2657,7 +2683,8 @@ impl Emitter {
     /// ESADD, ELENG, ERLENG: x² + y² + z² of VF `fs`, its square root, or one
     /// over that, pending for P, to the bit as `vu::efu` has them. In f64s,
     /// two at a time, each step rounded toward zero (square root and
-    /// quotient first to nearest).
+    /// quotient first to nearest; with the exact divider, `vu::efu_root`'s
+    /// by `helpers::quotient`).
     fn efu_squares(&mut self, op_: u32, fs: usize) {
         // f64s by their upper halves (the lower ones 0).
         let pair = |upper: u32| [0, upper as i32, 0, upper as i32];
@@ -2706,11 +2733,14 @@ impl Emitter {
         self.lane_op(simd::I32X4_EXTRACT, 1);
         self.code.local_set(T0);
         self.code.local_get(VX);
-        if op_ != 0x70 {
+        // With the exact divider, the root (and its inverse) from the sum's
+        // bits, by `helpers::quotient`; else in f64s, to nearest.
+        let exact = self.divider && op_ != 0x70;
+        if op_ != 0x70 && !exact {
             self.simd(simd::F64X2_SQRT);
             self.nearest_f64();
         }
-        if op_ == 0x73 {
+        if op_ == 0x73 && !exact {
             self.code.local_get(KONST_RZ);
             self.simd(simd::AND);
             self.code.local_set(VX);
@@ -2724,8 +2754,13 @@ impl Emitter {
         self.simd(simd::I64X2_SHR_U);
         self.lane_op(simd::I32X4_EXTRACT, 0);
         self.code.i32_const((896u32 << 23) as i32).op(op::I32_SUB);
-        self.code.i32_const(if op_ == 0x73 { ABS } else { 0 });
+        self.code.i32_const(if op_ == 0x73 && !exact { ABS } else { 0 });
         self.code.local_get(T0).op(op::SELECT).local_set(T1);
+        if exact {
+            self.code.i32_const(op_ as i32).local_get(T1).i32_const(0);
+            self.code.i32_const(self.quotient as i32).call_indirect(QUOTIENT_TYPE);
+            self.code.local_set(T1);
+        }
         let pending = offset_of!(Vu, pending_p);
         self.store_i32(field(pending + offset_of!(PendingP, on)), |c| {
             c.i32_const(1);
@@ -2758,25 +2793,10 @@ impl Emitter {
         self.simd(simd::I64X2_ADD);
     }
 
-    /// The scalar (i32 bits) on the stack, sanitized.
-    fn sanitize_scalar(&mut self) {
-        self.code.local_tee(T0).i32_const(EXP).op(op::I32_AND).local_set(T1);
-        // exponent max: sign | max
-        self.code
-            .local_get(T0)
-            .i32_const(SIGN)
-            .op(op::I32_AND)
-            .i32_const(MAX)
-            .op(op::I32_OR);
-        // exponent 0: sign
-        self.code.local_get(T0).i32_const(SIGN).op(op::I32_AND);
-        self.code.local_get(T0);
-        self.code.local_get(T1).op(op::I32_EQZ).op(op::SELECT);
-        self.code.local_get(T1).i32_const(EXP).op(op::I32_EQ).op(op::SELECT);
-    }
-
-    /// DIV, SQRT, RSQRT: Q's next value, after its latency (7, 7, 13).
-    fn divide(&mut self, op_: u32, fs: usize, ft: usize, fsf: u32, ftf: u32) {
+    /// DIV, SQRT, RSQRT without the exact divider: Q's next value from
+    /// wasm's f32 division and square root (to nearest), after its latency
+    /// (7, 7, 13).
+    fn divide_nearest(&mut self, op_: u32, fs: usize, ft: usize, fsf: u32, ftf: u32) {
         self.wait_q();
         let s_at = vf(fs) + 4 * fsf;
         let t_at = vf(ft) + 4 * ftf;
@@ -2842,5 +2862,36 @@ impl Emitter {
         let latency = if op_ == 0x3A { 13 } else { 7 };
         self.pipe.q = QState::At(self.pipe.now + latency);
         let _ = left;
+    }
+
+    /// The scalar (i32 bits) on the stack, sanitized.
+    fn sanitize_scalar(&mut self) {
+        self.code.local_tee(T0).i32_const(EXP).op(op::I32_AND).local_set(T1);
+        // exponent max: sign | max
+        self.code
+            .local_get(T0)
+            .i32_const(SIGN)
+            .op(op::I32_AND)
+            .i32_const(MAX)
+            .op(op::I32_OR);
+        // exponent 0: sign
+        self.code.local_get(T0).i32_const(SIGN).op(op::I32_AND);
+        self.code.local_get(T0);
+        self.code.local_get(T1).op(op::I32_EQZ).op(op::SELECT);
+        self.code.local_get(T1).i32_const(EXP).op(op::I32_EQ).op(op::SELECT);
+    }
+
+    /// DIV, SQRT, RSQRT: Q's next value (`helpers::quotient`: the divider
+    /// and square root unit's recurrence), after its latency (7, 7, 13).
+    fn divide(&mut self, op_: u32, fs: usize, ft: usize, fsf: u32, ftf: u32) {
+        self.wait_q();
+        let (value, _) = self.pending();
+        self.code.local_get(self.vu).i32_const(op_ as i32);
+        self.load_vu_i32(vf(fs) + 4 * fsf);
+        self.load_vu_i32(vf(ft) + 4 * ftf);
+        self.code.i32_const(self.quotient as i32).call_indirect(QUOTIENT_TYPE);
+        self.code.mem(op::I32_STORE, 2, value);
+        let latency = if op_ == 0x3A { 13 } else { 7 };
+        self.pipe.q = QState::At(self.pipe.now + latency);
     }
 }

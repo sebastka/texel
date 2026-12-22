@@ -54,7 +54,7 @@ mod op {
     pub const QPOS: u8 = 11;
     /// FBRST's TE1 (`Vu::t_enabled`): u8.
     pub const TE: u8 = 12;
-    /// `Vu::exact_adds`: u8.
+    /// `Vu::exact_adds` (bit 0) and `Vu::exact_divider` (bit 1): u8.
     pub const EXACT: u8 = 13;
 }
 
@@ -219,6 +219,7 @@ fn install(vu: &mut Vu, mut new: Vu) {
     new.jit = vu.jit.take();
     new.t_enabled = vu.t_enabled;
     new.exact_adds = vu.exact_adds;
+    new.exact_divider = vu.exact_divider;
     new.micro_gen = vu.micro_gen + 1;
     *vu = new;
 }
@@ -270,7 +271,10 @@ fn execute(ops: &[u8], vu: &mut Vu, gif: &mut Gif, gs: &mut Gs, vif: &mut Vif, w
             }
             op::QPOS => vif.qpos = r.u8(),
             op::TE => d.vu.t_enabled = r.u8() != 0,
-            op::EXACT => d.vu.exact_adds = r.u8() != 0,
+            op::EXACT => {
+                let bits = r.u8();
+                (d.vu.exact_adds, d.vu.exact_divider) = (bits & 1 != 0, bits & 2 != 0);
+            }
             op::REPORT => {
                 let state = postcard::to_stdvec(&*d.vu).expect("serialising to memory cannot fail");
                 if let Some(c) = d.gif.capture.as_mut() {
@@ -859,7 +863,8 @@ impl Vu1Queue {
         self.ops.tag(op::TE);
         self.ops.put(&[u8::from(vu.t_enabled)]);
         self.ops.tag(op::EXACT);
-        self.ops.put(&[u8::from(vu.exact_adds)]);
+        self.ops
+            .put(&[u8::from(vu.exact_adds) | u8::from(vu.exact_divider) << 1]);
         self.behind = false;
         self.end();
     }
@@ -1044,13 +1049,14 @@ impl Feed<'_> {
         }
     }
 
-    /// Whether VU1 adds as the console does (`Vu::exact_adds`).
-    pub fn exact_adds(&mut self, on: bool) {
-        self.vu.exact_adds = on;
+    /// Whether VU1 adds, and divides, as the console does
+    /// (`Vu::exact_adds`, `Vu::exact_divider`).
+    pub fn exact(&mut self, adds: bool, divider: bool) {
+        (self.vu.exact_adds, self.vu.exact_divider) = (adds, divider);
         if self.q.backend.is_some() {
             self.q.begin();
             self.q.ops.tag(op::EXACT);
-            self.q.ops.put(&[u8::from(on)]);
+            self.q.ops.put(&[u8::from(adds) | u8::from(divider) << 1]);
             self.q.end();
         }
     }

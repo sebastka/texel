@@ -310,6 +310,178 @@ pub fn exact_adds_for(boot: &str) -> bool {
     EXACT_ADDS.contains(&boot_serial(boot).as_str())
 }
 
+/// The games whose VUs must divide and take square roots as the console's
+/// divider and square root unit does (`Vu::exact_divider`), by the
+/// executable SYSTEM.CNF boots: those PCSX2's database gives another
+/// rounding mode for VU0 or VU1, sorted.
+const EXACT_DIVIDER: [&str; 160] = [
+    "PAPX_902.34",
+    "PCPX_966.57",
+    "PCPX_980.42",
+    "SCAJ_200.79",
+    "SCAJ_201.35",
+    "SCAJ_201.38",
+    "SCAJ_201.44",
+    "SCAJ_201.81",
+    "SCAJ_201.95",
+    "SCAJ_201.98",
+    "SCED_507.81",
+    "SCED_514.84",
+    "SCED_515.68",
+    "SCED_520.98",
+    "SCES_507.81",
+    "SCES_511.35",
+    "SCES_516.85",
+    "SCES_519.79",
+    "SCES_536.42",
+    "SCES_545.35",
+    "SCKA_200.25",
+    "SCKA_200.51",
+    "SCKA_200.62",
+    "SCKA_200.85",
+    "SCKA_200.88",
+    "SCKA_201.25",
+    "SCKA_201.30",
+    "SCKA_201.35",
+    "SCKA_900.16",
+    "SCPS_150.52",
+    "SCPS_150.96",
+    "SCPS_151.13",
+    "SCPS_193.11",
+    "SCPS_193.27",
+    "SCPS_193.32",
+    "SCUS_212.95",
+    "SCUS_971.42",
+    "SCUS_972.25",
+    "SCUS_975.01",
+    "SCUS_975.48",
+    "SCUS_976.10",
+    "SCUS_976.19",
+    "SLED_512.11",
+    "SLED_545.09",
+    "SLES_510.44",
+    "SLES_511.30",
+    "SLES_511.31",
+    "SLES_511.32",
+    "SLES_517.20",
+    "SLES_517.21",
+    "SLES_518.48",
+    "SLES_518.51",
+    "SLES_518.52",
+    "SLES_518.53",
+    "SLES_518.54",
+    "SLES_521.32",
+    "SLES_521.33",
+    "SLES_521.34",
+    "SLES_521.35",
+    "SLES_521.36",
+    "SLES_522.89",
+    "SLES_522.90",
+    "SLES_526.21",
+    "SLES_526.22",
+    "SLES_529.68",
+    "SLES_530.99",
+    "SLES_532.25",
+    "SLES_532.26",
+    "SLES_532.27",
+    "SLES_532.42",
+    "SLES_532.46",
+    "SLES_533.50",
+    "SLES_533.73",
+    "SLES_534.02",
+    "SLES_535.23",
+    "SLES_535.34",
+    "SLES_535.35",
+    "SLES_536.47",
+    "SLES_538.28",
+    "SLES_540.93",
+    "SLES_541.32",
+    "SLES_543.89",
+    "SLES_543.90",
+    "SLES_544.42",
+    "SLES_547.14",
+    "SLES_547.15",
+    "SLES_547.70",
+    "SLES_547.71",
+    "SLES_547.74",
+    "SLES_548.59",
+    "SLES_548.60",
+    "SLES_549.62",
+    "SLES_549.63",
+    "SLES_549.64",
+    "SLES_549.74",
+    "SLES_551.09",
+    "SLES_551.91",
+    "SLES_552.00",
+    "SLES_553.55",
+    "SLES_554.72",
+    "SLES_555.18",
+    "SLES_555.33",
+    "SLES_555.44",
+    "SLKA_250.39",
+    "SLKA_252.18",
+    "SLKA_253.63",
+    "SLKA_254.14",
+    "SLKA_254.34",
+    "SLPM_602.13",
+    "SLPM_602.39",
+    "SLPM_602.68",
+    "SLPM_624.83",
+    "SLPM_654.19",
+    "SLPM_660.74",
+    "SLPS_204.26",
+    "SLPS_253.51",
+    "SLPS_253.60",
+    "SLPS_254.06",
+    "SLPS_254.67",
+    "SLPS_255.63",
+    "SLPS_258.40",
+    "SLPS_258.85",
+    "SLPS_258.86",
+    "SLPS_258.89",
+    "SLPS_258.90",
+    "SLPS_732.10",
+    "SLPS_732.40",
+    "SLPS_732.41",
+    "SLUS_201.97",
+    "SLUS_203.99",
+    "SLUS_204.97",
+    "SLUS_205.04",
+    "SLUS_206.07",
+    "SLUS_207.31",
+    "SLUS_208.55",
+    "SLUS_208.82",
+    "SLUS_209.65",
+    "SLUS_210.15",
+    "SLUS_211.39",
+    "SLUS_212.08",
+    "SLUS_212.24",
+    "SLUS_212.30",
+    "SLUS_212.95",
+    "SLUS_214.44",
+    "SLUS_214.47",
+    "SLUS_214.54",
+    "SLUS_214.56",
+    "SLUS_215.86",
+    "SLUS_216.16",
+    "SLUS_216.72",
+    "SLUS_217.16",
+    "SLUS_217.40",
+    "SLUS_217.81",
+    "SLUS_218.43",
+    "SLUS_218.65",
+    "SLUS_218.66",
+    "SLUS_218.67",
+    "SLUS_219.24",
+    "SLUS_291.77",
+    "SLUS_291.98",
+];
+
+/// Whether the game booting `boot` gets the exact divider (`EXACT_DIVIDER`).
+pub fn exact_divider_for(boot: &str) -> bool {
+    EXACT_DIVIDER.binary_search(&boot_serial(boot).as_str()).is_ok()
+}
+
 /// The executable's name in a SYSTEM.CNF boot path (`cdrom0:\SLUS_212.95;1`
 /// is SLUS_212.95), in capitals.
 pub(crate) fn boot_serial(boot: &str) -> String {
@@ -337,20 +509,70 @@ fn mul(a: f32, b: f32) -> f32 {
     rz(f64::from(a) * f64::from(b))
 }
 
+/// DIV's, SQRT's or RSQRT's (`op`, 0x38-0x3A) result for Q from fs's and
+/// ft's fields (`s`, `t`), with its latency: with `exact`, from the FPU's
+/// divider and square root unit (`fpu::divide`, `fpu::square_root`), the
+/// VU's too (ps2autotests' vu/lower efu matches them), else to nearest; on
+/// the values as the VU takes them (`val`); past the largest, ±max
+/// (`res`), by zero ±max with the operands' raw signs (RSQRT: +max).
+pub(crate) fn quotient(op: u32, s: u32, t: u32, exact: bool) -> (u32, u32) {
+    use crate::ee::fpu::{divide, square_root};
+    if !exact {
+        let (s, t) = (val(s), val(t));
+        return match op {
+            0x38 if t == 0.0 => (((s.to_bits() ^ t.to_bits()) & 0x8000_0000) | 0x7F7F_FFFF, 7),
+            0x38 => (res(s / t).0, 7),
+            0x39 => (res(t.abs().sqrt()).0, 7),
+            _ => {
+                let r = t.abs().sqrt();
+                (if r == 0.0 { 0x7F7F_FFFF } else { res(s / r).0 }, 13)
+            }
+        };
+    }
+    let bits = |x: u32| val(x).to_bits();
+    let clamp = |q: u32| {
+        if q & 0x7F80_0000 == 0x7F80_0000 {
+            (q & 0x8000_0000) | 0x7F7F_FFFF
+        } else {
+            q
+        }
+    };
+    match op {
+        0x38 if bits(t) & 0x7FFF_FFFF == 0 => (((s ^ t) & 0x8000_0000) | 0x7F7F_FFFF, 7),
+        0x38 => (clamp(divide(bits(s), bits(t))), 7),
+        0x39 => (square_root(bits(t)), 7),
+        _ => {
+            let r = square_root(bits(t));
+            (if r == 0 { 0x7F7F_FFFF } else { clamp(divide(bits(s), r)) }, 13)
+        }
+    }
+}
+
+/// ELENG's (`op` 0x72) or ERLENG's (0x73) result from the sum of squares
+/// (`sum`, as ESADD gives it) by the divider and square root unit: its
+/// square root, or one over that (±0x7FFFFFFF over 0).
+pub(crate) fn efu_root(op: u32, sum: u32) -> u32 {
+    use crate::ee::fpu::{divide, square_root};
+    let root = square_root(sum);
+    if op == 0x72 { root } else { divide(0x3F80_0000, root) }
+}
+
 /// The EFU's operations (`op`: the lower special opcode, 0x70-0x7E) on a
 /// register (`v`) or one of its fields (`e`), as the console computes them
 /// (ps2autotests' vu/lower efu): values as the FPU takes them (the largest
 /// exponent ordinary), sums and products rounded toward zero, step by step
-/// in the order given; quotients and square roots to nearest; the
-/// manual's series for EATAN, ESIN, EEXP (with its constants); ±0x7FFFFFFF
-/// past the largest. The sums match the console exactly; the rest mostly,
-/// the series to a few units (the unit's own precision).
-fn efu(op: u32, v: [u32; 4], e: u32) -> Option<u32> {
-    use crate::ee::fpu::{cut, from_f64, nearest, to_f64};
+/// in the order given; quotients and square roots by the FPU's divider and
+/// square root unit (`fpu::divide`, `fpu::square_root`; ELENG and ERLENG
+/// to nearest without `exact`: `Vu::exact_divider`); the manual's series
+/// for EATAN, ESIN, EEXP (with its constants); ±0x7FFFFFFF past the
+/// largest. All but the series match the console exactly; those to a few
+/// units (the unit's own precision).
+fn efu(op: u32, v: [u32; 4], e: u32, exact: bool) -> Option<u32> {
+    use crate::ee::fpu::{cut, divide, from_f64, nearest, square_root, to_f64};
+    const ONE: u32 = 0x3F80_0000;
     let x = v.map(to_f64);
-    let e = to_f64(e);
+    let (eb, e) = (e, to_f64(e));
     let rz = cut;
-    let rn = |a: f64| cut(nearest(a));
     let max = |sign_of: f64| {
         if sign_of.is_sign_negative() {
             0xFFFF_FFFF
@@ -359,7 +581,6 @@ fn efu(op: u32, v: [u32; 4], e: u32) -> Option<u32> {
         }
     };
     let squares = || rz(rz(rz(x[0] * x[0]) + rz(x[1] * x[1])) + rz(x[2] * x[2]));
-    let recip = |d: f64| if d == 0.0 { max(d) } else { from_f64(nearest(1.0 / d)) };
     // arctan(num / den) as the manual has it: t = num / den, the odd
     // powers of t against T1-T8, plus π/4.
     let atan = |num: f64, den: f64| {
@@ -373,7 +594,11 @@ fn efu(op: u32, v: [u32; 4], e: u32) -> Option<u32> {
             0x3CB3_1652,
             0xBB84_D7E7,
         ];
-        let t = if den == 0.0 { to_f64(max(num)) } else { rn(num / den) };
+        let t = if den == 0.0 {
+            to_f64(max(num))
+        } else {
+            to_f64(divide(from_f64(num), from_f64(den)))
+        };
         let t2 = rz(t * t);
         let (mut p, mut acc) = (t, rz(to_f64(T[0]) * t));
         for &c in &T[1..] {
@@ -385,18 +610,24 @@ fn efu(op: u32, v: [u32; 4], e: u32) -> Option<u32> {
     Some(match op {
         // ESADD, ERSADD, ELENG, ERLENG.
         0x70 => from_f64(squares()),
-        0x71 => recip(squares()),
+        0x71 => divide(ONE, from_f64(squares())),
+        0x72 | 0x73 if exact => efu_root(op, from_f64(squares())),
+        // Else to nearest, as the compiled programs have them (`Emitter::
+        // efu_squares`).
         0x72 => from_f64(nearest(squares().sqrt())),
-        0x73 => recip(rn(squares().sqrt())),
+        0x73 => {
+            let r = cut(nearest(squares().sqrt()));
+            if r == 0.0 { max(r) } else { from_f64(nearest(1.0 / r)) }
+        }
         // EATANxy, EATANxz: arctan(y/x), arctan(z/x), with t = (y-x)/(y+x).
         0x74 => atan(rz(x[1] - x[0]), rz(x[1] + x[0])),
         0x75 => atan(rz(x[2] - x[0]), rz(x[2] + x[0])),
         // ESUM.
         0x76 => from_f64(rz(rz(x[0] + x[1]) + x[2]) + x[3]),
         // ESQRT, ERSQRT, ERCPR.
-        0x78 => from_f64(nearest(e.abs().sqrt())),
-        0x79 => recip(rn(e.abs().sqrt())),
-        0x7A => recip(e),
+        0x78 => square_root(eb),
+        0x79 => divide(ONE, square_root(eb)),
+        0x7A => divide(ONE, eb),
         // ESIN: S1-S5 against the odd powers.
         0x7C => {
             const S: [u32; 5] = [0x3F80_0000, 0xBE2A_AAA4, 0x3C08_873E, 0xB94F_B21F, 0x362E_9C14];
@@ -426,7 +657,7 @@ fn efu(op: u32, v: [u32; 4], e: u32) -> Option<u32> {
                 acc = rz(acc + rz(to_f64(c) * p));
             }
             let a2 = rz(acc * acc);
-            recip(rz(a2 * a2))
+            divide(ONE, from_f64(rz(a2 * a2)))
         }
         _ => return None,
     })
@@ -605,6 +836,12 @@ pub struct Vu {
     /// not saved.
     #[serde(skip)]
     pub exact_adds: bool,
+    /// DIV, SQRT, RSQRT, ELENG and ERLENG as the console's divider and
+    /// square root unit computes them (`quotient`, `efu`), for the games
+    /// that need it (`exact_divider_for`): everywhere, it costs the compiled
+    /// programs up to two fifths of their speed. From the disc, not saved.
+    #[serde(skip)]
+    pub exact_divider: bool,
     #[serde(skip)]
     pub t_stopped: bool,
     /// Where the running program started, and its XGKICKs when set
@@ -702,6 +939,7 @@ impl Vu {
             runaways: 0,
             t_enabled: false,
             exact_adds: false,
+            exact_divider: false,
             t_stopped: false,
             start: 0,
             kicks: None,
@@ -834,6 +1072,7 @@ impl Vu {
             (self.vi_before.reg, self.vi_before.value),
             self.runaways,
             self.exact_adds,
+            self.exact_divider,
         );
         postcard::to_stdvec(&(self, extra)).expect("serialising to memory cannot fail")
     }
@@ -849,9 +1088,11 @@ impl Vu {
             (u32, u32),
             u64,
             bool,
+            bool,
         );
         let (mut vu, extra): (Self, Extra) = postcard::from_bytes(bytes).map_err(|e| e.to_string())?;
-        let (flag_ready, pending_p, cycle, vf_ready, vf_mask, (reg, value), runaways, exact_adds) = extra;
+        let (flag_ready, pending_p, cycle, vf_ready, vf_mask, (reg, value), runaways, exact_adds, exact_divider) =
+            extra;
         vu.flag_ready = flag_ready;
         vu.pending_p = pending_p.map_or(PendingP::default(), |(value, at)| PendingP { on: 1, value, at });
         vu.cycle = cycle;
@@ -860,6 +1101,7 @@ impl Vu {
         vu.vi_before = ViBefore { reg, value };
         vu.runaways = runaways;
         vu.exact_adds = exact_adds;
+        vu.exact_divider = exact_divider;
         Ok(vu)
     }
 
@@ -1488,23 +1730,7 @@ impl Vu {
             }
             0x38..=0x3A => {
                 self.wait_q();
-                let s = val(vfs[fsf]);
-                let t = val(self.vf[ft][ftf]);
-                let (q, latency) = match op {
-                    0x38 => (
-                        if t == 0.0 {
-                            ((vfs[fsf] ^ self.vf[ft][ftf]) & 0x8000_0000) | 0x7F7F_FFFF
-                        } else {
-                            res(s / t).0
-                        },
-                        7,
-                    ),
-                    0x39 => (res(t.abs().sqrt()).0, 7),
-                    _ => {
-                        let r = t.abs().sqrt();
-                        (if r == 0.0 { 0x7F7F_FFFF } else { res(s / r).0 }, 13)
-                    }
-                };
+                let (q, latency) = quotient(op, vfs[fsf], self.vf[ft][ftf], self.exact_divider);
                 self.pending_q = PendingQ {
                     value: q,
                     left: latency,
@@ -1595,7 +1821,7 @@ impl Vu {
                     0x7E => 44,
                     _ => 12,
                 };
-                let Some(p) = efu(op, vfs, vfs[fsf]) else {
+                let Some(p) = efu(op, vfs, vfs[fsf], self.exact_divider) else {
                     return;
                 };
                 self.pending_p = PendingP {
@@ -1613,7 +1839,7 @@ impl Vu {
         let (micro, data) = (std::mem::take(&mut self.micro), std::mem::take(&mut self.data));
         let jit = self.jit.take();
         let generation = self.micro_gen;
-        let exact_adds = self.exact_adds;
+        let (exact_adds, exact_divider) = (self.exact_adds, self.exact_divider);
         *self = Self::new(self.index);
         self.micro = micro;
         self.data = data;
@@ -1621,6 +1847,7 @@ impl Vu {
         self.micro_gen = generation;
         // The game's, not the VU's.
         self.exact_adds = exact_adds;
+        self.exact_divider = exact_divider;
     }
 
     /// Control registers 16-31 as CFC2 reads them (VU0): R's 23 bits;

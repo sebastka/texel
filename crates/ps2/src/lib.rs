@@ -364,9 +364,9 @@ impl Ps2 {
             return Err(format!("not a PlayStation 2 disc (it boots {})", cnf.boot));
         }
         self.bus.iop.cdvd.insert(Some(inserted(medium)));
-        let exact = vu::exact_adds_for(&cnf.boot);
-        self.bus.vu0.exact_adds = exact;
-        self.bus.vu1q.feed(&mut self.bus.vu1).exact_adds(exact);
+        let (exact, divider) = (vu::exact_adds_for(&cnf.boot), vu::exact_divider_for(&cnf.boot));
+        (self.bus.vu0.exact_adds, self.bus.vu0.exact_divider) = (exact, divider);
+        self.bus.vu1q.feed(&mut self.bus.vu1).exact(exact, divider);
         self.ee.exact_fpu = ee::fpu::exact_units_for(&cnf.boot);
         self.boot = fast_boot.then(|| cnf.boot.clone());
         Ok(cnf)

@@ -78,10 +78,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ps2.load_state(&std::fs::read(&path)?)?;
         println!("Loaded {path}");
     }
-    // EXACT_FPU=1 or 0: the FPU's multiplier and divider as the console's
-    // (`Ee::exact_fpu`) or not, whatever the disc (ps2autotests' FPU tests).
+    // EXACT_FPU=1 or 0: the FPU's multiplier and divider, and the VUs'
+    // divider, as the console's (`Ee::exact_fpu`, `Vu::exact_divider`) or
+    // not, whatever the disc (ps2autotests' FPU and VU tests).
     if let Ok(v) = std::env::var("EXACT_FPU") {
-        ps2.ee.exact_fpu = v == "1";
+        let on = v == "1";
+        ps2.ee.exact_fpu = on;
+        ps2.bus.vu0.exact_divider = on;
+        let adds = ps2.bus.vu0.exact_adds;
+        ps2.bus.vu1q.feed(&mut ps2.bus.vu1).exact(adds, on);
     }
     // CDVDREADS=1: the drive's reads (after a state is loaded: it would
     // drop the log).
@@ -298,7 +303,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // (`Vu::exact_adds`; ps2autotests' VU tests, VU0's interpreted).
     if std::env::var_os("EXACTADDS").is_some() {
         ps2.bus.vu0.exact_adds = true;
-        ps2.bus.vu1q.feed(&mut ps2.bus.vu1).exact_adds(true);
+        let divider = ps2.bus.vu0.exact_divider;
+        ps2.bus.vu1q.feed(&mut ps2.bus.vu1).exact(true, divider);
     }
     let vu_dump = std::env::var("VUDUMP").ok();
     if vu_dump.is_some() {
@@ -424,7 +430,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::fs::write(format!("{dir}/micro.bin"), &ps2.bus.vu1.micro)?;
         let qwords = (ps2.bus.vu1.data.len() / 16) as u32;
         for &(start, n) in top.iter().take(8) {
-            let c = texel_ps2::vu_jit::compile(&ps2.bus.vu1.micro, start, &[], qwords, 0, ps2.bus.vu1.exact_adds);
+            let c = texel_ps2::vu_jit::compile(
+                &ps2.bus.vu1.micro,
+                start,
+                &[],
+                qwords,
+                [0, 0],
+                ps2.bus.vu1.exact_adds,
+                ps2.bus.vu1.exact_divider,
+            );
             println!(
                 "VU1 program {start:#06x}: {n} kicks, {}",
                 c.as_ref().map_or("not compiled".into(), |c| format!(

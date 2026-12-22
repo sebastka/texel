@@ -32,6 +32,7 @@ type IopExec = extern "C" fn(*mut Cpu, *mut IopBus, u32, u32, u32) -> u32;
 type Exec = extern "C" fn(*mut Ee, *mut Bus, u32, u32, u32) -> u32;
 type Program = extern "C" fn(*mut Vu, *mut u8, *mut Gif, *mut Gs) -> u32;
 type Lower = extern "C" fn(*mut Vu, *mut Gif, *mut Gs, u32, u32);
+type Quotient = extern "C" fn(u32, u32, u32) -> u32;
 
 pub struct WebBackend {
     table: WebAssembly::Table,
@@ -219,6 +220,16 @@ impl VuBackend for WebBackend {
     fn helper_index(&self) -> u32 {
         lower as Lower as usize as u32
     }
+
+    fn quotient_index(&self) -> u32 {
+        quotient as Quotient as usize as u32
+    }
+}
+
+/// What compiled programs call for DIV's, SQRT's and RSQRT's result (see
+/// `vu_helpers::quotient`).
+extern "C" fn quotient(op: u32, s: u32, t: u32) -> u32 {
+    vu_helpers::quotient(op, s, t)
 }
 
 /// What compiled programs call for the lower instructions they leave to

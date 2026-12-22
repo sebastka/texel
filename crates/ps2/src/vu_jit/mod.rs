@@ -49,6 +49,11 @@ pub trait VuBackend {
     /// `(vu: i32, gif: i32, gs: i32, instr: i32, pc: i32) -> ()`, doing what
     /// `helpers::lower` does.
     fn helper_index(&self) -> u32;
+
+    /// The function-table index of the function compiled programs call for
+    /// DIV's, SQRT's and RSQRT's result: of type `(op: i32, s: i32, t: i32)
+    /// -> i32`, doing what `helpers::quotient` does.
+    fn quotient_index(&self) -> u32;
 }
 
 /// How a compiled program's run went.
@@ -99,8 +104,9 @@ pub struct Stats {
 pub struct VuJit {
     backend: Box<dyn VuBackend>,
     starts: HashMap<u32, Start>,
-    /// The `Vu::exact_adds` its programs were compiled for.
-    exact: bool,
+    /// The `Vu::exact_adds` and `Vu::exact_divider` its programs were
+    /// compiled for.
+    exact: (bool, bool),
     pub stats: Stats,
 }
 
@@ -109,7 +115,7 @@ impl VuJit {
         Self {
             backend,
             starts: HashMap::new(),
-            exact: false,
+            exact: (false, false),
             stats: Stats::default(),
         }
     }
@@ -117,14 +123,14 @@ impl VuJit {
     /// Runs the program at `vu.pc` compiled, if it is (compiling it when
     /// it is hot): None when the interpreter runs it.
     pub fn run(&mut self, vu: &mut Vu, gif: &mut Gif, gs: &mut Gs) -> Option<Ran> {
-        if vu.exact_adds != self.exact {
+        if (vu.exact_adds, vu.exact_divider) != self.exact {
             // Another game: its programs compiled again.
             for (_, start) in self.starts.drain() {
                 for p in start.programs {
                     self.backend.release(p.func);
                 }
             }
-            self.exact = vu.exact_adds;
+            self.exact = (vu.exact_adds, vu.exact_divider);
         }
         let pc = vu.pc;
         let generation = vu.micro_gen;
@@ -164,8 +170,15 @@ impl VuJit {
                 let mut entries = p.entries.clone();
                 entries.push(at);
                 let qwords = (vu.data.len() / 16) as u32;
-                if let Some(c) = compile(&vu.micro, pc, &entries, qwords, self.backend.helper_index(), self.exact)
-                    && let Some(func) = self.backend.install(&c.module)
+                if let Some(c) = compile(
+                    &vu.micro,
+                    pc,
+                    &entries,
+                    qwords,
+                    [self.backend.helper_index(), self.backend.quotient_index()],
+                    self.exact.0,
+                    self.exact.1,
+                ) && let Some(func) = self.backend.install(&c.module)
                 {
                     self.stats.compiled += 1;
                     let old = std::mem::replace(
@@ -190,7 +203,15 @@ impl VuJit {
         }
         start.runs = 0;
         let qwords = (vu.data.len() / 16) as u32;
-        let Some(c) = compile(&vu.micro, pc, &[], qwords, self.backend.helper_index(), self.exact) else {
+        let Some(c) = compile(
+            &vu.micro,
+            pc,
+            &[],
+            qwords,
+            [self.backend.helper_index(), self.backend.quotient_index()],
+            self.exact.0,
+            self.exact.1,
+        ) else {
             self.stats.failed += 1;
             return None;
         };
@@ -237,5 +258,16 @@ pub mod helpers {
     pub fn lower(vu: &mut Vu, gif: &mut Gif, gs: &mut Gs, instr: u32, pc: u32) {
         vu.pc = pc;
         vu.exec_lower(instr, gif, gs);
+    }
+
+    /// With the exact divider: DIV's, SQRT's or RSQRT's (`op`, 0x38-0x3A)
+    /// result for Q, from fs's and ft's fields `s` and `t`
+    /// (`vu::quotient`); ELENG's or ERLENG's (0x72, 0x73) for P from the sum
+    /// of squares `s` (`vu::efu_root`).
+    pub fn quotient(op: u32, s: u32, t: u32) -> u32 {
+        match op {
+            0x72 | 0x73 => crate::vu::efu_root(op, s),
+            _ => crate::vu::quotient(op, s, t, true).0,
+        }
     }
 }
