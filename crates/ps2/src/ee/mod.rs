@@ -971,7 +971,17 @@ impl Ee {
     fn cop0_op(&mut self, i: u32, rs: u32, rt: u32, rd: u32, bus: &mut Bus) {
         self.flush_ticks();
         let eie = self.cop0.regs[cop0::STATUS] & cop0::STATUS_EIE;
+        let enabled = self.cop0.interrupts_enabled();
         self.cop0_op_inner(i, rs, rt, rd, bus);
+        // Interrupts turned on (ERET leaving the kernel, EI, MTC0 to
+        // Status): one pending is taken now, before the next instruction,
+        // not at the slice's end. A thread calling system calls back to
+        // back runs only a few instructions between them: slice ends
+        // found it in the kernel each time, and its interrupts (a
+        // disc read's callback) never came (EyeToy: Play Sports).
+        if !enabled && self.cop0.interrupts_enabled() {
+            self.check_interrupts(bus);
+        }
         let status = self.cop0.regs[cop0::STATUS];
         if let Some(log) = &mut self.eie_log
             && status & cop0::STATUS_EIE != eie

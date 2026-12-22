@@ -802,14 +802,8 @@ impl Gs {
         let format = field(dispfb, 15, 5);
         let (dbx, dby) = (field(dispfb, 32, 11), field(dispfb, 43, 11));
         let magh = field(display, 23, 4) + 1;
-        let magv = field(display, 27, 2) + 1;
         let w = ((field(display, 32, 12) + 1) / magh).clamp(1, 1024) as usize;
-        let mut h = ((field(display, 44, 11) + 1) / magv).clamp(1, 1024) as usize;
-        // Interlaced, field mode: one line of the buffer per two.
-        let smode2 = p.regs[2];
-        if smode2 & 1 != 0 && smode2 & 2 != 0 {
-            h /= 2;
-        }
+        let h = p.display_height(display) as usize;
         out.clear();
         out.reserve(w * h * 4);
         for y in 0..h as u32 {

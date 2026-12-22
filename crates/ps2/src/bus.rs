@@ -1578,15 +1578,28 @@ impl Bus {
     /// packet group.
     fn gif_run(&mut self, base: u32, madr: u32, qwc: u32, chain: bool) -> bool {
         let start = Self::dma_address(madr) as usize;
-        for k in 0..qwc {
+        let mut k = 0;
+        while k < qwc {
             let at = start + 16 * k as usize;
             let q = u128::from_le_bytes(self.ram[at..at + 16].try_into().expect("16 bytes"));
-            let (from, left) = (madr.wrapping_add(16 * k), qwc - k - 1);
-            self.regs.insert(base + MADR, from.wrapping_add(16));
-            self.regs.insert(base + QWC, left);
-            self.gs.dma_source = from;
+            self.gs.dma_source = madr.wrapping_add(16 * k);
             self.path3_seen = true;
             self.path3(q);
+            k += 1;
+            // The packet's data after it that the GIF takes whole, in one
+            // go: `path3` placed the path after VU1's work, and none comes
+            // while the DMA runs (megabytes of textures a frame, THPS4).
+            let n = self.gif.plain_run(2).min(qwc - k);
+            if n > 1 {
+                let at = start + 16 * k as usize;
+                self.gs.dma_source = madr.wrapping_add(16 * k);
+                self.gif
+                    .write_bytes(2, &self.ram[at..at + 16 * n as usize], &mut self.gs);
+                k += n;
+            }
+            let left = qwc - k;
+            self.regs.insert(base + MADR, madr.wrapping_add(16 * k));
+            self.regs.insert(base + QWC, left);
             if self.path3_paced && self.gif.at_eop(2) && (left != 0 || (chain && !self.chain_end[2])) {
                 return true;
             }

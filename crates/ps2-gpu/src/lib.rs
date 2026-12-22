@@ -582,13 +582,8 @@ impl GpuGs {
         let dispfb = p.regs[7 + 2 * circuit];
         let display = p.regs[8 + 2 * circuit];
         let magh = field(display, 23, 4) + 1;
-        let magv = field(display, 27, 2) + 1;
         let w = ((field(display, 32, 12) + 1) / magh).clamp(1, 1024);
-        let mut h = ((field(display, 44, 11) + 1) / magv).clamp(1, 1024);
-        let smode2 = p.regs[2];
-        if smode2 & 1 != 0 && smode2 & 2 != 0 {
-            h /= 2;
-        }
+        let h = p.display_height(display);
         Some([
             field(dispfb, 0, 9) * 32,
             field(dispfb, 9, 6),

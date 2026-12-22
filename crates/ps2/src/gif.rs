@@ -68,6 +68,22 @@ impl Gif {
         self.paths[path].nloop == 0 && self.paths[path].eop
     }
 
+    /// How many quadwords next on a path the GIF takes whole (`write_bytes`):
+    /// the rest of the packet's data when it is IMAGE, or PACKED without
+    /// A+D (none of it can write SIGNAL, FINISH or LABEL); else 0.
+    pub(crate) fn plain_run(&self, path: usize) -> u32 {
+        let p = &self.paths[path];
+        if p.nloop == 0 {
+            0
+        } else if p.format >= 2 {
+            p.nloop
+        } else if p.format == 0 && !(0..p.nreg).any(|i| (p.regs >> (4 * i)) & 15 == 0xE) {
+            p.nloop * p.nreg - p.index
+        } else {
+            0
+        }
+    }
+
     /// Whether `qword`, next on a path, writes the GS's SIGNAL, FINISH or
     /// LABEL.
     pub(crate) fn signals(&self, path: usize, qword: u128) -> bool {

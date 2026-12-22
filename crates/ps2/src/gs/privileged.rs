@@ -48,10 +48,38 @@ impl Privileged {
     /// porch, sync, display, in half-lines) make 625 half-lines a field
     /// for PAL, 525 for NTSC.
     pub fn pal(&self) -> bool {
+        (600..=650).contains(&self.half_lines())
+    }
+
+    fn half_lines(&self) -> u64 {
         let v = self.regs[6];
         let part = |lo: u32, bits: u32| (v >> lo) & ((1 << bits) - 1);
-        let half_lines = part(0, 10) + part(10, 10) + part(20, 12) + part(32, 10) + part(42, 11) + part(53, 11);
-        (600..=650).contains(&half_lines)
+        part(0, 10) + part(10, 10) + part(20, 12) + part(32, 10) + part(42, 11) + part(53, 11)
+    }
+
+    /// The lines a read circuit can show: DISPLAY's height (DH, in
+    /// lines of the frame) capped at the video mode's, 576 for PAL, 480
+    /// for NTSC (half that a field, or not interlaced), then divided by
+    /// MAGV. Field mode reads one buffer line per two shown. Other modes
+    /// (SYNCV giving neither) are not capped. As PCSX2, which limits the
+    /// height to the video mode's: games set DH to 1023 for their movies
+    /// (Midnight Club, Donald Duck), which read past the picture.
+    pub fn display_height(&self, display: u64) -> u32 {
+        let dh = ((display >> 44) & 0x7FF) as u32 + 1;
+        let magv = ((display >> 27) & 3) as u32 + 1;
+        let smode2 = self.regs[2];
+        let interlaced = smode2 & 1 != 0;
+        let frame = match self.half_lines() {
+            600..=650 => Some(576),
+            500..=550 => Some(480),
+            _ => None,
+        };
+        let cap = frame.map_or(u32::MAX, |f| if interlaced { f } else { f / 2 });
+        let mut h = (dh.min(cap) / magv).clamp(1, 1024);
+        if interlaced && smode2 & 2 != 0 {
+            h = (h / 2).max(1);
+        }
+        h
     }
 
     /// Starts a vertical blank: the VSINT event, and the next field.
@@ -144,5 +172,32 @@ mod tests {
         let old = gs.imr;
         gs.write64(0x1010, 0xFE00);
         assert!(!gs.unmasked_pending(old));
+    }
+
+    /// DISPLAY's height capped at the video mode's lines: a PAL field-mode
+    /// movie with DH 1023 shows 288 lines (Donald Duck), not 512; NTSC
+    /// frame mode keeps its 448; a mode neither PAL nor NTSC is not capped.
+    #[test]
+    fn the_display_height_is_the_video_modes_at_most() {
+        let display = |dh: u64, magv: u64| dh << 44 | magv << 27;
+        let mut gs = Privileged::default();
+        // SYNCV: PAL's parts, then NTSC's (as the BIOS sets them).
+        let (pal, ntsc) = (0x00A9_0005_0210_1401_u64, 0x00C7_8006_01A0_1801_u64);
+        gs.regs[6] = pal;
+        assert!(gs.pal());
+        gs.regs[2] = 3;
+        assert_eq!(gs.display_height(display(1023, 0)), 288);
+        gs.regs[2] = 1;
+        assert_eq!(gs.display_height(display(1023, 0)), 576);
+        assert_eq!(gs.display_height(display(511, 0)), 512);
+        gs.regs[2] = 0;
+        assert_eq!(gs.display_height(display(1023, 1)), 144);
+        gs.regs[6] = ntsc;
+        assert!(!gs.pal());
+        gs.regs[2] = 1;
+        assert_eq!(gs.display_height(display(447, 0)), 448);
+        assert_eq!(gs.display_height(display(1023, 0)), 480);
+        gs.regs[6] = 0;
+        assert_eq!(gs.display_height(display(1023, 0)), 1024);
     }
 }

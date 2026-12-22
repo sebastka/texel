@@ -99,11 +99,14 @@ impl Cop0 {
     }
 
     /// Interrupts are taken when IE and EIE are set, outside exceptions.
-    pub fn interrupt_pending(&self) -> bool {
+    pub fn interrupts_enabled(&self) -> bool {
         let s = self.regs[STATUS];
-        let enabled = s & STATUS_IE != 0 && s & STATUS_EIE != 0 && s & (STATUS_EXL | STATUS_ERL) == 0;
+        s & STATUS_IE != 0 && s & STATUS_EIE != 0 && s & (STATUS_EXL | STATUS_ERL) == 0
+    }
+
+    pub fn interrupt_pending(&self) -> bool {
         // IM2, IM3 and IM7 are Status bits 10, 11 and 15, matching Cause.
-        enabled && self.regs[CAUSE] & s & 0x8C00 != 0
+        self.interrupts_enabled() && self.regs[CAUSE] & self.regs[STATUS] & 0x8C00 != 0
     }
 
     /// Count runs at the CPU clock; reaching Compare raises IP7. The
