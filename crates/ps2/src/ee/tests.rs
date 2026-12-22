@@ -165,6 +165,37 @@ fn fpu_saturates() {
     assert_eq!(ee.fpu.fpr[2], i32::MAX as u32);
 }
 
+/// The FPU's adder keeps one guard bit below the larger addend's last and
+/// drops the rest, then rounds toward zero: one unit more than the exact
+/// sum's when signs differ and bits go (D181).
+#[test]
+fn fpu_adds_keep_one_guard_bit() {
+    // f1 + f2, f1 - f4 (ADD.S f3, SUB.S f5); ACC = f1, then ACC + f2 × f6
+    // (ADDA.S f1, f0; MADD.S f7, f2, f6).
+    let (ee, _) = run(
+        &[
+            r(0x11, 0x10, 2, 1, 3, 0x00),
+            r(0x11, 0x10, 4, 1, 5, 0x01),
+            r(0x11, 0x10, 0, 1, 0, 0x18),
+            r(0x11, 0x10, 6, 2, 7, 0x1C),
+        ],
+        4,
+        |ee, _| {
+            // 1.0; -1.5 × 2^-24 (a bit below the guard bit); 2^-30 (all
+            // of it below); 1.0.
+            ee.fpu.fpr[1] = 0x3F80_0000;
+            ee.fpu.fpr[2] = 0xB3C0_0000;
+            ee.fpu.fpr[4] = 0x3080_0000;
+            ee.fpu.fpr[6] = 0x3F80_0000;
+        },
+    );
+    // 1 - 2^-24, not 1 - 1.5 × 2^-24 rounded down (0x3F7FFFFE).
+    assert_eq!(ee.fpu.fpr[3], 0x3F7F_FFFF);
+    // 1.0, not 0x3F7FFFFF.
+    assert_eq!(ee.fpu.fpr[5], 0x3F80_0000);
+    assert_eq!(ee.fpu.fpr[7], 0x3F7F_FFFF);
+}
+
 #[test]
 fn tlb_refill_and_modified_exceptions() {
     // SW r1, 0(r2); with r2 = 0x40000000, which nothing maps.

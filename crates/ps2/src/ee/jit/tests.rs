@@ -32,6 +32,7 @@ fn compiled_with(words: Vec<u32>, idle: Vec<u32>) -> super::Compiled {
             direct: 0x10_0000,
             slots: Some(0x90_0000),
             exact: false,
+            exact_fpu: false,
         },
     )
     .expect("a block");
@@ -231,6 +232,41 @@ fn fpu_instructions() {
     }
     let c = compiled(words);
     assert_eq!((c.words, c.native), (n + 1, n));
+}
+
+/// With the console's units (`Places::exact_fpu`), DIV, SQRT and RSQRT are
+/// the interpreter's, and MUL, MULA and the MADD family compiled with the
+/// interpreter's for the products the multiplier may cut.
+#[test]
+fn fpu_exact_units() {
+    let single = |funct: u32| (0x11 << 26) | (0x10 << 21) | (2 << 16) | (1 << 11) | (3 << 6) | funct;
+    let words: Vec<u32> = [0x00, 0x02, 0x03, 0x04, 0x16, 0x1A, 0x1C].map(single).to_vec();
+    let compile = |exact_fpu| {
+        let places = Places {
+            direct: 0x10_0000,
+            slots: Some(0x90_0000),
+            exact: false,
+            exact_fpu,
+        };
+        let c = compile(
+            &Source {
+                va: VA,
+                words: words.clone(),
+                idle: Vec::new(),
+            },
+            7,
+            places,
+        )
+        .expect("a block");
+        wasmparser::Validator::new()
+            .validate_all(&super::batch(&[&c]))
+            .expect("a valid module");
+        c
+    };
+    let (plain, exact) = (compile(false), compile(true));
+    assert_eq!((plain.words, plain.native), (7, 7));
+    // ADD, MUL, MULA, MADD: compiled; DIV, SQRT, RSQRT: interpreted.
+    assert_eq!((exact.words, exact.native), (7, 4));
 }
 
 #[test]

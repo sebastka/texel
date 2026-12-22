@@ -247,14 +247,21 @@ fn rz(v: f64) -> f32 {
 /// compiled code gets the same results another way (`Emitter::align`).
 #[inline(always)]
 fn align(a: f32, b: f32) -> (f32, f32) {
-    let cut = |x: f32, d: u32| match d {
+    let (a, b) = align_bits(a.to_bits(), b.to_bits());
+    (f32::from_bits(a), f32::from_bits(b))
+}
+
+/// `align` on the floats' bits; the EE's FPU adds so too (`Ee::fpu_single`).
+#[inline(always)]
+pub(crate) fn align_bits(a: u32, b: u32) -> (u32, u32) {
+    let cut = |x: u32, d: u32| match d {
         0 | 1 => x,
-        2..=24 => f32::from_bits(x.to_bits() & !((1 << (d - 1)) - 1)),
-        _ => f32::from_bits(x.to_bits() & 0x8000_0000),
+        2..=24 => x & !((1 << (d - 1)) - 1),
+        _ => x & 0x8000_0000,
     };
     // A denormal's bits weigh as the smallest exponent's (a product may be
     // one).
-    let (ea, eb) = ((a.to_bits() >> 23 & 0xFF).max(1), (b.to_bits() >> 23 & 0xFF).max(1));
+    let (ea, eb) = ((a >> 23 & 0xFF).max(1), (b >> 23 & 0xFF).max(1));
     if ea >= eb {
         (a, cut(b, ea - eb))
     } else {
@@ -300,9 +307,14 @@ const EXACT_ADDS: [&str; 28] = [
 /// Whether the game SYSTEM.CNF boots (`cdrom0:\SLES_518.48;1`) needs
 /// `Vu::exact_adds`.
 pub fn exact_adds_for(boot: &str) -> bool {
+    EXACT_ADDS.contains(&boot_serial(boot).as_str())
+}
+
+/// The executable's name in a SYSTEM.CNF boot path (`cdrom0:\SLUS_212.95;1`
+/// is SLUS_212.95), in capitals.
+pub(crate) fn boot_serial(boot: &str) -> String {
     let name = boot.rsplit(['\\', '/', ':']).next().unwrap_or(boot);
-    let name = name.split(';').next().unwrap_or(name).to_ascii_uppercase();
-    EXACT_ADDS.contains(&name.as_str())
+    name.split(';').next().unwrap_or(name).to_ascii_uppercase()
 }
 
 /// A sum rounded toward zero; `exact`: as the console's adder computes it

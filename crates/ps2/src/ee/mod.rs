@@ -130,6 +130,12 @@ pub struct Ee {
     /// `Ps2::save_core`).
     #[serde(skip)]
     pub osd_config: Option<u32>,
+    /// The FPU multiplies, divides and takes square roots exactly as the
+    /// console's units do (`fpu::exact_units_for`, by the disc; slower
+    /// compiled), else from the exact results (D181). Kept across state
+    /// loads, as the disc is.
+    #[serde(skip)]
+    pub exact_fpu: bool,
     /// Instructions not emulated (executed as no-ops): name → count.
     #[serde(skip)]
     pub unimplemented: BTreeMap<&'static str, u64>,
@@ -218,6 +224,7 @@ impl Ee {
             waits: Waits::default(),
             idle: None,
             osd_config: None,
+            exact_fpu: false,
             unimplemented: BTreeMap::new(),
             trace: std::collections::VecDeque::new(),
             syscalls: None,

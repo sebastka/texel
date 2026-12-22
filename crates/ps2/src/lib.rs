@@ -346,6 +346,8 @@ impl Ps2 {
             new.bus.iop.cdvd.after_old_state();
         }
         new.bus.transplant(&mut self.bus);
+        // The disc stays, and with it how the FPU computes.
+        new.ee.exact_fpu = self.ee.exact_fpu;
         new.iop_printf = self.iop_printf.take();
         *self = new;
         Ok(())
@@ -365,6 +367,7 @@ impl Ps2 {
         let exact = vu::exact_adds_for(&cnf.boot);
         self.bus.vu0.exact_adds = exact;
         self.bus.vu1q.feed(&mut self.bus.vu1).exact_adds(exact);
+        self.ee.exact_fpu = ee::fpu::exact_units_for(&cnf.boot);
         self.boot = fast_boot.then(|| cnf.boot.clone());
         Ok(cnf)
     }

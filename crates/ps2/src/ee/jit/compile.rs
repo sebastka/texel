@@ -242,6 +242,11 @@ const VU0: u32 = 9;
 /// divisor, a result being cut to the PS2's (`f64_to_ps2`).
 const COND_F: u32 = 19;
 const RES_F: u32 = 20;
+/// Two FPU addends' bits being aligned, and their exponents' difference
+/// (`Gen::fpu_aligned`; VU0's locals, free between instructions).
+const ADD_A: u32 = 10;
+const ADD_B: u32 = 11;
+const ADD_D: u32 = 12;
 const F64: u8 = 0x7C;
 const I64: u8 = 0x7E;
 /// A register's number for `Gen::local`, past the EE's: a product.
@@ -265,6 +270,9 @@ pub struct Places {
     /// VU0's macro-mode adds as the console's adder does them
     /// (`Vu::exact_adds`).
     pub exact: bool,
+    /// The FPU's multiplies and divides as the console's units do them
+    /// (`Ee::exact_fpu`).
+    pub exact_fpu: bool,
 }
 
 /// A block's code, read from memory: its instructions from `va`; and the
@@ -752,6 +760,74 @@ impl Gen {
             .op(op::SELECT);
     }
 
+    /// Pushes the addends in ADD_A and ADD_B as f64s, aligned as
+    /// `vu::align_bits` aligns them: the smaller's bits below the guard bit
+    /// cleared, with -1 << n, n the exponents' distance less one (31, the
+    /// sign alone, from 25 on). Without branches.
+    fn fpu_aligned(&mut self) {
+        // The exponents (a denormal's as 1), their difference in ADD_D.
+        for (from, to) in [(ADD_A, ADD_D), (ADD_B, TMP)] {
+            self.code
+                .local_get(from)
+                .i32_const(23)
+                .op(op::I32_SHR_U)
+                .i32_const(0xFF)
+                .op(op::I32_AND)
+                .local_tee(to)
+                .i32_const(1)
+                .local_get(to)
+                .op(op::SELECT)
+                .local_set(to);
+        }
+        self.code
+            .local_get(ADD_D)
+            .local_get(TMP)
+            .op(op::I32_SUB)
+            .local_set(ADD_D);
+        // The distance, then the shift, then the mask, in TMP.
+        self.code
+            .local_get(ADD_D)
+            .i32_const(0)
+            .local_get(ADD_D)
+            .op(op::I32_SUB)
+            .local_get(ADD_D)
+            .i32_const(0)
+            .op(op::I32_GE_S)
+            .op(op::SELECT)
+            .local_set(TMP);
+        self.code
+            .i32_const(31)
+            .local_get(TMP)
+            .i32_const(1)
+            .op(op::I32_SUB)
+            .i32_const(0)
+            .local_get(TMP)
+            .op(op::SELECT)
+            .local_get(TMP)
+            .i32_const(24)
+            .op(op::I32_GT_S)
+            .op(op::SELECT)
+            .local_set(TMP);
+        self.code.i32_const(-1).local_get(TMP).op(op::I32_SHL).local_set(TMP);
+        // The smaller cut.
+        for (x, smaller) in [(ADD_A, op::I32_LT_S), (ADD_B, op::I32_GT_S)] {
+            self.code
+                .local_get(x)
+                .local_get(TMP)
+                .i32_const(-1)
+                .local_get(ADD_D)
+                .i32_const(0)
+                .op(smaller)
+                .op(op::SELECT)
+                .op(op::I32_AND)
+                .local_set(x);
+        }
+        for x in [ADD_A, ADD_B] {
+            self.code.local_get(x);
+            self.ps2_to_f64();
+        }
+    }
+
     /// Pushes an FPU register (or ACC, at `offset`) as an f64, the PS2's
     /// value.
     fn fpu_operand(&mut self, offset: u32) {
@@ -801,11 +877,19 @@ impl Gen {
         let acc = (offset_of!(Ee, fpu) + offset_of!(fpu::Fpu, acc)) as u32;
         let funct = i & 0x3F;
         match funct {
-            // ADD, SUB, MUL; ADDA, SUBA, MULA.
-            0x00..=0x02 | 0x18..=0x1A => {
+            // MUL, MULA.
+            0x02 | 0x1A => {
                 self.fpu_operand(fpr(fs));
                 self.fpu_operand(fpr(ft));
-                self.code.op([F64_ADD, F64_SUB, F64_MUL][(funct & 3) as usize]);
+                self.code.op(F64_MUL);
+                self.fpu_result(if funct < 0x18 { fpr(fd) } else { acc }, true);
+            }
+            // ADD, SUB; ADDA, SUBA: the addends aligned first.
+            0x00 | 0x01 | 0x18 | 0x19 => {
+                self.code.local_get(EE).mem(op::I32_LOAD, 2, fpr(fs)).local_set(ADD_A);
+                self.code.local_get(EE).mem(op::I32_LOAD, 2, fpr(ft)).local_set(ADD_B);
+                self.fpu_aligned();
+                self.code.op(if funct & 1 == 0 { F64_ADD } else { F64_SUB });
                 self.fpu_result(if funct < 0x18 { fpr(fd) } else { acc }, true);
             }
             // ABS, MOV, NEG: the bits.
@@ -861,9 +945,9 @@ impl Gen {
                 self.code.mem(op::I32_STORE, 2, dest);
                 self.fpu_overflow_flags();
                 self.code.op(op::ELSE);
-                self.fpu_operand(acc);
-                self.code.local_get(VA);
-                self.ps2_to_f64();
+                self.code.local_get(EE).mem(op::I32_LOAD, 2, acc).local_set(ADD_A);
+                self.code.local_get(VA).local_set(ADD_B);
+                self.fpu_aligned();
                 self.code.op(if funct & 1 == 0 { F64_ADD } else { F64_SUB });
                 self.fpu_result(dest, true);
                 self.code.op(op::END);
@@ -896,12 +980,51 @@ impl Gen {
         true
     }
 
-    /// Compiles DIV, SQRT and RSQRT (rounded to nearest) for operands that
-    /// set no flag; the others (a divisor of 0, the root of a negative
-    /// number) are the interpreter's. False if `i` is not one.
+    /// With the exact units (`Places::exact_fpu`), compiles MUL, MULA and
+    /// the MADD family for operands whose exact product the multiplier
+    /// gives (`fpu::product`): those where it may not (its mantissa's bits
+    /// 15 to 22 zero: often, with round numbers) are the interpreter's.
+    /// False if `i` is not one (`fpu_single` compiles them without).
+    fn multiply(&mut self, i: u32, pc: u32, index: u32, slot: bool) -> bool {
+        let funct = i & 0x3F;
+        if i >> 21 != 0x11 << 5 | 0x10 || !matches!(funct, 0x02 | 0x1A | 0x1C..=0x1F) || !self.places.exact_fpu {
+            return false;
+        }
+        for f in [(i >> 11) & 31, (i >> 16) & 31] {
+            self.code
+                .local_get(EE)
+                .mem(op::I32_LOAD, 2, fpr(f))
+                .i32_const(0x7F_FFFF)
+                .op(op::I32_AND)
+                .i32_const(0x80_0000)
+                .op(op::I32_OR)
+                .op(op::I64_EXTEND_I32_U);
+        }
+        self.code
+            .op(op::I64_MUL)
+            .i64_const(0x7F_8000)
+            .op(op::I64_AND)
+            .i64_const(0)
+            .op(op::I64_NE)
+            .hint(true)
+            .if_();
+        let held = self.held;
+        self.fpu_single(i);
+        self.code.op(op::ELSE);
+        self.exec(i, pc, index, slot);
+        self.held = held;
+        self.code.op(op::END);
+        true
+    }
+
+    /// Compiles DIV, SQRT and RSQRT (as `Ee::fpu_single` computes them
+    /// without the exact units) for operands that set no flag; the others (a
+    /// divisor of 0, the root of a negative number), and all with the exact
+    /// units (`fpu::divide`'s recurrence), are the interpreter's. False if
+    /// `i` is not one.
     fn divide(&mut self, i: u32, pc: u32, index: u32, slot: bool) -> bool {
         let funct = i & 0x3F;
-        if i >> 21 != 0x11 << 5 | 0x10 || !matches!(funct, 0x03 | 0x04 | 0x16) {
+        if i >> 21 != 0x11 << 5 | 0x10 || !matches!(funct, 0x03 | 0x04 | 0x16) || self.places.exact_fpu {
             return false;
         }
         let (ft, fs, fd) = ((i >> 16) & 31, (i >> 11) & 31, (i >> 6) & 31);
@@ -941,7 +1064,11 @@ impl Gen {
         if funct != 0x04 {
             self.fpu_operand(fpr(fs));
             self.code.local_get(COND_F).op(F64_DIV);
-            self.nearest();
+            // DIV's quotient to nearest, RSQRT's toward zero (as
+            // `Ee::fpu_single`).
+            if funct == 0x03 {
+                self.nearest();
+            }
         }
         self.fpu_result(fpr(fd), false);
         self.code.op(op::ELSE);
@@ -1129,6 +1256,7 @@ impl Gen {
             || self.unaligned(i, pc, index, slot)
             || self.unaligned_word(i, pc, index, slot)
             || self.divide(i, pc, index, slot)
+            || self.multiply(i, pc, index, slot)
             || self.native(i)
             || (i >> 26 == 0x1C && self.mmi(i))
         {

@@ -78,6 +78,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ps2.load_state(&std::fs::read(&path)?)?;
         println!("Loaded {path}");
     }
+    // EXACT_FPU=1 or 0: the FPU's multiplier and divider as the console's
+    // (`Ee::exact_fpu`) or not, whatever the disc (ps2autotests' FPU tests).
+    if let Ok(v) = std::env::var("EXACT_FPU") {
+        ps2.ee.exact_fpu = v == "1";
+    }
     // CDVDREADS=1: the drive's reads (after a state is loaded: it would
     // drop the log).
     if std::env::var("CDVDREADS").is_ok() {
@@ -447,6 +452,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let places = texel_ps2::ee::jit::Places {
             direct: 0x10_0000,
             slots: Some(0x20_0000),
+            exact_fpu: ps2.ee.exact_fpu,
             exact: ps2.bus.vu0.exact_adds,
         };
         let mut blocks = Vec::new();
