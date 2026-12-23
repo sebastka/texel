@@ -39,6 +39,13 @@ pub const EE_CLOCK: u64 = 294_912_000;
 /// NTSC: a frame and a scanline, in EE cycles.
 pub const FRAME_CYCLES: u64 = EE_CLOCK / 60;
 const LINE_CYCLES: u64 = FRAME_CYCLES / 262;
+
+/// Slices (of 512 EE cycles) VU1's work writing an unmasked SIGNAL may run
+/// beside the EE before the EE waits for it (`Bus::advance`): 64 is about
+/// 0.1 ms of the console's time, well under the frame that broke Tony
+/// Hawk's Proving Ground (D179); THPS4 +6% in both browsers (D187).
+const SIGNAL_LATE: u32 = 64;
+
 /// The vertical blank starts with line 240.
 const VBLANK_START: u64 = LINE_CYCLES * 240;
 /// PAL: 50 fields a second, of 312.5 lines (15,625 a second); the
@@ -233,6 +240,10 @@ pub struct Bus {
     /// save states: it lasts a slice.
     #[serde(skip)]
     path3_seen: bool,
+    /// Slices VU1's work writing SIGNAL has waited (`advance`). Not in save
+    /// states: settling a state syncs VU1.
+    #[serde(skip)]
+    signal_late: u32,
     /// Path 3 let go by VIF1's MSKPATH3 (`vif1`): it moves a packet group
     /// (to EOP) at a time, there and at each slice (`advance`), as a
     /// masked path 3 stops at the end of its packet (VIF1 masks it again
@@ -320,6 +331,7 @@ impl Bus {
             store_pc: 0,
             value_watch: None,
             path3_seen: false,
+            signal_late: 0,
             path3_paced: false,
             addr_watch: None,
             tag_watch: None,
@@ -344,13 +356,24 @@ impl Bus {
         if self.ipu.busy() || !self.ipu.output.is_empty() || self.reg(IPU_TO) & CHCR_STR != 0 {
             self.run_ipu();
         }
-        // VU1's work writing an unmasked SIGNAL: at the GS by the slice's
-        // end, as on the console soon after VIF1's DMA, not at the next sync
-        // (up to a frame later; Tony Hawk's Proving Ground). Not FINISH:
+        // VU1's work writing an unmasked SIGNAL: at the GS within
+        // `SIGNAL_LATE` slices, as on the console once VU1 has run the
+        // program, not at the next sync (up to a frame later; Tony Hawk's
+        // Proving Ground). The worker starts on it at once, and is waited
+        // for at the last of those slices: the EE runs on meanwhile, the
+        // same number of slices whatever the worker's speed. Not FINISH:
         // games waiting on it each frame (Kya) would wait for VU1's worker
         // each frame, and a late FINISH broke none seen.
         if self.gs.privileged.imr & 1 << 8 == 0 && self.vu1q.signal_queued() && !self.vu1q.signal(&mut self.gs) {
-            self.sync_vu1(Why::Signal);
+            if self.signal_late >= SIGNAL_LATE {
+                self.signal_late = 0;
+                self.sync_vu1(Why::Signal);
+            } else {
+                self.signal_late += 1;
+                self.vu1q.start();
+            }
+        } else {
+            self.signal_late = 0;
         }
         // What the EE's slice raised (GS, VIFs) goes to INT0 at once; the
         // vertical blanks raised below wait a few cycles (`Intc::fresh`).

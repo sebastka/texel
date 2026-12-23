@@ -1548,3 +1548,37 @@ EyeToy: Play Sports stopped on a white screen after its logo; PCSX2 goes on to i
 - **Fix.** As on the console, and as PCSX2 tests for interrupts after ERET and EI: an instruction turning interrupts on (ERET leaving the kernel, EI, MTC0 to Status) takes a pending one before the next instruction (`Ee::cop0_op`, which reads the interrupt lines again). Compiled blocks end at COP0 instructions, which run through the interpreter's code, so both paths do it.
 - **Checks.** Play Sports to its language screen, and with the survey's presses to its memory card screen as PCSX2 does. Hardware tests unchanged (51 of 55; the 4 others pass with the exact units). 12 of the 55 saved states end otherwise after 3 seconds (interrupts at other moments). Survey run78 (97 games, 180 s, with D183 and D184) against run77: no panics; against PCSX2's references (87 games), the distance falls from 737 to 581: Play Sports 166 to 3, Jak X, Donald Duck (D184) and San Andreas closer, none further but Vice City, whose loading art is drawn at random.
 - **Speed.** The same within noise (Chromium and Firefox: THPS4, Jak II, Kya, Midnight Club II); Jak II's 300 frames from its state draw the same work at the same speed.
+
+## D186. The divider's results remembered; its steps without branches
+
+The exact divider and square root unit (D181, D182) run a 25-step recurrence, about 80 ns a call natively; the Tony Hawk's games divide about 35,000 times a frame through VU1's DIV and RSQRT, and the divider cost them 8 to 11%.
+
+- **Fix.** The results are remembered: 4,096 entries each for the divider and the square root, at a hash of the operands, the operands kept beside the result (`fpu::divide`, `fpu::square_root`; one table per thread, as VU1's worker and the EE divide apart). Games divide the same values again and again: 15% of THPS4's divisions repeat the one before, two thirds are among the last 4,096. A hit costs about a quarter of the recurrence. The recurrence's steps choose with masks rather than branches: its digits follow no pattern a processor predicts (82 ns to 77 ns).
+- **Checks.** The same results as before on 200 million pairs of any operands (repeats and collisions among them) and every square root mantissa (a test against the previous code, not kept). Hardware tests unchanged (51 of 55; 53 with the exact units, their outputs the same as before); the 55 saved states end the same after 3 seconds.
+- **Speed.** THPS4's VU1 busy 7.1 to 6.1 ms a frame in Chromium, 9.5 to 8.0 ms in Firefox; its frame rate +3% and +6%, within the noise of one run (Kya, which does not divide exactly, moved +3% and -2%).
+
+## D187. VU1's signals run beside the EE for a while
+
+THPS4 waited for VU1's worker about 6 ms a frame in Chromium and 8 ms in Firefox (of 20 to 24). Its VU1 programs write the GS's SIGNAL about 30 times a frame, unmasked, and its frame loop runs on those interrupts. Since D179 the EE waited for VU1's work at the end of the very slice that queued it, so the worker and the EE never ran together on it. On the console the interrupt only comes once VU1 has run the program. PCSX2's VU1 thread delivers it whenever it gets there, but a build without these waits stalled THPS4's drawing, and D179 saw Proving Ground crash with a signal a frame late.
+
+- **Fix.** The worker starts on the queued work at once; the EE waits for it only after `SIGNAL_LATE` (64) more slices, about 0.1 ms of the console's time, unless something else syncs first (`Bus::advance`, `Vu1Queue::start`). The lateness counts EE slices, not the worker's speed, so runs stay the same from one machine or browser to the next.
+- **Choice.** THPS4 in both browsers, two rounds each: 16 slices gained 1 ms of waits but little frame rate; 64 slices +6.7% (Chromium) and +5.6% (Firefox); 256 slices the same as 64 in Chromium and +6.4% in Firefox. 64 takes nearly all of it with the least lateness.
+- **Checks.** THPS4's pictures over 10 seconds the same with 4, 16, 64 and 256 slices. The syncs keep the same count: the EE does not reach another sync within those slices. The 55 saved states end the same but THPS4's, the only one whose VU1 work writes an unmasked SIGNAL. Survey run80 (97 games, 180 s, with D186 and D188) against run78: no panics, none further from PCSX2's references; THPS4 and Proving Ground slightly closer.
+
+## D188. A call in a branch's delay slot returns past that branch's target
+
+Tony Hawk's American Wasteland drew no large surface near the camera: the concrete wall behind its menus, the streets and floors in play. Its decals were there, floating over the sky; PCSX2 draws the wall and floors. Neither the exact units (D180-D182) nor products rounded to nearest (PCSX2's `vu1RoundMode` for the game) changed anything, nor did the clip flag's timing. The engine's VU1 renderer sends triangles crossing the screen's guard band to a clipper (at 0x5d9 in its microcode), which tests each of the three vertices with a subroutine, called from a loop's branch's delay slot:
+
+```
+05fa  iaddiu vi10, vi0, 3
+05fd  isubiu vi10, vi10, 1
+05ff  ibne vi10, vi0 -> 05fd
+0600  bal vi2 -> 0682        ; in the branch's delay slot
+0601  iaddiu vi8, vi13, 0    ; the call's own delay slot
+0602  ibeq vi11, vi0 -> 0672 ; nothing outside: no clipping
+```
+
+On the console a taken branch's target is fetched right after its delay slot: the call runs it as its own delay slot, and returns past it (to 0x5fe, in the loop). The subroutine runs once a vertex, the third pass going through the call's own slot. We ran the same instructions in the same order but linked past the call's encoded slot (0x602): the subroutine ran once, found nothing to clip, and every such triangle was dropped.
+
+- **Fix.** BAL and JALR in a taken branch's delay slot link past that branch's target (`Vu::link`, the target kept while the slot runs). The compiler already leaves a branch in a delay slot to the interpreter.
+- **Checks.** The menu's wall and floor as PCSX2's (from the saved menu state). The 55 saved states end the same after 3 seconds (none does it). Survey run80 against run78: American Wasteland's distance to PCSX2's frames 19.8 to 9.4 (its menus, streets and floors as PCSX2's), Project 8's 4.3 to 2.0, none further; over 87 games 581 to 568. `a_call_in_a_delay_slot_returns_past_the_branchs_target`.

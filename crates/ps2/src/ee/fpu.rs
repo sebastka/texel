@@ -147,17 +147,13 @@ fn multiplier_low(a: u32, b: u32, exact: u64) -> bool {
 /// from an estimate of the remainder held in carry-save form (`sum` and
 /// `carry`): their halves added above bit 24 (the binary point between bits
 /// 24 and 25), the sum's bits below or'ed in. Digit 1 from a quarter up,
-/// -1 below minus a half.
+/// -1 below minus a half. Without branches: the digits follow no pattern
+/// a processor could predict (a division took 82 ns with them, D186).
+#[inline(always)]
 fn srt_digit(sum: u32, carry: u32) -> i32 {
     const LOW: u32 = (1 << 24) - 1;
     let estimate = ((sum & !LOW).wrapping_add(carry) | (sum & LOW)) as i32;
-    if estimate >= 1 << 23 {
-        1
-    } else if estimate < -(1 << 24) {
-        -1
-    } else {
-        0
-    }
+    i32::from(estimate >= 1 << 23) - i32::from(estimate < -(1 << 24))
 }
 
 /// 25 steps of the divider's or the square root's radix-2 SRT recurrence
@@ -166,26 +162,22 @@ fn srt_digit(sum: u32, carry: u32) -> i32 {
 /// carry-save adder (a subtraction as the operand's complement and a carry
 /// in), and doubles the remainder. No final correction: the quotient is
 /// the console's to a unit of its 25th bit, which then decides the 24th
-/// whichever way (neither rounded to nearest nor cut).
+/// whichever way (neither rounded to nearest nor cut). Each step picks
+/// with masks, not branches (see `srt_digit`).
+#[inline(always)]
 fn srt(start: u32, mut subtrahend: impl FnMut(u32, u32, i32) -> (u32, u32)) -> u32 {
     let (mut sum, mut carry, mut quotient, mut digit) = (start, 0u32, 0u32, 1);
     for step in 0..25 {
         let (q, operand) = subtrahend(quotient, step, digit);
         quotient = q;
-        let add = match digit {
-            1 => !operand,
-            -1 => operand,
-            _ => 0,
-        };
-        if digit == 1 {
-            carry = carry.wrapping_add(1);
-        }
+        // All ones when the digit is 1; when it is not 0.
+        let one = 0u32.wrapping_sub(u32::from(digit == 1));
+        let some = 0u32.wrapping_sub(u32::from(digit != 0));
+        let add = (operand ^ one) & some;
+        carry = carry.wrapping_add(one & 1);
         let (s, c) = (sum ^ carry ^ add, ((sum & carry) | ((sum ^ carry) & add)) << 1);
-        digit = if digit == 0 {
-            srt_digit(sum, carry)
-        } else {
-            srt_digit(s, c)
-        };
+        // A digit 0 chose the next from the remainder before this step's add.
+        digit = srt_digit((s & some) | (sum & !some), (c & some) | (carry & !some));
         (sum, carry) = (s << 1, c << 1);
     }
     quotient
@@ -195,6 +187,34 @@ fn srt(start: u32, mut subtrahend: impl FnMut(u32, u32, i32) -> (u32, u32)) -> u
 /// ±max dividing by 0 (or a denormal), ±0 below the smallest number or
 /// from a dividend 0; ±max beyond the largest.
 pub fn divide(a: u32, b: u32) -> u32 {
+    let k = slot(a ^ b.rotate_left(7));
+    DIVISIONS.with_borrow_mut(|c| {
+        let e = &mut c[k];
+        if (e.0, e.1) != (a, b) {
+            *e = (a, b, srt_divide(a, b));
+        }
+        e.2
+    })
+}
+
+/// Results computed before: the recurrence takes about 80 ns, and games
+/// divide and take roots of the same values again and again (two thirds
+/// of THPS4's divisions are in the last 4,096). Each entry: the
+/// operands and the result; at first those of 0 / 0 and √0.
+const CACHED: usize = 4096;
+
+thread_local! {
+    static DIVISIONS: std::cell::RefCell<Box<[(u32, u32, u32)]>> =
+        std::cell::RefCell::new(vec![(0, 0, 0x7FFF_FFFF); CACHED].into_boxed_slice());
+    static ROOTS: std::cell::RefCell<Box<[(u32, u32)]>> =
+        std::cell::RefCell::new(vec![(0, 0); CACHED].into_boxed_slice());
+}
+
+fn slot(key: u32) -> usize {
+    (key.wrapping_mul(0x9E37_79B9) >> 20) as usize
+}
+
+fn srt_divide(a: u32, b: u32) -> u32 {
     let sign = (a ^ b) & 0x8000_0000;
     let (ea, eb) = ((a >> 23 & 0xFF) as i32, (b >> 23 & 0xFF) as i32);
     if eb == 0 {
@@ -223,6 +243,16 @@ pub fn divide(a: u32, b: u32) -> u32 {
 /// a denormal): the same recurrence as the divider's, each digit n at
 /// step i subtracting n × (2q + n × 2^(24 - i)) from the remainder.
 pub fn square_root(a: u32) -> u32 {
+    ROOTS.with_borrow_mut(|c| {
+        let e = &mut c[slot(a)];
+        if e.0 != a {
+            *e = (a, srt_square_root(a));
+        }
+        e.1
+    })
+}
+
+fn srt_square_root(a: u32) -> u32 {
     let e = a >> 23 & 0xFF;
     if e == 0 {
         return 0;

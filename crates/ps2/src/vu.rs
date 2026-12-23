@@ -800,6 +800,11 @@ pub struct Vu {
     #[serde(skip)]
     vf_since: u32,
     branch: Option<u32>,
+    /// While a taken branch's delay slot runs: that branch's target, which
+    /// a BAL or JALR there takes as its own delay slot, and links past
+    /// (`lower`). Within an instruction only.
+    #[serde(skip)]
+    slot_of: Option<u32>,
     /// The VI register the last instruction wrote, and its value before:
     /// a conditional branch right after it still reads that one (the
     /// hardware's pipeline: "a one-instruction slot is necessary between a
@@ -932,6 +937,7 @@ impl Vu {
             vf_mask: [0; 32],
             vf_since: 0,
             branch: None,
+            slot_of: None,
             vi_before: ViBefore::default(),
             paused: None,
             kicked: 0,
@@ -1241,6 +1247,7 @@ impl Vu {
                 self.vi_before = ViBefore::default();
             } else {
                 let before = self.vi;
+                self.slot_of = branch;
                 self.lower(lower, gif, gs);
                 self.vi_before = if self.vi == before || branch_sees_result(lower) {
                     ViBefore::default()
@@ -1292,6 +1299,15 @@ impl Vu {
             self.runaways += 1;
         }
         self.finish();
+    }
+
+    /// BAL's and JALR's return address: past their delay slot, which is
+    /// the next instruction, or, in a taken branch's delay slot, that
+    /// branch's target: the console runs it next, then the call, and the
+    /// call returns past it (Tony Hawk's American Wasteland calls its clip
+    /// test once a vertex so, from a loop's branch).
+    fn link(&self) -> u32 {
+        self.slot_of.unwrap_or(self.pc).wrapping_add(1)
     }
 
     fn is_vu0(&self) -> bool {
@@ -1617,13 +1633,13 @@ impl Vu {
             // Branches: the delay slot runs first.
             0x20 => self.branch = Some(target(self.pc)),
             0x21 => {
-                self.set_vi(it, self.pc.wrapping_add(1) as u16);
+                self.set_vi(it, self.link() as u16);
                 self.branch = Some(target(self.pc));
             }
             0x24 => self.branch = Some(vi(is)),
             0x25 => {
                 let to = vi(is);
-                self.set_vi(it, self.pc.wrapping_add(1) as u16);
+                self.set_vi(it, self.link() as u16);
                 self.branch = Some(to);
             }
             0x28..=0x2F => {
@@ -2085,6 +2101,37 @@ mod tests {
         assert_eq!(run(&prog(true), setup).vi[3], 0x2);
         // Without the stall, two cycles: not yet.
         assert_eq!(run(&prog(false), setup).vi[3], 0);
+    }
+
+    /// A BAL in a taken branch's delay slot takes that branch's target as
+    /// its own delay slot, and returns past it: a loop calling a
+    /// subroutine once a pass so (Tony Hawk's American Wasteland's clip
+    /// test, once a vertex).
+    #[test]
+    fn a_call_in_a_delay_slot_returns_past_the_branchs_target() {
+        let iaddiu = |it: u32, is: u32, imm: u32| (0x08 << 25) | (it << 16) | (is << 11) | imm;
+        let isubiu = |it: u32, is: u32, imm: u32| (0x09 << 25) | (it << 16) | (is << 11) | imm;
+        let ibne = |it: u32, is: u32, off: i32| (0x29 << 25) | (it << 16) | (is << 11) | (off as u32 & 0x7FF);
+        let bal = |it: u32, off: i32| (0x21 << 25) | (it << 16) | (off as u32 & 0x7FF);
+        let jr = |is: u32| (0x24 << 25) | (is << 11);
+        let prog = [
+            (NOP, iaddiu(1, 0, 2)),
+            // 1: the loop; its branch's delay slot calls 7.
+            (NOP, isubiu(1, 1, 1)),
+            (NOP, ibne(1, 0, -2)),
+            (NOP, bal(15, 3)),
+            (NOP, LNOP),
+            (NOP | E, LNOP),
+            (NOP, LNOP),
+            // 7: the subroutine, counting its calls in vi2.
+            (NOP, iaddiu(2, 2, 1)),
+            (NOP, jr(15)),
+            (NOP, LNOP),
+        ];
+        // Taken: 1 runs as the call's delay slot, the call returns to 2;
+        // then not taken, the call returns to 5, past its own slot (4).
+        let vu = run(&prog, |_| {});
+        assert_eq!((vu.vi[2], vu.vi[15]), (2, 5));
     }
 
     /// An instruction reading a VF register an FMAC wrote less than four

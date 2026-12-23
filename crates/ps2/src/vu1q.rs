@@ -772,6 +772,12 @@ impl Vu1Queue {
         }
     }
 
+    /// Starts VU1's worker on what is queued, without waiting for it
+    /// (`Bus::advance`'s late signals).
+    pub fn start(&mut self) {
+        self.send();
+    }
+
     fn recorded(&self) -> bool {
         self.gif.capture.as_ref().is_some_and(|c| !c.is_empty())
     }
