@@ -88,6 +88,8 @@ pub fn router(state: Arc<AppState>) -> Router {
             post(copy_save).layer(DefaultBodyLimit::max(4096)),
         )
         .route("/bios", get(list_bios))
+        .route("/bios/open", get(list_open_bios))
+        .route("/catalog/{console}/{serial}", get(catalog))
         .route("/firmware", get(list_firmware))
         .route("/bios/{id}/data", get(bios_data))
         .route("/games", get(list_games))
@@ -235,14 +237,31 @@ struct BiosJson {
     commit: Option<String>,
 }
 
+fn open_source(b: &crate::library::Bios) -> bool {
+    b.open_source()
+}
+
 async fn list_bios(State(state): AppStateRef, _: CurrentUser) -> Json<Vec<BiosJson>> {
     let lib = state.library.read().await.clone();
-    let mut out = Vec::with_capacity(lib.bios.len());
-    for b in &lib.bios {
+    Json(bios_json(&state, lib.bios.iter()).await)
+}
+
+/// The open-source BIOSes, for visitors (`Settings::visitors`): the only
+/// part of the library they read.
+async fn list_open_bios(State(state): AppStateRef) -> Response {
+    if !state.settings.read().await.visitors {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let lib = state.library.read().await.clone();
+    Json(bios_json(&state, lib.bios.iter().filter(|b| open_source(b))).await).into_response()
+}
+
+async fn bios_json<'a>(state: &AppState, list: impl Iterator<Item = &'a crate::library::Bios>) -> Vec<BiosJson> {
+    let mut out = Vec::new();
+    for b in list {
         let (model, dat_loaded) = state.bios_model(b.console, &b.sha1).await;
         // OpenBIOS is built from source: no list of checksums can vouch for it.
-        let open_source = matches!(b.variant, Some("OpenBIOS" | "OpenPS2BIOS"));
-        let checked = dat_loaded && !open_source;
+        let checked = dat_loaded && !open_source(b);
         out.push(BiosJson {
             verified: checked.then_some(model.is_some()),
             verified_by: model.as_ref().map(|(_, by)| *by),
@@ -258,7 +277,45 @@ async fn list_bios(State(state): AppStateRef, _: CurrentUser) -> Json<Vec<BiosJs
             region: b.region,
         });
     }
-    Json(out)
+    out
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CatalogJson {
+    /// Redump's name, e.g. "Final Fantasy VII (Europe) (Disc 1)".
+    name: String,
+    title: String,
+    tags: Vec<String>,
+}
+
+/// What Redump calls the disc of this serial (e.g. SLUS-01234): the title
+/// of a disc a player chose on their computer. For users, and visitors
+/// when they are allowed; names only, never a file.
+async fn catalog(
+    State(state): AppStateRef,
+    viewer: Viewer,
+    Path((console, serial)): Path<(String, String)>,
+) -> Response {
+    if viewer.user.is_none() && !state.settings.read().await.visitors {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let console = match console.as_str() {
+        "ps1" => Console::Ps1,
+        "ps2" => Console::Ps2,
+        _ => return StatusCode::NOT_FOUND.into_response(),
+    };
+    if serial.len() > 16 {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let dats = state.dats.read().await.clone();
+    match dats.get(console).identify(Some(&serial), &[]) {
+        Some(name) => {
+            let (title, tags) = crate::state::split_name(&name);
+            Json(CatalogJson { name, title, tags }).into_response()
+        }
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
 }
 
 /// PS2 firmware other than BIOSes, checked against Redump.
@@ -311,10 +368,12 @@ async fn serve_path(path: std::path::PathBuf, req: Request, content_type: &'stat
 }
 
 async fn bios_data(State(state): AppStateRef, viewer: Viewer, Path(id): Path<String>, req: Request) -> Response {
-    if !viewer.may_read(&state, None, Some(&id)) {
+    let lib = state.library.read().await.clone();
+    // The open-source ones, for visitors when they are allowed.
+    let open = lib.bios(&id).is_some_and(open_source) && state.settings.read().await.visitors;
+    if !open && !viewer.may_read(&state, None, Some(&id)) {
         return forbidden();
     }
-    let lib = state.library.read().await.clone();
     match lib.bios(&id) {
         Some(b) if b.entry.is_none() => serve_path(b.path.clone(), req, "application/octet-stream").await,
         // In a zip: decompressed whole (a few MiB at most).

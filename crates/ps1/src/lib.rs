@@ -47,7 +47,12 @@ pub const AUDIO_RATE: u32 = 44_100;
 const STATE_MAGIC: &[u8; 8] = b"TEXEL\0\0\0";
 /// Format 3 adds the CPU's debug registers after the rest, format 4 the
 /// timing of the GPU and SPU (`Timing`); older states load without them.
-const STATE_VERSION: u32 = 4;
+/// 5: the memory cards' sides of the conversation with the console after
+/// the rest (`CardSession`): a card read or written as the state was saved
+/// went on differently, and a card's FLAG (written since inserted) read
+/// differently on a machine given the state (netplay members fell out of
+/// step).
+const STATE_VERSION: u32 = 5;
 
 /// What the machine does next that the parts' own state leaves out, kept
 /// after it: the GPU's drawing under way and the command list waiting for
@@ -596,7 +601,12 @@ impl System {
         let mut out = Vec::with_capacity(5 << 20);
         out.extend_from_slice(STATE_MAGIC);
         out.extend_from_slice(&STATE_VERSION.to_le_bytes());
-        postcard::to_extend(&self.snapshot_ref(), out).expect("serialising to memory cannot fail")
+        let out = postcard::to_extend(&self.snapshot_ref(), out).expect("serialising to memory cannot fail");
+        postcard::to_extend(&self.card_sessions(), out).expect("serialising to memory cannot fail")
+    }
+
+    fn card_sessions(&self) -> [Option<sio::CardSession>; 2] {
+        [0, 1].map(|slot| self.bus.sio.cards[slot].as_ref().map(sio::MemoryCard::session))
     }
 
     /// What a state holds (see `save_state`, and `rewind`'s).
@@ -625,17 +635,21 @@ impl System {
             .ok_or_else(|| Error::BadState("truncated".into()))?;
         let version = u32::from_le_bytes(version.try_into().expect("4 bytes"));
         let bad = |e: postcard::Error| Error::BadState(e.to_string());
+        #[derive(serde::Deserialize)]
+        struct V4 {
+            bios_hash: u64,
+            cpu: Cpu,
+            bus: Bus,
+            cpu_debug: [u32; 5],
+            timing: Timing,
+        }
+        let mut sessions: [Option<sio::CardSession>; 2] = [None, None];
         let snapshot: Snapshot = match version {
-            STATE_VERSION => {
-                #[derive(serde::Deserialize)]
-                struct V4 {
-                    bios_hash: u64,
-                    cpu: Cpu,
-                    bus: Bus,
-                    cpu_debug: [u32; 5],
-                    timing: Timing,
+            4 | STATE_VERSION => {
+                let (s, rest): (V4, _) = postcard::take_from_bytes(body).map_err(bad)?;
+                if version == STATE_VERSION {
+                    sessions = postcard::from_bytes(rest).map_err(bad)?;
                 }
-                let s: V4 = postcard::from_bytes(body).map_err(bad)?;
                 Snapshot {
                     bios_hash: s.bios_hash,
                     cpu: s.cpu,
@@ -677,6 +691,13 @@ impl System {
         bus.bios = std::mem::take(&mut self.bus.bios);
         bus.cdrom.disc = self.bus.cdrom.disc.take();
         bus.sio.cards = std::mem::take(&mut self.bus.sio.cards);
+        // The cards in the slots now (the same, or copies of them) pick up
+        // the conversation where the state left it.
+        for (card, session) in bus.sio.cards.iter_mut().zip(&sessions) {
+            if let (Some(c), Some(s)) = (card.as_mut(), session) {
+                c.set_session(s);
+            }
+        }
         // Which controllers are plugged in is a setting, not part of the
         // state (older states had the second one unplugged).
         for (pad, current) in bus.sio.pads.iter_mut().zip(&self.bus.sio.pads) {
@@ -843,6 +864,25 @@ mod tests {
         assert_eq!(other.bus.gpu_list, Some(678));
         assert_eq!(other.bus.spu.capture, 0x1ab);
         assert_eq!(other.save_state(), state);
+    }
+
+    #[test]
+    fn save_states_keep_the_cards_conversations() {
+        let mut system = System::new(&fake_bios()).unwrap();
+        let mut session = system.bus.sio.cards[0].as_ref().unwrap().session();
+        assert_eq!(session.flag & 0x08, 0x08, "a card inserted is new");
+        // Written since, and halfway through a read.
+        session.flag = 0;
+        session.step = 7;
+        system.bus.sio.cards[0].as_mut().unwrap().set_session(&session);
+        let state = system.save_state();
+        // Another machine, a copy of the card just inserted.
+        let mut other = System::new(&fake_bios()).unwrap();
+        other.load_state(&state).unwrap();
+        let got = other.bus.sio.cards[0].as_ref().unwrap().session();
+        assert_eq!((got.flag, got.step), (0, 7));
+        assert_eq!(other.save_state(), state);
+        assert_eq!(other.state_checksum(), system.state_checksum());
     }
 
     #[test]

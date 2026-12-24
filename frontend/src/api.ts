@@ -161,6 +161,15 @@ export interface User {
 export interface AuthConfig {
   /** The OpenID Connect provider's name, when sign-in with it is offered. */
   oidc: string | null;
+  /** Visitors may play without an account (discs from their computer). */
+  visitors: boolean;
+}
+
+/** What Redump calls a disc of this serial. */
+export interface CatalogEntry {
+  name: string;
+  title: string;
+  tags: string[];
 }
 
 export interface Invite {
@@ -229,6 +238,9 @@ export interface Settings {
   /** Netplay inputs also go as datagrams (WebTransport), where the server
    * listens for them. */
   netplayDatagrams: boolean;
+  /** Visitors play without an account: discs from their computer, cards
+   * and states in their browser, rooms of such discs. */
+  visitors: boolean;
   /** Read only: the server listens for them. */
   datagramsListening?: boolean;
 }
@@ -331,6 +343,10 @@ export const api = {
     }
   },
   authConfig: () => json<AuthConfig>("/api/auth/config"),
+  /** The open-source BIOSes (for visitors too, when they are allowed). */
+  openBios: () => json<Bios[]>("/api/bios/open"),
+  catalog: (console: Console, serial: string) =>
+    json<CatalogEntry>(`/api/catalog/${console}/${encodeURIComponent(serial)}`),
   login: (email: string, password: string) => send<User>("POST", "/api/auth/login", { email, password }),
   invite: (token: string) => json<Invite>(`/api/auth/invites/${encodeURIComponent(token)}`),
   register: (r: { token: string; email?: string; name?: string; password: string }) =>

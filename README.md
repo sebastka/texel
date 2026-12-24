@@ -12,6 +12,7 @@ Point the server at your BIOS images and disc images: it identifies and verifies
 - **Library**: CUE/BIN, ISO, CHD, PBP, and zips of these, read without unpacking; games verified against Redump in the background; box art, screenshots and descriptions (libretro-thumbnails, Wikipedia, Wikidata, optionally IGDB).
 - **Saves**: memory cards and save states per user, in a database, with screenshots; cards are managed (renamed, copied, their saves moved between cards) in the web app.
 - **Netplay**: rooms of up to 8 people with a chat; two play on the console's two controllers, the others watch, everyone runs the game in step.
+- **Without an account** (optional, off by default): visitors play disc images from their own computer with the open-source BIOSes or their own BIOS files, their memory cards and save states kept in their browser, and open rooms where everyone uses their own copy.
 
 BIOS images and games are copyrighted: bring your own, and never commit them. Only signed-in users see the library.
 
@@ -156,6 +157,8 @@ A game's page has its Play button, with the memory cards to use (the game's last
 - **The player's toolbar** has save states (4 slots per disc, with screenshots), disc changes, Analog, Resolution (1× to 4×), Precise geometry, Widescreen, Smooth, Fast-forward and Fullscreen; and Codes, for a PlayStation game with cheats or patches: each opt-in, off whenever a game starts or the disc changes (a room plays with its host's).
 
 **Playing together**: Play together, in the header, opens a room; friends join with its code (Join) or its link, signed in or not (then the room's code only lets them load its game). The game the host starts is the room's: everyone's browser runs it in step. Two people play, on the console's two controllers, handed out by the host (several people on one controller share it); the others watch. The host may hide each player's half of the screen from the other. While others are in the room, resets, save states and disc changes are off. When the host leaves, the first member with an account takes over.
+
+**Without an account**: with Visitors on (Admin, settings; off by default), the sign-in page offers "Play without an account". Your discs (also there for users) plays a disc image from the computer: a CUE sheet with its BIN files, or an ISO. It stays on the computer, read as the game runs; its memory cards (created, imported, exported there) and save states stay in the browser. The BIOS is the open-source one, a file of the player's own, or for users one of the library. Visitors open rooms too: everyone chooses their copy of the disc, checked to be the same.
 
 Two netplay features are being tried out, off until an administrator turns them on (Admin, Features): **rollback**, which hides the input delay (each player runs ahead on the others' last inputs and goes back a few frames when one differs), and **inputs as datagrams** (WebTransport over UDP, set up with `TEXEL_WEBTRANSPORT_*`), so that a lost packet no longer holds the game back.
 

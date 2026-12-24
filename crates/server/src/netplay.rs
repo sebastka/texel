@@ -5,8 +5,17 @@
 //!
 //! A room is a session: it opens without a game, its host starts one
 //! (`load`), changes it or stops it, and when the host leaves, the first
-//! member with an account takes over (without one, the room closes). Each
-//! change starts a new epoch: the browsers drop messages of earlier ones.
+//! member with an account takes over (without one, the room closes; in a
+//! room opened while visitors were allowed, and not playing a library
+//! game, the first member). Each change starts a new epoch: the browsers
+//! drop messages of earlier ones.
+//!
+//! A room plays a game of the library, or a disc each member supplies from
+//! their computer (`local`: its identity, which their pages check). Its
+//! code grants a library game's disc and BIOS to its members; a local
+//! disc's room grants nothing of the library but its BIOS, when the host
+//! who loaded it has an account. Visitors (`Settings::visitors`) open
+//! rooms of local discs only.
 //!
 //! Text messages are JSON objects. The server stamps them with `from` (the
 //! sender's member id) and sends them to the member in `to`, or to every
@@ -33,7 +42,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
-use crate::auth::{CurrentUser, Viewer};
+use crate::auth::Viewer;
+use crate::library::Console;
 use crate::state::AppState;
 
 /// Unambiguous characters: no 0/O, 1/I/L.
@@ -60,6 +70,10 @@ const EVERYONE: u8 = 255;
 const MAX_DATAGRAM: usize = 1200;
 /// The member who opens a room.
 const OPENER: u8 = 0;
+/// Rooms opened by visitors at once (the relay is the server's cost).
+const MAX_VISITOR_ROOMS: usize = 20;
+/// A local disc's identity, as JSON, at most.
+const MAX_LOCAL: usize = 1024;
 
 #[derive(Default)]
 pub struct Rooms(Mutex<HashMap<String, Room>>);
@@ -71,6 +85,21 @@ struct Playing {
     game: String,
     bios: String,
     codes: Value,
+    /// A disc each member supplies (not the library's `game`): its
+    /// identity (console, title, serial, size, hash), as the host sent it.
+    local: Option<Value>,
+}
+
+impl Playing {
+    /// Whether the room's code lets its members read `game` or `bios`:
+    /// a library game's both; a local disc's BIOS only when the host who
+    /// loaded it has an account (`bios_granted`).
+    fn grants(&self, game: Option<&str>, bios: Option<&str>, bios_granted: bool) -> bool {
+        match &self.local {
+            None => game.is_none_or(|g| self.game == g) && bios.is_none_or(|b| self.bios == b),
+            Some(_) => game.is_none() && bios_granted && bios.is_some_and(|b| self.bios == b),
+        }
+    }
 }
 
 /// The codes a room plays with, at most (as JSON).
@@ -91,6 +120,13 @@ struct Room {
     /// rather than wait for every input: the administrators' setting when
     /// the room was opened, for its whole life.
     rollback: bool,
+    /// Visitors were allowed when the room was opened: one may take over
+    /// a room without a library game.
+    visitors: bool,
+    /// Opened by a visitor (counted against `MAX_VISITOR_ROOMS`).
+    by_visitor: bool,
+    /// The host who loaded the game has an account (see `Playing::grants`).
+    bios_granted: bool,
 }
 
 struct Member {
@@ -157,11 +193,14 @@ impl Room {
     }
 
     /// Who takes over from the host: the first other member with an
-    /// account.
+    /// account; else, in a room open to visitors that plays no library
+    /// game, the first other member.
     fn successor(&self) -> Option<u8> {
-        self.members
-            .iter()
-            .find(|(id, m)| **id != self.host && m.registered)
+        let others = || self.members.iter().filter(|(id, _)| **id != self.host);
+        let library = self.playing.as_ref().is_some_and(|p| p.local.is_none());
+        others()
+            .find(|(_, m)| m.registered)
+            .or_else(|| others().next().filter(|_| self.visitors && !library))
             .map(|(id, _)| *id)
     }
 }
@@ -188,6 +227,9 @@ impl Rooms {
             members,
             chat: VecDeque::new(),
             rollback: false,
+            visitors: false,
+            by_visitor: false,
+            bios_granted: false,
         };
         self.lock().insert(code.to_owned(), room);
         tokens
@@ -254,11 +296,10 @@ impl Rooms {
     /// BIOS): what its code lets a player without an account read.
     pub fn grants(&self, code: &str, game: Option<&str>, bios: Option<&str>) -> bool {
         (game.is_some() || bios.is_some())
-            && self.lock().get(&normalise(code)).is_some_and(|r| {
-                r.playing
-                    .as_ref()
-                    .is_some_and(|p| game.is_none_or(|g| p.game == g) && bios.is_none_or(|b| p.bios == b))
-            })
+            && self
+                .lock()
+                .get(&normalise(code))
+                .is_some_and(|r| r.playing.as_ref().is_some_and(|p| p.grants(game, bios, r.bios_granted)))
     }
 
     fn lock(&self) -> MutexGuard<'_, HashMap<String, Room>> {
@@ -313,17 +354,123 @@ fn playable(lib: &crate::library::Library, game: &str, bios: &str) -> bool {
         .is_some_and(|(g, b)| g.console == b.console)
 }
 
-/// Opens a room, without a game yet; its creator (signed in) is member 0,
-/// the host, under their name.
+/// A local disc's identity as the host sent it, checked and rebuilt from
+/// its known fields only (nothing else is relayed): its console, and the
+/// identity. `game` must be its hash.
+fn local_identity(v: &Value, game: &str) -> Option<(Console, Value)> {
+    let o = v.as_object().filter(|_| v.to_string().len() <= MAX_LOCAL)?;
+    let console = match o.get("console")?.as_str()? {
+        "ps1" => Console::Ps1,
+        "ps2" => Console::Ps2,
+        _ => return None,
+    };
+    let text = |k: &str, max: usize| match o.get(k) {
+        None | Some(Value::Null) => Some(Value::Null),
+        Some(Value::String(s)) if s.len() <= max && !s.chars().any(char::is_control) => Some(Value::from(s.as_str())),
+        _ => None,
+    };
+    let hash = o.get("hash")?.as_str().filter(|h| is_hex(h))?;
+    if hash != game {
+        return None;
+    }
+    let identity = json!({
+        "console": console,
+        "title": text("title", 128)?,
+        "serial": text("serial", 32)?,
+        "size": o.get("size")?.as_u64()?,
+        "hash": hash,
+        "biosName": text("biosName", 128)?,
+    });
+    Some((console, identity))
+}
+
+/// A SHA-256 in hex (a local disc's or BIOS's identity).
+fn is_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// What a game to load is, from the library's side: `None` when it may
+/// not be loaded (with why).
+enum Loadable {
+    /// A library game (its host needs an account).
+    Library,
+    /// A local disc, with its BIOS the library's (open-source or not) or
+    /// the members' own (`local:<hash>`).
+    Local {
+        identity: Value,
+        open_bios: bool,
+        library_bios: bool,
+    },
+}
+
+fn loadable(lib: &crate::library::Library, p: &LoadRequest) -> Result<Loadable, &'static str> {
+    let Some(local) = &p.local else {
+        return if playable(lib, &p.game, &p.bios) {
+            Ok(Loadable::Library)
+        } else {
+            Err("Rooms play games from the library, with a BIOS of their console.")
+        };
+    };
+    let (console, identity) = local_identity(local, &p.game).ok_or("This disc's description is not valid.")?;
+    if let Some(hash) = p.bios.strip_prefix("local:") {
+        return if is_hex(hash) {
+            Ok(Loadable::Local {
+                identity,
+                open_bios: false,
+                library_bios: false,
+            })
+        } else {
+            Err("This BIOS's description is not valid.")
+        };
+    }
+    match lib.bios(&p.bios) {
+        Some(b) if b.console == console => Ok(Loadable::Local {
+            identity,
+            open_bios: b.open_source(),
+            library_bios: true,
+        }),
+        _ => Err("The BIOS is not one of the library's for this console."),
+    }
+}
+
+/// A `load` message's game: none stops the game.
+struct LoadRequest {
+    game: String,
+    bios: String,
+    local: Option<Value>,
+}
+
+/// Opens a room, without a game yet; its creator is member 0, the host,
+/// under their account's name, or a visitor (when allowed) under the name
+/// given.
 pub async fn host(
     State(state): State<Arc<AppState>>,
-    CurrentUser(user, _): CurrentUser,
+    viewer: Viewer,
+    Query(q): Query<JoinQuery>,
     ws: WebSocketUpgrade,
 ) -> Response {
-    if state.rooms.lock().len() >= MAX_ROOMS {
-        return (StatusCode::SERVICE_UNAVAILABLE, "too many rooms").into_response();
+    let (rollback, visitors) = {
+        let s = state.settings.read().await;
+        (s.netplay_rollback, s.visitors)
+    };
+    let registered = viewer.user.is_some();
+    if !registered && !visitors {
+        return (StatusCode::UNAUTHORIZED, "rooms are opened with an account").into_response();
     }
-    let rollback = state.settings.read().await.netplay_rollback;
+    {
+        let rooms = state.rooms.lock();
+        if rooms.len() >= MAX_ROOMS {
+            return (StatusCode::SERVICE_UNAVAILABLE, "too many rooms").into_response();
+        }
+        if !registered && rooms.values().filter(|r| r.by_visitor).count() >= MAX_VISITOR_ROOMS {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "too many rooms opened without an account",
+            )
+                .into_response();
+        }
+    }
+    let name = clean_name(viewer.user.as_ref().map_or(&q.name, |u| &u.name));
     let datagrams = datagram_port(&state).await;
     ws.max_message_size(MAX_MESSAGE).on_upgrade(move |socket| async move {
         let (tx, rx) = mpsc::channel(QUEUE);
@@ -333,7 +480,7 @@ pub async fn host(
                 .find(|c| !rooms.contains_key(c))
                 .expect("an endless iterator");
             let mut members = BTreeMap::new();
-            members.insert(OPENER, Member::new(clean_name(&user.name), true, tx));
+            members.insert(OPENER, Member::new(name, registered, tx));
             let room = Room {
                 playing: None,
                 host: OPENER,
@@ -342,17 +489,23 @@ pub async fn host(
                 members,
                 chat: VecDeque::new(),
                 rollback,
+                visitors,
+                by_visitor: !registered,
+                bios_granted: false,
             };
             let _ = room.send(OPENER, text(&welcome(&code, OPENER, &room, datagrams)));
             rooms.insert(code.clone(), room);
             code
         };
-        tracing::info!(%code, "netplay room opened");
-        let entry = crate::activity::Entry {
-            detail: Some(&code),
-            ..Default::default()
-        };
-        crate::activity::record(&state.db, user.id, crate::activity::Kind::OpenedRoom, entry).await;
+        tracing::info!(%code, visitor = !registered, "netplay room opened");
+        // Visitors are not users: nothing to file it under.
+        if let Some(user) = &viewer.user {
+            let entry = crate::activity::Entry {
+                detail: Some(&code),
+                ..Default::default()
+            };
+            crate::activity::record(&state.db, user.id, crate::activity::Kind::OpenedRoom, entry).await;
+        }
         member(socket, rx, &state, &code, OPENER).await;
     })
 }
@@ -371,10 +524,12 @@ fn welcome(code: &str, you: u8, room: &Room, datagrams: Option<u16>) -> Value {
         "game": room.playing.as_ref().map(|p| &p.game),
         "bios": room.playing.as_ref().map(|p| &p.bios),
         "codes": room.playing.as_ref().map(|p| &p.codes),
+        "local": room.playing.as_ref().and_then(|p| p.local.as_ref()),
         "epoch": room.epoch,
         "members": room.roster(),
         "chat": room.chat,
         "rollback": room.rollback,
+        "visitors": room.visitors,
         "datagrams": datagrams,
     })
 }
@@ -383,6 +538,8 @@ fn welcome(code: &str, you: u8, room: &Room, datagrams: Option<u16>) -> Value {
 pub struct RoomJson {
     game: Option<String>,
     bios: Option<String>,
+    /// A disc each member supplies (see `Playing::local`).
+    local: Option<Value>,
     host: String,
     members: usize,
     full: bool,
@@ -400,6 +557,7 @@ pub async fn room(State(state): State<Arc<AppState>>, Path(code): Path<String>) 
             Json(RoomJson {
                 game: r.playing.as_ref().map(|p| p.game.clone()),
                 bios: r.playing.as_ref().map(|p| p.bios.clone()),
+                local: r.playing.as_ref().and_then(|p| p.local.clone()),
                 host: r.members.get(&r.host).map(|m| m.name.clone()).unwrap_or_default(),
                 members: r.members.len(),
                 full: r.members.len() >= MAX_MEMBERS || r.next_id == EVERYONE,
@@ -508,37 +666,59 @@ async fn load(state: &AppState, code: &str, from: u8, msg: &serde_json::Map<Stri
         .filter(|c| c.to_string().len() <= MAX_CODES)
         .cloned()
         .unwrap_or(Value::Null);
-    let playing = field("game").map(|game| Playing {
+    let request = field("game").map(|game| LoadRequest {
         game,
         bios: field("bios").unwrap_or_default(),
-        codes,
+        local: msg.get("local").filter(|v| !v.is_null()).cloned(),
     });
-    let ok = match &playing {
-        Some(p) => playable(&state.library.read().await.clone(), &p.game, &p.bios),
-        None => true,
+    let checked = match &request {
+        Some(r) => Some(loadable(&state.library.read().await.clone(), r)),
+        None => None,
     };
     let mut rooms = state.rooms.lock();
     let Some(room) = rooms.get_mut(code) else {
         return Vec::new();
     };
+    let registered = room.members.get(&from).is_some_and(|m| m.registered);
     let refusal = if from != room.host {
         Some("Only the host changes the game.")
-    } else if !ok {
-        Some("Rooms play games from the library, with a BIOS of their console.")
     } else {
-        None
+        match &checked {
+            Some(Err(why)) => Some(*why),
+            Some(Ok(Loadable::Library)) if !registered => {
+                Some("Without an account, rooms play discs from your computer.")
+            }
+            Some(Ok(Loadable::Local {
+                open_bios: false,
+                library_bios: true,
+                ..
+            })) if !registered => Some("Without an account, the BIOS is an open-source one or your own."),
+            _ => None,
+        }
     };
     if let Some(why) = refusal {
         let msg = text(&json!({ "type": "error", "text": why }));
         return room.send(from, msg).err().map(|()| vec![from]).unwrap_or_default();
     }
-    room.playing = playing;
+    room.playing = request.zip(checked).map(|(r, c)| Playing {
+        game: r.game,
+        bios: r.bios,
+        codes,
+        local: match c {
+            Ok(Loadable::Local { identity, .. }) => Some(identity),
+            _ => None,
+        },
+    });
+    // A local disc's library BIOS is granted when its host has an account.
+    room.bios_granted = registered;
     room.epoch += 1;
     let game = room.playing.as_ref().map(|p| p.game.as_str());
     tracing::info!(%code, game = game.unwrap_or("none"), "netplay game changed");
     let bios = room.playing.as_ref().map(|p| p.bios.as_str());
     let codes = room.playing.as_ref().map(|p| &p.codes);
-    let change = json!({ "type": "game", "game": game, "bios": bios, "codes": codes, "epoch": room.epoch });
+    let local = room.playing.as_ref().and_then(|p| p.local.as_ref());
+    let change =
+        json!({ "type": "game", "game": game, "bios": bios, "codes": codes, "local": local, "epoch": room.epoch });
     room.broadcast(None, &text(&change))
 }
 
@@ -678,21 +858,161 @@ mod tests {
         assert_eq!(normalise(" abc-d2f "), "ABCD2F");
     }
 
-    #[test]
-    fn successors_have_accounts() {
-        let member = |registered| Member::new(String::new(), registered, mpsc::channel(1).0);
-        let mut room = Room {
+    fn room(members: BTreeMap<u8, Member>, visitors: bool) -> Room {
+        Room {
             playing: None,
             host: OPENER,
             epoch: 0,
             next_id: 4,
-            members: BTreeMap::from([(OPENER, member(true)), (1, member(false)), (3, member(true))]),
+            members,
             chat: VecDeque::new(),
             rollback: false,
-        };
+            visitors,
+            by_visitor: false,
+            bios_granted: false,
+        }
+    }
+
+    fn member(registered: bool) -> Member {
+        Member::new(String::new(), registered, mpsc::channel(1).0)
+    }
+
+    const HASH: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+
+    fn playing(local: bool) -> Playing {
+        Playing {
+            game: if local { HASH.to_owned() } else { "game".to_owned() },
+            bios: "bios".to_owned(),
+            codes: Value::Null,
+            local: local.then(|| json!({ "hash": HASH })),
+        }
+    }
+
+    #[test]
+    fn successors_have_accounts() {
+        let mut room = room(
+            BTreeMap::from([(OPENER, member(true)), (1, member(false)), (3, member(true))]),
+            false,
+        );
         assert_eq!(room.successor(), Some(3));
         room.members.remove(&3);
         assert_eq!(room.successor(), None);
+    }
+
+    /// In a room open to visitors, a visitor takes over when no member has
+    /// an account, unless the room plays a library game.
+    #[test]
+    fn visitors_take_over_rooms_of_local_discs() {
+        let mut room = room(BTreeMap::from([(OPENER, member(false)), (2, member(false))]), true);
+        assert_eq!(room.successor(), Some(2));
+        room.playing = Some(playing(true));
+        assert_eq!(room.successor(), Some(2));
+        room.playing = Some(playing(false));
+        assert_eq!(room.successor(), None);
+        room.members.insert(3, member(true));
+        assert_eq!(room.successor(), Some(3));
+        room.visitors = false;
+        room.playing = None;
+        room.members.remove(&3);
+        assert_eq!(room.successor(), None);
+    }
+
+    /// A library game's room grants its disc and BIOS; a local disc's
+    /// grants no game, and its library BIOS only when its host has an
+    /// account.
+    #[test]
+    fn what_rooms_grant() {
+        let lib = playing(false);
+        assert!(lib.grants(Some("game"), None, false));
+        assert!(lib.grants(None, Some("bios"), false));
+        assert!(!lib.grants(Some("other"), None, true));
+        let local = playing(true);
+        assert!(!local.grants(Some(HASH), None, true));
+        assert!(!local.grants(None, Some("bios"), false));
+        assert!(local.grants(None, Some("bios"), true));
+        assert!(!local.grants(None, Some("other"), true));
+    }
+
+    #[test]
+    fn local_identities() {
+        let good = json!({ "console": "ps2", "title": "SingStar", "serial": "SCES-52004", "size": 4_674_977_792u64, "hash": HASH, "extra": "dropped" });
+        let (console, id) = local_identity(&good, HASH).unwrap();
+        assert_eq!(console, Console::Ps2);
+        assert_eq!(id["title"], "SingStar");
+        assert!(id.get("extra").is_none(), "only the known fields are relayed");
+        assert!(
+            local_identity(&good, "another").is_none(),
+            "the game is the disc's hash"
+        );
+        let bad = |change: Value| {
+            let mut v = good.clone();
+            v.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
+            local_identity(&v, HASH).is_none()
+        };
+        assert!(bad(json!({ "console": "psp" })));
+        assert!(bad(json!({ "hash": "not hex" })));
+        assert!(bad(json!({ "size": "big" })));
+        assert!(bad(json!({ "title": "x".repeat(200) })));
+        assert!(bad(json!({ "title": "a\u{7}b" })));
+        assert!(bad(json!({ "pad": "y".repeat(MAX_LOCAL) })));
+    }
+
+    fn bios(id: &str, console: Console, variant: Option<&'static str>) -> crate::library::Bios {
+        crate::library::Bios {
+            id: id.to_owned(),
+            console,
+            path: std::path::PathBuf::new(),
+            entry: None,
+            file: String::new(),
+            sha1: String::new(),
+            version: None,
+            date: None,
+            region: "",
+            variant,
+            commit: None,
+        }
+    }
+
+    /// A local disc plays with a library BIOS of its console, or the
+    /// members' own; open-source ones are told apart (visitors' hosts may
+    /// load those only).
+    #[test]
+    fn loadable_local_discs() {
+        let lib = crate::library::Library {
+            bios: vec![
+                bios("open1", Console::Ps1, Some("OpenBIOS")),
+                bios("scph", Console::Ps1, None),
+                bios("ps2", Console::Ps2, None),
+            ],
+            firmware: Vec::new(),
+            games: Vec::new(),
+        };
+        let request = |bios: &str| LoadRequest {
+            game: HASH.to_owned(),
+            bios: bios.to_owned(),
+            local: Some(json!({ "console": "ps1", "size": 1, "hash": HASH })),
+        };
+        let local = |bios: &str| match loadable(&lib, &request(bios)) {
+            Ok(Loadable::Local {
+                open_bios,
+                library_bios,
+                ..
+            }) => Some((open_bios, library_bios)),
+            _ => None,
+        };
+        assert_eq!(local("open1"), Some((true, true)));
+        assert_eq!(local("scph"), Some((false, true)));
+        assert_eq!(local(&format!("local:{HASH}")), Some((false, false)));
+        assert_eq!(local("ps2"), None, "a BIOS of another console");
+        assert_eq!(local("local:abc"), None);
+        assert_eq!(local("nothing"), None);
+        // Not local: the library's game, which is not there.
+        let library = LoadRequest {
+            game: "game".to_owned(),
+            bios: "scph".to_owned(),
+            local: None,
+        };
+        assert!(loadable(&lib, &library).is_err());
     }
 
     #[test]

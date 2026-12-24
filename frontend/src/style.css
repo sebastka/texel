@@ -2134,3 +2134,78 @@ main.page .error,
   gap: 8px;
   margin-bottom: 8px;
 }
+
+/* Discs from the player's computer (local-page.ts): a card a disc, then
+   the BIOS files and memory cards kept in the browser. */
+.local-page h2 {
+  margin-top: 28px;
+}
+
+.local-choose {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 16px 0;
+}
+
+.local-discs {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+  gap: 12px;
+}
+
+.local-disc {
+  display: grid;
+  gap: 8px;
+  padding: 12px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+.local-disc-head {
+  display: grid;
+  gap: 2px;
+}
+
+.local-field {
+  display: grid;
+  grid-template-columns: 4rem minmax(0, 1fr);
+  gap: 8px;
+  align-items: center;
+  font-size: 13px;
+}
+
+.local-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.local-list {
+  display: grid;
+  gap: 6px;
+  margin: 8px 0;
+}
+
+.local-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+}
+
+.local-name {
+  width: 16rem;
+}
+
+.auth-visitors {
+  display: grid;
+  gap: 6px;
+  margin-top: 20px;
+}
+
+.auth-visitors[hidden] {
+  display: none;
+}

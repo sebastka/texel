@@ -428,12 +428,15 @@ fn allowed_origin(auth: &Auth, headers: &HeaderMap) -> bool {
 pub struct ConfigJson {
     /// The provider's name, when OpenID Connect is configured.
     oidc: Option<String>,
+    /// Visitors may play without an account (`Settings::visitors`).
+    visitors: bool,
 }
 
 /// What the sign-in page offers.
 pub async fn config(State(state): State<Arc<AppState>>) -> Json<ConfigJson> {
     Json(ConfigJson {
         oidc: state.auth.oidc.as_ref().map(|p| p.config.name.clone()),
+        visitors: state.settings.read().await.visitors,
     })
 }
 

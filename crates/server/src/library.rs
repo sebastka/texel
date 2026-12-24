@@ -67,6 +67,14 @@ pub struct Bios {
     pub commit: Option<String>,
 }
 
+impl Bios {
+    /// An open-source BIOS (OpenBIOS, OpenPS2BIOS: MIT, downloaded by the
+    /// server from their public releases): what visitors may read.
+    pub fn open_source(&self) -> bool {
+        matches!(self.variant, Some("OpenBIOS" | "OpenPS2BIOS"))
+    }
+}
+
 /// Build details of an OpenBIOS image, from the `SOURCE.md` that
 /// `fetch-openbios.sh` writes next to it: build number, publication date
 /// and commit. Only trusted when the SHA-256 it lists for the image matches.

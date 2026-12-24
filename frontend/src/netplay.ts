@@ -904,10 +904,12 @@ export class Session {
     const cards = await Promise.all(gzCards.map((c) => (c.length ? this.hooks.gzip(c, true) : Promise.resolve(c))));
     // A change while it was unpacked: no longer the room's game.
     if (epoch !== this.epoch || this.state === "ended") return;
-    emu.loadState(state);
+    // The host's cards first: the state carries where each card was in
+    // its conversation with the console, onto the cards in the slots.
     cards.forEach((c, slot) => {
       if (c.length) emu.insertMemoryCard(slot, c);
     });
+    emu.loadState(state);
     for (const [id, f, p] of pending) this.store(id, f, p);
     for (const [id, m] of this.members) m.playing = id === this.me || players.includes(id);
     this.checks.clear();

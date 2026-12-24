@@ -26,6 +26,19 @@ pub mod button {
     pub const SQUARE: u16 = 1 << 15;
 }
 
+/// A memory card's side of the machine's state (see `MemoryCard::session`).
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct CardSession {
+    pub(crate) flag: u8,
+    command: u8,
+    pub(crate) step: u32,
+    sector: u16,
+    checksum: u8,
+    last: u8,
+    #[serde(with = "serde_big_array::BigArray")]
+    buffer: [u8; 128],
+}
+
 /// A 128 KiB memory card, in the raw (.mcd/.mcr) format.
 pub struct MemoryCard {
     pub data: Box<[u8]>,
@@ -56,6 +69,31 @@ impl MemoryCard {
         self.checksum = other.checksum;
         self.last = other.last;
         self.buffer = other.buffer;
+    }
+
+    /// Where the card is in a conversation with the console, and its
+    /// FLAG (whether it was written since it was inserted): what a save
+    /// state keeps of it (its data is saved apart).
+    pub(crate) fn session(&self) -> CardSession {
+        CardSession {
+            flag: self.flag,
+            command: self.command,
+            step: self.step,
+            sector: self.sector,
+            checksum: self.checksum,
+            last: self.last,
+            buffer: self.buffer,
+        }
+    }
+
+    pub(crate) fn set_session(&mut self, s: &CardSession) {
+        self.flag = s.flag;
+        self.command = s.command;
+        self.step = s.step;
+        self.sector = s.sector;
+        self.checksum = s.checksum;
+        self.last = s.last;
+        self.buffer = s.buffer;
     }
 
     pub(crate) fn duplicate(&self) -> MemoryCard {

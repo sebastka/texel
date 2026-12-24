@@ -112,7 +112,11 @@ fn osd_config(zone: u8) -> u32 {
 /// off, the controller as reset, no configuration, VU0 idle, and no padding
 /// under way.
 const STATE_MAGIC: &[u8; 8] = b"TEXELPS2";
-const STATE_VERSION: u32 = 13;
+/// Format 14: the memory cards' sides of the conversation after the
+/// rest (`MemoryCard::session`): a machine given the state went on
+/// differently from a card's last command (netplay members fell out of
+/// step).
+const STATE_VERSION: u32 = 14;
 
 #[derive(serde::Serialize)]
 struct StateRef<'a> {
@@ -210,6 +214,14 @@ impl Ps2 {
         core = postcard::to_extend(&self.bus.iop.usb.hub, core).expect("serialising to memory cannot fail");
         let mic = self.bus.iop.usb.microphones_ref().map(usbmic::Microphones::host_side);
         core = postcard::to_extend(&mic, core).expect("serialising to memory cannot fail");
+        let cards = self
+            .bus
+            .iop
+            .sio2
+            .cards
+            .each_ref()
+            .map(|c| c.as_ref().map(|c| c.session()));
+        core = postcard::to_extend(&cards, core).expect("serialising to memory cannot fail");
         core.extend_from_slice(&fnv1a(&self.bus.bios).to_le_bytes());
         core
     }
@@ -284,6 +296,7 @@ impl Ps2 {
         // IOP for a PlayStation.
         new.iop.prid = iop::IOP_PRID;
         let mut format8 = false;
+        let mut cards: [Option<(u8, u64, u64)>; 2] = [None, None];
         // Format 3: the controllers' pressure masks.
         for (k, pad) in new.bus.iop.sio2.pads.iter_mut().enumerate() {
             let mask = rest.get(4 * k..4 * k + 4).map_or(dualshock2::ANALOG_MASK, |b| {
@@ -343,10 +356,14 @@ impl Ps2 {
                                             // Format 13: the microphones'
                                             // samples not taken yet.
                                             if version >= 13 {
-                                                let side: Option<usbmic::HostSide> =
-                                                    postcard::from_bytes(mic).map_err(|e| e.to_string())?;
+                                                let (side, more): (Option<usbmic::HostSide>, _) =
+                                                    postcard::take_from_bytes(mic).map_err(|e| e.to_string())?;
                                                 if let (Some(side), Some(m)) = (side, new.bus.iop.usb.microphones()) {
                                                     m.set_host_side(side);
+                                                }
+                                                // Format 14: the cards' conversations.
+                                                if version >= 14 {
+                                                    cards = postcard::from_bytes(more).map_err(|e| e.to_string())?;
                                                 }
                                             }
                                         }
@@ -367,6 +384,13 @@ impl Ps2 {
             new.bus.iop.cdvd.after_old_state();
         }
         new.bus.transplant(&mut self.bus);
+        // The cards in the slots now (the same, or copies) pick up the
+        // conversation where the state left it.
+        for (card, session) in new.bus.iop.sio2.cards.iter_mut().zip(cards) {
+            if let (Some(c), Some(s)) = (card.as_mut(), session) {
+                c.set_session(s);
+            }
+        }
         // The disc stays, and with it how the FPU computes.
         new.ee.exact_fpu = self.ee.exact_fpu;
         new.iop_printf = self.iop_printf.take();
@@ -1093,6 +1117,34 @@ mod tests {
         assert!(Ps2::new(&[1]).load_state(&state).is_err());
     }
 
+    /// A memory card's conversation comes back with the state, onto the
+    /// card in the slot then (a copy just inserted, in a netplay room).
+    #[test]
+    fn states_keep_the_cards_conversations() {
+        let mut ps2 = Ps2::new(&counting_bios());
+        let mut card = memcard::MemoryCard::new(None);
+        card.set_session((0x2B, 1234, 56));
+        ps2.bus.iop.sio2.cards[0] = Some(Box::new(card));
+        let state = ps2.save_state();
+        let mut other = Ps2::new(&counting_bios());
+        other.bus.iop.sio2.cards[0] = Some(Box::new(memcard::MemoryCard::new(None)));
+        other.load_state(&state).unwrap();
+        assert_eq!(
+            other.bus.iop.sio2.cards[0].as_ref().unwrap().session(),
+            (0x2B, 1234, 56)
+        );
+        assert_eq!(other.save_state(), state);
+
+        // Format 13: the card as it is.
+        let core = core_before_format_14(&ps2);
+        let mut v13 = Ps2::pack_state(&core, &ps2.bus.gs.mem.words, ps2.bus.gs.clut());
+        v13[8..12].copy_from_slice(&13u32.to_le_bytes());
+        let mut third = Ps2::new(&counting_bios());
+        third.bus.iop.sio2.cards[0] = Some(Box::new(memcard::MemoryCard::new(None)));
+        third.load_state(&v13).unwrap();
+        assert_eq!(third.bus.iop.sio2.cards[0].as_ref().unwrap().session(), (0x55, 0, 0));
+    }
+
     /// The controllers' pressure masks come back with the state; a state
     /// of format 2 (without them) loads with the pressures off.
     #[test]
@@ -1173,8 +1225,23 @@ mod tests {
 
     /// The machine as format 12 saved it: without the microphones' host
     /// side (format 13, before the BIOS's hash).
-    fn core_before_format_13(ps2: &Ps2) -> Vec<u8> {
+    /// The machine as format 13 saved it: without the cards' conversations.
+    fn core_before_format_14(ps2: &Ps2) -> Vec<u8> {
         let mut core = ps2.save_core();
+        let cards = ps2
+            .bus
+            .iop
+            .sio2
+            .cards
+            .each_ref()
+            .map(|c| c.as_ref().map(|c| c.session()));
+        let n = postcard::to_stdvec(&cards).unwrap().len();
+        core.drain(core.len() - 8 - n..core.len() - 8);
+        core
+    }
+
+    fn core_before_format_13(ps2: &Ps2) -> Vec<u8> {
+        let mut core = core_before_format_14(ps2);
         let mic = ps2.bus.iop.usb.microphones_ref().map(usbmic::Microphones::host_side);
         let n = postcard::to_stdvec(&mic).unwrap().len();
         core.drain(core.len() - 8 - n..core.len() - 8);

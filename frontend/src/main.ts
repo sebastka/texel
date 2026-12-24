@@ -40,7 +40,11 @@ import { Player, chosenMicrophones, isSingStar, microphoneDevices, type Micropho
 import type { NetStatus, Slots } from "./protocol";
 import { cardSlots, parseSlots, slotsParam } from "./card-slots";
 import { roomBar, saveName, savedName } from "./room";
-import { Room, wsUrl, type RoomGame } from "./room-link";
+import { Room, wsUrl, type LocalIdentity, type RoomGame } from "./room-link";
+import { addBios, biosFor, cardsOf, renderLocal, type BiosChoice } from "./local-page";
+import { chooseFor, reopen, sizeText, type DiscFiles } from "./local-disc";
+import * as local from "./local-store";
+import type { LocalDisc } from "./local-store";
 
 const app = document.querySelector<HTMLDivElement>("#app")!;
 // The theme last shown here, until the account says which.
@@ -102,7 +106,9 @@ const bar = roomBar({
 
 function renderBar() {
   if (room) {
-    const title = room.game ? (games.find((g) => g.id === room!.game!.game)?.title ?? titles.get(room.game.game) ?? null) : null;
+    const title = room.game
+      ? (room.game.local?.title ?? games.find((g) => g.id === room!.game!.game)?.title ?? titles.get(room.game.game) ?? null)
+      : null;
     const here = playerEpoch !== null && playerEpoch === room.epoch;
     bar.render({ room, net: here ? roomNet : null, title, here });
   } else bar.render(roomEnded ? { ended: roomEnded } : null);
@@ -196,13 +202,24 @@ function enterRoom(url: string) {
 }
 
 function openRoom() {
-  enterRoom(wsUrl("/api/netplay/host"));
+  if (me) return enterRoom(wsUrl("/api/netplay/host"));
+  // A visitor: under the name they give (kept for next time).
+  const name = (savedName() || prompt("Your name in the room:") || "").trim();
+  if (!name) return;
+  saveName(name);
+  enterRoom(wsUrl(`/api/netplay/host?name=${encodeURIComponent(name)}`));
 }
 
 /** The room's page: its game, or what it waits for. */
 function renderRoom() {
   if (room?.game && room.state === "open") {
     const { game, bios } = room.game;
+    // A disc each member supplies: this one's copy.
+    if (room.game.local) {
+      if (room.isHost) location.hash = `#/local/${room.game.local.console}`;
+      else renderRoomLocal({ ...room.game, local: room.game.local });
+      return;
+    }
     // The host's own game is at its own address.
     if (room.isHost) location.hash = `#/play/${game}/${bios}`;
     else if (games.some((g) => g.id === game)) renderPlayer(game, bios, true);
@@ -238,7 +255,7 @@ function renderRoom() {
       !room
         ? h("a.button.ghost", { href: "#/join" }, "Join a room")
         : room.isHost
-          ? h("a.button.primary", { href: `#/games/${shownConsole}` }, "Choose a game")
+          ? h("a.button.primary", { href: me ? `#/games/${shownConsole}` : `#/local/${shownConsole}` }, "Choose a game")
           : null,
     ),
   );
@@ -258,23 +275,26 @@ const CONSOLES: { id: Console; name: string }[] = [
 
 const parseConsole = (s: string | undefined): Console => (s === "ps1" || s === "ps2" ? s : shownConsole);
 
-export type Page = "games" | "bios" | "cards" | "join" | "admin" | "account";
+export type Page = "games" | "bios" | "cards" | "join" | "admin" | "account" | "local";
 
 /** The header, and the room's bar under it. */
 function header(active: Page | null, ...right: Node[]): DocumentFragment {
   const tab = (name: Page, href: string, label: string) => h(`a.tab${active === name ? ".active" : ""}`, { href }, label);
+  const yours = tab("local", `#/local/${shownConsole}`, "Your discs");
   const tabs = me
     ? [
         tab("games", `#/games/${shownConsole}`, "Games"),
         tab("bios", `#/bios/${shownConsole}`, "BIOS"),
+        yours,
         tab("join", "#/join", "Join"),
       ]
-    : [tab("join", "#/join", "Join")];
+    : [...(visitorsAllowed ? [yours] : []), tab("join", "#/join", "Join")];
   const account = me
     ? accountMenu(me, () => void signOut())
     : h("a.button.ghost.small-button", { href: "#/signin" }, "Sign in");
-  // Rooms are opened by members with an account.
-  const together = me
+  // Rooms are opened by members with an account, and visitors when they
+  // are allowed (rooms of their own discs).
+  const together = me || visitorsAllowed
     ? h(
         "button.ghost.open-room",
         {
@@ -295,7 +315,7 @@ function header(active: Page | null, ...right: Node[]): DocumentFragment {
       h(
         "div.header-main",
         {},
-        h("a.brand", { href: me ? `#/games/${shownConsole}` : "#/signin" }, h("span.logo", {}, ""), h("span.brand-name", {}, "Texel")),
+        h("a.brand", { href: me ? `#/games/${shownConsole}` : visitorsAllowed ? `#/local/${shownConsole}` : "#/signin" }, h("span.logo", {}, ""), h("span.brand-name", {}, "Texel")),
         h("nav", { "aria-label": "Sections" }, ...tabs),
       ),
       h("div.header-tools", {}, ...right, ...(together ? [together] : []), modeToggle(), account),
@@ -357,7 +377,7 @@ const shell: Shell = {
 };
 
 /** One tab per console, under a page's title: `#/games/ps2`, `#/bios/ps1`... */
-function consoleTabs(page: "games" | "bios" | "cards", active: Console, count: (c: Console) => number, suffix = "") {
+function consoleTabs(page: "games" | "bios" | "cards" | "local", active: Console, count: ((c: Console) => number) | null, suffix = "") {
   return h(
     "nav.subtabs",
     { "aria-label": "Console" },
@@ -366,7 +386,7 @@ function consoleTabs(page: "games" | "bios" | "cards", active: Console, count: (
         `a.subtab${id === active ? ".active" : ""}`,
         id === active ? { href: `#/${page}/${id}${suffix}`, "aria-current": "page" } : { href: `#/${page}/${id}${suffix}` },
         name,
-        h("span.subtab-count", {}, String(count(id))),
+        count ? h("span.subtab-count", {}, String(count(id))) : null,
       ),
     ),
   );
@@ -1988,6 +2008,345 @@ function microphonePanel() {
   };
 }
 
+/** A disc from the player's computer, about to be played (its files are
+ * open only in this page: a reload chooses them again). */
+let pendingLocal: { disc: LocalDisc; files: DiscFiles; roomGame: boolean; bios?: BiosChoice } | null = null;
+
+/** Plays a disc from the player's computer, at its own address. */
+function playLocal(disc: LocalDisc, files: DiscFiles, roomGame = false, bios?: BiosChoice) {
+  pendingLocal = { disc, files, roomGame, bios };
+  go(`#/local-play/${disc.hash}`);
+}
+
+/** The address of a disc from the player's computer: its player when its
+ * files are open, else its console's discs (to choose them again). */
+function renderLocalPlay(hash: string) {
+  const p = pendingLocal;
+  if (p && p.disc.hash === hash) {
+    void renderLocalPlayer(p.disc, p.files, p.roomGame, p.bios);
+    return;
+  }
+  void local.get("discs", hash).then(
+    (d) => (location.hash = `#/local/${d?.console ?? shownConsole}`),
+    () => (location.hash = `#/local/${shownConsole}`),
+  );
+}
+
+/** A local disc's identity, for a room. */
+function identityOf(disc: LocalDisc, biosName: string | null): LocalIdentity {
+  return { console: disc.console, title: disc.title, serial: disc.serial, size: disc.size, hash: disc.hash, biosName };
+}
+
+/** A BIOS choice's start: the server's id, or the player's own bytes. */
+async function biosStart(choice: BiosChoice): Promise<{ biosId: string; bytes: Uint8Array | null; name: string | null }> {
+  if (choice.startsWith("server:")) return { biosId: choice.slice(7), bytes: null, name: null };
+  const hash = choice.slice(6);
+  const own = await local.get("bioses", hash);
+  if (!own) throw new Error("This BIOS file is no longer in this browser: choose another.");
+  return { biosId: choice, bytes: own.bytes, name: own.name };
+}
+
+/** The room's BIOS (`bios`: a server id, or `local:<hash>`) as a choice. */
+const roomBiosChoice = (bios: string): BiosChoice => (bios.startsWith("local:") ? bios : `server:${bios}`);
+
+/** Save states of a local disc, kept in this browser: four slots, as the
+ * library's games have. */
+function localStateControls(hash: string, biosOf: () => BiosChoice, hidden = false) {
+  const panel = h("div.states-panel", { hidden: true });
+  const urls: string[] = [];
+  const render = async () => {
+    urls.splice(0).forEach((u) => URL.revokeObjectURL(u));
+    const saved = await local.statesOf(hash).catch(() => []);
+    const slots = [1, 2, 3, 4].map((slot) => {
+      const s = saved.find((x) => x.slot === slot);
+      const otherBios = s && s.bios !== biosOf();
+      let shot: HTMLElement = h("div.state-shot.empty", {}, s ? "" : "Empty");
+      if (s?.shot) {
+        const url = URL.createObjectURL(s.shot);
+        urls.push(url);
+        shot = h("img.state-shot", { src: url, alt: "" });
+      }
+      return h(
+        "div.state-slot",
+        {},
+        shot,
+        h("div.state-meta", {}, h("strong", {}, `Slot ${slot}`), h("span.muted.small", {}, s ? formatDateTime(new Date(s.savedAt)) : "")),
+        otherBios ? h("span.small.state-bios", {}, "Saved with another BIOS") : null,
+        h(
+          "div.state-actions",
+          {},
+          h("button.ghost", { onclick: () => player?.saveState(slot) }, "Save"),
+          h(
+            "button.ghost",
+            {
+              disabled: !s || otherBios,
+              title: otherBios ? "Saved with another BIOS: start the game with it to load this state." : undefined,
+              onclick: () => s && player?.loadState(slot, s.state),
+            },
+            "Load",
+          ),
+        ),
+      );
+    });
+    panel.replaceChildren(...slots, h("p.muted.small.states-help", {}, "F5 saves to slot 1, F9 loads it. States are kept in this browser."));
+  };
+  const button = h(
+    "button.ghost",
+    {
+      hidden,
+      onclick: () => {
+        panel.hidden = !panel.hidden;
+        if (!panel.hidden) void render();
+      },
+    },
+    "States",
+  ) as HTMLButtonElement;
+  const quickKeys = (e: KeyboardEvent) => {
+    if ((e.code === "F5" || e.code === "F9") && !button.disabled) {
+      e.preventDefault();
+      if (e.code === "F5") player?.saveState(1);
+      else void local.get("states", `${hash}/1`).then((s) => s && s.bios === biosOf() && player?.loadState(1, s.state));
+    }
+  };
+  window.addEventListener("keydown", quickKeys);
+  window.addEventListener("hashchange", () => window.removeEventListener("keydown", quickKeys), { once: true });
+  return { panel, button, render };
+}
+
+/** The player of a disc from the player's computer; `roomGame`: the
+ * room's, for a guest (its BIOS then the room's, `bios`). A host's game
+ * becomes the room's, as the library's do. */
+async function renderLocalPlayer(disc: LocalDisc, files: DiscFiles, roomGame: boolean, roomBios?: BiosChoice) {
+  stopPlayer();
+  const platform = disc.console;
+  shownConsole = platform;
+  document.title = `${disc.title} · Texel`;
+  const guest = roomGame && !!room && !room.isHost;
+  const choice = roomBios ?? (await biosFor({ libraryBios: libraryBiosOf }, disc));
+  if (!choice) {
+    location.hash = `#/local/${platform}`;
+    return;
+  }
+  const status = h("span.status", {}, "Starting…");
+  const screen = h("div.screen");
+  const pause = h("button.ghost", { onclick: () => player?.togglePause() }, "Pause");
+  const full = h("button.ghost", { onclick: () => void screen.requestFullscreen() }, "Fullscreen");
+  const fast = fastToggle();
+  fast.hidden = guest;
+  const states = localStateControls(disc.hash, () => choice, guest);
+  const mics = platform === "ps2" && isSingStar({ title: disc.title }) ? microphonePanel() : null;
+  const side = h("aside.room-side", { hidden: true, "aria-label": "Room chat" }, h("h2", {}, "Chat"));
+  const lock = () => {
+    const inRoom = !!room && room.state !== "ended";
+    if (inRoom !== !side.hidden) {
+      side.hidden = !inRoom;
+      bar.dock(inRoom ? side : null);
+    }
+    const locked = guest || (inRoom && room!.members.size > 1);
+    states.button.disabled = locked;
+    if (locked) states.panel.hidden = true;
+    if (inRoom && player?.fast) fast.click();
+    fast.disabled = inRoom;
+  };
+  const quit = h("a.button.ghost", { href: guest ? "#/room" : `#/local/${platform}` }, "Quit");
+  app.replaceChildren(
+    header("local", h("span.now", {}, disc.title)),
+    h(
+      "main.player",
+      {},
+      h(
+        "div.player-body",
+        {},
+        h(
+          "div.player-stage",
+          {},
+          h(
+            "div.player-bar",
+            {},
+            status,
+            h(
+              "div.player-buttons",
+              {},
+              gamepadChip((on) => {
+                if (player) player.inputSuspended = on;
+              }),
+              pause,
+              fast,
+              states.button,
+              ...(mics ? [mics.button] : []),
+              full,
+              quit,
+            ),
+          ),
+          states.panel,
+          ...(mics ? [mics.panel] : []),
+          screen,
+        ),
+        side,
+        h(
+          "details.controls",
+          { open: true },
+          h("summary", {}, "Controls"),
+          controlsDiagram(platform),
+          h(
+            "p.controls-notes",
+            {},
+            "This disc is read from your computer as the game runs; its memory cards and save states stay in this browser. ",
+            h("span.keycap-inline", {}, "F5"),
+            " saves a state to slot 1, ",
+            h("span.keycap-inline", {}, "F9"),
+            " loads it. Gamepads work too, with the standard layout.",
+          ),
+        ),
+      ),
+    ),
+  );
+  // The memory cards: the disc's own choice (guests get the host's).
+  const cardIds: [string | null, string | null] = guest ? [null, null] : cardsOf(disc, await local.all("cards").catch(() => []));
+  const cards = await Promise.all(cardIds.map((id) => (id ? local.get("cards", id).catch(() => undefined) : Promise.resolve(undefined))));
+  const p = new Player(screen, {
+    onStatus: (s) => showStatus(status, s),
+    onPause: (paused) => (pause.textContent = paused ? "Resume" : "Pause"),
+    onStateSaved: () => {
+      if (!states.panel.hidden) void states.render();
+    },
+    onAnalog: () => undefined,
+    onLocalState: (slot, state, shot) =>
+      local.put("states", { key: `${disc.hash}/${slot}`, disc: disc.hash, slot, state, shot, bios: choice, savedAt: Date.now() }),
+    onCardWritten: (slot, data) => {
+      const id = cardIds[slot];
+      if (id) void local.update("cards", id, (c) => ((c.bytes = data), (c.updatedAt = Date.now())));
+    },
+    onNet: (s) => {
+      roomNet = s;
+      if (room && s.state !== "ended") {
+        room.ports = s.ports;
+        room.assigned = s.assigned;
+      }
+      renderBar();
+    },
+    onNetOut: (data, datagram) => {
+      if (!datagram) room?.send(data);
+      else if (typeof data !== "string") room?.sendDatagram(data);
+    },
+  });
+  player = p;
+  mics?.attach(p);
+  onRoomChange = lock;
+  lock();
+  try {
+    const bios = await biosStart(choice);
+    if (player !== p) return;
+    const identity = identityOf(disc, bios.name);
+    playing = { game: disc.hash, bios: bios.biosId, codes: null, local: identity };
+    void local.update("discs", disc.hash, (d) => ((d.playedAt = Date.now()), (d.bios = roomGame ? d.bios : choice)));
+    const start = {
+      bios: bios.bytes,
+      cards: cards.map((c) => c?.bytes ?? null) as [Uint8Array | null, Uint8Array | null],
+      kept: cards.map((c) => !!c) as [boolean, boolean],
+      sbi: null,
+    };
+    if (guest && room) {
+      attach(room);
+      await p.startLocal(platform, bios.biosId, files, start, disc.title, room.snapshot());
+      return;
+    }
+    await p.startLocal(platform, bios.biosId, files, start, disc.title);
+    // A host's game is the room's: everyone chooses their copy.
+    if (room?.isHost && room.state === "open") room.load(playing);
+  } catch (e) {
+    showStatus(status, String(e), true);
+  }
+}
+
+/** The library's BIOSes of a console (users'; none for visitors). */
+const libraryBiosOf = (c: Console): Bios[] => (c === "ps1" ? biosList : ps2BiosList);
+
+/** The room plays a disc each member supplies: this member's copy, from
+ * this browser's discs or chosen now, and the BIOS. */
+function renderRoomLocal(game: RoomGame & { local: LocalIdentity }) {
+  stopPlayer();
+  const id = game.local;
+  const error = h("p.error", { hidden: true, role: "alert" });
+  const fail = (e: unknown) => {
+    error.textContent = e instanceof Error ? e.message : String(e);
+    error.hidden = false;
+  };
+  const choice = roomBiosChoice(game.bios);
+  const actions = h("div.local-actions");
+  const start = (files: DiscFiles, known?: LocalDisc) => {
+    const disc: LocalDisc = known ?? {
+      hash: id.hash,
+      console: id.console,
+      title: id.title ?? "The room's disc",
+      serial: id.serial,
+      volumeId: "",
+      size: id.size,
+      names: files.names,
+      cue: files.cue,
+      handles: files.handles,
+      addedAt: Date.now(),
+      playedAt: null,
+    };
+    // Kept for next time (and its handles, to open it again).
+    void local.put("discs", { ...disc, handles: files.handles ?? disc.handles, names: files.names, cue: files.cue }).catch(() => undefined);
+    playLocal(disc, files, true, choice);
+  };
+  const ready = async () => {
+    // The BIOS first: the room's server one, or the members' own file.
+    if (choice.startsWith("local:") && !(await local.get("bioses", choice.slice(6)).catch(() => undefined))) {
+      const own = await addBios(id.console);
+      if (!own) return false;
+      if (`local:${own.hash}` !== choice) {
+        throw new Error(`This BIOS is not the room's${id.biosName ? ` (${id.biosName})` : ""}: everyone needs the same file.`);
+      }
+    }
+    return true;
+  };
+  void local.get("discs", id.hash).then(
+    (known) => {
+      const mine = h(
+        "button.primary",
+        {
+          onclick: () => {
+            error.hidden = true;
+            void (async () => {
+              if (!(await ready())) return;
+              const files = known ? await reopen(known) : await chooseFor(id);
+              if (files) start(files, known);
+            })().catch(fail);
+          },
+        },
+        known ? "Play with your copy" : "Choose your copy…",
+      );
+      actions.replaceChildren(mine);
+    },
+    () => undefined,
+  );
+  const biosLine = choice.startsWith("local:")
+    ? `Each player's own BIOS file${id.biosName ? ` (${id.biosName})` : ""}: the same file for everyone.`
+    : "The BIOS comes from the server.";
+  app.replaceChildren(
+    header("join"),
+    h(
+      "main.join",
+      {},
+      h("h1", {}, id.title ?? "The room's disc"),
+      h(
+        "p.muted",
+        {},
+        `The room plays a ${id.console === "ps2" ? "PlayStation 2" : "PlayStation"} disc from the players' own computers: `,
+        "everyone needs the same copy (the same files). ",
+        [id.serial, sizeText(id.size)].filter(Boolean).join(" · "),
+        ".",
+      ),
+      h("p.muted.small", {}, biosLine),
+      actions,
+      error,
+    ),
+  );
+}
+
 /** The memory cards a console started without a disc gets: the user's
  * (its menu then manages their saves), or blank ones, not kept. Changing
  * restarts the console. */
@@ -1998,7 +2357,17 @@ function consoleCards(platform: Console, biosId: string, cards: Slots): HTMLElem
   return h("div.console-cards", {}, slots.element);
 }
 
+/** Visitors may play without an account (the server's setting): asked
+ * once a page load. */
+let visitorsAllowed = false;
+let configAsked: Promise<void> | null = null;
+
 async function load() {
+  configAsked ??= api.authConfig().then(
+    (c) => void (visitorsAllowed = c.visitors),
+    () => void (configAsked = null),
+  );
+  await configAsked;
   me = await api.me();
   if (me) applyTheme(themeOf(me));
   if (!me) {
@@ -2015,6 +2384,8 @@ async function load() {
 /** Pages open without an account: signing in, registering, joining a room
  * (a room's code grants its game). */
 const PUBLIC = new Set(["signin", "join", "room"]);
+/** Pages open to visitors when they are allowed: their own discs. */
+const VISITORS = new Set(["local", "local-play"]);
 
 function route() {
   const [, view, id, extra, more] = location.hash.split("/");
@@ -2026,7 +2397,7 @@ function route() {
     renderRegister(shell, new URLSearchParams(location.search).get("token") ?? "");
     return;
   }
-  if (!me && !PUBLIC.has(view ?? "")) {
+  if (!me && !PUBLIC.has(view ?? "") && !(visitorsAllowed && VISITORS.has(view ?? ""))) {
     stopPlayer();
     renderSignIn(shell);
     return;
@@ -2055,6 +2426,20 @@ function route() {
   else if (view === "bios") renderBios(parseConsole(id));
   else if (view === "games") renderGames(parseConsole(id));
   else if (view === "join") renderJoin(id);
+  else if (view === "local") {
+    stopPlayer();
+    shownConsole = parseConsole(id);
+    void renderLocal(
+      {
+        app,
+        header: () => header("local"),
+        consoleTabs: (c) => consoleTabs("local", c, null),
+        libraryBios: libraryBiosOf,
+        play: (disc, files) => playLocal(disc, files),
+      },
+      shownConsole,
+    );
+  } else if (view === "local-play" && id) renderLocalPlay(id);
   else if (view === "room") renderRoom();
   else renderGames();
   window.scrollTo(0, 0);

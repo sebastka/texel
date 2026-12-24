@@ -90,6 +90,11 @@ let canvas: OffscreenCanvas | null = null;
 let viewport = { width: 640, height: 480 };
 let smooth = false;
 let gameId: string | null = null;
+/** A disc from the player's computer: its files, read here; whether its
+ * memory cards are kept (by the page, in the browser). */
+let localFiles: File[] | null = null;
+let localReader: FileReaderSync | null = null;
+let localKept: [boolean, boolean] = [false, false];
 /** The user's memory cards in the two slots (ids; null: a blank card,
  * not kept). */
 let cards: Slots = [null, null];
@@ -172,6 +177,13 @@ function joinRoom(room: RoomSnapshot) {
  * server takes (it may unzip the image).
  */
 function readFile(file: number, offset: number, length: number): Uint8Array {
+  // From the player's computer: at once, nothing to read ahead.
+  if (localFiles) {
+    localReader ??= new FileReaderSync();
+    const f = localFiles[file];
+    if (!f) throw new Error(`no file ${file}`);
+    return new Uint8Array(localReader.readAsArrayBuffer(f.slice(offset, offset + length)));
+  }
   const key = `${gameId ?? ""} ${file} ${offset} ${length}`;
   const ready = readAhead.get(key);
   readAhead.delete(key);
@@ -293,7 +305,10 @@ const HIDDEN_CODES = { top: 1, bottom: 2, left: 3, right: 4 } as const;
 
 async function start(msg: StartMessage) {
   biosId = msg.biosId;
-  const bios = await fetchBytes(`/api/bios/${encodeURIComponent(msg.biosId)}/data`);
+  localFiles = msg.local?.files ?? null;
+  localKept = msg.local?.kept ?? [false, false];
+  // The player's own BIOS comes with the message; else the server's.
+  const bios = msg.local?.bios ?? (await fetchBytes(`/api/bios/${encodeURIComponent(msg.biosId)}/data`));
   if (!bios) throw new Error("BIOS not found");
   if (msg.console === "ps2") {
     // Its own module, with the PlayStation's interface where they overlap.
@@ -336,7 +351,7 @@ async function start(msg: StartMessage) {
     await startVu1Worker(ps2emu);
     emu = ps2emu as unknown as Emulator;
     gameId = null;
-    if (msg.gameId) {
+    if (msg.gameId || localFiles) {
       // Its disc; its memory cards below, as the PlayStation's. (readFile
       // reads the game's.)
       gameId = msg.gameId;
@@ -371,13 +386,14 @@ async function start(msg: StartMessage) {
     }
     gameId = msg.gameId;
   }
-  if (gameId && !ps2Disc) {
+  if ((gameId || localFiles) && !ps2Disc) {
+    const sbi = localFiles ? msg.local?.sbi : gameId && msg.sbi ? await fetchSbi(gameId) : null;
     emu.insertDisc(
       msg.cue ?? undefined,
       msg.files.map((f) => f.name),
       Float64Array.from(msg.files.map((f) => f.size)),
       readFile,
-      (msg.sbi ? await fetchSbi(gameId) : undefined) ?? undefined,
+      sbi ?? undefined,
     );
   }
   // Codes from the start (a netplay room's, for everyone the same).
@@ -387,6 +403,11 @@ async function start(msg: StartMessage) {
   ownCards = !guest;
   cards = guest ? [null, null] : msg.cards;
   for (const slot of guest ? [] : MEMCARD_SLOTS) {
+    // The browser's cards, for a disc from the player's computer.
+    if (msg.local) {
+      emu.insertMemoryCard(slot, msg.local.cards[slot] ?? undefined);
+      continue;
+    }
     const id = cards[slot];
     const card = id !== null && id !== undefined ? await fetchBytes(cardUrl(id)) : null;
     if (id !== null && id !== undefined && !card) throw new Error(`memory card ${slot + 1} not found`);
@@ -744,13 +765,18 @@ function setAutoScale(scale: number) {
 }
 
 async function saveState(slot: number) {
-  if (!emu || !gameId) return;
+  if (!emu || (!gameId && !localFiles)) return;
   // Taken between frames, so the state and the screenshot match (the
   // PS2's is a promise, its GS memory read back from the GPU).
   const state = await emu.saveState();
   if (vramLost) throw new Error("not saved: the drawing worker lost the game's VRAM");
   const shot = await screenshot();
   const body = await compress(state, "gzip");
+  // A disc from the player's computer: the page keeps its states.
+  if (localFiles) {
+    scope.postMessage({ type: "local-state", slot, state: body, shot } satisfies FromWorker, [body.buffer]);
+    return;
+  }
   const resp = await fetch(`${stateUrl(slot)}?bios=${encodeURIComponent(biosId)}`, {
     method: "PUT",
     body: body as Uint8Array<ArrayBuffer>,
@@ -760,11 +786,16 @@ async function saveState(slot: number) {
   post({ type: "state-saved", slot });
 }
 
-async function loadState(slot: number) {
-  if (!emu || !gameId) return;
-  const resp = await fetch(stateUrl(slot), { cache: "no-store" });
-  if (!resp.ok) throw new Error(resp.status === 404 ? `slot ${slot} is empty` : `loading the state: HTTP ${resp.status}`);
-  const state = await compress(new Uint8Array(await resp.arrayBuffer()), "gzip", true);
+async function loadState(slot: number, data?: Uint8Array) {
+  if (!emu || (!gameId && !localFiles)) return;
+  let packed = data;
+  if (!packed) {
+    if (localFiles) throw new Error(`slot ${slot} is empty`);
+    const resp = await fetch(stateUrl(slot), { cache: "no-store" });
+    if (!resp.ok) throw new Error(resp.status === 404 ? `slot ${slot} is empty` : `loading the state: HTTP ${resp.status}`);
+    packed = new Uint8Array(await resp.arrayBuffer());
+  }
+  const state = await compress(packed, "gzip", true);
   emu.loadState(state);
   draw();
   post({ type: "state-loaded", slot });
@@ -786,6 +817,15 @@ async function uploadCards() {
   // The cards' owner keeps the saves: a guest's cards are copies.
   if (!emu || !ownCards) return;
   for (const slot of MEMCARD_SLOTS) {
+    // A disc from the player's computer: its kept cards go to the page.
+    if (localFiles) {
+      const data = emu.takeWrittenMemoryCard(slot);
+      if (data && localKept[slot]) {
+        scope.postMessage({ type: "card-written", slot, data } satisfies FromWorker, [data.buffer]);
+        post({ type: "saved", slot });
+      }
+      continue;
+    }
     const data = emu.takeWrittenMemoryCard(slot) ?? unsaved[slot];
     const id = cards[slot];
     // A blank card is not kept.
@@ -885,7 +925,7 @@ scope.onmessage = (e: MessageEvent<ToWorker>) => {
       saveState(msg.slot).catch((err: unknown) => post({ type: "error", message: String(err) }));
       break;
     case "load-state":
-      loadState(msg.slot).catch((err: unknown) => post({ type: "error", message: String(err) }));
+      loadState(msg.slot, msg.data).catch((err: unknown) => post({ type: "error", message: String(err) }));
       break;
     case "swap":
       if (!emu) break;

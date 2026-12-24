@@ -24,6 +24,11 @@ pub struct Settings {
     /// `webtransport`), where the server listens for them: a lost packet no
     /// longer holds the game back. Members join with it from now on.
     pub netplay_datagrams: bool,
+    /// Visitors play without an account: discs from their own computer,
+    /// the open-source BIOSes or their own, memory cards and save states
+    /// kept in their browser; they open rooms for such discs too. Nothing
+    /// of the library becomes theirs.
+    pub visitors: bool,
 }
 
 impl Settings {
@@ -109,6 +114,7 @@ mod tests {
         let on = Settings {
             netplay_rollback: true,
             netplay_datagrams: true,
+            visitors: true,
         };
         assert_eq!(Settings::from_rows(on.to_rows()), on);
         let rows = vec![

@@ -98,7 +98,7 @@ export async function renderAdmin(shell: Shell) {
 
   /** A switch per setting, saved as soon as it changes. */
   const renderFeatures = (settings: Settings) => {
-    const toggle = (key: "netplayRollback" | "netplayDatagrams", title: string, about: string, warning?: string | null) => {
+    const toggle = (key: "netplayRollback" | "netplayDatagrams" | "visitors", title: string, about: string, warning?: string | null) => {
       const box = h("input.switch", { type: "checkbox", checked: settings[key], "aria-label": title }) as HTMLInputElement;
       box.onchange = () => {
         box.disabled = true;
@@ -139,6 +139,14 @@ export async function renderAdmin(shell: Shell) {
           "the game back while it is sent again. Needs the server to listen for it (TEXEL_WEBTRANSPORT_LISTEN, with " +
           "a certificate), and a browser with WebTransport; the others play as before. Players joining from now on.",
         settings.datagramsListening ? null : "The server does not listen for them: on, this changes nothing.",
+      ),
+      toggle(
+        "visitors",
+        "Visitors: play without an account",
+        "Anyone reaching the server plays discs from their own computer (CUE/BIN or ISO, never sent to the server), " +
+          "with the open-source BIOSes or a BIOS file of their own; their memory cards and save states stay in their " +
+          "browser. They also open rooms for such discs (each member supplies the same copy): the server relays " +
+          "their games, its bandwidth. Nothing of the library becomes theirs but the open-source BIOSes.",
       ),
     );
   };

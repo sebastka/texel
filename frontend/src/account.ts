@@ -60,6 +60,7 @@ export function renderSignIn(shell: Shell, failure?: string) {
     submit,
   );
   const provider = h("div.auth-provider");
+  const visitors = h("p.auth-visitors", { hidden: true });
   shell.app.replaceChildren(
     shell.header(null),
     h(
@@ -71,10 +72,18 @@ export function renderSignIn(shell: Shell, failure?: string) {
       error.el,
       form,
       h("p.muted.small", {}, "Invited? ", h("a", { href: "/register" }, "Register with your invitation"), "."),
+      visitors,
     ),
   );
   void api.authConfig().then(
     (c) => {
+      if (c.visitors) {
+        visitors.replaceChildren(
+          h("a.button.ghost.wide-button", { href: "#/local/ps1" }, "Play without an account"),
+          h("span.muted.small", {}, "Discs from your own computer; their saves stay in your browser."),
+        );
+        visitors.hidden = false;
+      }
       if (!c.oidc) return;
       // Back to the page asked for, after the provider.
       const back = location.hash.startsWith("#/") && !location.hash.startsWith("#/signin") ? location.hash : "";

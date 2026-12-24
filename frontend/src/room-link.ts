@@ -24,6 +24,33 @@ export interface RoomGame {
   bios: string;
   /** The cheat and patch codes the host plays with: everyone's. */
   codes?: CodeSet | null;
+  /** A disc each member supplies from their computer (`game` is its
+   * hash), rather than the library's; `bios` then a server's id or
+   * `local:<hash>`, each member's own. */
+  local?: LocalIdentity | null;
+}
+
+/** A local disc, as a room describes it to its members (the server keeps
+ * these fields only). */
+export interface LocalIdentity {
+  console: "ps1" | "ps2";
+  title: string | null;
+  serial: string | null;
+  size: number;
+  hash: string;
+  /** The BIOS's file name, when it is the members' own. */
+  biosName: string | null;
+}
+
+/** The room's game, from a server message. */
+function gameOf(msg: Record<string, unknown>): RoomGame | null {
+  if (typeof msg.game !== "string") return null;
+  return {
+    game: msg.game,
+    bios: String(msg.bios),
+    codes: (msg.codes as CodeSet | null) ?? null,
+    local: (msg.local as LocalIdentity | null) ?? null,
+  };
 }
 
 export interface RoomEvents {
@@ -69,6 +96,9 @@ export class Room {
   /** Members run ahead and go back on a late input (see netplay.ts): the
    * server's setting when the room was opened. */
   rollback = false;
+  /** Opened while visitors were allowed: one takes over a room without a
+   * library game when no member has an account (as the server picks). */
+  visitors = false;
   datagrams: Datagrams = "off";
   private transport: WebTransport | null = null;
   private datagramWriter: WritableStreamDefaultWriter<Uint8Array> | null = null;
@@ -117,9 +147,12 @@ export class Room {
   }
 
   /** Who takes over when the host leaves: the first other member signed
-   * in (as the server picks). */
+   * in; else, in a room open to visitors without a library game, the
+   * first other member (as the server picks). */
   get heir(): RoomMember | undefined {
-    return [...this.members.values()].sort((a, b) => a.id - b.id).find((m) => m.id !== this.host && m.registered);
+    const others = [...this.members.values()].sort((a, b) => a.id - b.id).filter((m) => m.id !== this.host);
+    const library = this.game !== null && !this.game.local;
+    return others.find((m) => m.registered) ?? (this.visitors && !library ? others[0] : undefined);
   }
 
   /** What a player needs to run the room's game. */
@@ -138,7 +171,8 @@ export class Room {
 
   /** Host: plays this game, or none (everyone follows). */
   load(game: RoomGame | null) {
-    if (this.isHost) this.sendText({ type: "load", game: game?.game ?? null, bios: game?.bios ?? null, codes: game?.codes ?? null });
+    if (!this.isHost) return;
+    this.sendText({ type: "load", game: game?.game ?? null, bios: game?.bios ?? null, codes: game?.codes ?? null, local: game?.local ?? null });
   }
 
   /** This member left the game (not the room): nobody waits for it. */
@@ -249,9 +283,10 @@ export class Room {
         this.host = Number(msg.host);
         this.epoch = Number(msg.epoch);
         this.rollback = msg.rollback === true;
+        this.visitors = msg.visitors === true;
         const dg = msg.datagrams as { port: number; path: string } | null;
         if (dg && this.datagrams === "off") void this.openDatagrams(dg.port, dg.path);
-        this.game = typeof msg.game === "string" ? { game: msg.game, bios: String(msg.bios), codes: (msg.codes as CodeSet | null) ?? null } : null;
+        this.game = gameOf(msg);
         this.ports = [[this.host], []];
         for (const m of msg.members as { id: number; name: string; registered: boolean }[]) {
           this.members.set(m.id, { ...m, rtt: null });
@@ -305,7 +340,7 @@ export class Room {
         break;
       case "game":
         this.epoch = Number(msg.epoch);
-        this.game = typeof msg.game === "string" ? { game: msg.game, bios: String(msg.bios), codes: (msg.codes as CodeSet | null) ?? null } : null;
+        this.game = gameOf(msg);
         this.on.game(this.game);
         break;
       case "view":

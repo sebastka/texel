@@ -49,6 +49,19 @@ impl MemoryCard {
         }
     }
 
+    /// Its side of the conversation with the console (the terminator, the
+    /// page and offset of the next read or write): what a save state keeps
+    /// of it (its data is saved apart).
+    pub fn session(&self) -> (u8, u64, u64) {
+        (self.terminator, self.page as u64, self.offset as u64)
+    }
+
+    pub fn set_session(&mut self, (terminator, page, offset): (u8, u64, u64)) {
+        self.terminator = terminator;
+        self.page = page as usize % PAGES;
+        self.offset = (offset as usize).min(PAGE);
+    }
+
     /// The card's image, if it was written since the last call.
     pub fn take_written(&mut self) -> Option<&[u8]> {
         std::mem::take(&mut self.written).then_some(&self.data[..])

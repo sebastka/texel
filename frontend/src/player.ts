@@ -4,7 +4,8 @@ import { api, type Console, type GameDetail } from "./api";
 import { createRing } from "./audio";
 import workletUrl from "./audio-worklet.ts?worker&url";
 import { Input } from "./input";
-import type { CodeSet, FromWorker, NetStatus, Ports, RoomSnapshot, Slots, SplitView, StartMessage, ToWorker } from "./protocol";
+import type { DiscFiles } from "./local-disc";
+import type { CodeSet, FromWorker, LocalStart, NetStatus, Ports, RoomSnapshot, Slots, SplitView, StartMessage, ToWorker } from "./protocol";
 import { keepScreenOn } from "./wake";
 
 interface Callbacks {
@@ -24,6 +25,11 @@ interface Callbacks {
   /** A message for the room. */
   /** A message for the room; `datagram`: for its datagram session. */
   onNetOut?: (data: string | Uint8Array, datagram: boolean) => void;
+  /** A disc from the player's computer: a save state to keep (gzipped)
+   * with its screenshot; resolves once kept. */
+  onLocalState?: (slot: number, state: Uint8Array, shot: Blob | null) => Promise<void>;
+  /** A disc from the player's computer: a memory card the game wrote. */
+  onCardWritten?: (slot: number, data: Uint8Array) => void;
 }
 
 const SMOOTH_KEY = "texel.smooth";
@@ -177,8 +183,38 @@ export class Player {
     );
   }
 
+  /** A disc from the player's computer (`disc`), with the BIOS `biosId`
+   * (a server's) or the player's own (`local.bios`), and the browser's
+   * memory cards; with `room`, as that room's game. */
+  async startLocal(
+    platform: Console,
+    biosId: string,
+    disc: DiscFiles,
+    local: Omit<LocalStart, "files">,
+    title: string,
+    room: RoomSnapshot | null = null,
+  ) {
+    await this.launch(
+      {
+        console: platform,
+        biosId,
+        gameId: null,
+        cards: [null, null],
+        cue: disc.cue,
+        files: disc.names.map((name, i) => ({ name, size: disc.files[i]!.size })),
+        sbi: local.sbi !== null,
+        room,
+        codes: null,
+        local: { ...local, files: disc.files },
+      },
+      platform === "ps2" && isSingStar({ title }),
+    );
+  }
+
   private async launch(
-    what: Pick<StartMessage, "console" | "biosId" | "gameId" | "cards" | "cue" | "files" | "sbi" | "room" | "codes">,
+    what: Pick<StartMessage, "console" | "biosId" | "gameId" | "cards" | "cue" | "files" | "sbi" | "room" | "codes"> & {
+      local?: LocalStart;
+    },
     singing = false,
   ) {
     // For the administrators' activity log: never in the game's way.
@@ -251,6 +287,7 @@ export class Player {
       {
         type: "start",
         ...what,
+        local: what.local ?? null,
         canvas: offscreen,
         audio: ring,
         singstar: singing,
@@ -302,6 +339,15 @@ export class Player {
       case "state-saved":
         this.cb.onStatus(`Saved to slot ${msg.slot}`);
         this.cb.onStateSaved?.(msg.slot);
+        break;
+      case "local-state":
+        void (this.cb.onLocalState?.(msg.slot, msg.state, msg.shot) ?? Promise.resolve()).then(
+          () => this.onMessage({ type: "state-saved", slot: msg.slot }),
+          (e: unknown) => this.cb.onStatus(`Error: keeping the state: ${String(e)}`),
+        );
+        break;
+      case "card-written":
+        this.cb.onCardWritten?.(msg.slot, msg.data);
         break;
       case "state-loaded":
         this.cb.onStatus(`Loaded slot ${msg.slot}`);
@@ -437,9 +483,10 @@ export class Player {
     this.send({ type: "save-state", slot });
   }
 
-  loadState(slot: number) {
+  /** `data`: a local disc's state, from the browser's store. */
+  loadState(slot: number, data?: Uint8Array) {
     this.cb.onStatus(`Loading slot ${slot}…`);
-    this.send({ type: "load-state", slot });
+    this.send({ type: "load-state", slot, data });
   }
 
   /** Changes discs (multi-disc games). */

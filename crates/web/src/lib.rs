@@ -15,6 +15,45 @@ use texel_disc::Subchannel;
 use texel_ps1::System;
 use wasm_bindgen::prelude::*;
 
+/// What a disc is, from its files (as `insertDisc` takes them): its
+/// SYSTEM.CNF's boot line, the serial from it, whether it is a PS2 disc
+/// (BOOT2), the ISO 9660 volume's name; as JSON. For discs chosen on the
+/// player's computer, before any emulator runs.
+#[wasm_bindgen(js_name = discInfo)]
+pub fn disc_info(
+    cue: Option<String>,
+    names: Vec<String>,
+    sizes: &[f64],
+    read: js_sys::Function,
+) -> Result<String, JsError> {
+    let mut disc = texel_web_disc::open(cue, &names, sizes, read)?;
+    let cnf = texel_disc::read_system_cnf(&mut disc).map_err(|e| JsError::new(&e.to_string()))?;
+    Ok(format!(
+        r#"{{"volumeId":{},"boot":{},"serial":{},"ps2":{}}}"#,
+        quote(&cnf.volume_id),
+        quote(&cnf.boot),
+        cnf.serial.as_deref().map_or("null".to_owned(), quote),
+        cnf.ps2
+    ))
+}
+
+/// A JSON string: quotes and backslashes escaped, control characters as
+/// `\u` escapes.
+fn quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
 #[wasm_bindgen]
 pub struct Emulator {
     system: System,

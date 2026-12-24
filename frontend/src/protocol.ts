@@ -32,6 +32,23 @@ export interface StartMessage {
   room: RoomSnapshot | null;
   /** Cheat and patch codes, from the start. */
   codes: CodeSet | null;
+  /** A disc from the player's computer (`gameId` null), with what else
+   * comes from the browser rather than the server (see `LocalStart`). */
+  local: LocalStart | null;
+}
+
+/** What a game from the player's computer runs with: its files (read
+ * here), the BIOS's bytes when it is the player's own (else `biosId`, a
+ * server one), the memory cards kept in the browser (written back through
+ * the page: `card-written`), its save states too (`local-state`). */
+export interface LocalStart {
+  files: File[];
+  bios: Uint8Array | null;
+  /** The cards' images (null: fresh, or a blank card not kept), and
+   * whether each is kept (written back). */
+  cards: [Uint8Array | null, Uint8Array | null];
+  kept: [boolean, boolean];
+  sbi: Uint8Array | null;
 }
 
 /** A code enabled (see the core's `cheats`): its lines with its `?` digits
@@ -153,7 +170,8 @@ export type ToWorker =
   | { type: "scale"; scale: number }
   | { type: "reset" }
   | { type: "save-state"; slot: number }
-  | { type: "load-state"; slot: number }
+  /** `data`: a local disc's state (gzipped), from the browser's store. */
+  | { type: "load-state"; slot: number; data?: Uint8Array }
   /** Opens the lid, then closes it on another disc of the game. */
   | { type: "swap"; gameId: string; cue: string | null; files: { name: string; size: number }[]; sbi: boolean }
   /** The running game becomes the room's (the host's, as it is). */
@@ -188,6 +206,11 @@ export type FromWorker =
   | { type: "saved"; slot: number }
   | { type: "swapped"; gameId: string }
   | { type: "state-saved"; slot: number }
+  /** A local disc's memory card, written by the game: for the page to keep. */
+  | { type: "card-written"; slot: number; data: Uint8Array }
+  /** A local disc's save state (gzipped) and screenshot, for the page to
+   * keep; `state-saved` follows once it is kept. */
+  | { type: "local-state"; slot: number; state: Uint8Array; shot: Blob | null }
   | { type: "state-loaded"; slot: number }
   | { type: "net"; status: NetStatus }
   /** A message for the room. */
