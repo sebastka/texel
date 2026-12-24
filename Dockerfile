@@ -4,25 +4,55 @@
 # to date.
 
 # --- Rust: the server (static binary) and the WebAssembly core ------------
-FROM docker.io/library/rust:1.100.1-alpine3.24@sha256:8dff9d92dbf2ec89a5f1dca2cc9f1e8fff245268023e8697a1c219c5c175f31d AS rust
+# The dependencies are built in a layer of their own (cargo-chef), rebuilt
+# only when a manifest or Cargo.lock changes: a commit builds the
+# workspace's crates and links. The CI runners start with no cache mounts,
+# so only layers carry work over from one build to the next; the last step
+# drops its target directory, keeping the layer it adds (exported to the
+# cache on every commit) to its outputs.
+FROM docker.io/library/rust:1.100.1-alpine3.24@sha256:8dff9d92dbf2ec89a5f1dca2cc9f1e8fff245268023e8697a1c219c5c175f31d AS chef
 
+ARG CARGO_CHEF_VERSION=0.1.78
 RUN apk add --no-cache binaryen \
- && rustup target add wasm32-unknown-unknown
+ && rustup target add wasm32-unknown-unknown \
+ && cargo install --locked cargo-chef --version "$CARGO_CHEF_VERSION" \
+ && rm -rf /usr/local/cargo/registry
 WORKDIR /src
+
+# wasm-bindgen-cli must be exactly the version of the wasm-bindgen crate:
+# installed in a layer keyed by that version alone, not by Cargo.lock.
+FROM chef AS wasm-bindgen-version
+COPY Cargo.lock ./
+RUN sed -n '/^name = "wasm-bindgen"$/{n;s/^version = "\(.*\)"$/\1/p;}' Cargo.lock > /wasm-bindgen-version \
+ && test -s /wasm-bindgen-version
+
+FROM chef AS wasm-bindgen
+COPY --from=wasm-bindgen-version /wasm-bindgen-version /wasm-bindgen-version
+RUN cargo install --locked --root /opt/wasm-bindgen wasm-bindgen-cli --version "$(cat /wasm-bindgen-version)" \
+ && rm -rf /usr/local/cargo/registry
+
+# The workspace's manifests, without its code (the recipe changes only with
+# them).
+FROM chef AS planner
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY .cargo ./.cargo
 COPY crates ./crates
+RUN cargo chef prepare --recipe-path recipe.json
 
-# wasm-bindgen-cli must be exactly the version of the wasm-bindgen crate.
-RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
-    version="$(sed -n '/^name = "wasm-bindgen"$/{n;s/^version = "\(.*\)"$/\1/p;}' Cargo.lock)" \
- && cargo install --locked --root /opt/wasm-bindgen wasm-bindgen-cli --version "$version"
+FROM chef AS rust
+COPY --from=wasm-bindgen /opt/wasm-bindgen /opt/wasm-bindgen
+COPY rust-toolchain.toml ./
+COPY .cargo ./.cargo
+COPY --from=planner /src/recipe.json ./
+# The same profiles, targets and flags as the builds below. An explicit
+# --target keeps RUSTFLAGS away from proc-macros, which must stay dynamic.
+RUN target="$(rustc -vV | sed -n 's/^host: //p')" \
+ && RUSTFLAGS="-C target-feature=+crt-static" cargo chef cook --release --locked --target "$target" -p texel-server --recipe-path recipe.json \
+ && cargo chef cook --profile wasm --locked --target wasm32-unknown-unknown -p texel-web -p texel-web-ps2 -p texel-web-files --recipe-path recipe.json
 
-# An explicit --target keeps RUSTFLAGS away from proc-macros, which must
-# stay dynamic.
-RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
-    --mount=type=cache,target=/src/target,sharing=locked \
-    target="$(rustc -vV | sed -n 's/^host: //p')" \
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+RUN target="$(rustc -vV | sed -n 's/^host: //p')" \
  && RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --locked --target "$target" -p texel-server \
  && cp "target/$target/release/texel" /texel \
  && cargo build --profile wasm --locked --target wasm32-unknown-unknown -p texel-web -p texel-web-ps2 -p texel-web-files \
@@ -30,7 +60,8 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
       /opt/wasm-bindgen/bin/wasm-bindgen --target web --out-dir /wasm "target/wasm32-unknown-unknown/wasm/$m.wasm" \
       && wasm-opt -O3 --enable-simd --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals \
            -o "/wasm/${m}_bg.wasm" "/wasm/${m}_bg.wasm"; \
-    done
+    done \
+ && rm -rf target
 
 # --- The web app -----------------------------------------------------------
 FROM docker.io/library/node:26.15.1-alpine3.24@sha256:dd6f241b9c59c6b93629e3b597f4581a834bce342b9834a68cd6cb264abe113f AS web

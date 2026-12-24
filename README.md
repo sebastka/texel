@@ -65,7 +65,7 @@ Texel needs a MariaDB (or MySQL) database for users, saves and verification hash
 
 ### Container
 
-The image is built from the [Dockerfile](Dockerfile) (`docker build -t texel .`), and published as `ghcr.io/sebastka/texel`. With a database (here a temporary one, gone when stopped):
+The image is built from the [Dockerfile](Dockerfile) (`docker build -t texel .`), and published as `ghcr.io/sebastka/texel`: `edge` and `sha-<commit>` once CI has passed on master, and a version's tags (`1.2.3`, `1.2`) when it is tagged. With a database (here a temporary one, gone when stopped):
 
 ```sh
 docker network create texel

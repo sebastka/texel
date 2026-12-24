@@ -1,8 +1,13 @@
 name: Release
 
+# master's image once CI has passed on it: built from CI's cached layers,
+# instead of a second build next to CI's. Version tags are built at once.
 'on':
-  push:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
     branches: [master]
+  push:
     tags: [v*]
   workflow_dispatch:
 
@@ -11,17 +16,29 @@ permissions:
 
 env:
   IMAGE: ghcr.io/${{ github.repository }}
+  # The commit CI tested (workflow_run's own sha is master's latest).
+  SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
 
 jobs:
   image:
     runs-on: ubuntu-latest
+    # Only a successful CI run of a push to this repository's master: a pull
+    # request from a fork's own "master" also matches the branches filter.
+    if: >-
+      github.event_name != 'workflow_run' || (
+        github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.event == 'push' &&
+        github.event.workflow_run.head_repository.full_name == github.repository)
     permissions:
       contents: read
       packages: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ env.SHA }}
           persist-credentials: false
+      - id: commit
+        run: echo "short=${SHA::7}" >> "$GITHUB_OUTPUT"
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
@@ -32,16 +49,20 @@ jobs:
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ env.IMAGE }}
+          # edge and sha- by hand: workflow_run's context names master's
+          # latest commit, not the one built.
           tags: |
-            type=edge,branch=master
+            type=raw,value=edge,enable=${{ github.ref == 'refs/heads/master' }}
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
-            type=sha
+            type=raw,value=sha-${{ steps.commit.outputs.short }}
+          labels: |
+            org.opencontainers.image.revision=${{ env.SHA }}
       - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           build-args: |
-            TEXEL_COMMIT=${{ github.sha }}
+            TEXEL_COMMIT=${{ env.SHA }}
             TEXEL_REPOSITORY=${{ github.server_url }}/${{ github.repository }}
           platforms: linux/amd64
           push: true

@@ -111,6 +111,14 @@
       packageNameTemplate: "rust-lang/rust",
     },
     {
+      description: "cargo-chef, installed in the Dockerfile.",
+      customType: "regex",
+      managerFilePatterns: ["/^Dockerfile$/"],
+      matchStrings: ["ARG CARGO_CHEF_VERSION=(?<currentValue>[\\d.]+)"],
+      depNameTemplate: "cargo-chef",
+      datasourceTemplate: "crate",
+    },
+    {
       description: "yamllint version run by CI through pipx.",
       customType: "regex",
       managerFilePatterns: ["/^\\.github/workflows/.+\\.yaml$/"],
