@@ -10,6 +10,7 @@ mod db;
 mod images;
 mod infobox;
 mod library;
+mod limits;
 mod metadata;
 mod netplay;
 mod openbios;
@@ -112,6 +113,27 @@ pub struct Config {
     /// IGDB (Twitch) client secret.
     #[arg(long, env = "TEXEL_IGDB_CLIENT_SECRET", hide_env_values = true)]
     pub igdb_client_secret: Option<String>,
+
+    /// Proxies whose `X-Forwarded-For` names the client (an Ingress, a
+    /// reverse proxy): addresses or networks, comma-separated
+    /// (`10.0.0.0/8,192.168.1.2`). Behind one, set it: visitors' limits
+    /// count by address, and would otherwise all count as the proxy.
+    #[arg(long, env = "TEXEL_TRUSTED_PROXIES", value_delimiter = ',', value_parser = limits::parse_proxy)]
+    pub trusted_proxies: Vec<ipnet::IpNet>,
+
+    /// Rooms a visitor's address may have open at once (0: no limit).
+    #[arg(long, env = "TEXEL_VISITOR_ROOMS_AT_ONCE", default_value_t = 2)]
+    pub visitor_rooms_at_once: usize,
+
+    /// Rooms a visitor's address may open per hour (0: no limit).
+    #[arg(long, env = "TEXEL_VISITOR_ROOMS_PER_HOUR", default_value_t = 10)]
+    pub visitor_rooms_per_hour: u32,
+
+    /// Requests per minute a visitor's address may make to the routes
+    /// open to visitors: the catalog (covers, codes, SBIs) and the
+    /// open-source BIOSes (0: no limit).
+    #[arg(long, env = "TEXEL_VISITOR_REQUESTS_PER_MINUTE", default_value_t = 300)]
+    pub visitor_requests_per_minute: u32,
 
     /// Check that a server listening on `--listen` is healthy, and exit.
     #[arg(long)]
@@ -337,7 +359,13 @@ async fn main() -> anyhow::Result<()> {
         .await
         .with_context(|| format!("binding {}", config.listen))?;
     tracing::info!(listen = %config.listen, "serving");
-    axum::serve(listener, app).with_graceful_shutdown(shutdown()).await?;
+    // The connection's address: visitors' limits (see `limits`).
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown())
+    .await?;
     Ok(())
 }
 

@@ -17,7 +17,9 @@
 # - an Ingress in front of the Service, over HTTPS. It must pass WebSocket
 #   upgrades (netplay, under /api/netplay/), and keep the server's
 #   Cross-Origin-Opener-Policy and Cross-Origin-Embedder-Policy headers (the
-#   emulators need SharedArrayBuffer).
+#   emulators need SharedArrayBuffer). With visitors allowed (playing
+#   without an account), set TEXEL_TRUSTED_PROXIES below to the Ingress
+#   controller's pod network: visitors' limits count by address.
 # Optionally, netplay's inputs as datagrams (WebTransport, over UDP; an
 # administrator turns them on in Admin, Features): the `texel-tls` Secret
 # with a certificate for the same name (cert-manager's for the Ingress will
@@ -54,6 +56,9 @@ spec:
           env:
             - { name: TEXEL_LOG_FORMAT, value: json }
             - { name: TEXEL_PUBLIC_URL, value: https://texel.example.com }
+            # The Ingress controller's pods (your cluster's pod network):
+            # their X-Forwarded-For names the client (visitors' limits).
+            # - { name: TEXEL_TRUSTED_PROXIES, value: 10.42.0.0/16 }
             # Netplay's datagrams (optional, see above): an unprivileged port
             # here, 443 for browsers.
             - { name: TEXEL_WEBTRANSPORT_LISTEN, value: "[::]:4433" }

@@ -17,6 +17,7 @@ use tower_http::set_header::SetResponseHeaderLayer;
 
 use crate::auth::{self, Admin, CurrentUser, Viewer};
 use crate::library::{Console, Game};
+use crate::limits::Client;
 use crate::metadata::{self, ImageKind};
 use std::collections::HashMap;
 
@@ -123,6 +124,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         )
         .route("/library/rescan", post(rescan))
         .route("/netplay/host", get(crate::netplay::host))
+        .route("/netplay/host/check", get(crate::netplay::may_host))
         .route("/netplay/rooms/{code}", get(crate::netplay::room))
         .route("/netplay/join/{code}", get(crate::netplay::join));
     // The page connects to its own origin, and to netplay's datagram
@@ -249,11 +251,27 @@ async fn list_bios(State(state): AppStateRef, _: CurrentUser) -> Json<Vec<BiosJs
     Json(bios_json(&state, lib.bios.iter()).await)
 }
 
+/// A visitor past their address's requests per minute (see `limits`):
+/// the 429 to answer. Users are not limited.
+fn visitor_limited(state: &AppState, viewer: &Viewer, client: Option<std::net::IpAddr>) -> Option<Response> {
+    (viewer.user.is_none() && !state.visitor_limits.requests.allow(client)).then(|| {
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            [(header::RETRY_AFTER, "60")],
+            "too many requests from this address: try again in a minute",
+        )
+            .into_response()
+    })
+}
+
 /// The open-source BIOSes, for visitors (`Settings::visitors`): the only
 /// part of the library they read.
-async fn list_open_bios(State(state): AppStateRef) -> Response {
+async fn list_open_bios(State(state): AppStateRef, viewer: Viewer, Client(client): Client) -> Response {
     if !state.settings.read().await.visitors {
         return StatusCode::NOT_FOUND.into_response();
+    }
+    if let Some(limited) = visitor_limited(&state, &viewer, client) {
+        return limited;
     }
     let lib = state.library.read().await.clone();
     Json(bios_json(&state, lib.bios.iter().filter(|b| open_source(b))).await).into_response()
@@ -292,19 +310,22 @@ struct CatalogJson {
     tags: Vec<String>,
 }
 
-/// What Redump calls the disc of this serial (e.g. SLUS-01234): the title
-/// of a disc a player chose on their computer. For users, and visitors
-/// when they are allowed; names only, never a file.
-/// The console and Redump name of a serial, for the catalog's routes:
-/// users, and visitors when they are allowed.
+/// The console and Redump name of a serial (e.g. SLUS-01234), for the
+/// catalog's routes, which describe a disc a player chose on their
+/// computer: users, and visitors when they are allowed (names, covers,
+/// codes, SBIs; never a game's file), so many requests a minute.
 async fn catalog_name(
     state: &AppState,
     viewer: &Viewer,
+    client: Option<std::net::IpAddr>,
     console: &str,
     serial: &str,
 ) -> Result<(Console, String), Response> {
     if viewer.user.is_none() && !state.settings.read().await.visitors {
         return Err(StatusCode::UNAUTHORIZED.into_response());
+    }
+    if let Some(limited) = visitor_limited(state, viewer, client) {
+        return Err(limited);
     }
     let console = match console {
         "ps1" => Console::Ps1,
@@ -324,9 +345,10 @@ async fn catalog_name(
 async fn catalog(
     State(state): AppStateRef,
     viewer: Viewer,
+    Client(client): Client,
     Path((console, serial)): Path<(String, String)>,
 ) -> Response {
-    match catalog_name(&state, &viewer, &console, &serial).await {
+    match catalog_name(&state, &viewer, client, &console, &serial).await {
         Ok((_, name)) => {
             let (title, tags) = crate::state::split_name(&name);
             Json(CatalogJson { name, title, tags }).into_response()
@@ -340,13 +362,14 @@ async fn catalog(
 async fn catalog_image(
     State(state): AppStateRef,
     viewer: Viewer,
+    Client(client): Client,
     Path((console, serial, kind)): Path<(String, String, String)>,
     req: Request,
 ) -> Response {
     let Some(kind) = ImageKind::parse(&kind) else {
         return not_found("image kind");
     };
-    let (console, name) = match catalog_name(&state, &viewer, &console, &serial).await {
+    let (console, name) = match catalog_name(&state, &viewer, client, &console, &serial).await {
         Ok(found) => found,
         Err(r) => return r,
     };
@@ -367,10 +390,11 @@ struct BuildQuery {
 async fn catalog_codes(
     State(state): AppStateRef,
     viewer: Viewer,
+    Client(client): Client,
     Path((console, serial)): Path<(String, String)>,
     Query(q): Query<BuildQuery>,
 ) -> Response {
-    let (console, _) = match catalog_name(&state, &viewer, &console, &serial).await {
+    let (console, _) = match catalog_name(&state, &viewer, client, &console, &serial).await {
         Ok(found) => found,
         Err(r) => return r,
     };
@@ -389,9 +413,10 @@ async fn catalog_codes(
 async fn catalog_sbi(
     State(state): AppStateRef,
     viewer: Viewer,
+    Client(client): Client,
     Path((console, serial)): Path<(String, String)>,
 ) -> Response {
-    let (console, _) = match catalog_name(&state, &viewer, &console, &serial).await {
+    let (console, _) = match catalog_name(&state, &viewer, client, &console, &serial).await {
         Ok(found) => found,
         Err(r) => return r,
     };
@@ -453,12 +478,23 @@ async fn serve_path(path: std::path::PathBuf, req: Request, content_type: &'stat
     resp
 }
 
-async fn bios_data(State(state): AppStateRef, viewer: Viewer, Path(id): Path<String>, req: Request) -> Response {
+async fn bios_data(
+    State(state): AppStateRef,
+    viewer: Viewer,
+    Client(client): Client,
+    Path(id): Path<String>,
+    req: Request,
+) -> Response {
     let lib = state.library.read().await.clone();
     // The open-source ones, for visitors when they are allowed.
     let open = lib.bios(&id).is_some_and(open_source) && state.settings.read().await.visitors;
-    if !open && !viewer.may_read(&state, None, Some(&id)) {
+    let readable = viewer.may_read(&state, None, Some(&id));
+    if !open && !readable {
         return forbidden();
+    }
+    // Visitors reading them as visitors (not as a room's members).
+    if !readable && let Some(limited) = visitor_limited(&state, &viewer, client) {
+        return limited;
     }
     match lib.bios(&id) {
         Some(b) if b.entry.is_none() => serve_path(b.path.clone(), req, "application/octet-stream").await,

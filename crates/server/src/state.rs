@@ -35,6 +35,7 @@ pub struct AppState {
     zip_indexes: tokio::sync::Notify,
     /// Netplay rooms, in memory.
     pub rooms: crate::netplay::Rooms,
+    pub visitor_limits: crate::limits::VisitorLimits,
     /// The administrators' settings (see `settings`).
     pub settings: RwLock<crate::settings::Settings>,
     /// The UDP port browsers open netplay's datagram sessions at, once the
@@ -210,6 +211,7 @@ impl AppState {
             (Some(id), Some(secret)) if config.fetch_metadata => Some(Igdb::new(id.clone(), secret.clone())),
             _ => None,
         };
+        let visitor_limits = crate::limits::VisitorLimits::new(&config);
         Ok(Self {
             hashes: RwLock::new(hashes),
             db,
@@ -223,6 +225,7 @@ impl AppState {
             ready: AtomicBool::new(false),
             zip_indexes: tokio::sync::Notify::new(),
             rooms: crate::netplay::Rooms::default(),
+            visitor_limits,
             settings: RwLock::new(settings),
             datagram_port: std::sync::OnceLock::new(),
             auth,

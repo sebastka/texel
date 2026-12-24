@@ -119,6 +119,10 @@ Environment variables (or the server's options of the same names: `texel --help`
 | `TEXEL_WEB` | `/usr/share/texel/web` | The built web app |
 | `TEXEL_LISTEN` | `0.0.0.0:8080` | Listen address |
 | `TEXEL_PUBLIC_URL` | | The address users reach Texel at (`https://texel.example.com`): OpenID Connect's redirect, secure cookies, the same-origin check. Without it, the request's host, over http |
+| `TEXEL_TRUSTED_PROXIES` | | Proxies whose `X-Forwarded-For` names the client (an Ingress controller, a reverse proxy): addresses or networks, comma-separated (`10.42.0.0/16`). Set it behind one when visitors are allowed: their limits count by address, and would otherwise all count as the proxy's |
+| `TEXEL_VISITOR_ROOMS_AT_ONCE` | `2` | Rooms one visitor's address may have open at once (0: no limit); the whole server allows 20 visitors' rooms |
+| `TEXEL_VISITOR_ROOMS_PER_HOUR` | `10` | Rooms one visitor's address may open per hour (0: no limit) |
+| `TEXEL_VISITOR_REQUESTS_PER_MINUTE` | `300` | Requests one visitor's address may make per minute to the catalog (names, covers, codes, SBIs) and the open-source BIOSes (0: no limit) |
 | `TEXEL_WEBTRANSPORT_LISTEN` | | Netplay's datagrams (WebTransport, HTTP/3): the UDP address to listen at, e.g. `[::]:4433`. Needs the next two; an administrator then turns them on |
 | `TEXEL_WEBTRANSPORT_CERT`, `TEXEL_WEBTRANSPORT_KEY` | | A certificate (chain) and its key, PEM, for the name users reach Texel at (as the HTTPS one: e.g. cert-manager's); read again when they change |
 | `TEXEL_WEBTRANSPORT_PORT` | the one listened at | The UDP port browsers reach it at, when a load balancer maps another (e.g. 443) |

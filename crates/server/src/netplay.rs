@@ -125,6 +125,8 @@ struct Room {
     visitors: bool,
     /// Opened by a visitor (counted against `MAX_VISITOR_ROOMS`).
     by_visitor: bool,
+    /// A visitor's room: their address, as limits count it (see `limits`).
+    address: Option<std::net::IpAddr>,
     /// The host who loaded the game has an account (see `Playing::grants`).
     bios_granted: bool,
 }
@@ -229,6 +231,7 @@ impl Rooms {
             rollback: false,
             visitors: false,
             by_visitor: false,
+            address: None,
             bios_granted: false,
         };
         self.lock().insert(code.to_owned(), room);
@@ -440,12 +443,87 @@ struct LoadRequest {
     local: Option<Value>,
 }
 
+/// Why a room cannot be opened now, if it cannot: by a visitor when they
+/// are not allowed, past the rooms' caps, past a visitor's address's
+/// (`take`: counts this one against its hourly allowance).
+fn refused(
+    rooms: &Rooms,
+    limits: &crate::limits::VisitorLimits,
+    registered: bool,
+    visitors: bool,
+    client: Option<std::net::IpAddr>,
+    take: bool,
+) -> Option<Response> {
+    let no = |status: StatusCode, why: &'static str| Some((status, why).into_response());
+    if !registered && !visitors {
+        return no(StatusCode::UNAUTHORIZED, "Rooms are opened with an account.");
+    }
+    let rooms = rooms.lock();
+    if rooms.len() >= MAX_ROOMS {
+        return no(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "The server has as many rooms open as it can: try again later.",
+        );
+    }
+    if registered {
+        return None;
+    }
+    if rooms.values().filter(|r| r.by_visitor).count() >= MAX_VISITOR_ROOMS {
+        return no(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "The server has as many rooms opened without an account as it allows: try again later.",
+        );
+    }
+    // A visitor's address: so many rooms at once, so many an hour.
+    if client.is_some()
+        && limits.rooms_at_once > 0
+        && rooms.values().filter(|r| r.by_visitor && r.address == client).count() >= limits.rooms_at_once
+    {
+        return no(
+            StatusCode::TOO_MANY_REQUESTS,
+            "You have as many rooms open as players without an account may: close one first.",
+        );
+    }
+    let allowed = if take {
+        limits.rooms.allow(client)
+    } else {
+        limits.rooms.would_allow(client)
+    };
+    if !allowed {
+        return no(
+            StatusCode::TOO_MANY_REQUESTS,
+            "You opened as many rooms as players without an account may in an hour: try again later.",
+        );
+    }
+    None
+}
+
+/// Whether a room can be opened now (`refused`'s answer, as text): asked
+/// before opening one, since a WebSocket refused tells the page nothing.
+pub async fn may_host(
+    State(state): State<Arc<AppState>>,
+    viewer: Viewer,
+    crate::limits::Client(client): crate::limits::Client,
+) -> Response {
+    let visitors = state.settings.read().await.visitors;
+    refused(
+        &state.rooms,
+        &state.visitor_limits,
+        viewer.user.is_some(),
+        visitors,
+        client,
+        false,
+    )
+    .unwrap_or_else(|| StatusCode::NO_CONTENT.into_response())
+}
+
 /// Opens a room, without a game yet; its creator is member 0, the host,
 /// under their account's name, or a visitor (when allowed) under the name
 /// given.
 pub async fn host(
     State(state): State<Arc<AppState>>,
     viewer: Viewer,
+    crate::limits::Client(client): crate::limits::Client,
     Query(q): Query<JoinQuery>,
     ws: WebSocketUpgrade,
 ) -> Response {
@@ -454,21 +532,8 @@ pub async fn host(
         (s.netplay_rollback, s.visitors)
     };
     let registered = viewer.user.is_some();
-    if !registered && !visitors {
-        return (StatusCode::UNAUTHORIZED, "rooms are opened with an account").into_response();
-    }
-    {
-        let rooms = state.rooms.lock();
-        if rooms.len() >= MAX_ROOMS {
-            return (StatusCode::SERVICE_UNAVAILABLE, "too many rooms").into_response();
-        }
-        if !registered && rooms.values().filter(|r| r.by_visitor).count() >= MAX_VISITOR_ROOMS {
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                "too many rooms opened without an account",
-            )
-                .into_response();
-        }
+    if let Some(refused) = refused(&state.rooms, &state.visitor_limits, registered, visitors, client, true) {
+        return refused;
     }
     let name = clean_name(viewer.user.as_ref().map_or(&q.name, |u| &u.name));
     let datagrams = datagram_port(&state).await;
@@ -491,6 +556,7 @@ pub async fn host(
                 rollback,
                 visitors,
                 by_visitor: !registered,
+                address: if registered { None } else { client },
                 bios_granted: false,
             };
             let _ = room.send(OPENER, text(&welcome(&code, OPENER, &room, datagrams)));
@@ -858,6 +924,56 @@ mod tests {
         assert_eq!(normalise(" abc-d2f "), "ABCD2F");
     }
 
+    #[test]
+    fn visitor_limits() {
+        use crate::limits::{Limiter, VisitorLimits};
+        let limits = VisitorLimits {
+            rooms_at_once: 2,
+            rooms: Limiter::new(3, Duration::from_secs(3600)),
+            requests: Limiter::new(0, Duration::from_secs(60)),
+        };
+        let rooms = Rooms::default();
+        let (a, b) = (
+            Some("203.0.113.7".parse().unwrap()),
+            Some("203.0.113.8".parse().unwrap()),
+        );
+        let status = |r: Option<Response>| r.map(|r| r.status());
+        // Visitors off: accounts only.
+        assert_eq!(
+            status(refused(&rooms, &limits, false, false, a, false)),
+            Some(StatusCode::UNAUTHORIZED)
+        );
+        // Two rooms open from `a`: no third, whatever is left of its hour.
+        for code in ["AAAAAA", "BBBBBB"] {
+            assert!(refused(&rooms, &limits, false, true, a, true).is_none());
+            let mut r = room(BTreeMap::new(), true);
+            r.by_visitor = true;
+            r.address = a;
+            rooms.lock().insert(code.into(), r);
+        }
+        assert_eq!(
+            status(refused(&rooms, &limits, false, true, a, true)),
+            Some(StatusCode::TOO_MANY_REQUESTS)
+        );
+        // Others are not held back; users neither.
+        assert!(refused(&rooms, &limits, false, true, b, false).is_none());
+        assert!(refused(&rooms, &limits, true, true, a, true).is_none());
+        // One closed: a third room, then none for the hour (3 an hour).
+        rooms.lock().remove("AAAAAA");
+        assert!(refused(&rooms, &limits, false, true, a, true).is_none());
+        rooms.lock().remove("BBBBBB");
+        assert_eq!(
+            status(refused(&rooms, &limits, false, true, a, false)),
+            Some(StatusCode::TOO_MANY_REQUESTS)
+        );
+        assert_eq!(
+            status(refused(&rooms, &limits, false, true, a, true)),
+            Some(StatusCode::TOO_MANY_REQUESTS)
+        );
+        // An unknown address (no connection info): no limits by address.
+        assert!(refused(&rooms, &limits, false, true, None, true).is_none());
+    }
+
     fn room(members: BTreeMap<u8, Member>, visitors: bool) -> Room {
         Room {
             playing: None,
@@ -869,6 +985,7 @@ mod tests {
             rollback: false,
             visitors,
             by_visitor: false,
+            address: None,
             bios_granted: false,
         }
     }

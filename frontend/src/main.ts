@@ -201,7 +201,15 @@ function enterRoom(url: string) {
   renderBar();
 }
 
-function openRoom() {
+async function openRoom() {
+  // Whether the server would open one (a WebSocket refused tells nothing).
+  const check = await fetch("/api/netplay/host/check", { credentials: "same-origin" }).catch(() => null);
+  if (check && !check.ok) {
+    roomEnded = (await check.text().catch(() => "")) || "The room could not be opened.";
+    if (location.hash === "#/room") route();
+    else location.hash = "#/room";
+    return;
+  }
   if (me) return enterRoom(wsUrl("/api/netplay/host"));
   // A visitor: under the name they give (kept for next time).
   const name = (savedName() || prompt("Your name in the room:") || "").trim();
@@ -300,7 +308,7 @@ function header(active: Page | null, ...right: Node[]): DocumentFragment {
         {
           hidden: !!room,
           title: "Open a room: friends join it with its code, and play the games you start with you, in their browser.",
-          onclick: openRoom,
+          onclick: () => void openRoom(),
         },
         "Play together",
       )

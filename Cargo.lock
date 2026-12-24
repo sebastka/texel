@@ -2997,6 +2997,7 @@ dependencies = [
  "flate2",
  "getrandom 0.4.4",
  "hex",
+ "ipnet",
  "libc",
  "libz-rs-sys",
  "quick-xml",
