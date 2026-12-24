@@ -184,8 +184,10 @@ export class Player {
   }
 
   /** A disc from the player's computer (`disc`), with the BIOS `biosId`
-   * (a server's) or the player's own (`local.bios`), and the browser's
-   * memory cards; with `room`, as that room's game. */
+   * (a server's) or the player's own (`local.bios`); with `room`, as that
+   * room's game. Its memory cards and states: the browser's (`local`), or
+   * a user's on the server (`saves`: the disc's save id, see api.lastUsed,
+   * and the cards' ids). */
   async startLocal(
     platform: Console,
     biosId: string,
@@ -194,14 +196,15 @@ export class Player {
     title: string,
     room: RoomSnapshot | null = null,
     codes: CodeSet | null = null,
+    saves: { gameId: string; cards: Slots } | null = null,
   ) {
     const sbi = disc.sbi ?? null;
     await this.launch(
       {
         console: platform,
         biosId,
-        gameId: null,
-        cards: [null, null],
+        gameId: saves?.gameId ?? null,
+        cards: saves?.cards ?? [null, null],
         cue: disc.cue,
         files: disc.names.map((name, i) => ({ name, size: disc.sizes[i]! })),
         sbi: sbi !== null,
@@ -225,7 +228,7 @@ export class Player {
     singing = false,
   ) {
     // For the administrators' activity log: never in the game's way.
-    if (what.gameId) void api.played(what.gameId).catch(() => undefined);
+    if (what.gameId && !what.local) void api.played(what.gameId).catch(() => undefined);
     const canvas = document.createElement("canvas");
     canvas.width = 640;
     canvas.height = 480;

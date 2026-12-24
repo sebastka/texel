@@ -94,6 +94,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/catalog/{console}/{serial}/images/{kind}", get(catalog_image))
         .route("/catalog/{console}/{serial}/codes", get(catalog_codes))
         .route("/catalog/{console}/{serial}/sbi", get(catalog_sbi))
+        .route("/catalog/{console}/{serial}/details", get(catalog_details))
         .route("/firmware", get(list_firmware))
         .route("/bios/{id}/data", get(bios_data))
         .route("/games", get(list_games))
@@ -109,6 +110,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/games/{id}/played", post(crate::activity::game_started))
         .route("/games/{id}/states", get(list_states))
         .route("/games/{id}/bios", axum::routing::put(put_bios))
+        .route("/games/{id}/last", get(last_used))
         .route(
             "/games/{id}/states/{slot}",
             get(get_state)
@@ -355,6 +357,24 @@ async fn catalog(
         }
         Err(r) => r,
     }
+}
+
+/// A serial's Redump name, title, tags and details (description, genres,
+/// developers...), as a library game's: for discs from the players'
+/// computers.
+async fn catalog_details(
+    State(state): AppStateRef,
+    viewer: Viewer,
+    Client(client): Client,
+    Path((console, serial)): Path<(String, String)>,
+) -> Response {
+    let (console, name) = match catalog_name(&state, &viewer, client, &console, &serial).await {
+        Ok(found) => found,
+        Err(r) => return r,
+    };
+    let (title, tags) = crate::state::split_name(&name);
+    let details = metadata::details(&state, console, &title, &tags, None).await;
+    Json(serde_json::json!({ "name": name, "title": title, "tags": tags, "details": details })).into_response()
 }
 
 /// A serial's cover (or other picture), as a library game's: for discs
@@ -638,7 +658,7 @@ async fn game_detail(State(state): AppStateRef, viewer: Viewer, Path(id): Path<S
                 None
             })
             // Gone from the library since.
-            .filter(|b| lib.bios(b).is_some()),
+            .filter(|b| kept_bios(&lib, b).is_some()),
         _ => None,
     };
     let last_cards = match (save_keys(&state, &id).await, &viewer.user) {
@@ -837,7 +857,38 @@ fn save_key(g: &Game) -> String {
     }
 }
 
+/// A disc from the player's computer, as save states and cards know it:
+/// `serial-<serial>` (shared with the library's copies of that serial), or
+/// `disc-<hash>` for one without a serial (40 hex digits of its hash).
+fn local_save_key(id: &str) -> Option<String> {
+    if let Some(serial) = id.strip_prefix("serial-") {
+        return crate::db::valid_key(serial).then(|| serial.to_owned());
+    }
+    let hash = id.strip_prefix("disc-")?;
+    (hash.len() == 40 && hash.bytes().all(|b| b.is_ascii_hexdigit())).then(|| id.to_ascii_lowercase())
+}
+
+/// A BIOS file of the player's own, as states and games keep it:
+/// `local:` and the start of its hash (the column holds 64 characters).
+fn local_bios(bios: &str) -> Option<String> {
+    let hash = bios.strip_prefix("local:")?;
+    (hash.len() >= 32 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| format!("local:{}", hash[..hash.len().min(56)].to_ascii_lowercase()))
+}
+
+/// The BIOS a state or game keeps: the library's (or the open-source
+/// one), or a file of the player's own.
+fn kept_bios(lib: &crate::library::Library, bios: &str) -> Option<String> {
+    local_bios(bios).or_else(|| lib.bios(bios).map(|_| bios.to_owned()))
+}
+
 async fn save_keys(state: &AppState, id: &str) -> Option<SaveKeys> {
+    if let Some(key) = local_save_key(id) {
+        return Some(SaveKeys {
+            cards: key.clone(),
+            states: key,
+        });
+    }
     let lib = state.library.read().await.clone();
     let game = lib.game(id)?;
     let groups = state.disc_groups().await;
@@ -960,7 +1011,7 @@ async fn put_state(
         return not_found("game");
     };
     let lib = state.library.read().await.clone();
-    let bios = q.bios.filter(|b| lib.bios(b).is_some());
+    let bios = q.bios.and_then(|b| kept_bios(&lib, &b));
     match state
         .db
         .put_state(user.id, &keys.states, slot, &body, bios.as_deref())
@@ -1012,22 +1063,51 @@ async fn put_bios(
     body: String,
 ) -> Response {
     let bios = body.trim();
-    {
-        let lib = state.library.read().await;
-        let Some(b) = lib.bios(bios) else {
-            return not_found("BIOS");
-        };
-        if lib.game(&id).is_some_and(|g| g.console != b.console) {
-            return (StatusCode::BAD_REQUEST, "a BIOS of another console").into_response();
+    let bios = match local_bios(bios) {
+        Some(own) => own,
+        None => {
+            let lib = state.library.read().await;
+            let Some(b) = lib.bios(bios) else {
+                return not_found("BIOS");
+            };
+            if lib.game(&id).is_some_and(|g| g.console != b.console) {
+                return (StatusCode::BAD_REQUEST, "a BIOS of another console").into_response();
+            }
+            bios.to_owned()
         }
-    }
+    };
     let Some(keys) = save_keys(&state, &id).await else {
         return not_found("game");
     };
-    match state.db.set_bios(user.id, &keys.cards, bios).await {
+    match state.db.set_bios(user.id, &keys.cards, &bios).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => db_error("saving the BIOS of a game", &e),
     }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LastUsedJson {
+    last_bios: Option<String>,
+    last_cards: [Option<u64>; 2],
+}
+
+/// The BIOS and memory cards a game (or a disc from the user's computer,
+/// see `local_save_key`) was last played with, or its states use.
+async fn last_used(State(state): AppStateRef, CurrentUser(user, _): CurrentUser, Path(id): Path<String>) -> Response {
+    let Some(keys) = save_keys(&state, &id).await else {
+        return not_found("game");
+    };
+    let lib = state.library.read().await.clone();
+    let last_bios = match state.db.last_bios(user.id, &keys.cards, &keys.states).await {
+        Ok(b) => b.filter(|b| kept_bios(&lib, b).is_some()),
+        Err(e) => return db_error("reading the BIOS of a game", &e),
+    };
+    let last_cards = match state.db.last_cards(user.id, &keys.cards).await {
+        Ok(c) => c,
+        Err(e) => return db_error("reading the cards of a game", &e),
+    };
+    Json(LastUsedJson { last_bios, last_cards }).into_response()
 }
 
 /// Rescans the library and answers once it is done (on network storage, a
@@ -1497,12 +1577,18 @@ async fn put_game_cards(
     Json(req): Json<GameCards>,
 ) -> Response {
     let console = state.library.read().await.game(&id).map(|g| g.console);
-    let (Some(keys), Some(console)) = (save_keys(&state, &id).await, console) else {
+    let Some(keys) = save_keys(&state, &id).await else {
         return not_found("game");
     };
+    // A disc from the player's computer: its console is its cards' (one).
+    let local = local_save_key(&id).is_some();
+    if console.is_none() && !local {
+        return not_found("game");
+    }
+    let mut console = console;
     for card in req.cards.iter().flatten() {
         match state.db.card_console(user.id, *card).await {
-            Ok(Some(c)) if console_of(&c) == console => {}
+            Ok(Some(c)) if console.is_none_or(|k| console_of(&c) == k) => console = Some(console_of(&c)),
             Ok(Some(_)) => return (StatusCode::BAD_REQUEST, "a card of another console").into_response(),
             Ok(None) => return not_found("memory card"),
             Err(e) => return db_error("reading a memory card", &e),
@@ -1570,5 +1656,29 @@ mod cache_tests {
         assert_eq!(cache("/").await, "no-cache");
         assert_eq!(cache("/register").await, "no-cache");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_keys() {
+        assert_eq!(local_save_key("serial-SLES-00704").as_deref(), Some("SLES-00704"));
+        assert_eq!(local_save_key("serial-SLES 00704"), None, "not a key");
+        let hash = "0123456789ABCDEF0123456789abcdef01234567";
+        assert_eq!(
+            local_save_key(&format!("disc-{hash}")),
+            Some(format!("disc-{}", hash.to_lowercase()))
+        );
+        assert_eq!(local_save_key("disc-0123"), None, "too short");
+        assert_eq!(local_save_key("abc123"), None, "a library game's id");
+        let own = format!("local:{}", "ab".repeat(32));
+        let kept = local_bios(&own).unwrap();
+        assert_eq!((kept.len(), kept.starts_with("local:abab")), (62, true));
+        assert!(kept.len() <= 64, "fits the column");
+        assert_eq!(local_bios("local:xyz"), None);
+        assert_eq!(local_bios("scph1001"), None);
     }
 }

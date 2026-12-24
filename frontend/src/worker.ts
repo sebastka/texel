@@ -420,8 +420,9 @@ async function start(msg: StartMessage) {
   ownCards = !guest;
   cards = guest ? [null, null] : msg.cards;
   for (const slot of guest ? [] : MEMCARD_SLOTS) {
-    // The browser's cards, for a disc from the player's computer.
-    if (msg.local) {
+    // The browser's cards, for a visitor's disc from their computer (a
+    // user's, with a save id, has the server's).
+    if (msg.local && !msg.gameId) {
       emu.insertMemoryCard(slot, msg.local.cards[slot] ?? undefined);
       continue;
     }
@@ -789,8 +790,8 @@ async function saveState(slot: number) {
   if (vramLost) throw new Error("not saved: the drawing worker lost the game's VRAM");
   const shot = await screenshot();
   const body = await compress(state, "gzip");
-  // A disc from the player's computer: the page keeps its states.
-  if (localFiles) {
+  // A visitor's disc from their computer: the page keeps its states.
+  if (localFiles && !gameId) {
     scope.postMessage({ type: "local-state", slot, state: body, shot } satisfies FromWorker, [body.buffer]);
     return;
   }
@@ -807,7 +808,7 @@ async function loadState(slot: number, data?: Uint8Array) {
   if (!emu || (!gameId && !localFiles)) return;
   let packed = data;
   if (!packed) {
-    if (localFiles) throw new Error(`slot ${slot} is empty`);
+    if (localFiles && !gameId) throw new Error(`slot ${slot} is empty`);
     const resp = await fetch(stateUrl(slot), { cache: "no-store" });
     if (!resp.ok) throw new Error(resp.status === 404 ? `slot ${slot} is empty` : `loading the state: HTTP ${resp.status}`);
     packed = new Uint8Array(await resp.arrayBuffer());
@@ -834,8 +835,8 @@ async function uploadCards() {
   // The cards' owner keeps the saves: a guest's cards are copies.
   if (!emu || !ownCards) return;
   for (const slot of MEMCARD_SLOTS) {
-    // A disc from the player's computer: its kept cards go to the page.
-    if (localFiles) {
+    // A visitor's disc from their computer: its kept cards go to the page.
+    if (localFiles && !gameId) {
       const data = emu.takeWrittenMemoryCard(slot);
       if (data && localKept[slot]) {
         scope.postMessage({ type: "card-written", slot, data } satisfies FromWorker, [data.buffer]);

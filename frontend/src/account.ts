@@ -79,7 +79,7 @@ export function renderSignIn(shell: Shell, failure?: string) {
     (c) => {
       if (c.visitors) {
         visitors.replaceChildren(
-          h("a.button.ghost.wide-button", { href: "#/local/ps1" }, "Play without an account"),
+          h("a.button.ghost.wide-button", { href: "#/games/ps1" }, "Play without an account"),
           h("span.muted.small", {}, "Discs from your own computer; their saves stay in your browser."),
         );
         visitors.hidden = false;

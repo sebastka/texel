@@ -1,22 +1,20 @@
-// "Your discs": games from the player's own computer (for visitors without
-// an account, and users alike). The discs chosen in this browser, each with
-// its BIOS and memory cards; the BIOS files of the player's own; the memory
-// cards kept in this browser, with import and export. Everything here stays
-// in the browser (see local-store.ts).
+// Discs, BIOS files and memory cards from the player's own computer, for
+// the Games, BIOS and memory cards pages (visitors without an account see
+// only these; users see them beside the library): adding a disc, a disc's
+// BIOS and (visitors') cards, the BIOS files of the player's own, the
+// memory cards kept in this browser with import and export. Discs and BIOS
+// files never leave the computer (see local-store.ts).
 
 import { api, type Bios, type CardSave, type Console } from "./api";
 import { confirmButton, icon, size } from "./cards";
 import { h } from "./dom";
-import { assemble, chooseFiles, describe, type DiscFiles, openArchive, reopen, sizeText } from "./local-disc";
+import { assemble, chooseFiles, describe, type DiscFiles, openArchive } from "./local-disc";
 import * as store from "./local-store";
 import type { LocalCard, LocalDisc } from "./local-store";
 import { biosName } from "./meta";
 
-/** What the page needs from main.ts. */
+/** What these need from main.ts. */
 export interface LocalShell {
-  app: HTMLElement;
-  header: () => Node;
-  consoleTabs: (active: Console) => HTMLElement;
   /** The library's BIOSes (signed-in users), by console. */
   libraryBios: (c: Console) => Bios[];
   /** Plays a disc, its files open. */
@@ -166,30 +164,16 @@ export async function newCard(c: Console, name?: string): Promise<LocalCard> {
   return card;
 }
 
-export async function renderLocal(shell: LocalShell, c: Console) {
-  const error = h("p.error", { hidden: true, role: "alert" });
-  const fail = (e: unknown) => {
-    error.textContent = e instanceof Error ? e.message : String(e);
-    error.hidden = false;
-  };
-  const discsList = h("div.local-discs");
-  const biosesList = h("div.local-list");
-  const cardsList = h("div.local-list");
+/** "Add a disc from this computer…": reads the disc chosen (and the other
+ * discs of the same file), keeps it in this browser, and plays it. */
+export function addDiscButton(shell: Pick<LocalShell, "play">, fail: (e: unknown) => void): HTMLElement {
   const busy = h("span.muted.small", { hidden: true }, "Reading the disc…");
   const progress = progressLine(busy);
-  /** A disc's record kept (one chosen again keeps its BIOS, cards...). */
-  const keepDisc = async (disc: LocalDisc) => {
-    const known = await store.get("discs", disc.hash).catch(() => undefined);
-    const kept = known ? { ...known, ...disc, addedAt: known.addedAt, playedAt: known.playedAt, bios: known.bios, cards: known.cards } : disc;
-    await store.put("discs", kept);
-    return kept;
-  };
-
-  const choose = h(
+  const button = h(
     "button.primary",
     {
+      title: "A CUE sheet with its BIN files, an ISO, a CHD, a PBP or a zip. It stays on your computer: the browser reads it as the game runs.",
       onclick: () => {
-        error.hidden = true;
         void (async () => {
           const chosen = await chooseFiles();
           if (!chosen) return;
@@ -211,114 +195,93 @@ export async function renderLocal(shell: LocalShell, c: Console) {
         })().catch(fail);
       },
     },
-    "Choose a disc…",
+    "Add a disc from this computer…",
   );
+  return h("span.local-choose", {}, button, busy);
+}
 
-  const renderDiscs = async () => {
-    const discs = (await store.all("discs")).filter((d) => d.console === c).sort((a, b) => (b.playedAt ?? b.addedAt) - (a.playedAt ?? a.addedAt));
-    const bioses = await biosChoices(shell, c);
-    const cards = (await store.all("cards")).filter((x) => x.console === c);
-    if (!discs.length) {
-      discsList.replaceChildren(h("p.muted", {}, `No ${CONSOLE_NAME[c]} disc chosen in this browser yet.`));
-      return;
-    }
-    discsList.replaceChildren(
-      ...(await Promise.all(
-        discs.map(async (d) => {
-          const bios = await biosFor(shell, d);
-          const biosSelect = h(
-            "select",
-            {
-              "aria-label": "BIOS",
-              onchange: (e: Event) => {
-                const v = (e.target as HTMLSelectElement).value;
-                rememberBios(c, v);
-                void store.update("discs", d.hash, (x) => (x.bios = v));
-              },
-            },
-            ...(bioses.length
-              ? bioses.map((b) => h("option", { value: b.value, selected: b.value === bios }, b.label))
-              : [h("option", { value: "" }, "No BIOS: add one below")]),
-          );
-          const slots = cardsOf(d, cards);
-          const cardSelect = (slot: 0 | 1) =>
-            h(
-              "select",
-              {
-                "aria-label": `Memory card ${slot + 1}`,
-                onchange: (e: Event) => {
-                  const v = (e.target as HTMLSelectElement).value || null;
-                  void store.update("discs", d.hash, (x) => {
-                    const now: [string | null, string | null] = [...(x.cards ?? slots)];
-                    now[slot] = v;
-                    x.cards = now;
-                  });
-                },
-              },
-              h("option", { value: "", selected: !slots[slot] }, "A blank card, not kept"),
-              ...cards.map((k) => h("option", { value: k.id, selected: slots[slot] === k.id }, k.name)),
-            );
-          const play = h(
-            "button.primary",
-            {
-              disabled: !bioses.length,
-              onclick: () => {
-                error.hidden = true;
-                void reopen(d).then((files) => files && shell.play(d, files), fail);
-              },
-            },
-            "Play",
-          );
-          const forget = h(
-            "button.ghost.small-button",
-            {
-              title: "Forget this disc in this browser (its files stay on your computer; its save states go).",
-              onclick: () => {
-                if (!confirm(`Forget "${d.title}" and its save states in this browser?`)) return;
-                void (async () => {
-                  for (const s of await store.statesOf(d.hash)) await store.remove("states", s.key);
-                  await store.remove("discs", d.hash);
-                  await renderDiscs();
-                })().catch(fail);
-              },
-            },
-            "Forget",
-          );
-          return h(
-            "div.local-disc",
-            {},
-            d.serial ? coverImage(d.console, d.serial) : null,
-            h(
-              "div.local-disc-head",
-              {},
-              h("strong", {}, d.title),
-              h(
-                "span.muted.small",
-                {},
-                [
-                  d.serial,
-                  sizeText(d.size),
-                  d.archive ? d.archive.file : d.names.length > 1 ? `${d.names.length} files` : d.names[0],
-                  d.sbi ? "LibCrypt data" : null,
-                ]
-                  .filter(Boolean)
-                  .join(" · "),
-              ),
-            ),
-            h("label.local-field", {}, h("span", {}, "BIOS"), biosSelect),
-            h("label.local-field", {}, h("span", {}, "Slot 1"), cardSelect(0)),
-            h("label.local-field", {}, h("span", {}, "Slot 2"), cardSelect(1)),
-            h("div.local-actions", {}, play, forget),
-          );
-        }),
-      )),
+/** A disc's record kept (one chosen again keeps its BIOS, cards...). */
+async function keepDisc(disc: LocalDisc) {
+  const known = await store.get("discs", disc.hash).catch(() => undefined);
+  const kept = known ? { ...known, ...disc, addedAt: known.addedAt, playedAt: known.playedAt, bios: known.bios, cards: known.cards } : disc;
+  await store.put("discs", kept);
+  return kept;
+}
+
+/** The discs chosen in this browser for a console, last played first. */
+export async function localDiscs(c: Console): Promise<LocalDisc[]> {
+  return (await store.all("discs").catch(() => [] as LocalDisc[]))
+    .filter((d) => d.console === c)
+    .sort((a, b) => (b.playedAt ?? b.addedAt) - (a.playedAt ?? a.addedAt));
+}
+
+/** A disc's BIOS choice: a select, saved with the disc and as the
+ * console's choice. */
+export async function discBiosSelect(shell: Pick<LocalShell, "libraryBios">, d: LocalDisc, changed: (choice: BiosChoice) => void = () => undefined) {
+  const bioses = await biosChoices(shell, d.console);
+  const bios = await biosFor(shell, d);
+  return h(
+    "select",
+    {
+      "aria-label": "BIOS",
+      onchange: (e: Event) => {
+        const v = (e.target as HTMLSelectElement).value;
+        rememberBios(d.console, v);
+        void store.update("discs", d.hash, (x) => (x.bios = v));
+        changed(v);
+      },
+    },
+    ...(bioses.length
+      ? bioses.map((b) => h("option", { value: b.value, selected: b.value === bios }, b.label))
+      : [h("option", { value: "" }, "No BIOS: add one on the BIOS page")]),
+  ) as HTMLSelectElement;
+}
+
+/** A disc's memory cards in this browser (visitors'): a select per slot. */
+export async function discCardSelects(d: LocalDisc): Promise<HTMLElement[]> {
+  const cards = (await store.all("cards").catch(() => [] as LocalCard[])).filter((x) => x.console === d.console);
+  const slots = cardsOf(d, cards);
+  const select = (slot: 0 | 1) =>
+    h(
+      "label.local-field",
+      {},
+      h("span", {}, `Slot ${slot + 1}`),
+      h(
+        "select",
+        {
+          "aria-label": `Memory card ${slot + 1}`,
+          onchange: (e: Event) => {
+            const v = (e.target as HTMLSelectElement).value || null;
+            void store.update("discs", d.hash, (x) => {
+              const now: [string | null, string | null] = [...(x.cards ?? slots)];
+              now[slot] = v;
+              x.cards = now;
+            });
+          },
+        },
+        h("option", { value: "", selected: !slots[slot] }, "A blank card, not kept"),
+        ...cards.map((k) => h("option", { value: k.id, selected: slots[slot] === k.id }, k.name)),
+      ),
     );
-  };
+  return [select(0), select(1)];
+}
 
-  const renderBioses = async () => {
+/** Forgets a disc in this browser (its files stay on the computer), with
+ * the save states kept here for it. */
+export async function forgetDisc(d: LocalDisc) {
+  for (const s of await store.statesOf(d.hash)) await store.remove("states", s.key);
+  await store.remove("discs", d.hash);
+}
+
+/** The BIOS page's part: the BIOS files of the player's own kept in this
+ * browser, with "Add a BIOS file…"; and with `showOpen` the server's
+ * open-source BIOSes (visitors', who see no library). */
+export function localBiosSection(c: Console, fail: (e: unknown) => void, changed: () => void = () => undefined, showOpen = true) {
+  const list = h("div.local-list");
+  const refresh = async (): Promise<void> => {
     const own = (await store.all("bioses")).filter((b) => b.console === c);
-    const open = (await openBioses()).filter((b) => b.console === c);
-    biosesList.replaceChildren(
+    const open = showOpen ? (await openBioses()).filter((b) => b.console === c) : [];
+    list.replaceChildren(
       ...open.map((b) =>
         h("div.local-row", {}, h("span", {}, biosName(b)), h("span.muted.small", {}, "open source, from the server: always there")),
       ),
@@ -333,18 +296,48 @@ export async function renderLocal(shell: LocalShell, c: Console) {
             {
               onclick: () => {
                 if (!confirm(`Remove ${b.name} from this browser?`)) return;
-                void store.remove("bioses", b.hash).then(() => Promise.all([renderBioses(), renderDiscs()]), fail);
+                void store.remove("bioses", b.hash).then(() => (changed(), refresh()), fail);
               },
             },
             "Remove",
           ),
         ),
       ),
-      ...(open.length || own.length ? [] : [h("p.muted", {}, "No BIOS yet: add a file of yours.")]),
+      ...(open.length || own.length ? [] : [h("p.muted", {}, showOpen ? "No BIOS yet: add a file of yours." : "No BIOS file of yours in this browser.")]),
     );
   };
 
-  const renderCards = async () => {
+  const add = h(
+    "button.ghost",
+    {
+      onclick: () => {
+        // The file just added becomes this console's BIOS.
+        void addBios(c).then((b) => {
+          if (b) rememberBios(c, `local:${b.hash}`);
+          changed();
+          return refresh();
+        }, fail);
+      },
+    },
+    "Add a BIOS file…",
+  );
+  const element = h("div.local-section", {}, list, add);
+  void refresh().catch(fail);
+  return { element, refresh };
+}
+
+/** The memory cards page's part: the cards kept in this browser, their
+ * saves (copied, moved, deleted), new ones, import and export; `extra`,
+ * actions of a card's row (a user's "Copy to my account"). */
+export function localCardsSection(
+  c: Console,
+  fail: (e: unknown) => void,
+  changed: () => void = () => undefined,
+  extra: (k: LocalCard) => Node | null = () => null,
+  actions = true,
+) {
+  const list = h("div.local-list");
+  const refresh = async (): Promise<void> => {
     const cards = (await store.all("cards")).filter((x) => x.console === c).sort((a, b) => a.name.localeCompare(b.name));
     const tools = await cardTools().catch(() => null);
     const ps2 = c === "ps2";
@@ -362,8 +355,7 @@ export async function renderLocal(shell: LocalShell, c: Console) {
       await store.update("cards", id, (x) => ((x.bytes = bytes), (x.updatedAt = Date.now())));
     };
     const act = (what: () => Promise<void>) => {
-      error.hidden = true;
-      void what().then(renderCards, fail);
+            void what().then(refresh, fail);
     };
     const saveRow = (k: LocalCard, save: CardSave) => {
       const others = cards.filter((o) => o.id !== k.id);
@@ -403,7 +395,7 @@ export async function renderLocal(shell: LocalShell, c: Console) {
         form,
       );
     };
-    cardsList.replaceChildren(
+    list.replaceChildren(
       ...cards.map((k) => {
         const what = contents(k);
         const summary =
@@ -428,7 +420,7 @@ export async function renderLocal(shell: LocalShell, c: Console) {
               "aria-label": "Card name",
               onchange: (e: Event) => {
                 const name = (e.target as HTMLInputElement).value.trim();
-                if (name) void store.update("cards", k.id, (x) => (x.name = name)).then(renderDiscs, fail);
+                if (name) void store.update("cards", k.id, (x) => (x.name = name)).then(changed, fail);
               },
             },
           ),
@@ -441,12 +433,13 @@ export async function renderLocal(shell: LocalShell, c: Console) {
             },
             "Export",
           ),
+          extra(k),
           h(
             "button.ghost.small-button",
             {
               onclick: () => {
                 if (!confirm(`Delete "${k.name}" and every save on it?`)) return;
-                void store.remove("cards", k.id).then(() => Promise.all([renderCards(), renderDiscs()]), fail);
+                void store.remove("cards", k.id).then(() => (changed(), refresh()), fail);
               },
             },
             "Delete",
@@ -469,56 +462,21 @@ export async function renderLocal(shell: LocalShell, c: Console) {
     const card = await newCard(c, file.name.replace(/\.[^.]+$/, ""));
     card.bytes = new Uint8Array(await file.arrayBuffer());
     await store.put("cards", card);
-    await Promise.all([renderCards(), renderDiscs()]);
+    changed();
+    await refresh();
   };
 
-  shell.app.replaceChildren(
-    shell.header(),
+  const element = h(
+    "div.local-section",
+    {},
+    list,
     h(
-      "main.page.local-page",
-      {},
-      h("h1", {}, "Your discs"),
-      shell.consoleTabs(c),
-      h(
-        "p.muted",
-        {},
-        "Play a disc image from your computer: a CUE sheet with its BIN files, or an ISO. It stays on your computer: " +
-          "the browser reads it as the game runs. Its memory cards and save states stay in this browser.",
-      ),
-      h("div.local-choose", {}, choose, busy),
-      error,
-      discsList,
-      h("h2", {}, "BIOS"),
-      h(
-        "p.muted.small",
-        {},
-        `The console's own program. The open-source one is free to use; most games run better with a ${CONSOLE_NAME[c]}'s own, ` +
-          "dumped from a console you own.",
-      ),
-      biosesList,
-      h(
-        "button.ghost",
-        {
-          onclick: () => {
-            error.hidden = true;
-            // The file just added becomes this console's BIOS.
-            void addBios(c).then((b) => {
-              if (b) rememberBios(c, `local:${b.hash}`);
-              return Promise.all([renderBioses(), renderDiscs()]);
-            }, fail);
-          },
-        },
-        "Add a BIOS file…",
-      ),
-      h("h2", {}, "Memory cards"),
-      cardsList,
-      h(
-        "div.local-actions",
-        {},
-        h("button.ghost", { onclick: () => void newCard(c).then(() => Promise.all([renderCards(), renderDiscs()]), fail) }, "New card"),
-        h("button.ghost", { onclick: () => void importCard().catch(fail) }, "Import a card…"),
-      ),
+      "div.local-actions",
+      { hidden: !actions },
+      h("button.ghost", { onclick: () => void newCard(c).then(() => (changed(), refresh()), fail) }, "New card"),
+      h("button.ghost", { onclick: () => void importCard().catch(fail) }, "Import a card…"),
     ),
   );
-  await Promise.all([renderDiscs(), renderBioses(), renderCards()]).catch(fail);
+  void refresh().catch(fail);
+  return { element, refresh };
 }

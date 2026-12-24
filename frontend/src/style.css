@@ -2137,36 +2137,24 @@ main.page .error,
 
 /* Discs from the player's computer (local-page.ts): a card a disc, then
    the BIOS files and memory cards kept in the browser. */
-.local-page h2 {
-  margin-top: 28px;
+.local-section {
+  margin-bottom: 16px;
 }
 
 .local-choose {
   display: flex;
   align-items: center;
   gap: 12px;
-  margin: 16px 0;
 }
 
-.local-discs {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
-  gap: 12px;
+/* "Add a disc from this computer…", at the end of the Games page's head. */
+.page-head .local-choose {
+  margin-left: auto;
+  align-self: center;
 }
 
-.local-disc {
-  display: grid;
-  gap: 8px;
-  padding: 12px;
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-}
 
-.local-disc-head {
-  display: grid;
-  gap: 2px;
-}
+
 
 .local-field {
   display: grid;

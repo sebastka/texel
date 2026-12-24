@@ -345,6 +345,13 @@ export const api = {
   catalog: (console: Console, serial: string) =>
     json<CatalogEntry>(`/api/catalog/${console}/${encodeURIComponent(serial)}`),
   /** A serial's picture (its cover: "boxart"), for discs from computers. */
+  /** A serial's Redump name, tags and details (a disc from the computer). */
+  catalogDetails: (console: Console, serial: string) =>
+    json<CatalogEntry & { details: Details | null }>(`/api/catalog/${console}/${encodeURIComponent(serial)}/details`),
+  /** The BIOS and memory cards a game, or a disc from the computer
+   * (`serial-<serial>`, `disc-<hash>`), was last played with. */
+  lastUsed: (id: string) =>
+    json<{ lastBios: string | null; lastCards: [number | null, number | null] }>(`/api/games/${encodeURIComponent(id)}/last`),
   catalogImage: (console: Console, serial: string, kind: "boxart" | "title" | "snap" = "boxart") =>
     `/api/catalog/${console}/${encodeURIComponent(serial)}/images/${kind}`,
   /** A PlayStation serial's LibCrypt data (Redump's), when the serial
@@ -387,7 +394,7 @@ export const api = {
     send("POST", `/api/cards/${card}/saves/${encodeURIComponent(save)}/copy${owner(user)}`, { to, move }),
   /** A whole card image, from a file the user chose: replaces the card's. */
   uploadCard: (id: number, data: ArrayBuffer, user?: number) =>
-    fetch(`/api/cards/${id}/data${owner(user, { upload: "1" })}`, { method: "PUT", body: data }).then(check),
+    fetch(`/api/cards/${id}/data${owner(user, { upload: "true" })}`, { method: "PUT", body: data }).then(check),
   cardUrl,
   /** A game started here (for the administrators' activity log). */
   played: (game: string) => send("POST", `/api/games/${encodeURIComponent(game)}/played`),

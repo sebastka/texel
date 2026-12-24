@@ -6,6 +6,8 @@
 
 import { ApiError, api, type Card, type CardSave, type Console } from "./api";
 import { h } from "./dom";
+import { localCardsSection } from "./local-page";
+import * as store from "./local-store";
 import type { Shell } from "./main";
 
 const CONSOLE_NAMES: Record<Console, string> = { ps1: "PlayStation", ps2: "PlayStation 2" };
@@ -54,8 +56,36 @@ export function confirmButton(label: string, run: () => void): HTMLElement {
 }
 
 /** `owner`: another user's cards (administrators). */
+/** A visitor's memory cards: those kept in this browser. */
+async function renderBrowserCards(shell: Shell, platform: Console) {
+  const status = h("p.error", { hidden: true, role: "alert" });
+  const fail = (e: unknown) => {
+    status.textContent = e instanceof Error ? e.message : String(e);
+    status.hidden = false;
+  };
+  const kept = await store.all("cards").catch(() => [] as store.LocalCard[]);
+  shell.app.replaceChildren(
+    shell.header("cards"),
+    h(
+      "main.page",
+      {},
+      h("div.page-head", {}, h("h1", {}, "Memory cards")),
+      shell.consoleTabs("cards", platform, (c) => kept.filter((k) => k.console === c).length),
+      h(
+        "p.muted",
+        {},
+        "Your memory cards, kept in this browser: you choose which ones a disc gets on its page, and its games save to " +
+          "them. Here, their saves (copy one to another card, move it, or delete it), and import or export a card's image.",
+      ),
+      status,
+      localCardsSection(platform, fail).element,
+    ),
+  );
+}
+
 export async function renderCards(shell: Shell, platform: Console, owner?: number) {
   const me = shell.me();
+  if (!me) return renderBrowserCards(shell, platform);
   const user = owner !== undefined && owner !== me?.id ? owner : undefined;
   const status = h("p.error", { hidden: true, role: "alert" });
   const fail = (e: unknown) => {
@@ -88,6 +118,34 @@ export async function renderCards(shell: Shell, platform: Console, owner?: numbe
     h("button.primary", { type: "submit" }, "New card"),
   );
   const title = h("h1", {}, "Memory cards");
+  // Cards left in this browser (from discs played before their saves went
+  // to the server): copied to the account on request.
+  const browser = h("div");
+  if (user === undefined) {
+    const kept = (await store.all("cards").catch(() => [] as store.LocalCard[])).filter((k) => k.console === platform);
+    if (kept.length) {
+      const copy = (k: store.LocalCard) =>
+        k.bytes
+          ? h(
+              "button.ghost.small-button",
+              {
+                title: "A card of your account with the same saves (this one stays here until you delete it)",
+                onclick: () =>
+                  void act(async () => {
+                    const card = await api.createCard(platform, k.name);
+                    await api.uploadCard(card.id, k.bytes!.slice().buffer);
+                  }),
+              },
+              "Copy to my account",
+            )
+          : null;
+      browser.replaceChildren(
+        h("h2", {}, "In this browser"),
+        h("p.muted.small", {}, "Cards kept in this browser, from discs played before their saves went to your account."),
+        localCardsSection(platform, fail, undefined, copy, false).element,
+      );
+    }
+  }
   shell.app.replaceChildren(
     shell.header("cards"),
     h(
@@ -107,6 +165,7 @@ export async function renderCards(shell: Shell, platform: Console, owner?: numbe
       create,
       status,
       body,
+      browser,
     ),
   );
   let all: Card[];
