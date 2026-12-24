@@ -258,9 +258,16 @@ impl Entry {
     }
 }
 
-/// A directory's entries (its "." first, giving their number), and its
-/// clusters.
-fn read_dir(data: &[u8], l: &Layout, fat: &Fat, first: u32) -> Result<(Vec<Entry>, Vec<u32>), CardError> {
+/// A directory's entries ("." and ".." first), and its clusters. Their
+/// number: the root's in its "."; a save directory's in its entry in the
+/// root (`entry`), the console leaving its "." at 0.
+fn read_dir(
+    data: &[u8],
+    l: &Layout,
+    fat: &Fat,
+    first: u32,
+    entry: Option<&Entry>,
+) -> Result<(Vec<Entry>, Vec<u32>), CardError> {
     let clusters = fat.chain(first)?;
     let mut entries = Vec::new();
     for &c in &clusters {
@@ -269,7 +276,8 @@ fn read_dir(data: &[u8], l: &Layout, fat: &Fat, first: u32) -> Result<(Vec<Entry
             entries.push(Entry(*half));
         }
     }
-    let count = entries.first().map_or(0, |dot| dot.length() as usize);
+    let dot = entries.first().map_or(0, |dot| dot.length() as usize);
+    let count = entry.map(|e| e.length() as usize).filter(|&n| n >= 2).unwrap_or(dot);
     if count < 2 || count > entries.len() {
         return Err(CardError::Corrupt("a directory's size"));
     }
@@ -343,10 +351,10 @@ pub fn list(data: &[u8]) -> Result<CardInfo, CardError> {
         other => other?,
     };
     let fat = Fat::load(data, &l)?;
-    let (root, _) = read_dir(data, &l, &fat, l.root)?;
+    let (root, _) = read_dir(data, &l, &fat, l.root, None)?;
     let mut saves = Vec::new();
     for e in root.iter().skip(2).filter(|e| e.exists() && e.is_dir()) {
-        let (files, dir_clusters) = read_dir(data, &l, &fat, e.cluster())?;
+        let (files, dir_clusters) = read_dir(data, &l, &fat, e.cluster(), Some(e))?;
         let mut size = dir_clusters.len() as u32;
         let mut save_title = None;
         for f in files.iter().skip(2).filter(|f| f.exists()) {
@@ -374,9 +382,9 @@ pub fn list(data: &[u8]) -> Result<CardInfo, CardError> {
 pub fn delete(data: &mut [u8], id: &str) -> Result<(), CardError> {
     let l = layout(data)?;
     let mut fat = Fat::load(data, &l)?;
-    let (mut root, root_clusters) = read_dir(data, &l, &fat, l.root)?;
+    let (mut root, root_clusters) = read_dir(data, &l, &fat, l.root, None)?;
     let (index, dir) = find(&root, id).ok_or(CardError::NoSuchSave)?;
-    let (files, dir_clusters) = read_dir(data, &l, &fat, dir.cluster())?;
+    let (files, dir_clusters) = read_dir(data, &l, &fat, dir.cluster(), Some(&dir))?;
     for f in files.iter().skip(2).filter(|f| f.exists()) {
         let chain = fat.chain(f.cluster())?;
         fat.release(&chain);
@@ -392,9 +400,9 @@ pub fn delete(data: &mut [u8], id: &str) -> Result<(), CardError> {
 pub fn copy(from: &[u8], id: &str, to: &mut [u8]) -> Result<(), CardError> {
     let fl = layout(from)?;
     let ffat = Fat::load(from, &fl)?;
-    let (froot, _) = read_dir(from, &fl, &ffat, fl.root)?;
+    let (froot, _) = read_dir(from, &fl, &ffat, fl.root, None)?;
     let (_, dir) = find(&froot, id).ok_or(CardError::NoSuchSave)?;
-    let (entries, _) = read_dir(from, &fl, &ffat, dir.cluster())?;
+    let (entries, _) = read_dir(from, &fl, &ffat, dir.cluster(), Some(&dir))?;
     let mut files = Vec::new();
     for e in entries.iter().skip(2).filter(|e| e.exists()) {
         if e.is_dir() {
@@ -405,7 +413,7 @@ pub fn copy(from: &[u8], id: &str, to: &mut [u8]) -> Result<(), CardError> {
 
     let l = layout(to)?;
     let mut fat = Fat::load(to, &l)?;
-    let (mut root, mut root_clusters) = read_dir(to, &l, &fat, l.root)?;
+    let (mut root, mut root_clusters) = read_dir(to, &l, &fat, l.root, None)?;
     if find(&root, id).is_some() {
         return Err(CardError::Exists);
     }
@@ -415,7 +423,9 @@ pub fn copy(from: &[u8], id: &str, to: &mut [u8]) -> Result<(), CardError> {
     let dir_clusters = fat.allocate(l.alloc_end, clusters_for(count * ENTRY as u32) as usize)?;
     let mut new_entries = vec![entries[0].clone(), entries[1].clone()];
     new_entries[0].set_cluster(dir_clusters[0]);
-    new_entries[0].set_length(2 + files.len() as u32);
+    // Its number of entries in the root's entry, "." at 0 (the console's
+    // way).
+    new_entries[0].set_length(0);
     new_entries[0].set_parent_entry(slot as u32);
     new_entries[1].set_cluster(0);
     new_entries[1].set_parent_entry(0);
@@ -578,7 +588,7 @@ mod tests {
     fn add_save(data: &mut [u8], id: &str, sizes: &[usize]) {
         let l = layout(data).unwrap();
         let mut fat = Fat::load(data, &l).unwrap();
-        let (mut root, mut root_clusters) = read_dir(data, &l, &fat, l.root).unwrap();
+        let (mut root, mut root_clusters) = read_dir(data, &l, &fat, l.root, None).unwrap();
         let slot = root_slot(&mut fat, &l, &mut root, &mut root_clusters).unwrap();
         let time = now();
         let mut entries = vec![dir_entry(0x8427, 0, ".", time), dir_entry(0xa426, 0, "..", time)];
@@ -606,8 +616,9 @@ mod tests {
             }
             entries.push(e);
         }
+        // The number of entries goes in the root's entry; the console
+        // leaves "." at 0.
         let n = entries.len() as u32;
-        entries[0].set_length(n);
         let dc = fat
             .allocate(l.alloc_end, clusters_for(n * ENTRY as u32) as usize)
             .unwrap();
@@ -623,9 +634,9 @@ mod tests {
     fn file(data: &[u8], id: &str, name: &str) -> Vec<u8> {
         let l = layout(data).unwrap();
         let fat = Fat::load(data, &l).unwrap();
-        let (root, _) = read_dir(data, &l, &fat, l.root).unwrap();
+        let (root, _) = read_dir(data, &l, &fat, l.root, None).unwrap();
         let (_, dir) = find(&root, id).unwrap();
-        let (entries, _) = read_dir(data, &l, &fat, dir.cluster()).unwrap();
+        let (entries, _) = read_dir(data, &l, &fat, dir.cluster(), Some(&dir)).unwrap();
         let e = entries.iter().find(|e| e.name() == name).unwrap();
         read_file(data, &l, &fat, e).unwrap()
     }

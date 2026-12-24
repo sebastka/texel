@@ -1702,3 +1702,11 @@ The router's LiveKit key for Texel goes too (the user's NixOS configuration). Th
 - **BIOS and cards pages.** The BIOS page gets "From this computer" (the player's files, added and removed; for visitors also the open-source BIOSes, as they see no library table). Visitors get a Memory cards tab with their browser's cards (saves, import, export); users keep theirs in the account menu. local-page.ts became the parts these pages use.
 - **A bug found on the way.** Uploading a card image sent `upload=1`, which the server's boolean query refuses: "Replace…" on the memory cards page had failed since it was written. It sends `upload=true`.
 - **Checks.** A server unit test of the local keys. Browser tests: a visitor (the old address, the tabs, an empty list, a disc added and played, its page with the catalog's details, the list, the BIOS page, a card imported), then the same browser signed in (saves on the server, a browser state moved under the serial, a new state saved there, a server card chosen, a browser card copied with its bytes); the visitor suite (CUE/CHD/PBP/zip, covers in the list, a room, the guest's cards), room settings, direct inputs, and Firefox (its PS2 part not run: no PS2 game on the test machine).
+
+## D200. PS2 memory cards: a save directory's size is in its parent's entry
+
+Every PS2 card a game had saved to read as damaged ("a directory's size"), on the memory cards page and when copying or moving saves. The card parser (D193) took a directory's number of entries from its "." entry. That is where the root keeps it, but in a save's directory the console's card driver leaves "." at 0 and keeps the number in the directory's entry in the root. The parser's own test cards were written the parser's way, so the tests passed.
+
+- **Reading.** A save directory's size comes from its entry in the root; its "." only when that entry gives fewer than 2 (cards written by Texel's earlier copies, which set both).
+- **Writing.** A copied save's "." is left at 0, as the console writes it.
+- **Tests.** The test cards are written the console's way now. A card written by the BIOS on the test machine (a Midnight Club 2 save) lists with its title and size.
