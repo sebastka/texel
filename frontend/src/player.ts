@@ -190,10 +190,12 @@ export class Player {
     platform: Console,
     biosId: string,
     disc: DiscFiles,
-    local: Omit<LocalStart, "files">,
+    local: Omit<LocalStart, "files" | "archive" | "sbi">,
     title: string,
     room: RoomSnapshot | null = null,
+    codes: CodeSet | null = null,
   ) {
+    const sbi = disc.sbi ?? null;
     await this.launch(
       {
         console: platform,
@@ -201,11 +203,16 @@ export class Player {
         gameId: null,
         cards: [null, null],
         cue: disc.cue,
-        files: disc.names.map((name, i) => ({ name, size: disc.files[i]!.size })),
-        sbi: local.sbi !== null,
+        files: disc.names.map((name, i) => ({ name, size: disc.sizes[i]! })),
+        sbi: sbi !== null,
         room,
-        codes: null,
-        local: { ...local, files: disc.files },
+        codes,
+        local: {
+          ...local,
+          files: disc.files,
+          sbi,
+          archive: disc.archive ? { kind: disc.archive.kind, disc: disc.archive.disc, indexes: disc.archive.indexes } : null,
+        },
       },
       platform === "ps2" && isSingStar({ title }),
     );

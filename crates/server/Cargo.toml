@@ -15,6 +15,8 @@ path = "src/main.rs"
 texel-ps1.workspace = true
 texel-ps2.workspace = true
 texel-disc.workspace = true
+texel-cards.workspace = true
+texel-images.workspace = true
 anyhow = "1.0.105"
 argon2 = { version = "0.6.0", default-features = false, features = ["alloc", "password-hash"] }
 base64 = "0.23.1"
@@ -44,8 +46,6 @@ tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", default-features = false, features = ["std", "fmt", "ansi", "env-filter", "json"] }
 # Netplay inputs as datagrams (WebTransport over HTTP/3, see webtransport.rs).
 wtransport = { version = "0.7.2", default-features = false, features = ["aws-lc-rs"] }
-# DuckStation's hash of a disc's build, which picks its cheat files (codes.rs).
-xxhash-rust = { version = "0.8.21", default-features = false, features = ["xxh64"] }
 zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 # posix_fadvise (pagecache.rs).

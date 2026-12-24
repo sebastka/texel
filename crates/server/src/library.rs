@@ -19,6 +19,15 @@ pub enum Console {
     Ps2,
 }
 
+impl From<Console> for texel_cards::Console {
+    fn from(c: Console) -> Self {
+        match c {
+            Console::Ps1 => Self::Ps1,
+            Console::Ps2 => Self::Ps2,
+        }
+    }
+}
+
 impl Console {
     /// What the library paths of this console start with: PS1 paths keep
     /// the bare `games/...` and `bios/...` of the single-console library,
@@ -947,19 +956,9 @@ impl FileReader for Files<'_> {
     }
 }
 
-/// What identifies a PlayStation disc's build, as DuckStation hashes it
-/// (see `codes`): its boot executable's path (SYSTEM.CNF's `BOOT`, without
-/// `cdrom:`, leading slashes and the version), the executable, the primary
-/// volume descriptor (sector 16), and track 1's length in sectors. Reads
-/// the disc: for a request, not the scan.
-pub struct ExecutableIdentity {
-    pub name: String,
-    pub executable: Vec<u8>,
-    pub descriptor: Vec<u8>,
-    pub track1_sectors: u32,
-}
-
-pub fn executable_identity(game: &Game) -> anyhow::Result<ExecutableIdentity> {
+/// DuckStation's hash of a game's build (`texel_disc::build_hash`): reads
+/// the disc, for a request, not the scan.
+pub fn build_hash(game: &Game) -> anyhow::Result<String> {
     let sizes = |n: &str| game.files.iter().find(|f| f.name == n).map(|f| f.size);
     let layout = match &game.cue {
         Some(cue) => parse_cue(cue, sizes)?,
@@ -968,8 +967,6 @@ pub fn executable_identity(game: &Game) -> anyhow::Result<ExecutableIdentity> {
             Layout::single_file(&f.name, f.size).ok_or_else(|| anyhow::anyhow!("not a disc image"))?
         }
     };
-    let track1 = layout.tracks.first().ok_or_else(|| anyhow::anyhow!("no track"))?;
-    let track1_sectors = track1.end - track1.start;
     let mut disc = Disc::new(
         layout,
         Files {
@@ -977,32 +974,7 @@ pub fn executable_identity(game: &Game) -> anyhow::Result<ExecutableIdentity> {
             cache: Cache::scanning(),
         },
     );
-    let cnf = texel_disc::read_system_cnf(&mut disc)?;
-    // DuckStation's reading of SYSTEM.CNF drops all whitespace.
-    let boot: String = cnf.boot.chars().filter(|c| !c.is_whitespace()).collect();
-    let mut name = boot
-        .strip_prefix("cdrom:")
-        .unwrap_or(&boot)
-        .trim_start_matches(['/', '\\'])
-        .to_owned();
-    if let Some(at) = name.rfind(';') {
-        name.truncate(at);
-    }
-    let (lba, size) = texel_disc::find_file(&mut disc, &name)?;
-    let mut executable = Vec::with_capacity(size as usize);
-    let mut sector = [0u8; texel_disc::DATA_SECTOR_SIZE];
-    for k in 0..size.div_ceil(texel_disc::DATA_SECTOR_SIZE as u32) {
-        disc.read_data(lba + k, &mut sector)?;
-        executable.extend_from_slice(&sector);
-    }
-    executable.truncate(size as usize);
-    disc.read_data(16, &mut sector)?;
-    Ok(ExecutableIdentity {
-        name,
-        executable,
-        descriptor: sector.to_vec(),
-        track1_sectors,
-    })
+    Ok(texel_disc::build_hash(&mut disc)?)
 }
 
 /// A file the library lists without playing it (`images::Refused`): no

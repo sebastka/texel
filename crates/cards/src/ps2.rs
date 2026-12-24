@@ -6,8 +6,6 @@
 //! is a Hamming code over each 128-byte quarter of a page, as MCMAN checks
 //! it on reading.
 
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use super::{CardError, CardInfo, Save, sjis};
 
 const PAGE_DATA: usize = 512;
@@ -466,10 +464,23 @@ fn root_slot(fat: &mut Fat, l: &Layout, root: &mut Vec<Entry>, clusters: &mut Ve
     Ok(n as usize - 1)
 }
 
+/// Seconds since 1970: the browser's clock in WebAssembly, where the
+/// standard library has none.
+#[cfg(target_arch = "wasm32")]
+fn unix_seconds() -> u64 {
+    (js_sys::Date::now() / 1000.0) as u64
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn unix_seconds() -> u64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
 /// A directory entry's time (the card's: seconds, minutes, hours, day,
 /// month, year), now, in UTC.
 fn now() -> [u8; 8] {
-    let secs = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let secs = unix_seconds();
     let days = (secs / 86_400) as i64;
     let rem = secs % 86_400;
     // Days to a civil date (Howard Hinnant's algorithm).

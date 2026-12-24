@@ -7,5 +7,9 @@ license.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[dependencies]
+# DuckStation's hash of a disc's build (`build_hash`).
+xxhash-rust = { version = "0.8.21", default-features = false, features = ["xxh64"] }
+
 [lints]
 workspace = true

@@ -347,6 +347,20 @@ export const api = {
   openBios: () => json<Bios[]>("/api/bios/open"),
   catalog: (console: Console, serial: string) =>
     json<CatalogEntry>(`/api/catalog/${console}/${encodeURIComponent(serial)}`),
+  /** A serial's picture (its cover: "boxart"), for discs from computers. */
+  catalogImage: (console: Console, serial: string, kind: "boxart" | "title" | "snap" = "boxart") =>
+    `/api/catalog/${console}/${encodeURIComponent(serial)}/images/${kind}`,
+  /** A PlayStation serial's LibCrypt data (Redump's), when the serial
+   * tells it; null otherwise. */
+  catalogSbi: async (serial: string): Promise<Uint8Array | null> => {
+    const r = await fetch(`/api/catalog/ps1/${encodeURIComponent(serial)}/sbi`, { credentials: "same-origin" }).catch(() => null);
+    return r?.ok ? new Uint8Array(await r.arrayBuffer()) : null;
+  },
+  /** A PlayStation serial's codes; `build`: the disc's build hash. */
+  catalogCodes: (console: Console, serial: string, build: string | null | undefined) =>
+    json<GameCodes>(
+      `/api/catalog/${console}/${encodeURIComponent(serial)}/codes${build ? `?build=${encodeURIComponent(build)}` : ""}`,
+    ),
   login: (email: string, password: string) => send<User>("POST", "/api/auth/login", { email, password }),
   invite: (token: string) => json<Invite>(`/api/auth/invites/${encodeURIComponent(token)}`),
   register: (r: { token: string; email?: string; name?: string; password: string }) =>

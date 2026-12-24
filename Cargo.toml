@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/disc", "crates/ps1", "crates/ps2", "crates/web", "crates/ps2-gpu", "crates/ps1-gpu", "crates/web-ps2", "crates/web-disc", "crates/server"]
+members = ["crates/disc", "crates/ps1", "crates/ps2", "crates/web", "crates/ps2-gpu", "crates/ps1-gpu", "crates/web-ps2", "crates/web-disc", "crates/server", "crates/cards", "crates/images", "crates/web-files"]
 
 [workspace.package]
 version = "0.1.0"
@@ -16,6 +16,8 @@ texel-ps2 = { path = "crates/ps2" }
 texel-ps2-gpu = { path = "crates/ps2-gpu" }
 texel-ps1-gpu = { path = "crates/ps1-gpu" }
 texel-web-disc = { path = "crates/web-disc" }
+texel-cards = { path = "crates/cards" }
+texel-images = { path = "crates/images" }
 
 [workspace.lints.rust]
 # Denied, not forbidden: a module that needs unsafe code allows it, with

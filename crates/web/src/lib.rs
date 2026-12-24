@@ -17,8 +17,10 @@ use wasm_bindgen::prelude::*;
 
 /// What a disc is, from its files (as `insertDisc` takes them): its
 /// SYSTEM.CNF's boot line, the serial from it, whether it is a PS2 disc
-/// (BOOT2), the ISO 9660 volume's name; as JSON. For discs chosen on the
-/// player's computer, before any emulator runs.
+/// (BOOT2), the ISO 9660 volume's name, and a PlayStation disc's build
+/// hash (DuckStation's, which picks its cheat files; null when it cannot
+/// be read); as JSON. For discs chosen on the player's computer, before
+/// any emulator runs.
 #[wasm_bindgen(js_name = discInfo)]
 pub fn disc_info(
     cue: Option<String>,
@@ -28,12 +30,18 @@ pub fn disc_info(
 ) -> Result<String, JsError> {
     let mut disc = texel_web_disc::open(cue, &names, sizes, read)?;
     let cnf = texel_disc::read_system_cnf(&mut disc).map_err(|e| JsError::new(&e.to_string()))?;
+    let build = if cnf.ps2 {
+        None
+    } else {
+        texel_disc::build_hash(&mut disc).ok()
+    };
     Ok(format!(
-        r#"{{"volumeId":{},"boot":{},"serial":{},"ps2":{}}}"#,
+        r#"{{"volumeId":{},"boot":{},"serial":{},"ps2":{},"build":{}}}"#,
         quote(&cnf.volume_id),
         quote(&cnf.boot),
         cnf.serial.as_deref().map_or("null".to_owned(), quote),
-        cnf.ps2
+        cnf.ps2,
+        build.as_deref().map_or("null".to_owned(), quote)
     ))
 }
 

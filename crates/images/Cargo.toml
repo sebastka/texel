@@ -1,0 +1,20 @@
+[package]
+name = "texel-images"
+description = "Compressed disc images (CHD, PBP, zips) read from any seekable source, their tracks presented as plain files with a CUE sheet"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow = "1.0.105"
+chd = "0.4.0"
+flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
+# zlib's interface to resume decompressing mid-stream (zipped images' seek
+# indexes): the same Rust implementation as flate2's.
+libz-rs-sys = { version = "0.6.10", default-features = false, features = ["std", "rust-allocator"] }
+zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+[lints]
+workspace = true

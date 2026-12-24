@@ -4,6 +4,7 @@
 // save states. Nothing of it goes to the server.
 
 import type { Console } from "./api";
+import type { LocalArchive } from "./protocol";
 
 /** A disc chosen on this computer: its identity (see local-disc.ts). */
 export interface LocalDisc {
@@ -17,9 +18,21 @@ export interface LocalDisc {
   volumeId: string;
   /** All its files' bytes. */
   size: number;
-  /** Its files, as chosen (the CUE sheet first, when there is one). */
+  /** Its files as the CUE sheet names them (a compressed image's tracks,
+   * as the files module presents them). */
   names: string[];
+  /** Their sizes (a compressed image's tracks', not its file's); absent
+   * in records from before: the files' own. */
+  sizes?: number[];
   cue: string | null;
+  /** A compressed image (CHD, PBP, zip): its file's name and size, and
+   * which of its discs (its seek indexes are in `indexes`). */
+  archive?: { kind: LocalArchive["kind"]; disc: number; file: string; fileSize: number };
+  /** A PlayStation disc's build hash (DuckStation's: picks its codes). */
+  build?: string | null;
+  /** Its LibCrypt subchannel data (an SBI file chosen with it, or in its
+   * zip). */
+  sbi?: Uint8Array | null;
   /** Chromium: the files' handles, to open them again next time (the
    * browser asks for permission again). */
   handles?: FileSystemFileHandle[];
@@ -65,15 +78,23 @@ export interface LocalState {
   savedAt: number;
 }
 
-type Stores = { discs: LocalDisc; bioses: LocalBios; cards: LocalCard; states: LocalState };
+/** A zipped disc's seek indexes (by track), built once (seconds per GB):
+ * apart from the disc's record, being larger. */
+export interface LocalIndexes {
+  hash: string;
+  indexes: [number, Uint8Array][];
+}
+
+type Stores = { discs: LocalDisc; bioses: LocalBios; cards: LocalCard; states: LocalState; indexes: LocalIndexes };
 type Store = keyof Stores;
-const KEYS: Record<Store, string> = { discs: "hash", bioses: "hash", cards: "id", states: "key" };
+const KEYS: Record<Store, string> = { discs: "hash", bioses: "hash", cards: "id", states: "key", indexes: "hash" };
 
 let opened: Promise<IDBDatabase> | null = null;
 
 function db(): Promise<IDBDatabase> {
   opened ??= new Promise((resolve, reject) => {
-    const req = indexedDB.open("texel", 1);
+    // 2: the zipped discs' seek indexes.
+    const req = indexedDB.open("texel", 2);
     req.onupgradeneeded = () => {
       for (const [name, keyPath] of Object.entries(KEYS)) {
         if (!req.result.objectStoreNames.contains(name)) req.result.createObjectStore(name, { keyPath });

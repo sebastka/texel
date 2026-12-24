@@ -41,8 +41,8 @@ import type { NetStatus, Slots } from "./protocol";
 import { cardSlots, parseSlots, slotsParam } from "./card-slots";
 import { roomBar, saveName, savedName } from "./room";
 import { Room, wsUrl, type LocalIdentity, type RoomGame } from "./room-link";
-import { addBios, biosFor, cardsOf, renderLocal, type BiosChoice } from "./local-page";
-import { chooseFor, reopen, sizeText, type DiscFiles } from "./local-disc";
+import { addBios, biosFor, cardsOf, coverImage, progressLine, renderLocal, type BiosChoice } from "./local-page";
+import { chooseFor, describe, reopen, sizeText, type DiscFiles } from "./local-disc";
 import * as local from "./local-store";
 import type { LocalDisc } from "./local-store";
 
@@ -2118,6 +2118,8 @@ function localStateControls(hash: string, biosOf: () => BiosChoice, hidden = fal
  * becomes the room's, as the library's do. */
 async function renderLocalPlayer(disc: LocalDisc, files: DiscFiles, roomGame: boolean, roomBios?: BiosChoice) {
   stopPlayer();
+  // LibCrypt's data: chosen with the disc, else Redump's, kept with it.
+  files.sbi ??= disc.sbi ?? null;
   const platform = disc.console;
   shownConsole = platform;
   document.title = `${disc.title} · Texel`;
@@ -2136,6 +2138,39 @@ async function renderLocalPlayer(disc: LocalDisc, files: DiscFiles, roomGame: bo
   const states = localStateControls(disc.hash, () => choice, guest);
   const mics = platform === "ps2" && isSingStar({ title: disc.title }) ? microphonePanel() : null;
   const side = h("aside.room-side", { hidden: true, "aria-label": "Room chat" }, h("h2", {}, "Chat"));
+  // Cheat and patch codes, by the disc's serial and build (the server's
+  // codes, as a library game's); a guest plays with the host's.
+  let codesUi: ReturnType<typeof codesPanel> | null = null;
+  const codesSlot = h("div");
+  const codesSection = h("details.codes", { hidden: true }, h("summary", {}, "Cheats and patches"), codesSlot);
+  const codesButton = h(
+    "button.ghost",
+    {
+      hidden: true,
+      title: "Cheats and patches (draw distance, 60 fps, widescreen...) for this game, under the controls.",
+      onclick: () => {
+        codesSection.open = true;
+        codesSection.scrollIntoView({ behavior: "smooth", block: "start" });
+      },
+    },
+    "Codes",
+  ) as HTMLButtonElement;
+  if (!guest && disc.serial && platform === "ps1") {
+    void api.catalogCodes(platform, disc.serial, disc.build).then(
+      (codes) => {
+        if (!(codes.patches.length || codes.cheats.length) || player === null) return;
+        codesUi = codesPanel(codes, (set) => {
+          player?.setCodes(set);
+          if (playing) playing.codes = set;
+        });
+        codesSlot.replaceChildren(codesUi.panel);
+        codesButton.hidden = false;
+        codesSection.hidden = false;
+        lock();
+      },
+      () => undefined,
+    );
+  }
   const lock = () => {
     const inRoom = !!room && room.state !== "ended";
     if (inRoom !== !side.hidden) {
@@ -2147,6 +2182,8 @@ async function renderLocalPlayer(disc: LocalDisc, files: DiscFiles, roomGame: bo
     if (locked) states.panel.hidden = true;
     if (inRoom && player?.fast) fast.click();
     fast.disabled = inRoom;
+    // Codes change the game: the room's are the host's, as it started it.
+    codesUi?.lock(inRoom);
   };
   const quit = h("a.button.ghost", { href: guest ? "#/room" : `#/local/${platform}` }, "Quit");
   app.replaceChildren(
@@ -2173,6 +2210,7 @@ async function renderLocalPlayer(disc: LocalDisc, files: DiscFiles, roomGame: bo
               pause,
               fast,
               states.button,
+              codesButton,
               ...(mics ? [mics.button] : []),
               full,
               quit,
@@ -2198,6 +2236,7 @@ async function renderLocalPlayer(disc: LocalDisc, files: DiscFiles, roomGame: bo
             " loads it. Gamepads work too, with the standard layout.",
           ),
         ),
+        codesSection,
       ),
     ),
   );
@@ -2211,6 +2250,7 @@ async function renderLocalPlayer(disc: LocalDisc, files: DiscFiles, roomGame: bo
       if (!states.panel.hidden) void states.render();
     },
     onAnalog: () => undefined,
+    onCodesRefused: (refused) => codesUi?.refused(refused),
     onLocalState: (slot, state, shot) =>
       local.put("states", { key: `${disc.hash}/${slot}`, disc: disc.hash, slot, state, shot, bios: choice, savedAt: Date.now() }),
     onCardWritten: (slot, data) => {
@@ -2244,11 +2284,11 @@ async function renderLocalPlayer(disc: LocalDisc, files: DiscFiles, roomGame: bo
       bios: bios.bytes,
       cards: cards.map((c) => c?.bytes ?? null) as [Uint8Array | null, Uint8Array | null],
       kept: cards.map((c) => !!c) as [boolean, boolean],
-      sbi: null,
     };
     if (guest && room) {
       attach(room);
-      await p.startLocal(platform, bios.biosId, files, start, disc.title, room.snapshot());
+      const set = room.game?.codes ?? null;
+      await p.startLocal(platform, bios.biosId, files, start, disc.title, room.snapshot(), set);
       return;
     }
     await p.startLocal(platform, bios.biosId, files, start, disc.title);
@@ -2274,22 +2314,14 @@ function renderRoomLocal(game: RoomGame & { local: LocalIdentity }) {
   };
   const choice = roomBiosChoice(game.bios);
   const actions = h("div.local-actions");
-  const start = (files: DiscFiles, known?: LocalDisc) => {
-    const disc: LocalDisc = known ?? {
-      hash: id.hash,
-      console: id.console,
-      title: id.title ?? "The room's disc",
-      serial: id.serial,
-      volumeId: "",
-      size: id.size,
-      names: files.names,
-      cue: files.cue,
-      handles: files.handles,
-      addedAt: Date.now(),
-      playedAt: null,
-    };
+  const busy = h("span.muted.small", { hidden: true });
+  const progress = progressLine(busy);
+  const start = async (files: DiscFiles, known?: LocalDisc) => {
     // Kept for next time (and its handles, to open it again).
-    void local.put("discs", { ...disc, handles: files.handles ?? disc.handles, names: files.names, cue: files.cue }).catch(() => undefined);
+    const disc: LocalDisc = known
+      ? { ...known, handles: files.handles ?? known.handles }
+      : { ...(await describe(files)), title: id.title ?? "The room's disc" };
+    await local.put("discs", disc).catch(() => undefined);
     playLocal(disc, files, true, choice);
   };
   const ready = async () => {
@@ -2312,14 +2344,18 @@ function renderRoomLocal(game: RoomGame & { local: LocalIdentity }) {
             error.hidden = true;
             void (async () => {
               if (!(await ready())) return;
-              const files = known ? await reopen(known) : await chooseFor(id);
-              if (files) start(files, known);
-            })().catch(fail);
+              const files = known ? await reopen(known, progress) : await chooseFor(id, progress);
+              busy.hidden = true;
+              if (files) await start(files, known);
+            })().catch((e: unknown) => {
+              busy.hidden = true;
+              fail(e);
+            });
           },
         },
         known ? "Play with your copy" : "Choose your copy…",
       );
-      actions.replaceChildren(mine);
+      actions.replaceChildren(mine, busy);
     },
     () => undefined,
   );
@@ -2332,11 +2368,12 @@ function renderRoomLocal(game: RoomGame & { local: LocalIdentity }) {
       "main.join",
       {},
       h("h1", {}, id.title ?? "The room's disc"),
+      id.serial ? coverImage(id.console, id.serial) : null,
       h(
         "p.muted",
         {},
         `The room plays a ${id.console === "ps2" ? "PlayStation 2" : "PlayStation"} disc from the players' own computers: `,
-        "everyone needs the same copy (the same files). ",
+        "everyone needs the same copy (the same tracks: CUE/BIN, ISO, or a CHD, PBP or zip of them). ",
         [id.serial, sizeText(id.size)].filter(Boolean).join(" · "),
         ".",
       ),

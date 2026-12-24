@@ -93,6 +93,8 @@ let gameId: string | null = null;
 /** A disc from the player's computer: its files, read here; whether its
  * memory cards are kept (by the page, in the browser). */
 let localFiles: File[] | null = null;
+/** A compressed image from the player's computer: its tracks' reader. */
+let localArchive: { read(file: number, offset: number, length: number): Uint8Array } | null = null;
 let localReader: FileReaderSync | null = null;
 let localKept: [boolean, boolean] = [false, false];
 /** The user's memory cards in the two slots (ids; null: a blank card,
@@ -178,6 +180,7 @@ function joinRoom(room: RoomSnapshot) {
  */
 function readFile(file: number, offset: number, length: number): Uint8Array {
   // From the player's computer: at once, nothing to read ahead.
+  if (localArchive) return localArchive.read(file, offset, length);
   if (localFiles) {
     localReader ??= new FileReaderSync();
     const f = localFiles[file];
@@ -307,6 +310,20 @@ async function start(msg: StartMessage) {
   biosId = msg.biosId;
   localFiles = msg.local?.files ?? null;
   localKept = msg.local?.kept ?? [false, false];
+  localArchive = null;
+  const archive = msg.local?.archive;
+  if (archive && localFiles?.[0]) {
+    // Its tracks through the files module, read from the file as needed.
+    const files = await import("./wasm/texel_web_files.js");
+    await files.default();
+    const file = localFiles[0];
+    localReader ??= new FileReaderSync();
+    const reader = localReader;
+    const read = (offset: number, length: number) => new Uint8Array(reader.readAsArrayBuffer(file.slice(offset, offset + length)));
+    const opened = files.DiscArchive.open(archive.kind, file.size, read, archive.disc);
+    for (const [track, bytes] of archive.indexes) opened.setIndex(track, bytes);
+    localArchive = opened;
+  }
   // The player's own BIOS comes with the message; else the server's.
   const bios = msg.local?.bios ?? (await fetchBytes(`/api/bios/${encodeURIComponent(msg.biosId)}/data`));
   if (!bios) throw new Error("BIOS not found");

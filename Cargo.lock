@@ -2910,8 +2910,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "texel-cards"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "js-sys",
+ "serde",
+]
+
+[[package]]
 name = "texel-disc"
 version = "0.1.0"
+dependencies = [
+ "xxhash-rust",
+]
+
+[[package]]
+name = "texel-images"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chd",
+ "flate2",
+ "libz-rs-sys",
+ "zip",
+]
 
 [[package]]
 name = "texel-ps1"
@@ -2985,7 +3008,9 @@ dependencies = [
  "sha1 0.11.0",
  "sha2",
  "sqlx",
+ "texel-cards",
  "texel-disc",
+ "texel-images",
  "texel-ps1",
  "texel-ps2",
  "tokio",
@@ -2994,7 +3019,6 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "wtransport",
- "xxhash-rust",
  "zip",
 ]
 
@@ -3019,6 +3043,18 @@ version = "0.1.0"
 dependencies = [
  "js-sys",
  "texel-disc",
+ "wasm-bindgen",
+]
+
+[[package]]
+name = "texel-web-files"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "js-sys",
+ "serde_json",
+ "texel-cards",
+ "texel-images",
  "wasm-bindgen",
 ]
 

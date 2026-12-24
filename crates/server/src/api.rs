@@ -90,6 +90,9 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/bios", get(list_bios))
         .route("/bios/open", get(list_open_bios))
         .route("/catalog/{console}/{serial}", get(catalog))
+        .route("/catalog/{console}/{serial}/images/{kind}", get(catalog_image))
+        .route("/catalog/{console}/{serial}/codes", get(catalog_codes))
+        .route("/catalog/{console}/{serial}/sbi", get(catalog_sbi))
         .route("/firmware", get(list_firmware))
         .route("/bios/{id}/data", get(bios_data))
         .route("/games", get(list_games))
@@ -292,28 +295,111 @@ struct CatalogJson {
 /// What Redump calls the disc of this serial (e.g. SLUS-01234): the title
 /// of a disc a player chose on their computer. For users, and visitors
 /// when they are allowed; names only, never a file.
+/// The console and Redump name of a serial, for the catalog's routes:
+/// users, and visitors when they are allowed.
+async fn catalog_name(
+    state: &AppState,
+    viewer: &Viewer,
+    console: &str,
+    serial: &str,
+) -> Result<(Console, String), Response> {
+    if viewer.user.is_none() && !state.settings.read().await.visitors {
+        return Err(StatusCode::UNAUTHORIZED.into_response());
+    }
+    let console = match console {
+        "ps1" => Console::Ps1,
+        "ps2" => Console::Ps2,
+        _ => return Err(StatusCode::NOT_FOUND.into_response()),
+    };
+    if serial.len() > 16 {
+        return Err(StatusCode::NOT_FOUND.into_response());
+    }
+    let dats = state.dats.read().await.clone();
+    match dats.get(console).identify(Some(serial), &[]) {
+        Some(name) => Ok((console, name)),
+        None => Err(StatusCode::NOT_FOUND.into_response()),
+    }
+}
+
 async fn catalog(
     State(state): AppStateRef,
     viewer: Viewer,
     Path((console, serial)): Path<(String, String)>,
 ) -> Response {
-    if viewer.user.is_none() && !state.settings.read().await.visitors {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
-    let console = match console.as_str() {
-        "ps1" => Console::Ps1,
-        "ps2" => Console::Ps2,
-        _ => return StatusCode::NOT_FOUND.into_response(),
-    };
-    if serial.len() > 16 {
-        return StatusCode::NOT_FOUND.into_response();
-    }
-    let dats = state.dats.read().await.clone();
-    match dats.get(console).identify(Some(&serial), &[]) {
-        Some(name) => {
+    match catalog_name(&state, &viewer, &console, &serial).await {
+        Ok((_, name)) => {
             let (title, tags) = crate::state::split_name(&name);
             Json(CatalogJson { name, title, tags }).into_response()
         }
+        Err(r) => r,
+    }
+}
+
+/// A serial's cover (or other picture), as a library game's: for discs
+/// from the players' computers.
+async fn catalog_image(
+    State(state): AppStateRef,
+    viewer: Viewer,
+    Path((console, serial, kind)): Path<(String, String, String)>,
+    req: Request,
+) -> Response {
+    let Some(kind) = ImageKind::parse(&kind) else {
+        return not_found("image kind");
+    };
+    let (console, name) = match catalog_name(&state, &viewer, &console, &serial).await {
+        Ok(found) => found,
+        Err(r) => return r,
+    };
+    match metadata::image(&state, console, &name, None, kind).await {
+        Some(path) => serve_path(path, req, "image/png").await,
+        None => not_found("image"),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct BuildQuery {
+    /// DuckStation's hash of the disc's build (16 hex digits).
+    build: Option<String>,
+}
+
+/// A PlayStation serial's cheat and patch codes, as a library game's: for
+/// discs from the players' computers, whose build hash the page computes.
+async fn catalog_codes(
+    State(state): AppStateRef,
+    viewer: Viewer,
+    Path((console, serial)): Path<(String, String)>,
+    Query(q): Query<BuildQuery>,
+) -> Response {
+    let (console, _) = match catalog_name(&state, &viewer, &console, &serial).await {
+        Ok(found) => found,
+        Err(r) => return r,
+    };
+    if console != Console::Ps1 {
+        return Json(crate::codes::GameCodes::default()).into_response();
+    }
+    let build = q
+        .build
+        .filter(|b| b.len() == 16 && b.bytes().all(|c| c.is_ascii_hexdigit()));
+    Json(crate::codes::for_serial(&state, &serial, async move || build).await).into_response()
+}
+
+/// A PlayStation serial's LibCrypt subchannel data (Redump's), for discs
+/// from the players' computers chosen without their SBI file: when every
+/// disc with that serial has the same (else 404: the page cannot tell).
+async fn catalog_sbi(
+    State(state): AppStateRef,
+    viewer: Viewer,
+    Path((console, serial)): Path<(String, String)>,
+) -> Response {
+    let (console, _) = match catalog_name(&state, &viewer, &console, &serial).await {
+        Ok(found) => found,
+        Err(r) => return r,
+    };
+    if console != Console::Ps1 {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    match state.serial_sbi(&serial).await {
+        Some(bytes) => ([(header::CONTENT_TYPE, "application/octet-stream")], bytes.to_vec()).into_response(),
         None => StatusCode::NOT_FOUND.into_response(),
     }
 }
@@ -969,14 +1055,14 @@ struct CardJson {
     created_at: u64,
     updated_at: u64,
     #[serde(flatten)]
-    info: Option<crate::cards::CardInfo>,
+    info: Option<texel_cards::CardInfo>,
     /// Why the card could not be read.
     error: Option<String>,
 }
 
 fn card_json(meta: crate::db::CardMeta, data: &[u8]) -> CardJson {
     let console = console_of(&meta.console);
-    let (info, error) = match crate::cards::list(console, data) {
+    let (info, error) = match texel_cards::list(console.into(), data) {
         Ok(i) => (Some(i), None),
         Err(e) => (None, Some(e.to_string())),
     };
@@ -1096,7 +1182,7 @@ async fn create_card(
         Ok(_) => {}
         Err(e) => return db_error("counting memory cards", &e),
     }
-    let data = crate::cards::blank(req.console);
+    let data = texel_cards::blank(req.console.into());
     match state.db.create_card(owner, console, &name, &data).await {
         Ok(id) => match state.db.card(owner, id).await {
             Ok(Some((meta, data))) => {
@@ -1235,8 +1321,8 @@ async fn card_of(state: &AppState, user: u64, id: u64) -> Result<(Console, Vec<u
     }
 }
 
-fn card_error(e: &crate::cards::CardError) -> Response {
-    use crate::cards::CardError;
+fn card_error(e: &texel_cards::CardError) -> Response {
+    use texel_cards::CardError;
     let status = match e {
         CardError::NoSuchSave => StatusCode::NOT_FOUND,
         CardError::Exists | CardError::Full | CardError::Unformatted => StatusCode::CONFLICT,
@@ -1259,7 +1345,7 @@ async fn delete_save(
         Ok(c) => c,
         Err(r) => return *r,
     };
-    if let Err(e) = crate::cards::delete(console, &mut card, &save) {
+    if let Err(e) = texel_cards::delete(console.into(), &mut card, &save) {
         return card_error(&e);
     }
     match state.db.put_card(owner, id, &card).await {
@@ -1318,18 +1404,18 @@ async fn copy_save(
         return (StatusCode::BAD_REQUEST, "a card of another console").into_response();
     }
     // A PS2 card never formatted (nothing on it) is formatted first.
-    let mut to = match crate::cards::list(console, &to) {
+    let mut to = match texel_cards::list(console.into(), &to) {
         Ok(i) if i.formatted => to,
-        Ok(_) => crate::cards::blank(console),
+        Ok(_) => texel_cards::blank(console.into()),
         Err(_) => {
             return (StatusCode::UNPROCESSABLE_ENTITY, "the destination card is damaged").into_response();
         }
     };
-    if let Err(e) = crate::cards::copy(console, &from, &save, &mut to) {
+    if let Err(e) = texel_cards::copy(console.into(), &from, &save, &mut to) {
         return card_error(&e);
     }
     let written = if req.r#move {
-        if let Err(e) = crate::cards::delete(console, &mut from, &save) {
+        if let Err(e) = texel_cards::delete(console.into(), &mut from, &save) {
             return card_error(&e);
         }
         state.db.put_cards(owner, [(req.to, &to), (id, &from)]).await

@@ -4,9 +4,10 @@
 // cards kept in this browser, with import and export. Everything here stays
 // in the browser (see local-store.ts).
 
-import { api, type Bios, type Console } from "./api";
+import { api, type Bios, type CardSave, type Console } from "./api";
+import { confirmButton, icon, size } from "./cards";
 import { h } from "./dom";
-import { assemble, chooseFiles, describe, type DiscFiles, reopen, sizeText } from "./local-disc";
+import { assemble, chooseFiles, describe, type DiscFiles, openArchive, reopen, sizeText } from "./local-disc";
 import * as store from "./local-store";
 import type { LocalCard, LocalDisc } from "./local-store";
 import { biosName } from "./meta";
@@ -86,6 +87,40 @@ export function cardsOf(disc: LocalDisc, cards: LocalCard[]): [string | null, st
   return disc.cards ?? [cards.find((c) => c.console === disc.console)?.id ?? null, null];
 }
 
+/** A local disc's cover (its serial's, from the server), hidden when
+ * there is none. */
+export function coverImage(platform: Console, serial: string): HTMLElement {
+  const img = h("img.local-cover", { src: api.catalogImage(platform, serial), alt: "", loading: "lazy" }) as HTMLImageElement;
+  img.onerror = () => img.remove();
+  return img;
+}
+
+/** A progress line for long steps (a zip opened the first time). */
+export function progressLine(el: HTMLElement): (done: number) => void {
+  return (done) => {
+    el.hidden = false;
+    el.textContent = `Opening the zip the first time (once): ${Math.round(done * 100)}%`;
+  };
+}
+
+/** The files module (cards' saves), loaded once when needed. */
+let filesModule: Promise<typeof import("./wasm/texel_web_files.js")> | null = null;
+function cardTools() {
+  filesModule ??= import("./wasm/texel_web_files.js").then(async (m) => {
+    await m.default();
+    return m;
+  });
+  return filesModule;
+}
+
+/** What is on a local card (a fresh one: what a new card holds). */
+interface CardContents {
+  formatted: boolean;
+  saves: CardSave[];
+  free: number;
+  capacity: number;
+}
+
 /** Saves bytes as a file. */
 function download(bytes: Uint8Array, name: string) {
   const url = URL.createObjectURL(new Blob([bytes as Uint8Array<ArrayBuffer>]));
@@ -141,6 +176,14 @@ export async function renderLocal(shell: LocalShell, c: Console) {
   const biosesList = h("div.local-list");
   const cardsList = h("div.local-list");
   const busy = h("span.muted.small", { hidden: true }, "Reading the disc…");
+  const progress = progressLine(busy);
+  /** A disc's record kept (one chosen again keeps its BIOS, cards...). */
+  const keepDisc = async (disc: LocalDisc) => {
+    const known = await store.get("discs", disc.hash).catch(() => undefined);
+    const kept = known ? { ...known, ...disc, addedAt: known.addedAt, playedAt: known.playedAt, bios: known.bios, cards: known.cards } : disc;
+    await store.put("discs", kept);
+    return kept;
+  };
 
   const choose = h(
     "button.primary",
@@ -150,13 +193,16 @@ export async function renderLocal(shell: LocalShell, c: Console) {
         void (async () => {
           const chosen = await chooseFiles();
           if (!chosen) return;
+          busy.textContent = "Reading the disc…";
           busy.hidden = false;
           try {
-            const files = await assemble(chosen.files, chosen.handles);
-            const disc = await describe(files);
-            const known = await store.get("discs", disc.hash).catch(() => undefined);
-            const kept = known ? { ...known, handles: disc.handles ?? known.handles, names: disc.names, cue: disc.cue } : disc;
-            await store.put("discs", kept);
+            const files = await assemble(chosen.files, chosen.handles, progress);
+            const kept = await keepDisc(await describe(files));
+            // A file holding several discs: the others listed too.
+            for (let k = 1; files.archive && k < files.archive.discs; k++) {
+              busy.textContent = `Reading disc ${k + 1} of ${files.archive.discs}…`;
+              await keepDisc(await describe(await openArchive(files.files[0]!, files.handles?.[0], k, [], progress)));
+            }
             store.keep();
             shell.play(kept, files);
           } finally {
@@ -241,11 +287,23 @@ export async function renderLocal(shell: LocalShell, c: Console) {
           return h(
             "div.local-disc",
             {},
+            d.serial ? coverImage(d.console, d.serial) : null,
             h(
               "div.local-disc-head",
               {},
               h("strong", {}, d.title),
-              h("span.muted.small", {}, [d.serial, sizeText(d.size), d.names.length > 1 ? `${d.names.length} files` : d.names[0]].filter(Boolean).join(" · ")),
+              h(
+                "span.muted.small",
+                {},
+                [
+                  d.serial,
+                  sizeText(d.size),
+                  d.archive ? d.archive.file : d.names.length > 1 ? `${d.names.length} files` : d.names[0],
+                  d.sbi ? "LibCrypt data" : null,
+                ]
+                  .filter(Boolean)
+                  .join(" · "),
+              ),
             ),
             h("label.local-field", {}, h("span", {}, "BIOS"), biosSelect),
             h("label.local-field", {}, h("span", {}, "Slot 1"), cardSelect(0)),
@@ -288,9 +346,78 @@ export async function renderLocal(shell: LocalShell, c: Console) {
 
   const renderCards = async () => {
     const cards = (await store.all("cards")).filter((x) => x.console === c).sort((a, b) => a.name.localeCompare(b.name));
-    cardsList.replaceChildren(
-      ...cards.map((k) =>
+    const tools = await cardTools().catch(() => null);
+    const ps2 = c === "ps2";
+    /** A card's image, a fresh one's as a new card is. */
+    const image = (k: LocalCard) => k.bytes ?? tools?.cardBlank(ps2) ?? null;
+    const contents = (k: LocalCard): CardContents | string | null => {
+      if (!tools || !k.bytes) return null;
+      try {
+        return JSON.parse(tools.cardList(ps2, k.bytes)) as CardContents;
+      } catch (e) {
+        return e instanceof Error ? e.message : String(e);
+      }
+    };
+    const write = async (id: string, bytes: Uint8Array) => {
+      await store.update("cards", id, (x) => ((x.bytes = bytes), (x.updatedAt = Date.now())));
+    };
+    const act = (what: () => Promise<void>) => {
+      error.hidden = true;
+      void what().then(renderCards, fail);
+    };
+    const saveRow = (k: LocalCard, save: CardSave) => {
+      const others = cards.filter((o) => o.id !== k.id);
+      const target = h("select", { "aria-label": "Destination card" }, ...others.map((o) => h("option", { value: o.id }, o.name)));
+      const copy = (move: boolean) => () =>
+        act(async () => {
+          const to = others.find((o) => o.id === target.value);
+          const from = k.bytes;
+          const dest = to && image(to);
+          if (!tools || !to || !from || !dest) return;
+          await write(to.id, tools.cardCopy(ps2, from, save.id, dest));
+          if (move) await write(k.id, tools.cardDelete(ps2, from, save.id));
+        });
+      const form = h(
+        "div.copy-form",
+        { hidden: true },
+        ...(others.length
+          ? [target, h("button.ghost.small-button", { onclick: copy(false) }, "Copy"), h("button.ghost.small-button", { onclick: copy(true) }, "Move")]
+          : [h("span.muted.small", {}, "Add another card to copy it to.")]),
+      );
+      return h(
+        "li.save",
+        {},
+        icon(save),
+        h("div.save-name", {}, h("div", {}, save.title || save.id), h("div.muted.small.mono", {}, save.id)),
+        h("span.muted.small.nowrap", {}, size(save.size)),
         h(
+          "div.save-actions",
+          {},
+          h("button.ghost.small-button", { onclick: () => (form.hidden = !form.hidden) }, "Copy or move…"),
+          confirmButton("Delete", () =>
+            act(async () => {
+              if (k.bytes && tools) await write(k.id, tools.cardDelete(ps2, k.bytes, save.id));
+            }),
+          ),
+        ),
+        form,
+      );
+    };
+    cardsList.replaceChildren(
+      ...cards.map((k) => {
+        const what = contents(k);
+        const summary =
+          typeof what === "string"
+            ? what
+            : what && !what.formatted
+              ? "not formatted: a game formats it"
+              : what
+                ? `${what.saves.length} save${what.saves.length === 1 ? "" : "s"}, ${size(what.free)} free of ${size(what.capacity)}`
+                : null;
+        return h(
+          "div.local-card",
+          {},
+          h(
           "div.local-row",
           {},
           h(
@@ -324,8 +451,11 @@ export async function renderLocal(shell: LocalShell, c: Console) {
             },
             "Delete",
           ),
-        ),
-      ),
+          ),
+          summary ? h("div.muted.small", {}, summary) : null,
+          typeof what === "object" && what?.saves.length ? h("ul.saves", {}, ...what.saves.map((s) => saveRow(k, s))) : null,
+        );
+      }),
       ...(cards.length ? [] : [h("p.muted", {}, "No memory card in this browser yet: games save on a blank one, not kept, until you add one.")]),
     );
   };

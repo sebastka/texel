@@ -42,13 +42,25 @@ export interface StartMessage {
  * server one), the memory cards kept in the browser (written back through
  * the page: `card-written`), its save states too (`local-state`). */
 export interface LocalStart {
+  /** The disc's files; a compressed image's one file (`archive`). */
   files: File[];
+  /** A compressed image (CHD, PBP, zip): its tracks are read through the
+   * files module, a zip's deflated ones with their seek indexes (by
+   * track). */
+  archive: LocalArchive | null;
   bios: Uint8Array | null;
   /** The cards' images (null: fresh, or a blank card not kept), and
    * whether each is kept (written back). */
   cards: [Uint8Array | null, Uint8Array | null];
   kept: [boolean, boolean];
   sbi: Uint8Array | null;
+}
+
+export interface LocalArchive {
+  kind: "chd" | "pbp" | "zip";
+  /** Which of its discs. */
+  disc: number;
+  indexes: [number, Uint8Array][];
 }
 
 /** A code enabled (see the core's `cheats`): its lines with its `?` digits

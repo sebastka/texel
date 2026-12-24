@@ -1,5 +1,6 @@
-//! Memory card images, read and edited by the server for the memory card
-//! page: the saves on a card, deleting one, copying one to another card.
+//! Memory card images, read and edited for the memory card pages (the
+//! server's cards, and those kept in a browser, through the WebAssembly
+//! module): the saves on a card, deleting one, copying one to another card.
 //! The PlayStation's cards (`ps1`) are 15 blocks with a directory; the PS2's
 //! (`ps2`) carry a small FAT file system, a save being a directory.
 
@@ -9,7 +10,12 @@ mod sjis;
 
 use serde::Serialize;
 
-use crate::library::Console;
+/// The console a card belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Console {
+    Ps1,
+    Ps2,
+}
 
 /// What is on a card.
 #[derive(Debug, Serialize)]
@@ -67,7 +73,7 @@ impl std::fmt::Display for CardError {
 impl std::error::Error for CardError {}
 
 /// A card as a new one is: the PlayStation's formatted, the PS2's
-/// formatted too (the server formats it, as the console's browser would).
+/// formatted too (formatted here, as the console's browser would).
 pub fn blank(console: Console) -> Vec<u8> {
     match console {
         Console::Ps1 => ps1::formatted(),

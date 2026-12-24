@@ -4,7 +4,6 @@
 mod activity;
 mod api;
 mod auth;
-mod cards;
 mod codes;
 mod dat;
 mod db;

@@ -13,7 +13,7 @@ mod msf;
 mod sbi;
 
 pub use cue::{CueError, parse_cue};
-pub use iso9660::{IsoError, SystemCnf, find_file, read_system_cnf, serial_from_boot_path};
+pub use iso9660::{IsoError, SystemCnf, build_hash, find_file, read_system_cnf, serial_from_boot_path};
 pub use msf::Msf;
 pub use sbi::{SbiError, SubQ, Subchannel};
 

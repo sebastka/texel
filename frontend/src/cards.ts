@@ -10,12 +10,12 @@ import type { Shell } from "./main";
 
 const CONSOLE_NAMES: Record<Console, string> = { ps1: "PlayStation", ps2: "PlayStation 2" };
 
-function size(bytes: number): string {
+export function size(bytes: number): string {
   return bytes >= 1024 * 1024 ? `${(bytes / 1024 / 1024).toFixed(1)} MB` : `${Math.round(bytes / 1024)} KB`;
 }
 
 /** A PlayStation save's icon, animated through its frames. */
-function icon(save: CardSave): HTMLElement {
+export function icon(save: CardSave): HTMLElement {
   const canvas = h("canvas.save-icon", { width: 16, height: 16 });
   const frames = (save.icon ?? []).map((b64) => {
     const bytes = Uint8ClampedArray.from(atob(b64), (c) => c.charCodeAt(0));
@@ -36,7 +36,7 @@ function icon(save: CardSave): HTMLElement {
 }
 
 /** A button that acts on its second click: no dialog boxes. */
-function confirmButton(label: string, run: () => void): HTMLElement {
+export function confirmButton(label: string, run: () => void): HTMLElement {
   const b = h(
     "button.ghost.small-button.danger",
     {

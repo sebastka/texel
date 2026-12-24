@@ -172,26 +172,30 @@ pub async fn refresh(state: &AppState) -> bool {
     }
 }
 
-/// DuckStation's hash of a disc's build: XXH64 (seed 0x4242D00C) of the
-/// boot executable's path, the executable, the primary volume descriptor
-/// and track 1's length; as file names write it (16 hex digits).
-fn build_hash(game: &Game) -> anyhow::Result<String> {
-    let id = crate::library::executable_identity(game)?;
-    let mut h = xxhash_rust::xxh64::Xxh64::new(0x4242_D00C);
-    h.update(id.name.as_bytes());
-    h.update(&id.executable);
-    h.update(&id.descriptor);
-    h.update(&id.track1_sectors.to_le_bytes());
-    Ok(format!("{:016X}", h.digest()))
-}
-
 /// A game's codes: its serial's files, and of those for a build, the one
 /// whose hash is the disc's.
 pub async fn for_game(state: &AppState, game: &Game) -> GameCodes {
-    let db = state.codes.read().await.clone();
     let Some(serial) = game.serial.as_deref().filter(|_| game.console == Console::Ps1) else {
         return GameCodes::default();
     };
+    let g = game.clone();
+    for_serial(state, serial, async move || {
+        tokio::task::spawn_blocking(move || crate::library::build_hash(&g))
+            .await
+            .ok()
+            .and_then(|r| {
+                r.map_err(|e| tracing::warn!(error = %e, "hashing a disc's build failed"))
+                    .ok()
+            })
+    })
+    .await
+}
+
+/// A PlayStation disc's codes from its serial: its serial's files, and of
+/// those for a build, the one whose hash is `build`'s (asked only when
+/// some file names a build: hashing reads the disc's executable).
+pub async fn for_serial(state: &AppState, serial: &str, build: impl AsyncFnOnce() -> Option<String>) -> GameCodes {
+    let db = state.codes.read().await.clone();
     // Texel's own first, then the database's.
     let own = own_patches(serial);
     let mut out = GameCodes {
@@ -202,16 +206,8 @@ pub async fn for_game(state: &AppState, game: &Game) -> GameCodes {
     let Some(entries) = db.index.get(&serial.to_ascii_uppercase()) else {
         return out;
     };
-    // Hashing reads the executable: only when some file names a build.
     let hash = if entries.iter().any(|e| e.hash.is_some()) {
-        let g = game.clone();
-        tokio::task::spawn_blocking(move || build_hash(&g))
-            .await
-            .ok()
-            .and_then(|r| {
-                r.map_err(|e| tracing::warn!(error = %e, "hashing a disc's build failed"))
-                    .ok()
-            })
+        build().await.map(|h| h.to_ascii_uppercase())
     } else {
         None
     };

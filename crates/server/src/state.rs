@@ -460,6 +460,17 @@ impl AppState {
         files.all(|f| f == first).then(|| Sbi::Redump(first.clone()))
     }
 
+    /// Redump's SBI for a PlayStation serial, when every disc with that
+    /// serial has the same one.
+    pub async fn serial_sbi(&self, serial: &str) -> Option<Arc<Vec<u8>>> {
+        let all = self.dats.read().await.clone();
+        let dats = all.get(Console::Ps1);
+        // Names without one too (libretro's for the same disc): skipped.
+        let mut files = dats.serial_names(serial).filter_map(|name| dats.sbi.get(name));
+        let first = files.next()?;
+        files.all(|f| f == first).then(|| first.clone())
+    }
+
     pub async fn identify(&self, game: &Game) -> Identity {
         let all = self.dats.read().await.clone();
         let dats = all.get(game.console);

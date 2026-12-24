@@ -173,6 +173,41 @@ pub fn serial_from_boot_path(boot: &str) -> Option<String> {
     valid.then(|| format!("{prefix}-{digits}"))
 }
 
+/// DuckStation's hash of a disc's build, which picks a game's cheat and
+/// patch files when they differ by build: XXH64 (seed 0x4242D00C) of the
+/// boot executable's path, the executable, the primary volume descriptor
+/// and track 1's length, as file names write it (16 hex digits).
+pub fn build_hash<R: FileReader>(disc: &mut Disc<R>) -> Result<String, IsoError> {
+    let track1 = disc.layout.tracks.first().ok_or(IsoError::NotIso9660)?;
+    let track1_sectors = track1.end - track1.start;
+    let cnf = read_system_cnf(disc)?;
+    // DuckStation's reading of SYSTEM.CNF drops all whitespace.
+    let boot: String = cnf.boot.chars().filter(|c| !c.is_whitespace()).collect();
+    let mut name = boot
+        .strip_prefix("cdrom:")
+        .unwrap_or(&boot)
+        .trim_start_matches(['/', '\\'])
+        .to_owned();
+    if let Some(at) = name.rfind(';') {
+        name.truncate(at);
+    }
+    let (lba, size) = find_file(disc, &name)?;
+    let mut executable = Vec::with_capacity(size as usize);
+    let mut sector = [0u8; DATA_SECTOR_SIZE];
+    for k in 0..size.div_ceil(DATA_SECTOR_SIZE as u32) {
+        disc.read_data(lba + k, &mut sector).map_err(IsoError::Read)?;
+        executable.extend_from_slice(&sector);
+    }
+    executable.truncate(size as usize);
+    disc.read_data(16, &mut sector).map_err(IsoError::Read)?;
+    let mut h = xxhash_rust::xxh64::Xxh64::new(0x4242_D00C);
+    h.update(name.as_bytes());
+    h.update(&executable);
+    h.update(&sector);
+    h.update(&track1_sectors.to_le_bytes());
+    Ok(format!("{:016X}", h.digest()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
