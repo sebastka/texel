@@ -1619,7 +1619,7 @@ PlayStation Store copies of PlayStation games (PS1 Classics, EBOOT.PBP) encrypt 
 
 ## D192. Playing without an account: discs, BIOSes, cards and states in the browser
 
-Everyone signed in to play (D44): friends could join a room with its code, nothing else. TODO item 5: visitors choose their own discs and BIOS files in the browser, their memory cards stay there, the open-source BIOSes are theirs, and they open rooms too. The design is `.reports/UNAUTHENTICATED.md`.
+Everyone signed in to play (D44): friends could join a room with its code, nothing else. TODO item 5: visitors choose their own discs and BIOS files in the browser, their memory cards stay there, the open-source BIOSes are theirs, and they open rooms too.
 
 - **A setting.** Visitors, in the administrators' settings, off by default. Off, nothing changes: the sign-in page, and 401s. On, the sign-in page offers "Play without an account", the header "Your discs", Join and Play together, and three routes answer without a session: the open-source BIOSes' list (`/api/bios/open`) and their bytes, and the catalog (`/api/catalog/{console}/{serial}`: a serial's Redump name and title, nothing of the library).
 - **Your discs.** A page per console, for visitors and users alike: a CUE sheet with its BIN files, or an ISO/BIN/IMG alone, chosen from the computer. The disc never leaves it: the worker reads its files synchronously (`FileReaderSync`) where it fetched the library's ranges, the same `readFile` for both consoles. A disc worker reads its SYSTEM.CNF (`discInfo`, the module's own disc code) for its serial, then its console and its title (the catalog's). It is known by a hash of its files' sizes and their first and last MiB: enough to tell two discs apart and to check a copy, without reading 700 MB.
@@ -1755,7 +1755,7 @@ With WebGPU (on by default), the PlayStation's GPU renderer ran in the emulation
 
 ## D204. PlayStation: cheaper to run, with and without WebGPU
 
-A pass over what the PlayStation costs a frame (.reports/PS1-SPEED.md: our own profile, then ideas from our PS2 emulator and from DuckStation, studied, not ported). Eight ideas, in order of gain for the work; three measured no gain and were dropped (.reports/DEFERRED.md).
+A pass over what the PlayStation costs a frame (our own profile, then ideas from our PS2 emulator and from DuckStation, studied, not ported). Eight ideas, in order of gain for the work; three measured no gain and were dropped (.reports/DEFERRED.md).
 
 - **The drawing worker draws once at 1×** (without WebGPU). With deferral (D89) it drew every primitive twice, for the native VRAM and for the scaled one, the same picture at 1×. Now the two share one VRAM (`Replay`'s `shared`) until something tells them apart (a precise triangle, a rescale), when it is copied. Its time a frame: Spyro the Dragon 2.47 → 1.28 ms, Crash Bandicoot 2.71 → 1.38, Tekken 3 5.21 → 2.66, CTR 3.20 → 1.63, Gran Turismo 2 2.03 → 1.05.
 - **Blocks go straight on into the next one** (`return_call_indirect`, as the IOP's since D151), where the browser has WebAssembly tail calls, while the pending cycles stay before the deadline. The slots now hold the instruction cache's state too.
