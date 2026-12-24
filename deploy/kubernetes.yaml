@@ -71,6 +71,11 @@ spec:
             # - { name: TEXEL_STUN_URLS, value: "stun:turn.example.com:3478" }
             # - name: TEXEL_TURN_URLS
             #   value: "turn:turn.example.com:3478?transport=udp,turns:turn.example.com:5349"
+            # Netplay's voice chat (optional): a LiveKit server, and Texel's
+            # API key there; its secret in the `texel` Secret below as
+            # TEXEL_LIVEKIT_API_SECRET.
+            # - { name: TEXEL_LIVEKIT_URL, value: "wss://livekit.example.com" }
+            # - { name: TEXEL_LIVEKIT_API_KEY, value: texel }
             - name: TEXEL_DATABASE_URL
               valueFrom:
                 secretKeyRef: { name: texel-database, key: url }

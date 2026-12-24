@@ -32,7 +32,7 @@ export interface BarActions {
   setPorts: (ports: Ports) => void;
   setView: (view: SplitView) => void;
   /** Host: the room's rollback and datagrams. */
-  setSettings: (settings: { rollback?: boolean; datagrams?: boolean; direct?: boolean }) => void;
+  setSettings: (settings: { rollback?: boolean; datagrams?: boolean; direct?: boolean; voice?: boolean }) => void;
   say: (text: string) => void;
   leave: () => void;
   /** Hides the bar of a room that ended. */
@@ -75,6 +75,45 @@ const DIRECT_TITLE =
   "Inputs also go straight to the other players (WebRTC), through a relay when no direct path reaches them: " +
   "quicker when players are nearer each other than the server. The server carries everything anyway.";
 
+/** Joining the voice chat, muting, leaving it. */
+function voiceButtons(room: Room): HTMLElement[] {
+  if (!room.voiceOn || !room.voiceAvailable) return [];
+  const v = room.voice;
+  if (!v || v.state === "failed" || v.state === "off") {
+    return [
+      h(
+        "button.ghost.small-button",
+        {
+          disabled: room.voiceAsked,
+          title: "Talk with the others: your microphone, and their voices",
+          onclick: () => {
+            if (v) room.leaveVoice();
+            room.joinVoice();
+          },
+        },
+        room.voiceAsked ? "Joining voice…" : "Join voice",
+      ),
+    ];
+  }
+  if (v.state === "joining") return [h("button.ghost.small-button", { disabled: true }, "Joining voice…")];
+  return [
+    h(
+      "button.ghost.small-button",
+      { title: v.muted ? "Turn your microphone on" : "Turn your microphone off", onclick: () => void v.setMuted(!v.muted) },
+      v.muted ? "Unmute" : "Mute",
+    ),
+    h("button.ghost.small-button", { onclick: () => room.leaveVoice() }, "Leave voice"),
+  ];
+}
+
+/** A member in the voice chat: speaking, muted. */
+function voiceText(room: Room, id: number): string {
+  const v = room.voice;
+  if (!v || !v.members.has(id)) return "";
+  if (v.mutedMembers.has(id)) return " · 🔇 muted";
+  return v.speaking.has(id) ? " · 🔊 speaking" : " · 🎙 in voice";
+}
+
 /** A member's direct connection, after its round trip. */
 const PEER_TEXT: Record<PeerState | "none", string> = {
   none: "",
@@ -94,6 +133,10 @@ function directText(room: Room): Child {
     "; the others get them through the server only.";
   return h("span.muted.small", { title }, ` · direct ${d.open}/${d.total}`);
 }
+
+const VOICE_TITLE =
+  "Voice chat: who wants joins it from the room bar, with their microphone (off: nobody can, and those in it " +
+  "are disconnected).";
 
 const OPPOSITE: Record<Half, Half> = { top: "bottom", bottom: "top", left: "right", right: "left" };
 
@@ -146,7 +189,7 @@ export function roomBar(a: BarActions): RoomBar {
   const viewText = h("span.small");
   const split = h("div.room-split", {}, h("span.muted.small", {}, "Split screen:"), viewSelect, viewText);
   // The room's settings: the host's checkboxes, the others' text.
-  const toggle = (label: string, title: string, key: "rollback" | "datagrams" | "direct") => {
+  const toggle = (label: string, title: string, key: "rollback" | "datagrams" | "direct" | "voice") => {
     const input = h("input", {
       type: "checkbox",
       onchange: (e: Event) => a.setSettings({ [key]: (e.target as HTMLInputElement).checked }),
@@ -162,6 +205,7 @@ export function roomBar(a: BarActions): RoomBar {
   );
   const datagramsToggle = toggle("Datagrams", DATAGRAMS_TITLE, "datagrams");
   const directToggle = toggle("Direct", DIRECT_TITLE, "direct");
+  const voiceToggle = toggle("Voice", VOICE_TITLE, "voice");
   const settingsText = h("span.small");
   const settingsLine = h(
     "div.room-split",
@@ -170,6 +214,7 @@ export function roomBar(a: BarActions): RoomBar {
     rollbackToggle.label,
     datagramsToggle.label,
     directToggle.label,
+    voiceToggle.label,
     settingsText,
   );
   // The chat and the split screen: in the bar (`more`), or docked.
@@ -314,6 +359,7 @@ export function roomBar(a: BarActions): RoomBar {
       h(
         "span.room-actions",
         {},
+        ...voiceButtons(room),
         chatButton,
         h(
           "button.ghost.small-button",
@@ -342,6 +388,7 @@ export function roomBar(a: BarActions): RoomBar {
             {},
             status && !status.playing ? "not in the game" : m.rtt !== null ? `${Math.round(m.rtt)} ms` : "",
             PEER_TEXT[room.peerState(m.id) ?? "none"],
+            voiceText(room, m.id),
           ),
           chips(room, m.id, ports, inGame),
         );
@@ -358,11 +405,15 @@ export function roomBar(a: BarActions): RoomBar {
     directToggle.input.checked = room.directOn;
     directToggle.input.disabled = !room.directAvailable;
     directToggle.label.title = room.directAvailable ? DIRECT_TITLE : `${DIRECT_TITLE} Not offered to this room.`;
-    rollbackToggle.label.hidden = datagramsToggle.label.hidden = directToggle.label.hidden = !room.isHost;
+    voiceToggle.input.checked = room.voiceOn;
+    voiceToggle.input.disabled = !room.voiceAvailable;
+    voiceToggle.label.title = room.voiceAvailable ? VOICE_TITLE : `${VOICE_TITLE} Not offered to this room.`;
+    rollbackToggle.label.hidden = datagramsToggle.label.hidden = directToggle.label.hidden = voiceToggle.label.hidden =
+      !room.isHost;
     settingsText.hidden = room.isHost;
     settingsText.textContent =
       `rollback ${room.rollback ? "on" : "off"}, datagrams ${room.datagramsOn ? "on" : "off"}, ` +
-      `direct ${room.directOn ? "on" : "off"}.`;
+      `direct ${room.directOn ? "on" : "off"}, voice ${room.voiceOn ? "on" : "off"}.`;
     viewText.textContent = !view
       ? "everyone sees the whole screen."
       : inGame?.hidden

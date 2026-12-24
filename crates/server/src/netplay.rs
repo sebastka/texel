@@ -52,7 +52,7 @@ const ALPHABET: &[u8] = b"ABCDEFGHJKMNPQRSTUVWXYZ23456789";
 const CODE_LEN: usize = 6;
 const MAX_ROOMS: usize = 100;
 /// Members of a room, host included.
-const MAX_MEMBERS: usize = 8;
+pub const MAX_MEMBERS: usize = 8;
 const MAX_NAME: usize = 24;
 const MAX_CHAT: usize = 500;
 /// Chat lines kept for members who join later.
@@ -132,8 +132,15 @@ struct Room {
     direct: bool,
     /// Direct connections are offered: the server has STUN or TURN, and the
     /// room was opened by a user, or by a visitor while the administrators'
-    /// `visitors_direct` was on.
+    /// `visitors_rtc` was on.
     direct_offered: bool,
+    /// Voice chat (see `voice`): members who want it join its LiveKit room.
+    /// The host's choice (on at first, where offered); off, the LiveKit
+    /// room is closed.
+    voice: bool,
+    /// Voice chat is offered: the server has a LiveKit server, and the room
+    /// was opened by a user, or by a visitor while `visitors_rtc` was on.
+    voice_offered: bool,
     /// Visitors were allowed when the room was opened: one may take over
     /// a room without a library game.
     visitors: bool,
@@ -149,6 +156,9 @@ struct Member {
     name: String,
     /// Signed in: may become the host.
     registered: bool,
+    /// Gets a TURN login and voice chat: a user, or a visitor who joined
+    /// while `visitors_rtc` was on.
+    rtc: bool,
     tx: mpsc::Sender<Message>,
     /// Opens this member's datagram session (see `webtransport`).
     token: String,
@@ -162,6 +172,7 @@ impl Member {
         Self {
             name,
             registered,
+            rtc: registered,
             tx,
             token: hex::encode(bytes),
             datagrams: None,
@@ -251,6 +262,8 @@ impl Rooms {
             datagrams: true,
             direct: false,
             direct_offered: false,
+            voice: false,
+            voice_offered: false,
             visitors: false,
             by_visitor: false,
             address: None,
@@ -556,12 +569,13 @@ pub async fn host(
     Query(q): Query<JoinQuery>,
     ws: WebSocketUpgrade,
 ) -> Response {
-    let (visitors, visitors_direct) = {
+    let (visitors, visitors_rtc) = {
         let s = state.settings.read().await;
-        (s.visitors, s.visitors_direct)
+        (s.visitors, s.visitors_rtc)
     };
     let registered = viewer.user.is_some();
-    let direct_offered = state.ice.configured() && (registered || visitors_direct);
+    let direct_offered = state.ice.configured() && (registered || visitors_rtc);
+    let voice_offered = state.voice.is_some() && (registered || visitors_rtc);
     if let Some(refused) = refused(&state.rooms, &state.visitor_limits, registered, visitors, client, true) {
         return refused;
     }
@@ -575,7 +589,9 @@ pub async fn host(
                 .find(|c| !rooms.contains_key(c))
                 .expect("an endless iterator");
             let mut members = BTreeMap::new();
-            members.insert(OPENER, Member::new(name, registered, tx));
+            let mut opener = Member::new(name, registered, tx);
+            opener.rtc = registered || visitors_rtc;
+            members.insert(OPENER, opener);
             let room = Room {
                 playing: None,
                 host: OPENER,
@@ -587,12 +603,14 @@ pub async fn host(
                 datagrams: datagrams.is_some(),
                 direct: direct_offered,
                 direct_offered,
+                voice: voice_offered,
+                voice_offered,
                 visitors,
                 by_visitor: !registered,
                 address: if registered { None } else { client },
                 bios_granted: false,
             };
-            let ice = ice_servers(&state, &code, OPENER, &room, registered || visitors_direct);
+            let ice = ice_servers(&state, &code, OPENER, &room, registered || visitors_rtc);
             let _ = room.send(OPENER, text(&welcome(&code, OPENER, &room, datagrams, ice)));
             rooms.insert(code.clone(), room);
             code
@@ -638,6 +656,8 @@ fn welcome(code: &str, you: u8, room: &Room, datagrams: Option<u16>, ice: Value)
         "datagramsAvailable": available,
         "directOn": room.direct,
         "directAvailable": room.direct_offered,
+        "voiceOn": room.voice,
+        "voiceAvailable": room.voice_offered && room.members.get(&you).is_some_and(|m| m.rtc),
         "ice": ice,
     })
 }
@@ -709,7 +729,7 @@ pub async fn join(
         Some(_) => {}
     }
     let datagrams = datagram_port(&state);
-    let visitors_direct = state.settings.read().await.visitors_direct;
+    let visitors_rtc = state.settings.read().await.visitors_rtc;
     ws.max_message_size(MAX_MESSAGE).on_upgrade(move |socket| async move {
         let (tx, rx) = mpsc::channel(QUEUE);
         let name = clean_name(viewer.user.as_ref().map_or(&q.name, |u| &u.name));
@@ -722,8 +742,10 @@ pub async fn join(
             }
             let id = room.next_id;
             room.next_id += 1;
-            room.members.insert(id, Member::new(name.clone(), registered, tx));
-            let ice = ice_servers(&state, &code, id, room, registered || visitors_direct);
+            let mut member = Member::new(name.clone(), registered, tx);
+            member.rtc = registered || visitors_rtc;
+            room.members.insert(id, member);
+            let ice = ice_servers(&state, &code, id, room, registered || visitors_rtc);
             let _ = room.send(id, text(&welcome(&code, id, room, datagrams, ice)));
             let joined = json!({ "type": "joined", "id": id, "name": name, "registered": registered });
             room.broadcast(Some(id), &text(&joined));
@@ -755,6 +777,9 @@ fn leave(state: &AppState, code: &str, id: u8) {
     if room.members.remove(&id).is_none() {
         return;
     }
+    if room.voice_offered && !room.members.is_empty() {
+        voice_left(state, code, id);
+    }
     if id != room.host {
         room.broadcast(None, &text(&json!({ "type": "left", "id": id })));
         tracing::info!(%code, id, "netplay member left");
@@ -770,6 +795,9 @@ fn leave(state: &AppState, code: &str, id: u8) {
         }
         None => {
             room.broadcast(None, &text(&json!({ "type": "closed" })));
+            if room.voice_offered {
+                voice_closed(state, code);
+            }
             rooms.remove(code);
             tracing::info!(%code, "netplay room closed");
         }
@@ -872,7 +900,15 @@ fn route(state: &AppState, code: &str, from: u8, msg: Message) -> Vec<u8> {
                         .map(|()| vec![from])
                         .unwrap_or_default()
                 }
-                Some("settings") => settings(room, from, &obj, datagram_port(state)),
+                Some("settings") => {
+                    let had_voice = room.voice;
+                    let slow = settings(room, from, &obj, datagram_port(state));
+                    if had_voice && !room.voice {
+                        voice_closed(state, code);
+                    }
+                    slow
+                }
+                Some("voice") => voice_request(state, room, code, from),
                 Some("chat") => {
                     let said: String = obj
                         .get("text")
@@ -910,7 +946,7 @@ fn route(state: &AppState, code: &str, from: u8, msg: Message) -> Vec<u8> {
 }
 
 /// The host changes the room's settings (`rollback`, `datagrams`,
-/// `direct`; any may be left out): everyone hears them. Rollback changed during a game
+/// `direct`, `voice`; any may be left out): everyone hears them. Rollback changed during a game
 /// starts a new epoch (members start their sessions again, on the machine
 /// they run). Datagrams turned on: each member is told where to open its
 /// session (when the server listens); off: they are no longer forwarded,
@@ -924,6 +960,7 @@ fn settings(room: &mut Room, from: u8, msg: &serde_json::Map<String, Value>, por
     let rollback = msg.get("rollback").and_then(Value::as_bool).unwrap_or(room.rollback);
     let datagrams = msg.get("datagrams").and_then(Value::as_bool).unwrap_or(room.datagrams) && port.is_some();
     let direct = msg.get("direct").and_then(Value::as_bool).unwrap_or(room.direct) && room.direct_offered;
+    let voice = msg.get("voice").and_then(Value::as_bool).unwrap_or(room.voice) && room.voice_offered;
     if rollback != room.rollback && room.playing.is_some() {
         room.epoch += 1;
     }
@@ -931,6 +968,7 @@ fn settings(room: &mut Room, from: u8, msg: &serde_json::Map<String, Value>, por
     room.rollback = rollback;
     room.datagrams = datagrams;
     room.direct = direct;
+    room.voice = voice;
     let mut slow = room.broadcast(
         None,
         &text(&json!({
@@ -938,6 +976,7 @@ fn settings(room: &mut Room, from: u8, msg: &serde_json::Map<String, Value>, por
             "rollback": rollback,
             "datagrams": datagrams,
             "direct": direct,
+            "voice": voice,
             "epoch": room.epoch,
         })),
     );
@@ -950,6 +989,58 @@ fn settings(room: &mut Room, from: u8, msg: &serde_json::Map<String, Value>, por
         }
     }
     slow
+}
+
+/// A member asks to join the voice chat: the room's LiveKit room is
+/// created (there already: kept), and the member gets its access token
+/// (`{"type": "voice", "url", "token"}`, or `"error"`).
+fn voice_request(state: &AppState, room: &Room, code: &str, from: u8) -> Vec<u8> {
+    let Some(member) = room.members.get(&from) else {
+        return Vec::new();
+    };
+    let voice = state.voice.clone().filter(|_| room.voice && member.rtc);
+    let Some(voice) = voice else {
+        let msg = text(&json!({ "type": "voice", "error": "Voice chat is off in this room." }));
+        return room.send(from, msg).err().map(|()| vec![from]).unwrap_or_default();
+    };
+    let (tx, name, code) = (member.tx.clone(), member.name.clone(), code.to_owned());
+    tokio::spawn(async move {
+        let msg = match voice.create_room(&code).await {
+            Ok(()) => json!({ "type": "voice", "url": voice.url(), "token": voice.member_token(&code, from, &name) }),
+            Err(e) => {
+                tracing::warn!(%code, error = %e, "netplay voice chat: no LiveKit room");
+                json!({ "type": "voice", "error": "The voice chat server could not be reached." })
+            }
+        };
+        let _ = tx.try_send(text(&msg));
+    });
+    Vec::new()
+}
+
+/// Member `id` left room `code`: out of its voice chat too.
+fn voice_left(state: &AppState, code: &str, id: u8) {
+    if let Some(voice) = state.voice.clone() {
+        let code = code.to_owned();
+        tokio::spawn(async move {
+            if let Err(e) = voice.remove(&code, id).await {
+                // Not in the voice chat: nothing to do.
+                tracing::debug!(%code, id, error = %e, "netplay voice chat: not removed");
+            }
+        });
+    }
+}
+
+/// Room `code` closed, or its voice chat was turned off: its LiveKit room
+/// closes, everyone in it disconnected.
+fn voice_closed(state: &AppState, code: &str) {
+    if let Some(voice) = state.voice.clone() {
+        let code = code.to_owned();
+        tokio::spawn(async move {
+            if let Err(e) = voice.delete_room(&code).await {
+                tracing::debug!(%code, error = %e, "netplay voice chat: room not deleted");
+            }
+        });
+    }
 }
 
 /// A `load` message, which `load` handles (it reads the library).
@@ -1083,6 +1174,8 @@ mod tests {
             datagrams: false,
             direct: false,
             direct_offered: false,
+            voice: false,
+            voice_offered: false,
             visitors,
             by_visitor: false,
             address: None,
@@ -1159,6 +1252,15 @@ mod tests {
         );
         settings(&mut r, 0, &obj(json!({ "rollback": true })), None);
         assert!(r.direct, "left out: kept");
+        // Voice: likewise.
+        while rx1.try_recv().is_ok() {}
+        settings(&mut r, 0, &obj(json!({ "voice": true })), None);
+        assert!(!r.voice);
+        r.voice_offered = true;
+        settings(&mut r, 0, &obj(json!({ "voice": true })), None);
+        assert!(r.voice);
+        assert_eq!(read(&mut rx1)["voice"], false);
+        assert_eq!(read(&mut rx1)["voice"], true);
     }
 
     fn member(registered: bool) -> Member {

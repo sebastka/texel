@@ -142,12 +142,13 @@ export async function renderAdmin(shell: Shell, tab: AdminTab) {
           "their games, its bandwidth. Nothing of the library becomes theirs but the open-source BIOSes.",
       ),
       toggle(
-        "visitorsDirect",
-        "Visitors: direct connections",
-        "Rooms opened by visitors offer direct connections (WebRTC: inputs straight between players), and visitors " +
-          "get logins for the TURN relay, whose bandwidth is yours. Off: visitors in users' rooms still connect " +
-          "directly where a path exists (STUN), never through the relay. Needs TEXEL_STUN_URLS or TEXEL_TURN_URLS; " +
-          "rooms opened from now on, members joining from now on.",
+        "visitorsRtc",
+        "Visitors: direct connections and voice chat",
+        "Rooms opened by visitors offer direct connections (WebRTC: inputs straight between players) and voice " +
+          "chat; visitors get logins for the TURN relay, and voice chat in users' rooms. The relay's and the voice " +
+          "server's bandwidth are yours. Off: visitors in users' rooms still connect directly where a path exists " +
+          "(STUN), never through the relay, and without voice. Needs TEXEL_STUN_URLS or TEXEL_TURN_URLS, and " +
+          "TEXEL_LIVEKIT_*; rooms opened from now on, members joining from now on.",
       ),
     );
   };

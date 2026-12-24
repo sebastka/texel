@@ -23,11 +23,12 @@ pub struct Settings {
     /// kept in their browser; they open rooms for such discs too. Nothing
     /// of the library becomes theirs.
     pub visitors: bool,
-    /// Rooms opened by visitors offer direct connections (WebRTC), and
-    /// visitors get TURN logins (the relay's bandwidth is the server's
-    /// owner's). Off: visitors in users' rooms connect directly through
-    /// STUN only.
-    pub visitors_direct: bool,
+    /// Rooms opened by visitors offer direct connections (WebRTC) and voice
+    /// chat, and visitors get TURN logins and voice in users' rooms (the
+    /// relay's and the voice server's bandwidth are the server's owner's).
+    /// Off: visitors in users' rooms connect directly through STUN only,
+    /// without voice.
+    pub visitors_rtc: bool,
 }
 
 impl Settings {

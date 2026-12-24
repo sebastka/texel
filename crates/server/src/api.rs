@@ -127,13 +127,15 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/netplay/host/check", get(crate::netplay::may_host))
         .route("/netplay/rooms/{code}", get(crate::netplay::room))
         .route("/netplay/join/{code}", get(crate::netplay::join));
-    // The page connects to its own origin, and to netplay's datagram
-    // endpoint when the server listens for it (another port: another
-    // origin, which the policy must name).
-    let connect = match datagram_source(&state) {
-        Some(source) => format!("'self' {source}"),
-        None => "'self'".to_owned(),
-    };
+    // The page connects to its own origin, to netplay's datagram endpoint
+    // when the server listens for it (another port: another origin, which
+    // the policy must name), and to the voice chat's LiveKit server.
+    let mut connect = vec!["'self'".to_owned()];
+    connect.extend(datagram_source(&state));
+    if let Some(voice) = &state.voice {
+        connect.extend(voice.origins());
+    }
+    let connect = connect.join(" ");
     let csp = format!(
         "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; \
          img-src 'self' data: blob:; connect-src {connect}; worker-src 'self' blob:; object-src 'none'; \

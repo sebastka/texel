@@ -237,9 +237,10 @@ export interface Settings {
    * and states in their browser, rooms of such discs. (Netplay's rollback
    * and datagrams are each room's, its host's choice.) */
   visitors: boolean;
-  /** Visitors' rooms offer direct connections (WebRTC), and visitors get
-   * TURN logins: the relay's bandwidth is the server's owner's. */
-  visitorsDirect: boolean;
+  /** Visitors' rooms offer direct connections (WebRTC) and voice chat;
+   * visitors get TURN logins, and voice in users' rooms: the relay's and
+   * the voice server's bandwidth are the server's owner's. */
+  visitorsRtc: boolean;
 }
 
 export interface InviteRow {
