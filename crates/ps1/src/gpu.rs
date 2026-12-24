@@ -523,17 +523,21 @@ impl Gpu {
         })
     }
 
+    /// GP0 words, one after the other (a CPU to VRAM transfer's in bulk).
+    pub fn gp0_words(&mut self, mut words: &[u32]) {
+        while let Some((&v, rest)) = words.split_first() {
+            if self.load.is_some() {
+                words = &words[self.load_words(words)..];
+            } else {
+                self.gp0(v);
+                words = rest;
+            }
+        }
+    }
+
     pub fn gp0(&mut self, v: u32) {
-        if let Some(mut t) = self.load.take() {
-            for half in 0..2 {
-                let index = t.i;
-                if let Some((x, y)) = t.next() {
-                    self.write_pixel_masked(x, y, (v >> (16 * half)) as u16, (t.x, t.y, t.w, t.h), index);
-                }
-            }
-            if !t.done() {
-                self.load = Some(t);
-            }
+        if self.load.is_some() {
+            self.load_words(&[v]);
             return;
         }
         if self.polyline.is_some() {
@@ -925,52 +929,76 @@ impl Gpu {
         }
     }
 
-    /// A pixel of a CPU to VRAM transfer (`index` in it, recording).
-    fn write_pixel_masked(&mut self, x: usize, y: usize, v: u16, transfer: (u32, u32, u32, u32), index: u32) {
-        let at = y * VRAM_WIDTH + x;
-        // Deferred: the renderer checks the mask (this VRAM is behind).
-        let skip = !self.defer && self.check_mask && self.vram[at] & 0x8000 != 0;
-        let v = v | (u16::from(self.set_mask) << 15);
-        if self.record {
-            self.mark_dirty([x as i32, y as i32, x as i32, y as i32]);
+    /// The words of the CPU to VRAM transfer under way, as many of `words`
+    /// as it takes (two pixels each): how many. Recording, the pixels go
+    /// to a `Command::Write` (the last one, when this goes on with it).
+    fn load_words(&mut self, words: &[u32]) -> usize {
+        let Some(mut t) = self.load.take() else { return 0 };
+        let first = t.i;
+        let recording = self.record && self.held.is_none();
+        let mut recorded = Vec::new();
+        let mut drawn = None;
+        let mut taken = 0;
+        let mask = u16::from(self.set_mask) << 15;
+        for &v in words {
+            taken += 1;
+            for half in 0..2 {
+                let Some((x, y)) = t.next() else { break };
+                let at = y * VRAM_WIDTH + x;
+                // Deferred: the renderer checks the mask (this VRAM is behind).
+                let skip = !self.defer && self.check_mask && self.vram[at] & 0x8000 != 0;
+                let p = (v >> (16 * half)) as u16 | mask;
+                if self.record {
+                    drawn = Some(union(drawn, [x as i32, y as i32, x as i32, y as i32]));
+                }
+                if recording {
+                    recorded.push(u32::from(p) | (u32::from(skip) << 16));
+                }
+                if self.defer {
+                    self.stale = true;
+                } else if !skip {
+                    self.vram[at] = p;
+                    self.hires_block(x, y, p, true);
+                }
+            }
+            if t.done() {
+                break;
+            }
         }
-        if self.record && self.held.is_none() {
-            let word = u32::from(v) | (u32::from(skip) << 16);
-            let (tx, ty, tw, th) = transfer;
+        if let Some(d) = drawn {
+            self.mark_dirty(d);
+        }
+        if !recorded.is_empty() {
+            let (tx, ty, tw, th) = (t.x, t.y, t.w, t.h);
             if let Some(Command::Write {
                 x,
                 y,
                 w,
                 h,
-                first,
+                first: at,
                 pixels,
                 ..
             }) = self.commands.last_mut()
                 && (*x, *y, *w, *h) == (tx, ty, tw, th)
-                && *first + pixels.len() as u32 == index
+                && *at + pixels.len() as u32 == first
             {
-                pixels.push(word);
+                pixels.extend(recorded);
             } else {
                 self.commands.push(Command::Write {
                     x: tx,
                     y: ty,
                     w: tw,
                     h: th,
-                    first: index,
+                    first,
                     check_mask: self.check_mask,
-                    pixels: vec![word],
+                    pixels: recorded,
                 });
             }
         }
-        if self.defer {
-            self.stale = true;
-            return;
+        if !t.done() {
+            self.load = Some(t);
         }
-        if skip {
-            return;
-        }
-        self.vram[at] = v;
-        self.hires_block(x, y, v, true);
+        taken
     }
 
     fn fill(&mut self, w: &[u32]) {

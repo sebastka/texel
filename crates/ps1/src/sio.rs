@@ -404,12 +404,16 @@ impl Sio {
     }
 
     pub fn tick(&mut self, cycles: u32, irq: &mut Irq) {
+        // The acknowledge's wait: these cycles, or those after a transfer
+        // ending in them (however the peripherals' catching up falls).
+        let mut waited = cycles;
         if let Some((left, resp, ack)) = self.transfer {
             if left > cycles {
                 self.transfer = Some((left - cycles, resp, ack));
             } else {
                 self.transfer = None;
                 self.rx = Some(resp);
+                waited = cycles - left;
                 if ack {
                     self.ack = Some(100);
                 } else {
@@ -418,8 +422,8 @@ impl Sio {
             }
         }
         if let Some(left) = self.ack {
-            if left > cycles {
-                self.ack = Some(left - cycles);
+            if left > waited {
+                self.ack = Some(left - waited);
             } else {
                 self.ack = None;
                 if self.ctrl & 0x1000 != 0 {
@@ -428,5 +432,34 @@ impl Sio {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The acknowledge after a byte comes as long after the transfer's end
+    /// however the cycles are ticked.
+    #[test]
+    fn the_acknowledge_waits_from_the_transfer_end() {
+        let ticked = |ticks: &[u32]| {
+            let mut sio = Sio::new();
+            sio.ctrl = 0x1000;
+            sio.transfer = Some((10, 0xff, true));
+            let mut irq = Irq::default();
+            for &t in ticks {
+                sio.tick(t, &mut irq);
+            }
+            (sio.ack, sio.irq)
+        };
+        assert_eq!(ticked(&[15]), (Some(95), false));
+        assert_eq!(ticked(&[10, 5]), (Some(95), false));
+        assert_eq!(ticked(&[3, 7, 5]), (Some(95), false));
+        // Ending exactly at a tick's end: the whole wait left.
+        assert_eq!(ticked(&[10]), (Some(100), false));
+        assert_eq!(ticked(&[8, 2]), (Some(100), false));
+        assert_eq!(ticked(&[110]), (None, true));
+        assert_eq!(ticked(&[10, 100]), (None, true));
     }
 }

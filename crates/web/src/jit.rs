@@ -30,7 +30,13 @@ pub struct WebBackend {
     shared: Rc<RefCell<Shared>>,
     /// The next module's number.
     next: u32,
+    /// Whether this browser takes WebAssembly's tail calls (blocks then go
+    /// on in one another).
+    tail_calls: bool,
 }
+
+/// A module whose one function tail-calls itself.
+const TAIL_CALL: [u8; 26] = *b"\0asm\x01\0\0\0\x01\x04\x01\x60\0\0\x03\x02\x01\0\x0A\x06\x01\x04\0\x12\0\x0B";
 
 #[derive(Default)]
 struct Shared {
@@ -53,6 +59,7 @@ impl WebBackend {
             imports,
             shared: Rc::default(),
             next: 0,
+            tail_calls: WebAssembly::validate(&Uint8Array::from(&TAIL_CALL[..]).into()).unwrap_or(false),
         })
     }
 }
@@ -99,6 +106,10 @@ impl Backend for WebBackend {
 
     fn release(&mut self, func: u32) {
         self.shared.borrow_mut().free.push(func);
+    }
+
+    fn tail_calls(&self) -> bool {
+        self.tail_calls
     }
 
     fn call(&mut self, func: u32, cpu: &mut Cpu, bus: &mut Bus) -> u32 {

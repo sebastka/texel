@@ -266,10 +266,15 @@ impl System {
                 0
             } else {
                 let pc = self.cpu.pc;
+                // A load in flight (a block left after issuing it: from
+                // I/O, the GTE, in a jump's delay slot) lands now: a block
+                // may start after it, rather than the interpreter running
+                // on to the next jump (always the same places: few blocks).
+                let landing = self.cpu.load.0 != 0;
                 let cycles = self.cpu.step(&mut self.bus);
                 // A block ends after a branch's delay slot; an exception or
                 // an interrupt goes elsewhere.
-                block_start = self.cpu.delay_slot || self.cpu.pc != pc.wrapping_add(4);
+                block_start = landing || self.cpu.delay_slot || self.cpu.pc != pc.wrapping_add(4);
                 cycles
             };
             if compiled {

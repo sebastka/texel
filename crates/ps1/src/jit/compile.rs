@@ -22,6 +22,7 @@
 
 use std::mem::offset_of;
 
+use super::helpers::{CYCLES_MASK, ONLY_LOAD};
 use super::wasm::{self, Code, FuncType, I32, I64, op};
 use super::{JitBus, SLOT_SHIFT, SLOTS, Slot};
 use crate::bus::RAM_PAGE_BITS;
@@ -148,9 +149,9 @@ const DEADLINE: u32 = 47;
 /// Flat: whether the cache is isolated (SR's bit, only an instruction that
 /// ends the block changes it), for stores.
 const ISOLATED: u32 = KIND;
-/// Flat: whether the next block may go on from the way out taken (N, which
-/// PEND says there).
-const GO: u32 = N;
+/// Whether the next block may go on from the way out taken (see
+/// `Emitter::chain`).
+const GO: u32 = 48;
 
 fn reg_local(r: usize) -> u32 {
     REGS + r as u32 - 1
@@ -178,7 +179,9 @@ fn native_writes(i: u32) -> u32 {
         0x00 => 1 << rd,
         0x01 => u32::from((i >> 17) & 0xf == 0x8) << 31,
         0x03 => 1 << 31,
-        0x09..=0x0f | 0x20..=0x25 => 1 << rt,
+        0x09..=0x0f | 0x20..=0x26 => 1 << rt,
+        // MFC2, CFC2: interpreted, their loads taken over (`Class::Load`).
+        0x12 if matches!((i >> 21) & 0x1f, 0 | 2) => 1 << rt,
         _ => 0,
     };
     m & !1
@@ -312,8 +315,8 @@ impl Emitter<'_> {
         }
     }
 
-    /// Flat: leaves where the next block may go on: a jump's destination, or
-    /// the block's end, `after` which no load is in flight.
+    /// Leaves where the next block may go on: a jump's destination, or the
+    /// block's end, `after` which no load is in flight.
     fn leave_on(&mut self, after: After, load: Option<(usize, u32)>) {
         if self.l.slots.is_some() && load.is_none() {
             if let After::Plain { pc } = after {
@@ -324,14 +327,23 @@ impl Emitter<'_> {
         self.leave(after, load);
     }
 
-    /// Flat: the block at NEXT goes on from here, if GO says one may, its
-    /// slot is for that address and its pages' write counts are those its
-    /// code was checked at: what `Jit::call` would do. (No interrupt can
+    /// The block at NEXT goes on from here, if GO says one may, its slot is
+    /// for that address and its pages' write counts are those its code was
+    /// checked at: what `Jit::call` would do (not flat: while the bus's
+    /// deadline is still ahead, as `Jit::run_chained`). (No interrupt can
     /// have come: only what stops a block raises one.)
     fn chain(&mut self) {
         let Some(slots) = self.l.slots else { return };
         let at = |o: usize| slots + o as u32;
-        self.c.local_get(GO).if_();
+        self.c.local_get(GO);
+        if !self.l.flat {
+            self.c
+                .local_get(PEND)
+                .local_get(DEADLINE)
+                .op(op::I32_LT_U)
+                .op(op::I32_AND);
+        }
+        self.c.if_();
         self.c
             .local_get(NEXT)
             .i32_const(SLOT_SHIFT as i32 - 2)
@@ -513,7 +525,7 @@ impl Emitter<'_> {
         self.c.hint(false).if_();
         self.depth += 1;
         let ran = self.ran;
-        self.interpret(i, pc, in_delay, landing, exec, true, 0);
+        self.interpret(i, pc, in_delay, landing, exec, true, 0, None);
         self.ran = ran;
         self.depth -= 1;
         self.c.op(op::END);
@@ -578,6 +590,7 @@ impl Emitter<'_> {
         exec: u32,
         stop: bool,
         bound: u32,
+        adopt: Option<u32>,
     ) {
         let l = self.l;
         // The registers it reads, as the block left them; then those it
@@ -642,12 +655,35 @@ impl Emitter<'_> {
         self.c.local_get(BUS).mem(op::I32_LOAD, 2, l.pending);
         self.c
             .local_get(RET)
-            .i32_const(0x7fff_ffff)
+            .i32_const(CYCLES_MASK)
             .op(op::I32_AND)
             .op(op::I32_ADD)
             .local_set(PEND);
         self.c.local_get(N).i32_const(1).op(op::I32_ADD).local_set(N);
         // The interpreter left the CPU as `step` would.
+        if let Some(local) = adopt {
+            // Out unless it only issued a load (see `helpers::exec`), or
+            // when the deadline may come before the next check; else the
+            // load is the block's, in `local`, landing after the next.
+            self.c
+                .local_get(RET)
+                .i32_const(ONLY_LOAD as i32)
+                .op(op::I32_AND)
+                .op(op::I32_EQZ);
+            self.c
+                .local_get(PEND)
+                .i32_const(bound as i32)
+                .op(op::I32_ADD)
+                .local_get(DEADLINE)
+                .op(op::I32_GE_U)
+                .op(op::I32_OR)
+                .br_if(self.depth);
+            self.c.local_get(CPU).mem(op::I32_LOAD, 2, l.load_val).local_set(local);
+            self.store_cpu(l.load_reg, |c| {
+                c.i32_const(0);
+            });
+            return;
+        }
         if stop {
             self.c.br(self.depth);
             return;
@@ -773,6 +809,13 @@ enum Class {
     Pure,
     /// Through the interpreter; the block stops after it.
     Stop,
+    /// LWC2, SWC2: through the interpreter; the block goes on after them
+    /// when they access RAM or the scratchpad (stores: not its own code).
+    Gte,
+    /// Through the interpreter, issuing a load (MFC2, CFC2, LWL, LWR): the
+    /// block takes the load over and goes on, unless it did more (see
+    /// `Emitter::interpret`); in a delay slot, as `Stop`.
+    Load,
 }
 
 fn class(i: u32) -> Class {
@@ -791,6 +834,8 @@ fn class(i: u32) -> Class {
             let rs = (i >> 21) & 0x1f;
             if rs & 0x10 != 0 || rs == 0x04 || rs == 0x06 {
                 Class::Pure
+            } else if rs == 0 || rs == 2 {
+                Class::Load
             } else {
                 Class::Stop
             }
@@ -798,6 +843,8 @@ fn class(i: u32) -> Class {
         // Loads and stores: in WebAssembly when they hit RAM or the
         // scratchpad, else they stop the block.
         0x20 | 0x21 | 0x23 | 0x24 | 0x25 | 0x28 | 0x29 | 0x2b => Class::Native,
+        0x22 | 0x26 => Class::Load,
+        0x32 | 0x3a => Class::Gte,
         _ => Class::Stop,
     }
 }
@@ -832,12 +879,21 @@ pub fn compile(
                 }
                 let (branch, at) = (words[len], pc.wrapping_add(4 * len as u32));
                 len += 2;
-                let goes_on = conditional(branch) && branch_target(branch, at) != Some(pc) && slot != Some(Class::Stop);
+                let goes_on = conditional(branch)
+                    && branch_target(branch, at) != Some(pc)
+                    && !matches!(slot, Some(Class::Stop | Class::Load))
+                    && !(layout.flat && slot == Some(Class::Gte));
                 if !goes_on {
                     break;
                 }
             }
             Class::Stop => {
+                len += 1;
+                break;
+            }
+            // Flat: as `Stop` (the IOP has no GTE; its blocks do not take
+            // loads over).
+            Class::Gte | Class::Load if layout.flat => {
                 len += 1;
                 break;
             }
@@ -883,7 +939,7 @@ pub fn compile(
     let used = words.iter().fold(0, |m, &i| m | gprs(i));
     let written = words
         .iter()
-        .filter(|&&i| matches!(class(i), Class::Native | Class::Branch))
+        .filter(|&&i| matches!(class(i), Class::Native | Class::Branch | Class::Load))
         .fold(0, |m, &i| m | native_writes(i));
     let mut e = Emitter {
         c: Code::default(),
@@ -956,9 +1012,41 @@ pub fn compile(
         }
         e.fetch(at, icache, hit(k));
         match class {
-            Class::Pure | Class::Stop => {
-                e.interpret(i, at, in_delay, landing, exec, class == Class::Stop, bound[k + 1]);
+            Class::Gte if !layout.flat => {
+                if opcode == 0x3a && ram.is_some() {
+                    e.reg(rs);
+                    e.c.i32_const(imm_se).op(op::I32_ADD).local_set(ADDR);
+                }
+                e.interpret(i, at, in_delay, landing, exec, false, bound[k + 1], None);
                 landing = None;
+                if let (0x3a, Some((lo, hi))) = (opcode, ram) {
+                    // Its own code written: out.
+                    e.c.local_get(ADDR)
+                        .i32_const(0x1fff_ffff)
+                        .op(op::I32_AND)
+                        .i32_const(0x0080_0000)
+                        .op(op::I32_LT_U);
+                    e.c.local_get(ADDR)
+                        .i32_const(layout.ram_mask as i32)
+                        .op(op::I32_AND)
+                        .i32_const(lo as i32)
+                        .op(op::I32_SUB)
+                        .i32_const((hi - lo) as i32)
+                        .op(op::I32_LT_U)
+                        .op(op::I32_AND)
+                        .hint(false)
+                        .if_();
+                    e.depth += 1;
+                    e.leave(after, None);
+                    e.depth -= 1;
+                    e.c.op(op::END);
+                }
+            }
+            Class::Pure | Class::Stop | Class::Load | Class::Gte => {
+                let adopt = (class == Class::Load && !in_delay && rt != 0 && !layout.flat).then_some(LOADED[k % 2]);
+                let stop = matches!(class, Class::Stop | Class::Load | Class::Gte);
+                e.interpret(i, at, in_delay, landing, exec, stop, bound[k + 1], adopt);
+                landing = adopt.map(|local| (rt, local));
             }
             Class::Native => {
                 native += 1;
@@ -1069,9 +1157,30 @@ pub fn compile(
                             e.c.local_set(KIND);
                             e.c.local_get(KIND).op(op::I32_EQZ).if_();
                             e.depth += 1;
-                            e.interpret(i, at, in_delay, landing, exec, true, 0);
-                            e.depth -= 1;
-                            e.c.op(op::END);
+                            // Loads elsewhere: through the interpreter, the
+                            // block taking the load over.
+                            let adopt = (!store && !in_delay && rt != 0).then_some(mine);
+                            e.interpret(i, at, in_delay, landing, exec, true, bound[k + 1], adopt);
+                            if adopt.is_some() {
+                                if idle {
+                                    // I/O changes on its own: no rounds
+                                    // skipped after this one.
+                                    e.c.i32_const(0).local_set(ROUNDS);
+                                }
+                                // Counted by the interpreter: not again below.
+                                e.c.local_get(EXTRA).i32_const(1).op(op::I32_ADD).local_set(RET);
+                                e.c.local_get(PEND).local_get(RET).op(op::I32_SUB).local_set(PEND);
+                                e.c.local_get(CYC)
+                                    .local_get(RET)
+                                    .op(op::I64_EXTEND_I32_U)
+                                    .op(op::I64_SUB)
+                                    .local_set(CYC);
+                                e.c.local_get(N).i32_const(1).op(op::I32_SUB).local_set(N);
+                                e.c.op(op::ELSE);
+                            } else {
+                                e.depth -= 1;
+                                e.c.op(op::END);
+                            }
                             // The offset in RAM or the scratchpad, and its base.
                             e.c.local_get(KIND).i32_const(1).op(op::I32_EQ).if_i32();
                             e.c.local_get(ADDR).i32_const(layout.ram_mask as i32).op(op::I32_AND);
@@ -1144,6 +1253,10 @@ pub fn compile(
                                     .op(op::I32_MUL)
                                     .op(op::I32_ADD)
                                     .local_set(EXTRA);
+                                if adopt.is_some() {
+                                    e.depth -= 1;
+                                    e.c.op(op::END);
+                                }
                                 if rt != 0 {
                                     issued = Some((rt, mine));
                                 }
@@ -1307,6 +1420,9 @@ pub fn compile(
         e.c.local_get(PEND).local_get(START).op(op::I32_SUB).op(op::END);
     } else {
         e.c.local_get(CPU).local_get(CYC).mem(op::I64_STORE, 3, layout.cycles);
+        // (Gone on: what it returns, the instructions it ran, is the last
+        // block's, and none means none of it ran.)
+        e.chain();
         e.c.local_get(N).op(op::END);
     }
     Some(Compiled {
@@ -1330,7 +1446,7 @@ pub fn batch(blocks: &[&Code]) -> Vec<u8> {
             results: &[I32],
         },
     ];
-    let locals: &[(u32, u8)] = &[(2, I32), (1, I64), (11, I32), (31, I32), (1, I32)];
+    let locals: &[(u32, u8)] = &[(2, I32), (1, I64), (11, I32), (31, I32), (2, I32)];
     let funcs: Vec<_> = blocks.iter().map(|&c| (locals, c)).collect();
     wasm::module_of(&types, &funcs, "r3000.block")
 }

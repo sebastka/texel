@@ -388,6 +388,18 @@ impl Cpu {
         (!self.branch && self.load.0 == 0 && self.pc & 3 == 0 && !interrupt).then_some(cause)
     }
 
+    /// After an instruction issuing a load: whether the next would run
+    /// plainly but for the load landing after it (see `plain_start`).
+    pub fn plain_but_load(&self, irq: bool) -> bool {
+        let cause = if irq {
+            self.cause | (1 << 10)
+        } else {
+            self.cause & !(1 << 10)
+        };
+        let interrupt = self.sr & 1 != 0 && (self.sr & cause & 0x700) != 0;
+        self.load.0 != 0 && !self.branch && self.pc & 3 == 0 && !interrupt
+    }
+
     pub fn set_cause(&mut self, cause: u32) {
         self.cause = cause;
     }

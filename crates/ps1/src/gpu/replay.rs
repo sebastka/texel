@@ -32,6 +32,12 @@ pub struct Replay {
     target: (bool, bool),
     /// For the GPU renderer (see `for_gpu`): no scaled VRAM here.
     forward: Option<Forward>,
+    /// Deferred at native resolution, the scaled VRAM is the native one
+    /// (`native` stands for it): primitives are recorded once for both
+    /// (`Command::Target`), and fills, copies and transfers change both
+    /// alike, until a precise triangle, which is drawn into the scaled one
+    /// only (see `unshare`).
+    shared: bool,
 }
 
 /// What a `Replay` for the GPU renderer passes on (see `for_gpu`): the
@@ -58,6 +64,7 @@ impl Replay {
             deferred: false,
             target: (false, true),
             forward: None,
+            shared: false,
         }
     }
 
@@ -117,6 +124,7 @@ impl Replay {
                     if self.forward.is_some() {
                         return;
                     }
+                    self.shared = false;
                     self.hires = vec![0; VRAM_WIDTH * VRAM_HEIGHT * s * s].into_boxed_slice();
                     for y in 0..VRAM_HEIGHT {
                         for x in 0..VRAM_WIDTH {
@@ -130,14 +138,28 @@ impl Replay {
                 | Command::Rect { .. }
                 | Command::Line { .. }
                 | Command::Precise { .. } => {
+                    // Drawn into the scaled VRAM only: it is its own from now.
+                    if self.shared && self.target == (false, true) {
+                        self.unshare();
+                    }
                     for &native in self.targets() {
                         self.draw(c, native);
                     }
                 }
-                Command::Target { native, scaled } => self.target = (*native, *scaled),
+                Command::Target { native, scaled } => {
+                    // The VRAMs part (a precise triangle follows).
+                    if (*native, *scaled) != (true, true) {
+                        self.unshare();
+                    }
+                    self.target = (*native, *scaled);
+                }
                 Command::Deferred { on } => {
+                    if !*on {
+                        self.unshare();
+                    }
                     self.deferred = *on;
                     self.target = (false, true);
+                    self.shared = *on && self.scale == 1 && self.forward.is_none();
                 }
                 Command::Fill { x, y, w, h, color } => {
                     for row in 0..*h {
@@ -165,7 +187,9 @@ impl Replay {
                     let area = (*sx, *sy, *dx, *dy, *w, *h);
                     if self.deferred {
                         let skipped = self.copy_native(area, *check_mask, *set_mask);
-                        self.copy(area, *check_mask, *set_mask, &skipped);
+                        if !self.shared {
+                            self.copy(area, *check_mask, *set_mask, &skipped);
+                        }
                     } else {
                         self.copy(area, *check_mask, *set_mask, skipped);
                     }
@@ -465,19 +489,19 @@ impl Replay {
 
     /// The displayed picture, RGBA8888, into `out`: its size.
     pub fn render_display(&self, d: Display, out: &mut Vec<u8>) -> (usize, usize) {
-        display_rgba(d, self.scale, &self.hires, &self.native, out)
+        display_rgba(d, self.scale, self.scaled(), &self.native, out)
     }
 
     /// The displayed picture as the scaled VRAM holds it (see
     /// `display_15`; `None`: `render_display`).
     pub fn picture<'a>(&'a self, d: Display, wrapped: &'a mut Vec<u16>) -> Option<Picture<'a>> {
-        display_15(d, self.scale, &self.hires, wrapped)
+        display_15(d, self.scale, self.scaled(), wrapped)
     }
 
     /// The VRAMs primitives are drawn into (`Command::Target`), as `raster`
     /// takes them: native first.
     fn targets(&self) -> &'static [bool] {
-        if self.forward.is_some() {
+        if self.forward.is_some() || self.shared {
             return if self.target.0 { &[true] } else { &[] };
         }
         match self.target {
@@ -485,6 +509,20 @@ impl Replay {
             (true, false) => &[true],
             (false, true) => &[false],
             (false, false) => &[],
+        }
+    }
+
+    /// The scaled VRAM as it is (see `shared`).
+    fn scaled(&self) -> &[u16] {
+        if self.shared { &self.native } else { &self.hires }
+    }
+
+    /// The scaled VRAM its own again (see `shared`): the native one, as it
+    /// is.
+    fn unshare(&mut self) {
+        if self.shared {
+            self.hires.copy_from_slice(&self.native);
+            self.shared = false;
         }
     }
 
@@ -530,7 +568,7 @@ impl Replay {
 
     /// A native pixel's block (`masked`: keeping pixels with the mask bit).
     fn block(&mut self, x: usize, y: usize, v: u16, masked: bool) {
-        if self.forward.is_some() {
+        if self.forward.is_some() || self.shared {
             return;
         }
         let s = self.scale;

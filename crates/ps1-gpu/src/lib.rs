@@ -65,6 +65,16 @@ pub struct GpuRenderer {
     /// The adapter's name and backend (empty in browsers).
     pub adapter: String,
     output: Option<Output>,
+    /// The words and jobs buffers, kept from one submission to the next.
+    inputs: std::cell::RefCell<Option<Inputs>>,
+}
+
+/// What `GpuRenderer::run` submits from: the words and jobs (grown when
+/// too small), and the bind group over them and the VRAMs.
+struct Inputs {
+    words: wgpu::Buffer,
+    jobs: wgpu::Buffer,
+    bind: wgpu::BindGroup,
 }
 
 impl GpuRenderer {
@@ -206,6 +216,7 @@ impl GpuRenderer {
             primitives: 0,
             adapter,
             output: None,
+            inputs: std::cell::RefCell::new(None),
         }
     }
 
@@ -410,28 +421,61 @@ impl GpuRenderer {
     /// Encodes and submits dispatches over `words`; then the display
     /// kernel (its job), when given.
     fn run(&self, words: &[u32], dispatches: &[Dispatch], display: Option<(&Dispatch, &wgpu::ComputePipeline)>) {
-        let contents: Vec<u8> = if words.is_empty() {
-            vec![0; 4]
-        } else {
-            words.iter().flat_map(|w| w.to_le_bytes()).collect()
-        };
-        let words = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("words"),
-            contents: &contents,
-            usage: wgpu::BufferUsages::STORAGE,
-        });
         let all: Vec<&Dispatch> = dispatches.iter().chain(display.map(|d| d.0)).collect();
-        let mut jobs = vec![0u8; all.len().max(1) * JOB_STRIDE as usize];
+        let words_size = (4 * words.len()).max(4) as u64;
+        let jobs_size = (all.len().max(1) as u64) * JOB_STRIDE;
+        let mut inputs = self.inputs.borrow_mut();
+        let fits = |i: &Inputs| i.words.size() >= words_size && i.jobs.size() >= jobs_size;
+        if !inputs.as_ref().is_some_and(fits) {
+            *inputs = Some(self.inputs(words_size.next_power_of_two(), jobs_size.next_power_of_two()));
+        }
+        let Some(inputs) = inputs.as_ref() else { return };
+        let mut bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        bytes.resize(words_size as usize, 0);
+        self.queue.write_buffer(&inputs.words, 0, &bytes);
+        let mut jobs = vec![0u8; jobs_size as usize];
         for (k, d) in all.iter().enumerate() {
             for (i, w) in d.job.iter().enumerate() {
                 let at = k * JOB_STRIDE as usize + 4 * i;
                 jobs[at..at + 4].copy_from_slice(&w.to_le_bytes());
             }
         }
-        let jobs = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        self.queue.write_buffer(&inputs.jobs, 0, &jobs);
+        let bind = &inputs.bind;
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("ps1-gpu") });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("ps1-gpu"),
+                timestamp_writes: None,
+            });
+            for (k, d) in all.iter().enumerate() {
+                let pipeline = match display {
+                    Some((_, p)) if k == dispatches.len() => p,
+                    _ => &self.pipelines[d.kernel as usize],
+                };
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, bind, &[(k as u64 * JOB_STRIDE) as u32]);
+                pass.dispatch_workgroups(d.groups.0.max(1), d.groups.1.max(1), 1);
+            }
+        }
+        self.queue.submit([encoder.finish()]);
+    }
+
+    /// Words and jobs buffers of these sizes (bytes), bound.
+    fn inputs(&self, words_size: u64, jobs_size: u64) -> Inputs {
+        let words = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("words"),
+            size: words_size,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let jobs = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("jobs"),
-            contents: &jobs,
-            usage: wgpu::BufferUsages::UNIFORM,
+            size: jobs_size,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
         });
         let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("ps1-gpu"),
@@ -463,25 +507,7 @@ impl GpuRenderer {
                 },
             ],
         });
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("ps1-gpu") });
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("ps1-gpu"),
-                timestamp_writes: None,
-            });
-            for (k, d) in all.iter().enumerate() {
-                let pipeline = match display {
-                    Some((_, p)) if k == dispatches.len() => p,
-                    _ => &self.pipelines[d.kernel as usize],
-                };
-                pass.set_pipeline(pipeline);
-                pass.set_bind_group(0, &bind, &[(k as u64 * JOB_STRIDE) as u32]);
-                pass.dispatch_workgroups(d.groups.0.max(1), d.groups.1.max(1), 1);
-            }
-        }
-        self.queue.submit([encoder.finish()]);
+        Inputs { words, jobs, bind }
     }
 
     /// Renders the displayed picture into `screen` and returns its size: as

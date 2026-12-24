@@ -183,7 +183,8 @@ pub struct Stats {
     pub failed: u64,
     /// Blocks dropped: their code changed.
     pub invalidated: u64,
-    /// Blocks run, and the instructions they ran.
+    /// Blocks run, and the instructions they ran (with tail calls, not
+    /// flat: entered, and the last of each chain's).
     pub runs: u64,
     pub in_blocks: u64,
     /// Of the instructions compiled, those compiled to WebAssembly (the
@@ -228,8 +229,12 @@ pub struct Jit<B: JitBus = Bus> {
     /// there are blocks compiled (else as many as there are places to stop
     /// at; see the EE's `jit`). The caller clears it when it steps on.
     pub natural: bool,
-    /// Where blocks find one another (`JitBus::FLAT`).
+    /// Where blocks find one another: `call` first, and compiled code to
+    /// go on in the next (with tail calls).
     slots: Box<[Slot]>,
+    /// The instruction cache's state the blocks in `slots` were compiled
+    /// for (not flat: they count its cycles; cleared when it changes).
+    slots_icache: bool,
     /// Where compiled code stops, its block not run (`set_stop`).
     stop: Option<u32>,
     pub stats: Stats,
@@ -245,6 +250,7 @@ impl<B: JitBus> Jit<B> {
             this_frame: 0,
             natural: true,
             slots: vec![NO_SLOT; SLOTS].into_boxed_slice(),
+            slots_icache: false,
             stop: None,
             stats: Stats::default(),
         }
@@ -321,7 +327,7 @@ impl<B: JitBus> Jit<B> {
         let count = ((end - pa) / 4).min(MAX_LEN as u32 + 1);
         let words: Vec<u32> = (0..count).map(|k| bus.fetch(pc.wrapping_add(4 * k))).collect();
         let mut layout = Layout::new(cpu, bus);
-        if B::FLAT && self.backend.tail_calls() {
+        if self.backend.tail_calls() {
             layout.slots = Some(self.slots.as_ptr() as usize as u32);
         }
         let icache = bus.icache_enabled();
@@ -390,15 +396,20 @@ impl<B: JitBus> Jit<B> {
         if self.stop == Some(pc) {
             return None;
         }
-        if B::FLAT {
-            let slot = self.slots[slot_of(pc)];
-            if slot.pc == pc {
-                let first = bus.places().ram_writes as u32;
-                let count = |at: u32| bus.ram_writes()[(at - first) as usize / 4];
-                if slot.counts.map(count) == slot.writes {
-                    cpu.set_cause(cause);
+        if !B::FLAT && bus.icache_enabled() != self.slots_icache {
+            self.slots.fill(NO_SLOT);
+            self.slots_icache = bus.icache_enabled();
+        }
+        let slot = self.slots[slot_of(pc)];
+        if slot.pc == pc {
+            let first = bus.places().ram_writes as u32;
+            let count = |at: u32| bus.ram_writes()[(at - first) as usize / 4];
+            if slot.counts.map(count) == slot.writes {
+                cpu.set_cause(cause);
+                if B::FLAT {
                     return Some(self.enter(cpu, bus, slot.func));
                 }
+                return Some(self.counted(cpu, bus, slot.func));
             }
         }
         let entry = self.blocks.get_mut(&pc)?;
@@ -431,29 +442,35 @@ impl<B: JitBus> Jit<B> {
         }
         let func = *func;
         cpu.set_cause(cause);
+        // (Not flat: the cache's state is the slots', checked above.)
+        if *pa != u32::MAX && !code.is_empty() {
+            let places = bus.places();
+            let count = |at: u32| places.ram_writes as u32 + (at & places.ram_mask) / (1 << RAM_PAGE_BITS) * 4;
+            self.slots[slot_of(pc)] = Slot {
+                pc,
+                func,
+                counts: [count(*pa), count(*pa + code.len() as u32 - 1)],
+                writes: now,
+                ..NO_SLOT
+            };
+        }
         if B::FLAT {
-            if *pa != u32::MAX && !code.is_empty() {
-                let places = bus.places();
-                let count = |at: u32| places.ram_writes as u32 + (at & places.ram_mask) / (1 << RAM_PAGE_BITS) * 4;
-                self.slots[slot_of(pc)] = Slot {
-                    pc,
-                    func,
-                    counts: [count(*pa), count(*pa + code.len() as u32 - 1)],
-                    writes: now,
-                    ..NO_SLOT
-                };
-            }
             return Some(self.enter(cpu, bus, func));
         }
+        Some(self.counted(cpu, bus, func))
+    }
+
+    /// Not flat: runs the block `func` (and those it goes on in): whether
+    /// it ran. None run: the deadline may come within the last (see
+    /// `compile`), the interpreter runs it.
+    fn counted(&mut self, cpu: &mut Cpu, bus: &mut B, func: u32) -> bool {
         let n = self.backend.call(func, cpu, bus);
-        // None run: the deadline may come within it (see `compile`), the
-        // interpreter runs them.
         if n == 0 {
-            return Some(false);
+            return false;
         }
         self.stats.runs += 1;
         self.stats.in_blocks += u64::from(n);
-        Some(true)
+        true
     }
 
     /// Flat: runs the block `func`, and those it goes on in: whether any
@@ -550,20 +567,40 @@ fn code_at<B: JitBus>(bus: &B, pa: u32, len: usize) -> Option<&[u8]> {
 pub mod helpers {
     use crate::bus::Bus;
     use crate::cpu::Cpu;
+    use crate::cpu::CpuBus;
 
     /// Runs one instruction of a compiled block through the interpreter, as
     /// `step` would (with the fetch's extra cycles the block worked out):
     /// `instr`, at `pc`; `flags`: bit 0, a taken branch's delay slot; above,
     /// the fetch's extra cycles. The block has set the CPU's pc, next pc,
     /// branch flag, pending load and cycles as `step` would find them.
-    /// Returns the instruction's cycles, with bit 31 set when the block
-    /// must stop after it: an exception, a load issued, or anything beyond
-    /// the CPU (memory other than through the fast paths, coprocessor 0).
+    /// Returns the instruction's cycles (`CYCLES_MASK`), with bit 31 set
+    /// when the block must stop after it: an exception, a load issued, or
+    /// anything beyond the CPU (memory other than through the fast paths,
+    /// coprocessor 0); and `ONLY_LOAD` when it issued a load and did
+    /// nothing else that matters to the block (not in a delay slot, no
+    /// exception, no interrupt to take): the block may take the load over
+    /// and go on.
     pub fn exec(cpu: &mut Cpu, bus: &mut Bus, instr: u32, pc: u32, flags: u32) -> u32 {
+        // LWC2 and SWC2 (see `Class::Gte`): plain in RAM or the scratchpad.
+        let memory = matches!(instr >> 26, 0x32 | 0x3a) && {
+            let addr = cpu
+                .reg(((instr >> 21) & 0x1f) as usize)
+                .wrapping_add(instr as i16 as u32)
+                & 0x1fff_ffff;
+            addr < 0x0080_0000 || addr & !0x3ff == 0x1f80_0000
+        };
         let (cycles, plain) = cpu.step_compiled(bus, instr, pc, flags & 1 != 0, flags >> 1);
-        let stop = !plain || !pure(instr);
-        cycles | (u32::from(stop) << 31)
+        let stop = !plain || !(pure(instr) || memory && cpu.plain_start(bus.irq_active()).is_some());
+        let only_load =
+            !plain && flags & 1 == 0 && cpu.pc == pc.wrapping_add(4) && cpu.plain_but_load(bus.irq_active());
+        cycles | (u32::from(stop) << 31) | if only_load { ONLY_LOAD } else { 0 }
     }
+
+    /// The bits of `exec`'s result counting cycles.
+    pub const CYCLES_MASK: i32 = 0x3fff_ffff;
+    /// `exec`'s bit for an instruction that only issued a load.
+    pub const ONLY_LOAD: u32 = 1 << 30;
 
     /// Instructions that only change the CPU's (and the GTE's) registers:
     /// a block may go on after them.

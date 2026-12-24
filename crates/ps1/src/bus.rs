@@ -448,6 +448,23 @@ impl Bus {
                 write_u32(&mut self.ram, addr as usize, v);
                 addr = addr.wrapping_sub(4) & ram;
             }
+        } else if port == Port::Gpu
+            && !to_ram
+            && step == 4
+            && u64::from(addr) + 4 * u64::from(ch.word_count()) <= self.ram.len() as u64
+        {
+            // To the GPU, in bulk (VRAM transfers: pictures, FMVs' frames).
+            let words: Vec<u32> = self.ram[addr as usize..(addr + 4 * ch.word_count()) as usize]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|w| u32::from_le_bytes(*w))
+                .collect();
+            self.gpu.gp0_words(&words);
+            addr = addr.wrapping_add(4 * ch.word_count());
+            if ch.sync_mode() == 1 {
+                self.dma.channel_mut(port).base = addr & ram;
+            }
         } else {
             let words = ch.word_count();
             for _ in 0..words {
@@ -576,10 +593,13 @@ impl Bus {
             self.irq.raise(Interrupt::Gpu);
         }
         self.timers.tick(cycles, &gpu, &mut self.irq);
-        self.cdrom.tick(cycles, &mut self.irq, &mut self.spu);
+        // The SPU before the CD-ROM: its samples due by now play the CD
+        // audio that came before, not a sector coming in now, however
+        // many it runs at once (see `Spu::next_event`).
         if self.spu.tick(cycles) {
             self.irq.raise(Interrupt::Spu);
         }
+        self.cdrom.tick(cycles, &mut self.irq, &mut self.spu);
         self.sio.tick(cycles, &mut self.irq);
         for port in [Port::MdecOut, Port::CdRom] {
             if self.dma.pending(port) {

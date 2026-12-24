@@ -5,6 +5,9 @@ use std::collections::VecDeque;
 
 pub const SPU_RAM_SIZE: usize = 512 * 1024;
 const CYCLES_PER_SAMPLE: u32 = 768;
+/// The samples `Spu::samples_to_irq` looks ahead, at most: beyond the
+/// bus's longest wait between syncs (`crate::bus::SLICE`).
+const IRQ_HORIZON: u32 = 43;
 /// Output samples kept when nobody drains them (one second, stereo).
 const MAX_OUTPUT: usize = 44_100 * 2;
 
@@ -261,6 +264,10 @@ pub struct Spu {
     /// Saved apart (`crate::Timing`).
     #[serde(skip)]
     pub(crate) capture: u32,
+    /// `samples_to_irq`, while it holds: counted down as samples run,
+    /// forgotten when the CPU or a transfer writes.
+    #[serde(skip)]
+    irq_ahead: std::cell::Cell<Option<u32>>,
 }
 
 impl Default for Spu {
@@ -301,6 +308,7 @@ impl Spu {
             output: Vec::with_capacity(MAX_OUTPUT),
             cd: VecDeque::with_capacity(44_100),
             capture: 0,
+            irq_ahead: std::cell::Cell::new(None),
         }
     }
 
@@ -349,6 +357,7 @@ impl Spu {
     }
 
     pub fn write16(&mut self, off: u32, v: u16) {
+        self.irq_ahead.set(None);
         let off = off - 0xc00;
         if let Some(r) = self.regs.get_mut((off >> 1) as usize) {
             *r = v;
@@ -424,6 +433,7 @@ impl Spu {
     }
 
     pub fn dma_write(&mut self, v: u32) {
+        self.irq_ahead.set(None);
         self.write_ram(v as u16);
         self.write_ram((v >> 16) as u16);
     }
@@ -454,17 +464,90 @@ impl Spu {
         decode_adpcm(&block, &mut voice.hist, &mut voice.buf[3..]);
     }
 
-    /// Advances by `cycles`; returns whether the SPU interrupt fires.
     /// The CPU cycles until the SPU may raise its interrupt (raised, or
-    /// enabled: at the next sample), if it can.
+    /// enabled: at the first sample that may touch its address), if it
+    /// can. Worked out again after every access (see `Bus::next_event`),
+    /// which is all that changes what the samples do to sound RAM.
     pub fn next_event(&self) -> Option<u32> {
         if self.pending_irq {
             Some(1)
         } else if self.control & 0x40 != 0 && !self.irq_flag {
-            Some(CYCLES_PER_SAMPLE - self.frac)
+            let samples = self.irq_ahead.get().unwrap_or_else(|| {
+                let n = self.samples_to_irq();
+                self.irq_ahead.set(Some(n));
+                n
+            });
+            Some(CYCLES_PER_SAMPLE - self.frac + samples * CYCLES_PER_SAMPLE)
         } else {
             None
         }
+    }
+
+    /// How many samples run before the first that may touch the IRQ
+    /// address (0: the next one), up to `IRQ_HORIZON`: the capture buffers'
+    /// writes, and the blocks voices decode, as `sample` will (a voice
+    /// modulated by the one before at its highest pitch: no later than it
+    /// may; a voice whose envelope ends: as if it went on; a block the
+    /// samples may write before it is played, the capture buffers or the
+    /// reverb's work area: its flags unknown, the next one anywhere).
+    fn samples_to_irq(&self) -> u32 {
+        let mut first = IRQ_HORIZON;
+        if self.irq_addr < 0x1000 {
+            first = first.min(((self.irq_addr & 0x3ff) / 2).wrapping_sub(self.capture) & 0x1ff);
+        }
+        let hits = |a: u32| {
+            let a = a & (SPU_RAM_SIZE as u32 - 16);
+            a <= self.irq_addr && self.irq_addr < a + 16
+        };
+        for (i, voice) in self.voices.iter().enumerate() {
+            if voice.phase == Phase::Off {
+                continue;
+            }
+            let step = if i > 0 && self.pmon & (1 << i) != 0 {
+                0x3fff
+            } else {
+                u32::from(voice.pitch.min(0x3fff))
+            };
+            if step == 0 {
+                continue;
+            }
+            let (mut counter, mut addr, mut flags, mut repeat) =
+                (voice.counter, voice.addr, voice.block_flags, voice.repeat);
+            // The samples run before the one decoding the next block.
+            let mut ahead = 0u32;
+            loop {
+                let n = ((28 << 12) - counter).div_ceil(step);
+                let at = ahead + n - 1;
+                if at >= first {
+                    break;
+                }
+                ahead += n;
+                counter = counter + n * step - (28 << 12);
+                let stops = flags & 1 != 0 && flags & 2 == 0;
+                addr = if flags & 1 != 0 {
+                    u32::from(repeat) * 8
+                } else {
+                    addr + 16
+                };
+                if hits(addr) {
+                    first = at;
+                    break;
+                }
+                if stops {
+                    break;
+                }
+                let a = addr as usize & (SPU_RAM_SIZE - 16);
+                if a < 0x1000 || self.control & 0x80 != 0 && a >= usize::from(self.reg(rv::BASE)) * 8 {
+                    first = first.min(at + 1);
+                    break;
+                }
+                flags = self.ram[a + 1];
+                if flags & 4 != 0 {
+                    repeat = (a / 8) as u16;
+                }
+            }
+        }
+        first
     }
 
     pub fn tick(&mut self, cycles: u32) -> bool {
@@ -472,6 +555,7 @@ impl Spu {
         while self.frac >= CYCLES_PER_SAMPLE {
             self.frac -= CYCLES_PER_SAMPLE;
             self.sample();
+            self.irq_ahead.set(self.irq_ahead.get().and_then(|n| n.checked_sub(1)));
         }
         std::mem::take(&mut self.pending_irq)
     }
@@ -749,6 +833,63 @@ mod tests {
         spu.tick(CYCLES_PER_SAMPLE * 40);
         assert_ne!(spu.read16(0xd9c) & 1, 0, "ENDX set");
         assert_eq!(spu.voices[0].phase, Phase::Off);
+    }
+
+    #[test]
+    fn the_interrupt_comes_no_sooner_than_predicted() {
+        let mut checked = 0;
+        let mut far = 0;
+        for irq in [
+            0x1000u32, 0x1010, 0x1030, 0x1060, 0x1070, 0x2000, 0x2030, 0x200, 0xc10, 0x5000,
+        ] {
+            let mut spu = Spu::new();
+            // A loop of eight blocks at 0x1000 (start, repeat at its end),
+            // and a sound of four blocks at 0x2000 ending.
+            for k in 0..8 {
+                spu.ram[0x1000 + 16 * k + 1] = match k {
+                    0 => 4,
+                    7 => 3,
+                    _ => 0,
+                };
+            }
+            spu.ram[0x2000 + 16 * 3 + 1] = 1;
+            spu.write16(0xdaa, 0xc000);
+            for (v, pitch, at) in [
+                (0u32, 0x1000u16, 0x1000u32),
+                (1, 0x2345, 0x1000),
+                (2, 0x0800, 0x2000),
+                (3, 0x3fff, 0x1000),
+            ] {
+                let base = 0xc00 + 16 * v;
+                spu.write16(base + 4, pitch);
+                spu.write16(base + 6, (at / 8) as u16);
+                spu.write16(base + 8, 0x00ff);
+            }
+            // Voice 1 modulated by voice 0.
+            spu.write16(0xd90, 2);
+            spu.write16(0xd88, 0xf);
+            spu.write16(0xda4, (irq / 8) as u16);
+            spu.write16(0xdaa, 0xc040);
+            for _ in 0..3000 {
+                let ahead = (spu.next_event().expect("enabled") - CYCLES_PER_SAMPLE) / CYCLES_PER_SAMPLE;
+                far += u32::from(ahead > 4);
+                for n in 0..=ahead {
+                    let fired = spu.tick(CYCLES_PER_SAMPLE);
+                    assert!(
+                        !fired || n == ahead,
+                        "{irq:#x}: fired {n} samples ahead, predicted {ahead}"
+                    );
+                    if fired {
+                        checked += 1;
+                        // Acknowledged.
+                        spu.write16(0xdaa, 0xc000);
+                        spu.write16(0xdaa, 0xc040);
+                    }
+                }
+            }
+        }
+        assert!(checked > 100, "{checked} interrupts");
+        assert!(far > 1000, "{far} predictions beyond 4 samples");
     }
 
     #[test]

@@ -1735,3 +1735,45 @@ Rooms lagged once a remote player had a controller: much in Tekken 3, little in 
   | 30 ms ± 10, lockstep | 42.5 frames a second | 50 | 50 |
 
   A slower guest was not measured: Chromium's CPU throttling does not reach workers, where the emulator runs. What a correction costs (Node, a fast desktop core): about 3.5 ms a frame run again, so 16 ms for one 4 frames back, the same in both games.
+
+## D203. PlayStation on WebGPU: the GPU in the drawing worker, the native resolution drawn there
+
+With WebGPU (on by default), the PlayStation's GPU renderer ran in the emulation worker, and there was no drawing worker: the emulation worker drew every primitive at native resolution too, which deferred drawing (D89) had taken off it without WebGPU. At 1×, WebGPU was the slower way.
+
+- **Why not just defer.** The GPU reads textures from a native VRAM of its own, which the recorder keeps up to date (an upload of what it drew, before a textured primitive reads it). Deferred, the recorder's VRAM falls behind: it has nothing to send. Only the side that draws the native VRAM can.
+- **The GPU moved to the drawing worker**, which takes the canvas either way: in software it draws both VRAMs and paints the picture; on WebGPU (`Replayer.withGpu`) it draws only the native VRAM, in software, and passes the GPU renderer the commands as recorded without deferral (`Replay::for_gpu`, `take_forwarded`). That means uploads of what it drew before a textured primitive reads them, the same test as the recorder's (`reads_area`, shared). Primitives at native resolution for both VRAMs are set up again for the GPU. Copies and transfers go with the pixels the native mask kept, checked there. The GPU's native VRAM catches up before a rescale and when deferral ends. The emulation worker no longer talks to the GPU. VRAM fetches are answered as before, and what they carry goes to the GPU too, in order. Netplay rooms (no deferral) pass the recording through as it is.
+- **Started early.** The drawing worker starts while the disc and the cards load, and the game starts once it is ready, on the GPU or in software (WebGPU failing there falls back to software). The drawing worker now starts with WebGPU on any number of cores. Without WebGPU, it still needs three or more.
+- **Checked**: a test drawing a scene with deferral, forwarded to a software replay standing in for the GPU, against the recording without deferral, at 1× and 2× (VRAM read back, a texture from what was drawn, a masked copy and transfer). Two deliberate bugs (no upload before textures, masks ignored in transfers) make it fail. The GPU comparison example has a `DEFERRED` mode: Spyro the Dragon for 1,800 frames at 1× and 2×, and Crash Bandicoot for 2,400 at 2×, drawn on the GPU (Vulkan) the same as in software, every second. Also `check-ps1-deferred.mjs` (Spyro the Dragon, 40 s, precise geometry, 1× and 2×). In Chromium on WebGPU, Spyro the Dragon draws right at 1× and 2× and in a room with rollback; the software drawing worker is unchanged.
+- **Measured** in headless Chromium on the development machine's GPU (Radeon RX 6900 XT, ANGLE on EGL), Spyro the Dragon with precise geometry, the same inputs, 20 s each, the emulation worker's time a frame:
+
+  | | Before | After |
+  |---|---|---|
+  | 1× | 4.72 ms (5.21 in a second run) | 3.94 (4.16) |
+  | 2× | 5.35 | 4.17 |
+
+  WebGPU now costs no more than the software drawing worker at 1× (4.24 ms in the same run), and the "Draw with WebGPU" setting only matters for drivers that draw wrongly. In headless Chromium on Linux, ANGLE on Vulkan crashes the GPU process: WebGPU then has no adapter, in pages or in workers.
+
+## D204. PlayStation: cheaper to run, with and without WebGPU
+
+A pass over what the PlayStation costs a frame (.reports/PS1-SPEED.md: our own profile, then ideas from our PS2 emulator and from DuckStation, studied, not ported). Eight ideas, in order of gain for the work; three measured no gain and were dropped (.reports/DEFERRED.md).
+
+- **The drawing worker draws once at 1×** (without WebGPU). With deferral (D89) it drew every primitive twice, for the native VRAM and for the scaled one, the same picture at 1×. Now the two share one VRAM (`Replay`'s `shared`) until something tells them apart (a precise triangle, a rescale), when it is copied. Its time a frame: Spyro the Dragon 2.47 → 1.28 ms, Crash Bandicoot 2.71 → 1.38, Tekken 3 5.21 → 2.66, CTR 3.20 → 1.63, Gran Turismo 2 2.03 → 1.05.
+- **Blocks go straight on into the next one** (`return_call_indirect`, as the IOP's since D151), where the browser has WebAssembly tail calls, while the pending cycles stay before the deadline. The slots now hold the instruction cache's state too.
+- **Fewer blocks end early.** An instruction a block leaves to the interpreter no longer ends it when it only issued a load (`ONLY_LOAD`): the block takes the load in flight over, as its own loads. MFC2, CFC2, LWL and LWR are such loads; LWC2 and SWC2 go on in RAM and the scratchpad (SWC2 still checks for code it overwrites). The IOP's blocks are unchanged.
+- **The SPU's interrupt is predicted.** With it on, the bus's deadline came every sample (768 cycles), so blocks that might cross it ran interpreted. Now the SPU works out the sample where a voice or the capture buffer reaches the interrupt address (walking each voice's ADPCM blocks, loops included), up to 43 samples ahead, and keeps it between samples. A test checks the interrupt never comes sooner than predicted.
+- **Results no longer depend on where the catching up falls.** Predicting the interrupt moved the bus's sync points, which showed two places where results depended on them: the CD-ROM gave the SPU audio before the SPU caught up in the same tick (now the SPU ticks first), and the controller port's acknowledge counted its wait from the tick's start rather than from the transfer's end. Checked: the six games' machine state every second for 70 s, the same with the SPU syncing every sample and with the prediction. Because of the two fixes, games run differently from older builds after about 15 s (timing by a few cycles); save states still load.
+- **FMVs and transfers.** The MDEC's IDCT skips zero coefficients (rounding once), chroma terms are computed once per sample in the same order, and nothing is allocated per command; tests check the transform and the colours against the plain ones. DMA to the GPU goes in bulk, and CPU to VRAM transfers are recorded a batch at a time, the dirty area once per batch.
+- **WebGPU's input buffers are reused** in `ps1-gpu`'s `run()` (grown to the next power of two), rather than new buffers and a bind group for each submit.
+- **Checked**: `check-ps1-compiler.mjs` (six games, 70 s, compiled and interpreted the same), `check-ps1-deferred.mjs` (Spyro the Dragon and Tekken 3, with and without precise geometry), the GPU comparison example (Spyro the Dragon and Crash Bandicoot, 1,500 frames at 2×, with and without deferral, the same on the GPU as in software), `check-ps2-compiler.mjs` (a PS2 BIOS for 30 s: the IOP shares the compiler).
+- **Measured**: the six games in Node on the development machine, in parallel (one core each, so clocks are lower than alone), menus mashed for 60 s then 30 s measured, the emulation worker's time a frame (median of three), before this pass (D203 and the first item already in) and after:
+
+  | | Before | After |
+  |---|---|---|
+  | Spyro the Dragon | 4.72 ms | 4.18 (−11%) |
+  | Tekken 3 | 3.90 | 3.16 (−19%) |
+  | CTR | 5.26 | 4.24 (−19%) |
+  | Crash Bandicoot | 2.82 | 2.30 (−19%) |
+  | Gran Turismo 2 | 4.25 | 4.20 (−1%) |
+  | Final Fantasy VII (intro) | 1.61 | 0.88 (−45%) |
+
+  The drawing's taking and replay measure 2–9% higher after, because the games show other scenes by then (the timing fixes): the same build with the old transfer path measures the same.

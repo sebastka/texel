@@ -398,7 +398,11 @@ async function start(msg: StartMessage) {
     // (the canvas is then that worker's). Started now, while the disc and
     // the cards load.
     const onGpu = msg.webgpu && (await webgpu());
-    if (onGpu || navigator.hardwareConcurrency >= 3) drawerStarted = startDrawer(msg.canvas, onGpu);
+    if (onGpu || navigator.hardwareConcurrency >= 3) {
+      drawerStarted = startDrawer(msg.canvas, onGpu);
+      // Awaited below, once the disc and cards are in (it fails there).
+      drawerStarted.catch(() => {});
+    }
     // The CPU's code compiled to WebAssembly as it runs (it runs exactly as
     // interpreted: netplay peers may differ); interpreted if this browser
     // will not make modules.
