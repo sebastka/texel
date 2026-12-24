@@ -6,6 +6,7 @@
 import { avatar } from "./account-menu";
 import { ApiError, api, type ActivityEntry, type InviteRow, type PlayedGame, type Settings, type UserRow } from "./api";
 import { h } from "./dom";
+import { shownTitle } from "./meta";
 import type { Shell } from "./main";
 
 const when = (secs: number | null) => (secs ? new Date(secs * 1000).toLocaleString() : "—");
@@ -330,7 +331,7 @@ function activitySection(table: (heads: string[], body: HTMLElement) => HTMLElem
       "tr",
       {},
       everyone ? h("td", { "data-label": "User" }, p.user) : null,
-      h("td", { "data-label": "Game" }, p.title ?? p.gameId),
+      h("td", { "data-label": "Game" }, p.title ? shownTitle(p.title) : p.gameId),
       h("td.num", { "data-label": "Times" }, String(p.times)),
       h("td", { "data-label": "Last" }, at(p.last)),
     );

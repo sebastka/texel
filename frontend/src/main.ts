@@ -27,6 +27,7 @@ import {
   preferredBios,
   ps2BiosDescription,
   regionName,
+  shownTitle,
   verifyExplanation,
   verifyState,
   year,
@@ -124,7 +125,7 @@ function renderBar() {
       ? (room.game.local?.title ?? games.find((g) => g.id === room!.game!.game)?.title ?? titles.get(room.game.game) ?? null)
       : null;
     const here = playerEpoch !== null && playerEpoch === room.epoch;
-    bar.render({ room, net: here ? roomNet : null, title, here });
+    bar.render({ room, net: here ? roomNet : null, title: title && shownTitle(title), here });
   } else bar.render(roomEnded ? { ended: roomEnded } : null);
   for (const b of document.querySelectorAll<HTMLElement>(".open-room")) b.hidden = !!room;
   onRoomChange?.();
@@ -544,7 +545,7 @@ function firmwareTable(list: Firmware[]) {
 }
 
 function cover(g: Game, kind: "boxart" | "title" | "snap" = "boxart", cls = "cover") {
-  const fallback = h("div.cover-fallback", {}, kind === "boxart" ? g.title : "");
+  const fallback = h("div.cover-fallback", {}, kind === "boxart" ? shownTitle(g.title) : "");
   // A disc from this computer: its serial's, from the catalog.
   if (isLocal(g) && !g.serial) return fallback;
   const src = isLocal(g) ? api.catalogImage(g.console, g.serial!, kind) : image(g.id, kind);
@@ -667,7 +668,7 @@ function sortValue(g: GameListItem, key: SortKey): string {
 function matches(g: GameListItem, needle: string): boolean {
   if (!needle) return true;
   const d = g.details;
-  const hay = [g.title, g.serial ?? "", ...g.tags, ...(d?.genres ?? []), ...(d?.developers ?? []), ...(d?.publishers ?? []), year(d?.releaseDate)];
+  const hay = [g.title, shownTitle(g.title), g.serial ?? "", ...g.tags, ...(d?.genres ?? []), ...(d?.developers ?? []), ...(d?.publishers ?? []), year(d?.releaseDate)];
   return hay.some((s) => s.toLowerCase().includes(needle));
 }
 
@@ -917,7 +918,7 @@ function gameRow(g: GameListItem) {
     h(
       "td",
       {},
-      h("a.game-title", { href }, g.title),
+      h("a.game-title", { href }, shownTitle(g.title)),
       tags.other.length || g.discs.length
         ? h(
             "span.small-tags",
@@ -1000,7 +1001,7 @@ async function renderGame(id: string) {
       h(
         "div.game-main",
         {},
-        h("h1", {}, g.title),
+        h("h1", {}, shownTitle(g.title)),
         g.serial ? h("div.serial", {}, g.serial) : null,
         d?.tagline ? h("p.tagline", {}, `${d.tagline[0]?.toUpperCase()}${d.tagline.slice(1)}`) : null,
         h(
@@ -1140,7 +1141,7 @@ async function renderLocalGame(hash: string) {
       h(
         "div.game-main",
         {},
-        h("h1", {}, g.title),
+        h("h1", {}, shownTitle(g.title)),
         g.serial ? h("div.serial", {}, g.serial) : null,
         det?.tagline ? h("p.tagline", {}, `${det.tagline[0]?.toUpperCase()}${det.tagline.slice(1)}`) : null,
         h(
@@ -1801,7 +1802,7 @@ function renderPlayer(id: string, biosId: string, roomGame = false, cards: Slots
   stopPlayer();
   const game = games.find((g) => g.id === id);
   const bios = biosList.find((b) => b.id === biosId);
-  if (game) document.title = `${game.title} · Texel`;
+  if (game) document.title = `${shownTitle(game.title)} · Texel`;
   if (game?.console === "ps2") {
     renderConsole(biosId, game, cards, roomGame);
     return;
@@ -2085,8 +2086,8 @@ function renderPlayer(id: string, biosId: string, roomGame = false, cards: Slots
     async (g) => {
       // A guest without an account has no library to name the game from.
       if (!now.textContent) {
-        now.textContent = g.title;
-        document.title = `${g.title} · Texel`;
+        now.textContent = shownTitle(g.title);
+        document.title = `${shownTitle(g.title)} · Texel`;
       }
       if (player !== started) return;
       if (guest && room) {
@@ -2120,7 +2121,7 @@ function renderConsole(biosId: string, game?: Game, cards: Slots | null = null, 
   const platform: Console = game?.console ?? bios?.console ?? "ps2";
   shownConsole = platform;
   const consoleName = platform === "ps1" ? "PlayStation" : "PlayStation 2";
-  document.title = `${game ? game.title : consoleName} · Texel`;
+  document.title = `${game ? shownTitle(game.title) : consoleName} · Texel`;
   const guest = roomGame && !!room && !room.isHost;
   const status = h("span.status", {}, "Starting…");
   const screen = h("div.screen");
@@ -2157,7 +2158,7 @@ function renderConsole(biosId: string, game?: Game, cards: Slots | null = null, 
   const quit =
     guest && !me ? null : h("a.button.ghost", { href: guest ? `#/games/${platform}` : game ? `#/game/${game.id}` : `#/bios/${platform}` }, "Quit");
   app.replaceChildren(
-    header(null, h("span.now", {}, game ? game.title : bios ? biosName(bios) : consoleName)),
+    header(null, h("span.now", {}, game ? shownTitle(game.title) : bios ? biosName(bios) : consoleName)),
     h(
       "main.player",
       {},
@@ -2440,7 +2441,7 @@ async function renderLocalPlayer(disc: LocalDisc, files: DiscFiles, roomGame: bo
   files.sbi ??= disc.sbi ?? null;
   const platform = disc.console;
   shownConsole = platform;
-  document.title = `${disc.title} · Texel`;
+  document.title = `${shownTitle(disc.title)} · Texel`;
   const guest = roomGame && !!room && !room.isHost;
   const choice = roomBios ?? (await biosFor({ libraryBios: libraryBiosOf }, disc));
   if (!choice) {
@@ -2510,7 +2511,7 @@ async function renderLocalPlayer(disc: LocalDisc, files: DiscFiles, roomGame: bo
   };
   const quit = h("a.button.ghost", { href: guest ? "#/room" : `#/game/local-${disc.hash}` }, "Quit");
   app.replaceChildren(
-    header("games", h("span.now", {}, disc.title)),
+    header("games", h("span.now", {}, shownTitle(disc.title))),
     h(
       "main.player",
       {},
@@ -2695,7 +2696,7 @@ function renderRoomLocal(game: RoomGame & { local: LocalIdentity }) {
     h(
       "main.join",
       {},
-      h("h1", {}, id.title ?? "The room's disc"),
+      h("h1", {}, id.title ? shownTitle(id.title) : "The room's disc"),
       id.serial ? coverImage(id.console, id.serial) : null,
       h(
         "p.muted",

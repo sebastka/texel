@@ -45,6 +45,13 @@ const TAG_NOTES: Record<string, string> = {
   Proto: "A prototype.",
 };
 
+/** A title as shown: Redump's "Sims, The - Bustin' Out" reads "The Sims -
+ * Bustin' Out". Sorting keeps Redump's, under S. */
+const ARTICLE = /^(.+?), (The|A|An|Le|La|Les|L'|Der|Die|Das|El|Los|Las|Il|Lo|Gli|De|Het)(?= - |$)/;
+export function shownTitle(title: string): string {
+  return title.replace(ARTICLE, (_, rest: string, article: string) => `${article}${article.endsWith("'") ? "" : " "}${rest}`);
+}
+
 export interface Tags {
   regions: string[];
   languages: string[];
