@@ -3,7 +3,7 @@ import "./style.css";
 import { applyTheme, cachedTheme, modeToggle, themeOf } from "./theme";
 import { renderAccount, renderRegister, renderSignIn } from "./account";
 import { accountMenu } from "./account-menu";
-import { renderAdmin } from "./admin";
+import { parseAdminTab, renderAdmin } from "./admin";
 import { api, gameRegion, image, type Bios, type Console, type Firmware, type Game, type GameDetail, type GameListItem, type SaveState, type User } from "./api";
 import { renderCards } from "./cards";
 import { codesPanel } from "./codes";
@@ -2472,7 +2472,7 @@ function route() {
     void renderCards(shell, shownConsole, owner);
   } else if (view === "admin") {
     stopPlayer();
-    void renderAdmin(shell);
+    void renderAdmin(shell, parseAdminTab(id));
   } else if (view === "account") {
     stopPlayer();
     renderAccount(shell);

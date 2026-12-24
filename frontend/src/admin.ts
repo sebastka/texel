@@ -1,7 +1,7 @@
-// Administration: invitations (tokens handed over to friends, who type
-// them when registering), users (reset tokens, deletion, their memory
-// cards), what they do (the activity log, the games they play), and
-// features still being tried out (the server's settings).
+// Administration, in three tabs: users (invitations, tokens handed over
+// to friends, who type them when registering; users' reset tokens,
+// deletion, memory cards), settings (the server's, for everyone), and
+// activity (the log, the games played).
 
 import { avatar } from "./account-menu";
 import { ApiError, api, type ActivityEntry, type InviteRow, type PlayedGame, type Settings, type UserRow } from "./api";
@@ -79,7 +79,17 @@ function tokenBox(token: string, what: string): HTMLElement {
   );
 }
 
-export async function renderAdmin(shell: Shell) {
+/** The administration's tabs: `#/admin/<tab>`. */
+const TABS = [
+  { id: "users", name: "Users" },
+  { id: "settings", name: "Settings" },
+  { id: "activity", name: "Activity" },
+] as const;
+export type AdminTab = (typeof TABS)[number]["id"];
+
+export const parseAdminTab = (s: string | undefined): AdminTab => TABS.find((t) => t.id === s)?.id ?? "users";
+
+export async function renderAdmin(shell: Shell, tab: AdminTab) {
   const me = shell.me();
   if (me?.role !== "admin") {
     shell.app.replaceChildren(shell.header("admin"), h("main.page", {}, h("p.error", {}, "For administrators.")));
@@ -207,13 +217,15 @@ export async function renderAdmin(shell: Shell) {
       ),
     );
 
+  /** Reloads the shown tab's lists. */
   async function refresh() {
     try {
-      const [invites, users, settings] = await Promise.all([api.invites(), api.users(), api.settings()]);
-      invitesBody.replaceChildren(...invites.map(inviteRow));
-      usersBody.replaceChildren(...users.map(userRow));
-      renderFeatures(settings);
-      activity.users(users);
+      if (tab === "users") {
+        const [invites, users] = await Promise.all([api.invites(), api.users()]);
+        invitesBody.replaceChildren(...invites.map(inviteRow));
+        usersBody.replaceChildren(...users.map(userRow));
+      } else if (tab === "settings") renderFeatures(await api.settings());
+      else activity.users(await api.users());
     } catch (e) {
       fail(e);
     }
@@ -224,13 +236,8 @@ export async function renderAdmin(shell: Shell) {
 
   const activity = activitySection(table, fail);
 
-  shell.app.replaceChildren(
-    shell.header("admin"),
-    h(
-      "main.page",
-      {},
-      h("div.page-head", {}, h("h1", {}, "Administration")),
-      error,
+  const sections: Record<AdminTab, (HTMLElement | null)[]> = {
+    users: [
       h("h2", {}, "Invitations"),
       h(
         "p.muted",
@@ -263,7 +270,17 @@ export async function renderAdmin(shell: Shell) {
           "Deleting a user deletes their memory cards and save states.",
       ),
       table(["Name", "Signs in with", "Since", "Last seen", "Memory cards", ""], usersBody),
-      h("h2", {}, "Activity"),
+    ],
+    settings: [
+      h(
+        "p.muted",
+        {},
+        "For everyone, saved as soon as they change. Netplay's rollback and datagrams are each room's: its host " +
+          "chooses them in the room bar.",
+      ),
+      features,
+    ],
+    activity: [
       h(
         "p.muted",
         {},
@@ -271,13 +288,21 @@ export async function renderAdmin(shell: Shell) {
           "to someone else's). What games write to their cards as they save is not listed. Kept a year.",
       ),
       activity.element,
-      h("h2", {}, "Features"),
-      h("p.muted", {}, "Features still being tried out: off until turned on here, for everyone."),
-      features,
+    ],
+  };
+  const tabs = h(
+    "nav.subtabs",
+    { "aria-label": "Administration" },
+    ...TABS.map(({ id, name }) =>
+      h(`a.subtab${id === tab ? ".active" : ""}`, { href: `#/admin/${id}`, ...(id === tab ? { "aria-current": "page" } : {}) }, name),
     ),
   );
+  shell.app.replaceChildren(
+    shell.header("admin"),
+    h("main.page", {}, h("div.page-head", {}, h("h1", {}, "Administration")), tabs, error, ...sections[tab]),
+  );
   await refresh();
-  await activity.load();
+  if (tab === "activity") await activity.load();
 }
 
 /** The activity log and the games played, of everyone or of a user. */
