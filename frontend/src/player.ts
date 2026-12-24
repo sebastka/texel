@@ -466,7 +466,12 @@ export class Player {
   /** A SingStar disc: the microphone recorded into `ring` once the user
    * allows it (the adapter is plugged in, silent, until then). */
   private listen(audio: AudioContext, ring: SharedArrayBuffer) {
-    const constraints = { audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } };
+    // Two channels where the device has them (SingStar's own adapter: left
+    // the first player's microphone, right the second's); browsers may mix
+    // to one otherwise.
+    const constraints = {
+      audio: { channelCount: { ideal: 2 }, echoCancellation: false, noiseSuppression: false, autoGainControl: false },
+    };
     void navigator.mediaDevices
       ?.getUserMedia(constraints)
       .then((stream) => {
