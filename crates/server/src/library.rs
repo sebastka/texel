@@ -763,6 +763,12 @@ fn scan_games(console: Console, dir: &Path, index_dir: &Path, dats: &crate::dat:
         };
         let discs = match opened {
             Ok(d) => d,
+            // Known, and not playable: listed, with why (its page says).
+            Err(e) if e.downcast_ref::<images::Refused>().is_some() => {
+                tracing::info!(file = %path.display(), why = %e, "listed, not playable");
+                games.push(refused_game(console, rel, e.to_string()));
+                continue;
+            }
             Err(e) => {
                 tracing::warn!(file = %path.display(), error = %e, "unreadable image, ignored");
                 continue;
@@ -991,6 +997,24 @@ pub fn executable_identity(game: &Game) -> anyhow::Result<ExecutableIdentity> {
     })
 }
 
+/// A file the library lists without playing it (`images::Refused`): no
+/// image files, the reason as its error.
+fn refused_game(console: Console, rel: String, why: String) -> Game {
+    Game {
+        id: short_id(&rel),
+        console,
+        rel,
+        cue: None,
+        serial: None,
+        volume_id: None,
+        error: Some(why),
+        sbi: None,
+        overrides: None,
+        overrides_error: None,
+        files: Vec::new(),
+    }
+}
+
 fn make_game(console: Console, rel: String, cue: Option<String>, layout: Layout, files: Vec<GameFile>) -> Game {
     let mut game = Game {
         id: short_id(&rel),
@@ -1069,6 +1093,34 @@ mod tests {
             lib.games.iter().find(|g| g.rel == "games/other.iso").unwrap().id,
             short_id("games/other.iso")
         );
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// A PlayStation Store PBP is listed, not playable, with why; a file
+    /// that is not a PBP at all is left out.
+    #[test]
+    fn store_pbps_are_listed_with_why() {
+        let base = std::env::temp_dir().join(format!("texel-storepbp-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let mut pbp = vec![0u8; 0x28];
+        pbp[..4].copy_from_slice(b"\0PBP");
+        pbp[36..40].copy_from_slice(&0x28u32.to_le_bytes());
+        let mut img = vec![0xA5u8; 0x10_0000];
+        img[..12].copy_from_slice(b"PSISOIMG0000");
+        pbp.extend(img);
+        std::fs::write(base.join("Store Game.pbp"), pbp).unwrap();
+        std::fs::write(base.join("broken.pbp"), b"not a PBP").unwrap();
+        let root = Root {
+            console: Console::Ps1,
+            bios: Vec::new(),
+            games: vec![base.clone()],
+        };
+        let lib = scan(&[root], &base.join("index"), &crate::dat::AllDats::default());
+        assert_eq!(lib.games.len(), 1);
+        let g = &lib.games[0];
+        assert_eq!(g.rel, "games/Store Game.pbp");
+        assert!(g.files.is_empty());
+        assert_eq!(g.error.as_deref(), Some(images::STORE_PBP));
         std::fs::remove_dir_all(&base).unwrap();
     }
 

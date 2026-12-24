@@ -85,7 +85,7 @@ The deployment is private and sits behind an authenticating ingress, which is be
 
 ## D11. Compressed images are decompressed by the server
 
-CHD (through the `chd` crate) and PBP (read directly: blocks of 16 raw sectors, deflated) are turned into virtual BIN files and a generated CUE sheet. The browser sees every format the same way, and stays small: no decompressors in the WebAssembly module. The server keeps a few containers open, with their last decompressed hunk or block. Encrypted PBPs (from the PlayStation Store) are refused.
+CHD (through the `chd` crate) and PBP (read directly: blocks of 16 raw sectors, deflated) are turned into virtual BIN files and a generated CUE sheet. The browser sees every format the same way, and stays small: no decompressors in the WebAssembly module. The server keeps a few containers open, with their last decompressed hunk or block. Encrypted PBPs (from the PlayStation Store) are refused (D191).
 
 ## D12. Discs are changed through the lid
 
@@ -1603,3 +1603,12 @@ SingStar's discs need their USB adapter (two microphones): the newer ones say "S
 - **Samples in states.** The samples the host gave the adapter and the game did not take yet, their rate and the resampler's place are saved (state format 13): without them, a member starting from the host's state sang a little differently and drifted apart. Older states load with none queued.
 - **Two devices.** The page records up to two microphones, chosen in a Microphones panel on SingStar discs (remembered in the browser): with two, each is mixed to one channel, the first player's on the left, the second's on the right; with one, its channels as they are (SingStar's own adapter, a stereo device, keeps its two apart), one channel singing for both.
 - **Checks.** `scripts/check-ps2-netplay.mjs` runs three members in the module with their sessions, messages relayed as the server does and half the datagrams lost: the host from a state, a guest joining at once, another halfway while the host runs on; two sing a tone each. Jak and Daxter and SingStar (mid-song) for 20 s: every check the same. With a frame run twice on purpose (`BREAK=1`), the checks see it, the member asks for the host's state, and the room is the same again. The tones change the game's state (a silent run differs), so the samples arrive.
+
+## D191. PlayStation Store PBPs: listed with why, not decrypted
+
+PlayStation Store copies of PlayStation games (PS1 Classics, EBOOT.PBP) encrypt their discs' headers: the table of contents and the blocks' index (the blocks themselves are only deflated). The server refused them with a line in its log, and the library left them out without a word; the TOC check could also have let an encrypted header through as a garbled disc.
+
+- **Not decrypted.** Undoing the encryption takes Sony's keys (the PSP's crypto engine's, then a key per game from the file's header): DRM circumvention, with the keys in the source. Texel does not carry them, nor code meant for keys an administrator would supply.
+- **Listed, with why.** A PBP the server recognises but cannot play (`images::Refused`) is a game of the library without image files, its reason as its error: its page says it is unreadable and why, and Play is off. A PlayStation Store copy: "Convert it to a disc image (CUE/BIN or CHD) with a tool of your choice, and add that instead". A PSP game (NPUMDIMG) and a PSP program (nothing after its executable) say so. A file that is not a PBP stays out, as before.
+- **Recognised.** A disc's TOC must be one: BCD addresses, tracks numbered from 1, the first at the disc's start, the lead-out after the last; a multi-disc table must point at discs' headers. Encrypted bytes fail these.
+- **Checks.** Tests of the refusals (an encrypted-looking header, an empty TOC, a multi-disc table pointing elsewhere, a PSP game and program, not a PBP) and of the library listing a Store copy with its reason; the Popstation-style round trip still reads.

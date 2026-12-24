@@ -233,33 +233,81 @@ fn bcd(v: u8) -> u32 {
     u32::from((v >> 4) * 10 + (v & 0xf))
 }
 
+/// A file the library recognises but cannot play, and why: listed as a
+/// game that does not start, with the reason on its page (rather than
+/// left out without a word).
+#[derive(Debug)]
+pub struct Refused(pub &'static str);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// A PlayStation Store copy: its discs' headers (the table of contents,
+/// the blocks' index) are encrypted. Undoing that takes Sony's keys,
+/// which Texel does not carry (D191).
+pub const STORE_PBP: &str = "it is a PlayStation Store copy, whose disc is encrypted: Texel does not undo that. \
+     Convert it to a disc image (CUE/BIN or CHD) with a tool of your choice, and add that instead";
+
 /// The PSISOIMG headers of a PBP: one per disc.
 fn pbp_discs(file: &mut File) -> anyhow::Result<Vec<u64>> {
     let mut header = [0u8; 40];
     file.read_exact(&mut header)?;
     ensure!(&header[..4] == b"\0PBP", "not a PBP file");
     let psar = u64::from(read_u32(&header, 36));
+    let len = file.metadata()?.len();
+    // Programs for the PSP itself have nothing after their executable.
+    if psar + 16 > len {
+        return Err(Refused("it is a PSP program, without a PlayStation disc").into());
+    }
     let mut magic = [0u8; 16];
     file.seek(SeekFrom::Start(psar))?;
     file.read_exact(&mut magic)?;
     if &magic[..12] == b"PSISOIMG0000" {
         return Ok(vec![psar]);
     }
-    ensure!(
-        &magic == b"PSTITLEIMG000000",
-        "unsupported PBP: encrypted (from the PlayStation Store), or not a PlayStation game"
-    );
+    if &magic[..8] == b"NPUMDIMG" {
+        return Err(Refused("it is a PSP game, not a PlayStation one").into());
+    }
+    if &magic != b"PSTITLEIMG000000" {
+        return Err(Refused("it is not a PlayStation game for the PSP (no disc in it)").into());
+    }
     let mut table = [0u8; 20];
     file.seek(SeekFrom::Start(psar + 0x200))?;
     file.read_exact(&mut table)?;
-    Ok((0..5)
+    let discs: Vec<u64> = (0..5)
         .map(|i| read_u32(&table, i * 4))
         .filter(|&o| o != 0)
         .map(|o| psar + u64::from(o))
-        .collect())
+        .collect();
+    // Each disc starts with its own header; an encrypted table points
+    // anywhere.
+    for &base in &discs {
+        let mut magic = [0u8; 12];
+        let ok = base + 12 <= len
+            && file.seek(SeekFrom::Start(base)).is_ok()
+            && file.read_exact(&mut magic).is_ok()
+            && &magic == b"PSISOIMG0000";
+        if !ok {
+            return Err(Refused(STORE_PBP).into());
+        }
+    }
+    Ok(discs)
+}
+
+/// A TOC entry's address as BCD minutes, seconds, frames, if they are BCD.
+fn bcd_msf(m: u8, s: u8, f: u8) -> Option<u32> {
+    let valid = |v: u8| v >> 4 < 10 && v & 0xf < 10;
+    (valid(m) && valid(s) && valid(f)).then(|| (bcd(m) * 60 + bcd(s)) * 75 + bcd(f))
 }
 
 /// Reads a disc's TOC and returns its CUE sheet (one file, `name`) and size.
+/// A TOC that is not one (not BCD, no first track at the start, tracks
+/// missing) is an encrypted header: a PlayStation Store copy's.
 fn pbp_toc(file: &mut File, base: u64, name: &str) -> anyhow::Result<(String, u32)> {
     let mut toc = [0u8; 1020];
     file.seek(SeekFrom::Start(base + 0x800))?;
@@ -268,18 +316,23 @@ fn pbp_toc(file: &mut File, base: u64, name: &str) -> anyhow::Result<(String, u3
     let mut lead_out = 0;
     for e in toc.as_chunks::<10>().0 {
         let (ctrl, point) = (e[0], e[2]);
-        let lba = ((bcd(e[7]) * 60 + bcd(e[8])) * 75 + bcd(e[9])).saturating_sub(150);
+        let address = || bcd_msf(e[7], e[8], e[9]).map(|a| a.saturating_sub(150));
         match point {
-            0xa2 => lead_out = lba,
-            0x01..=0x99 => tracks.push((bcd(point), ctrl & 0x40 != 0, lba)),
+            0xa2 => lead_out = address().ok_or(Refused(STORE_PBP))?,
+            0x01..=0x99 => {
+                let number = bcd_msf(0, 0, point).ok_or(Refused(STORE_PBP))?;
+                tracks.push((number, ctrl & 0x40 != 0, address().ok_or(Refused(STORE_PBP))?));
+            }
             _ => {}
         }
     }
-    ensure!(
-        !tracks.is_empty() && lead_out > 0,
-        "PBP disc without a table of contents"
-    );
     tracks.sort_unstable();
+    let numbered = tracks.iter().enumerate().all(|(i, t)| t.0 == i as u32 + 1);
+    let starts = tracks.first().is_some_and(|t| t.2 == 0);
+    let ends = tracks.last().is_some_and(|t| t.2 < lead_out);
+    if !(numbered && starts && ends) {
+        return Err(Refused(STORE_PBP).into());
+    }
     let mut cue = format!("FILE \"{name}\" BINARY\n");
     for (number, data, lba) in tracks {
         let mode = if data { "MODE2/2352" } else { "AUDIO" };
@@ -503,5 +556,58 @@ mod tests {
         assert_eq!(&buf[..2352], &sector(17)[..]);
         assert_eq!(&buf[2352 * 2..], &sector(19)[..]);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Why `open_pbp` refuses `bytes`, if it refuses them as known.
+    fn refusal(name: &str, bytes: &[u8]) -> Option<String> {
+        let dir = std::env::temp_dir().join(format!("texel-pbp-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("game.pbp");
+        std::fs::write(&path, bytes).unwrap();
+        let why = open_pbp(&path)
+            .err()
+            .and_then(|e| e.downcast_ref::<Refused>().map(|r| r.0.to_owned()));
+        std::fs::remove_dir_all(&dir).unwrap();
+        why
+    }
+
+    /// A PBP's header with its PSAR at 0x28, then `psar`.
+    fn pbp_bytes(psar: &[u8]) -> Vec<u8> {
+        let mut out = vec![0u8; 0x28];
+        out[..4].copy_from_slice(b"\0PBP");
+        out[36..40].copy_from_slice(&0x28u32.to_le_bytes());
+        out.extend_from_slice(psar);
+        out
+    }
+
+    /// PlayStation Store copies (their headers encrypted: here, bytes that
+    /// are not a TOC), PSP games and programs are refused with why.
+    #[test]
+    fn pbp_refusals() {
+        let mut store = vec![0u8; 0x10_0000];
+        store[..12].copy_from_slice(b"PSISOIMG0000");
+        let mut x = 0x1234_5678u32;
+        for b in &mut store[0x400..0x4000] {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            *b = x as u8;
+        }
+        assert_eq!(refusal("store", &pbp_bytes(&store)).as_deref(), Some(STORE_PBP));
+        // An empty TOC too.
+        store[0x800..0xc00].fill(0);
+        assert_eq!(refusal("empty", &pbp_bytes(&store)).as_deref(), Some(STORE_PBP));
+        // A multi-disc one whose table points elsewhere.
+        let mut multi = vec![0u8; 0x1000];
+        multi[..16].copy_from_slice(b"PSTITLEIMG000000");
+        multi[0x200..0x204].copy_from_slice(&0x8000_0000u32.to_le_bytes());
+        assert_eq!(refusal("multi", &pbp_bytes(&multi)).as_deref(), Some(STORE_PBP));
+
+        let mut psp = vec![0u8; 0x100];
+        psp[..8].copy_from_slice(b"NPUMDIMG");
+        assert!(refusal("psp", &pbp_bytes(&psp)).unwrap().contains("PSP game"));
+        assert!(refusal("program", &pbp_bytes(&[])).unwrap().contains("PSP program"));
+        // Not a PBP at all: an error, not a refusal (left out of the library).
+        assert_eq!(refusal("other", b"hello, world, not a PBP file at all"), None);
     }
 }

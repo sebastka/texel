@@ -469,8 +469,13 @@ impl AppState {
             .iter()
             .map(|f| hashes.get(&f.rel, f.size, f.mtime).map(str::to_owned))
             .collect();
+        // Listed without an image (`library::refused_game`): nothing to match.
+        let sha1s = sha1s.filter(|h| !h.is_empty());
         let by_hash = sha1s.as_ref().and_then(|h| dats.by_hashes(h));
         let name = by_hash.map(|g| g.name.clone()).or_else(|| {
+            if game.files.is_empty() {
+                return None;
+            }
             let sizes: Vec<u64> = game.files.iter().map(|f| f.size).collect();
             dats.identify(game.serial.as_deref(), &sizes)
         });

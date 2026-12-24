@@ -34,7 +34,7 @@ library/
 │       │   └── disc.yaml           # where to find the game's details, if the lookup fails
 │       ├── Some Game.iso           # a single ISO or BIN
 │       ├── A Zipped Game.zip       # an ISO, or a CUE sheet and its BINs, zipped
-│       └── A PSP Conversion.pbp    # PS1 games converted for the PSP (not encrypted ones)
+│       └── A PSP Conversion.pbp    # PS1 games converted for the PSP (PlayStation Store copies are listed, not played)
 └── ps2/
     ├── bios/                       # PS2 BIOS images (and DVD player, arcade and MechaCon firmware, listed only)
     └── games/                      # the same formats (PBP aside)
