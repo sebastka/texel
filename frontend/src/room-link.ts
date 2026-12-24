@@ -9,7 +9,7 @@
 // come sooner when packets are lost (see the server's webtransport.rs).
 
 import { type PeerState, Peers } from "./peers";
-import type { ChatLine, CodeSet, Ports, RoomSnapshot, SplitView } from "./protocol";
+import { type ChatLine, type CodeSet, type Ports, type RoomSnapshot, type SplitView, sharedNow } from "./protocol";
 
 export interface RoomMember {
   id: number;
@@ -131,7 +131,9 @@ export class Room {
     this.ws.binaryType = "arraybuffer";
     this.ws.onopen = () => {
       // The server drops members silent for long: a ping a second.
-      const ping = () => this.sendText({ type: "ping", t: performance.now() });
+      // Stamped with a clock the worker shares (its own performance.now()
+      // starts when it does): it reads the replies too (see netplay.ts).
+      const ping = () => this.sendText({ type: "ping", t: sharedNow() });
       ping();
       this.timers.push(setInterval(ping, 1000));
       this.timers.push(
@@ -376,7 +378,7 @@ export class Room {
         return;
       case "pong":
         if (typeof msg.t === "number") {
-          this.rtts.push(performance.now() - msg.t);
+          this.rtts.push(sharedNow() - msg.t);
           if (this.rtts.length > 10) this.rtts.shift();
         }
         break;

@@ -561,7 +561,12 @@ function tick() {
 
 /** Runs the next frame, unless netplay waits for the other side's input. */
 function advance(): boolean {
-  if (net?.lockstep) return net.step();
+  if (net?.lockstep) {
+    if (net.step()) return true;
+    if (!net.idled) return false;
+    idleFrame();
+    return true;
+  }
   if (net?.waiting) return false;
   // The GS worker behind: its frames shown first (it would pile up work).
   if (gsClient?.behind) return false;
@@ -610,6 +615,18 @@ function runFrame() {
   // Without audio playing, samples would pile up: drop them; so does
   // fast-forward (sound at several times its speed only crackles).
   if (ring && audioRunning && !fast && ring.available() + samples.length / 2 < RING_FRAMES) ring.push(samples);
+  lastSamples = samples;
+}
+
+/** The last frame's sound, for a frame let go by. */
+let lastSamples: Int16Array | null = null;
+
+/** A frame netplay lets go by (this member runs ahead of the players): no
+ * emulation, but a frame's time all the same. Paced by the timer, the
+ * caller moves on a frame; paced by the audio queue, a frame of sound goes
+ * in (the last one again: a gap of silence would click). */
+function idleFrame() {
+  if (ring && audioRunning && !fast && lastSamples && ring.available() + lastSamples.length / 2 < RING_FRAMES) ring.push(lastSamples);
 }
 
 /**

@@ -47,7 +47,7 @@
 // goes on, and the others get its state.
 
 import type { Emulator } from "./wasm/texel_web.js";
-import type { Axes, Half, Member, NetStatus, Ports, RoomSnapshot, SplitView } from "./protocol";
+import { type Axes, type Half, type Member, type NetStatus, type Ports, type RoomSnapshot, type SplitView, sharedNow } from "./protocol";
 
 const OPPOSITE: Record<Half, Half> = { top: "bottom", bottom: "top", left: "right", right: "left" };
 
@@ -384,6 +384,11 @@ export class Session {
     this.report();
   }
 
+  /** The last `step` let a frame go by, to fall back in step with the
+   * players (rollback): it must take a frame's time, or the pacing (the
+   * audio queue, the timer) runs the next one at once and nothing changes. */
+  idled = false;
+
   /** Frames to run quickly to catch up with the host (after a pause). */
   get behind(): number {
     if (!this.started) return 0;
@@ -640,7 +645,7 @@ export class Session {
         break;
       case "pong":
         if (typeof msg.t === "number") {
-          this.rtts.push(performance.now() - msg.t);
+          this.rtts.push(sharedNow() - msg.t);
           if (this.rtts.length > 10) this.rtts.shift();
           if (this.rtts.length === 1) this.adapt();
         }
@@ -958,6 +963,7 @@ export class Session {
 
   /** Runs the next frame if the inputs it needs are known. False when stalled. */
   step(): boolean {
+    this.idled = false;
     const emu = this.hooks.emu();
     if (!this.started || !emu) return false;
     const f = this.frame;
@@ -1101,7 +1107,10 @@ export class Session {
       this.waitingFor = [];
       this.setState("playing");
     }
-    if (this.shouldIdle()) return false;
+    if (this.shouldIdle()) {
+      this.idled = true;
+      return false;
+    }
     emu.rewindSave(f % RING);
     this.sendChecks(emu, f);
     this.runAt(emu, f, true);

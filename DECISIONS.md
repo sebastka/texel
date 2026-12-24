@@ -1719,3 +1719,19 @@ An image build took 11 to 13 minutes on GitHub's runners, twice for each push to
 - **wasm-bindgen-cli** is installed in a layer keyed by its version alone (a stage reads it from Cargo.lock), not by every Cargo.lock change.
 - **One build per master commit.** Release runs when CI completes on a push to this repository's master (`workflow_run`, checked to be a successful push from this repository: a fork's pull request from its own "master" also matches the branch filter), building the commit CI tested from CI's cached layers; `edge` and `sha-<commit>` are set by hand, as the event's context names master's latest commit. Version tags are still built on push. So `edge` is published only once CI has passed.
 - **Checks.** Locally with podman: a clean build (442 s on a 32-core machine), then a build after a change in the server crate, which took every layer up to the dependencies from the cache and compiled only the workspace's crates (221 s, mostly the server's link). The runners' gain shows on the next pushes. cargo-chef's version is kept up to date by Renovate (a custom manager for the Dockerfile's `ARG`).
+
+## D202. Netplay: the input delay from real round trips, and frames let go by that take a frame's time
+
+Rooms lagged once a remote player had a controller: much in Tekken 3, little in Crash Bandicoot. Two bugs together:
+
+- **The input delay was always 1 frame.** Since rooms moved to the page (D46), the page sends the pings, stamped with its `performance.now()`, and the worker's session reads the replies with its own `performance.now()`, which counts from the worker's start, later: its round trips came out negative, and the delay (one-way trips in frames, plus one) fell to its floor of 1 whatever the network. With rollback, every remote input then arrived late: a correction for each one that differed from the prediction, several frames deep, which a fighting game's constant presses make constant (Crash's held directions, rare). Without rollback (and in every PS2 room), each frame waited for them: a room with a 60 ms round trip ran at 42.5 frames per second rather than 50. The pings are now stamped with `performance.timeOrigin + performance.now()` (`sharedNow`), a clock the page and its workers share.
+- **A member ahead never fell back.** Rollback keeps members in step by letting a frame go by, now and then, on the one ahead of the players (D68). But a frame let go by took no time: paced by the audio queue, the next tick (4 ms later) ran it, and the queue, a frame short, had more run to fill it; paced by the timer, it ran at once. The host kept the lead the guest had when it arrived (the time its state took to reach it), so each of the guest's inputs reached it that many frames late. Now the worker counts a frame let go by as one: the timer moves on a frame, and the audio queue gets the last frame's sound again (silence would click). It happens at most once in 4 frames, only while a member is ahead.
+- **Measured** in two Chromium contexts on one machine, a Tekken 3 room (both players pressing a new button every 2 to 10 frames), the guest's traffic delayed by a proxy:
+
+  | Guest's path (each way) | Before: host | After: host | After: guest |
+  |---|---|---|---|
+  | 30 ms ± 10, rollback | delay 1, 38 to 46 frames replayed a second, slowest frames 27 to 31 ms | delay 3 to 4, 0 replayed, slowest 9 ms | 0.3 replayed |
+  | 60 ms ± 25, rollback | | delay 4 (the cap), 17 replayed (1 or 2 frames back), slowest 17 ms | 8.5 replayed |
+  | 30 ms ± 10, lockstep | 42.5 frames a second | 50 | 50 |
+
+  A slower guest was not measured: Chromium's CPU throttling does not reach workers, where the emulator runs. What a correction costs (Node, a fast desktop core): about 3.5 ms a frame run again, so 16 ms for one 4 frames back, the same in both games.

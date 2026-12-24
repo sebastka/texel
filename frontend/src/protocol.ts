@@ -229,3 +229,8 @@ export type FromWorker =
   | { type: "net-out"; data: string | Uint8Array; datagram?: boolean }
   | { type: "stopped" }
   | { type: "error"; message: string };
+
+/** Milliseconds on a clock the page and its workers share (each one's
+ * `performance.now()` counts from its own start): for round trips timed by
+ * a stamp the page sets and a worker reads. */
+export const sharedNow = () => performance.timeOrigin + performance.now();
