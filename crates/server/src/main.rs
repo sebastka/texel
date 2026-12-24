@@ -7,6 +7,7 @@ mod auth;
 mod codes;
 mod dat;
 mod db;
+mod ice;
 mod images;
 mod infobox;
 mod library;
@@ -153,7 +154,8 @@ pub struct Config {
 
     /// Netplay's datagrams (WebTransport, over HTTP/3): the UDP address to
     /// listen at, e.g. `[::]:4433`. Needs a certificate and its key for the
-    /// name users reach Texel at; an administrator then turns them on.
+    /// name users reach Texel at; rooms then use them (their host may turn
+    /// them off).
     #[arg(long, env = "TEXEL_WEBTRANSPORT_LISTEN", requires_all = ["webtransport_cert", "webtransport_key"])]
     pub webtransport_listen: Option<std::net::SocketAddr>,
 
@@ -169,6 +171,26 @@ pub struct Config {
     /// to the one listened at (e.g. 443).
     #[arg(long, env = "TEXEL_WEBTRANSPORT_PORT")]
     pub webtransport_port: Option<u16>,
+
+    /// Netplay's direct connections (WebRTC, between members): STUN servers,
+    /// e.g. `stun:turn.example.org:3478`. With these or TURN, rooms offer
+    /// them (their host may turn them off).
+    #[arg(long, env = "TEXEL_STUN_URLS", value_delimiter = ',')]
+    pub stun_urls: Vec<String>,
+
+    /// TURN relays for members no direct path reaches, e.g.
+    /// `turn:turn.example.org:3478?transport=udp,turns:turn.example.org:5349`:
+    /// logins made from their shared secret.
+    #[arg(long, env = "TEXEL_TURN_URLS", value_delimiter = ',', requires = "turn_secret")]
+    pub turn_urls: Vec<String>,
+
+    /// The TURN servers' shared secret (coturn's `static-auth-secret`).
+    #[arg(long, env = "TEXEL_TURN_SECRET", hide_env_values = true)]
+    pub turn_secret: Option<String>,
+
+    /// How long a TURN login lasts, in hours (a member's, from joining).
+    #[arg(long, env = "TEXEL_TURN_HOURS", default_value_t = 12)]
+    pub turn_hours: u64,
 
     /// OpenID Connect: the provider's issuer URL (sign-in with it is offered
     /// when set, with the client id).

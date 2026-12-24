@@ -23,6 +23,11 @@ pub struct Settings {
     /// kept in their browser; they open rooms for such discs too. Nothing
     /// of the library becomes theirs.
     pub visitors: bool,
+    /// Rooms opened by visitors offer direct connections (WebRTC), and
+    /// visitors get TURN logins (the relay's bandwidth is the server's
+    /// owner's). Off: visitors in users' rooms connect directly through
+    /// STUN only.
+    pub visitors_direct: bool,
 }
 
 impl Settings {
@@ -86,7 +91,10 @@ mod tests {
 
     #[test]
     fn rows_round_trip_and_bad_ones_are_left_out() {
-        let on = Settings { visitors: true };
+        let on = Settings {
+            visitors: true,
+            ..Default::default()
+        };
         assert_eq!(Settings::from_rows(on.to_rows()), on);
         let rows = vec![
             ("visitors".to_owned(), "\"yes\"".to_owned()),

@@ -127,6 +127,13 @@ struct Room {
     /// for them (see `webtransport`). The host's choice (on at first, where
     /// it listens): members open or close their sessions as it changes.
     datagrams: bool,
+    /// Members also send their inputs to each other directly (WebRTC data
+    /// channels, see `ice`). The host's choice (on at first, where offered).
+    direct: bool,
+    /// Direct connections are offered: the server has STUN or TURN, and the
+    /// room was opened by a user, or by a visitor while the administrators'
+    /// `visitors_direct` was on.
+    direct_offered: bool,
     /// Visitors were allowed when the room was opened: one may take over
     /// a room without a library game.
     visitors: bool,
@@ -242,6 +249,8 @@ impl Rooms {
             chat: VecDeque::new(),
             rollback: false,
             datagrams: true,
+            direct: false,
+            direct_offered: false,
             visitors: false,
             by_visitor: false,
             address: None,
@@ -547,8 +556,12 @@ pub async fn host(
     Query(q): Query<JoinQuery>,
     ws: WebSocketUpgrade,
 ) -> Response {
-    let visitors = state.settings.read().await.visitors;
+    let (visitors, visitors_direct) = {
+        let s = state.settings.read().await;
+        (s.visitors, s.visitors_direct)
+    };
     let registered = viewer.user.is_some();
+    let direct_offered = state.ice.configured() && (registered || visitors_direct);
     if let Some(refused) = refused(&state.rooms, &state.visitor_limits, registered, visitors, client, true) {
         return refused;
     }
@@ -572,12 +585,15 @@ pub async fn host(
                 chat: VecDeque::new(),
                 rollback: true,
                 datagrams: datagrams.is_some(),
+                direct: direct_offered,
+                direct_offered,
                 visitors,
                 by_visitor: !registered,
                 address: if registered { None } else { client },
                 bios_granted: false,
             };
-            let _ = room.send(OPENER, text(&welcome(&code, OPENER, &room, datagrams)));
+            let ice = ice_servers(&state, &code, OPENER, &room, registered || visitors_direct);
+            let _ = room.send(OPENER, text(&welcome(&code, OPENER, &room, datagrams, ice)));
             rooms.insert(code.clone(), room);
             code
         };
@@ -597,7 +613,7 @@ pub async fn host(
 /// The room as it is, for a member arriving; with where to open its
 /// datagram session (`datagrams`: the port, when the server listens for
 /// them; offered when the room has them on).
-fn welcome(code: &str, you: u8, room: &Room, datagrams: Option<u16>) -> Value {
+fn welcome(code: &str, you: u8, room: &Room, datagrams: Option<u16>, ice: Value) -> Value {
     let available = datagrams.is_some();
     let datagrams = datagrams
         .filter(|_| room.datagrams)
@@ -620,7 +636,19 @@ fn welcome(code: &str, you: u8, room: &Room, datagrams: Option<u16>) -> Value {
         "datagrams": datagrams,
         "datagramsOn": room.datagrams,
         "datagramsAvailable": available,
+        "directOn": room.direct,
+        "directAvailable": room.direct_offered,
+        "ice": ice,
     })
+}
+
+/// The ICE servers for member `id` of room `code`, when the room offers
+/// direct connections: its TURN login with `relay` (else STUN only).
+fn ice_servers(state: &AppState, code: &str, id: u8, room: &Room, relay: bool) -> Value {
+    if !room.direct_offered {
+        return Value::Null;
+    }
+    state.ice.servers(&format!("texel-{code}-{id}"), relay)
 }
 
 #[derive(Serialize)]
@@ -681,6 +709,7 @@ pub async fn join(
         Some(_) => {}
     }
     let datagrams = datagram_port(&state);
+    let visitors_direct = state.settings.read().await.visitors_direct;
     ws.max_message_size(MAX_MESSAGE).on_upgrade(move |socket| async move {
         let (tx, rx) = mpsc::channel(QUEUE);
         let name = clean_name(viewer.user.as_ref().map_or(&q.name, |u| &u.name));
@@ -694,7 +723,8 @@ pub async fn join(
             let id = room.next_id;
             room.next_id += 1;
             room.members.insert(id, Member::new(name.clone(), registered, tx));
-            let _ = room.send(id, text(&welcome(&code, id, room, datagrams)));
+            let ice = ice_servers(&state, &code, id, room, registered || visitors_direct);
+            let _ = room.send(id, text(&welcome(&code, id, room, datagrams, ice)));
             let joined = json!({ "type": "joined", "id": id, "name": name, "registered": registered });
             room.broadcast(Some(id), &text(&joined));
             id
@@ -879,8 +909,8 @@ fn route(state: &AppState, code: &str, from: u8, msg: Message) -> Vec<u8> {
     }
 }
 
-/// The host changes the room's settings (`rollback`, `datagrams`; either
-/// may be left out): everyone hears them. Rollback changed during a game
+/// The host changes the room's settings (`rollback`, `datagrams`,
+/// `direct`; any may be left out): everyone hears them. Rollback changed during a game
 /// starts a new epoch (members start their sessions again, on the machine
 /// they run). Datagrams turned on: each member is told where to open its
 /// session (when the server listens); off: they are no longer forwarded,
@@ -893,15 +923,23 @@ fn settings(room: &mut Room, from: u8, msg: &serde_json::Map<String, Value>, por
     }
     let rollback = msg.get("rollback").and_then(Value::as_bool).unwrap_or(room.rollback);
     let datagrams = msg.get("datagrams").and_then(Value::as_bool).unwrap_or(room.datagrams) && port.is_some();
+    let direct = msg.get("direct").and_then(Value::as_bool).unwrap_or(room.direct) && room.direct_offered;
     if rollback != room.rollback && room.playing.is_some() {
         room.epoch += 1;
     }
     let datagrams_changed = datagrams != room.datagrams;
     room.rollback = rollback;
     room.datagrams = datagrams;
+    room.direct = direct;
     let mut slow = room.broadcast(
         None,
-        &text(&json!({ "type": "settings", "rollback": rollback, "datagrams": datagrams, "epoch": room.epoch })),
+        &text(&json!({
+            "type": "settings",
+            "rollback": rollback,
+            "datagrams": datagrams,
+            "direct": direct,
+            "epoch": room.epoch,
+        })),
     );
     if let Some(port) = port.filter(|_| datagrams && datagrams_changed) {
         for (id, m) in &room.members {
@@ -1043,6 +1081,8 @@ mod tests {
             chat: VecDeque::new(),
             rollback: false,
             datagrams: false,
+            direct: false,
+            direct_offered: false,
             visitors,
             by_visitor: false,
             address: None,
@@ -1103,6 +1143,22 @@ mod tests {
         assert!(!r.datagrams);
         settings(&mut r, 0, &obj(json!({ "datagrams": true })), None);
         assert!(!r.datagrams);
+        while rx1.try_recv().is_ok() {}
+        // Direct connections: never on where not offered; else the host's
+        // choice, without a new epoch.
+        settings(&mut r, 0, &obj(json!({ "direct": true })), None);
+        assert!(!r.direct);
+        assert_eq!(read(&mut rx1)["direct"], false);
+        r.direct_offered = true;
+        settings(&mut r, 0, &obj(json!({ "direct": true })), None);
+        assert!(r.direct);
+        let told = read(&mut rx1);
+        assert_eq!(
+            (told["direct"].as_bool(), told["epoch"].as_u64()),
+            (Some(true), Some(1))
+        );
+        settings(&mut r, 0, &obj(json!({ "rollback": true })), None);
+        assert!(r.direct, "left out: kept");
     }
 
     fn member(registered: bool) -> Member {

@@ -3,6 +3,7 @@
 // the chat: folded away, or beside the screen in the room's game.
 
 import { h, type Child } from "./dom";
+import type { PeerState } from "./peers";
 import type { Room } from "./room-link";
 import type { ChatLine, Half, NetStatus, Ports, SplitView } from "./protocol";
 
@@ -31,7 +32,7 @@ export interface BarActions {
   setPorts: (ports: Ports) => void;
   setView: (view: SplitView) => void;
   /** Host: the room's rollback and datagrams. */
-  setSettings: (settings: { rollback?: boolean; datagrams?: boolean }) => void;
+  setSettings: (settings: { rollback?: boolean; datagrams?: boolean; direct?: boolean }) => void;
   say: (text: string) => void;
   leave: () => void;
   /** Hides the bar of a room that ended. */
@@ -69,6 +70,30 @@ const time = (ms: number) => {
 const DATAGRAMS_TITLE =
   "Inputs also go as datagrams (WebTransport over UDP): a lost packet no longer holds the game back. The WebSocket " +
   "carries everything anyway.";
+
+const DIRECT_TITLE =
+  "Inputs also go straight to the other players (WebRTC), through a relay when no direct path reaches them: " +
+  "quicker when players are nearer each other than the server. The server carries everything anyway.";
+
+/** A member's direct connection, after its round trip. */
+const PEER_TEXT: Record<PeerState | "none", string> = {
+  none: "",
+  connecting: " · connecting directly…",
+  direct: " · direct",
+  relayed: " · direct, relayed",
+  failed: " · no direct path",
+};
+
+/** The direct connections, in the status line. */
+function directText(room: Room): Child {
+  const d = room.direct;
+  if (!d || !d.total) return null;
+  const title =
+    `Inputs also go straight to ${d.open} of the ${d.total} other players` +
+    (d.relayed ? ` (${d.relayed} through the relay)` : "") +
+    "; the others get them through the server only.";
+  return h("span.muted.small", { title }, ` · direct ${d.open}/${d.total}`);
+}
 
 const OPPOSITE: Record<Half, Half> = { top: "bottom", bottom: "top", left: "right", right: "left" };
 
@@ -121,7 +146,7 @@ export function roomBar(a: BarActions): RoomBar {
   const viewText = h("span.small");
   const split = h("div.room-split", {}, h("span.muted.small", {}, "Split screen:"), viewSelect, viewText);
   // The room's settings: the host's checkboxes, the others' text.
-  const toggle = (label: string, title: string, key: "rollback" | "datagrams") => {
+  const toggle = (label: string, title: string, key: "rollback" | "datagrams" | "direct") => {
     const input = h("input", {
       type: "checkbox",
       onchange: (e: Event) => a.setSettings({ [key]: (e.target as HTMLInputElement).checked }),
@@ -136,6 +161,7 @@ export function roomBar(a: BarActions): RoomBar {
     "rollback",
   );
   const datagramsToggle = toggle("Datagrams", DATAGRAMS_TITLE, "datagrams");
+  const directToggle = toggle("Direct", DIRECT_TITLE, "direct");
   const settingsText = h("span.small");
   const settingsLine = h(
     "div.room-split",
@@ -143,6 +169,7 @@ export function roomBar(a: BarActions): RoomBar {
     h("span.muted.small", {}, "Room:"),
     rollbackToggle.label,
     datagramsToggle.label,
+    directToggle.label,
     settingsText,
   );
   // The chat and the split screen: in the bar (`more`), or docked.
@@ -260,6 +287,7 @@ export function roomBar(a: BarActions): RoomBar {
           : room.datagrams === "failed"
             ? h("span.muted.small", { title: "The datagram session could not open (UDP blocked?): inputs go over the WebSocket only" }, " · no datagrams")
             : null,
+        directText(room),
         net.rollback
           ? h(
               "span.muted.small",
@@ -313,6 +341,7 @@ export function roomBar(a: BarActions): RoomBar {
             "span.muted.small.member-state",
             {},
             status && !status.playing ? "not in the game" : m.rtt !== null ? `${Math.round(m.rtt)} ms` : "",
+            PEER_TEXT[room.peerState(m.id) ?? "none"],
           ),
           chips(room, m.id, ports, inGame),
         );
@@ -326,9 +355,14 @@ export function roomBar(a: BarActions): RoomBar {
     datagramsToggle.input.checked = room.datagramsOn;
     datagramsToggle.input.disabled = !room.datagramsAvailable;
     datagramsToggle.label.title = room.datagramsAvailable ? DATAGRAMS_TITLE : `${DATAGRAMS_TITLE} The server does not listen for them.`;
-    rollbackToggle.label.hidden = datagramsToggle.label.hidden = !room.isHost;
+    directToggle.input.checked = room.directOn;
+    directToggle.input.disabled = !room.directAvailable;
+    directToggle.label.title = room.directAvailable ? DIRECT_TITLE : `${DIRECT_TITLE} Not offered to this room.`;
+    rollbackToggle.label.hidden = datagramsToggle.label.hidden = directToggle.label.hidden = !room.isHost;
     settingsText.hidden = room.isHost;
-    settingsText.textContent = `rollback ${room.rollback ? "on" : "off"}, datagrams ${room.datagramsOn ? "on" : "off"}.`;
+    settingsText.textContent =
+      `rollback ${room.rollback ? "on" : "off"}, datagrams ${room.datagramsOn ? "on" : "off"}, ` +
+      `direct ${room.directOn ? "on" : "off"}.`;
     viewText.textContent = !view
       ? "everyone sees the whole screen."
       : inGame?.hidden

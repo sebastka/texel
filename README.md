@@ -126,6 +126,10 @@ Environment variables (or the server's options of the same names: `texel --help`
 | `TEXEL_WEBTRANSPORT_LISTEN` | | Netplay's datagrams (WebTransport, HTTP/3): the UDP address to listen at, e.g. `[::]:4433`. Needs the next two; an administrator then turns them on |
 | `TEXEL_WEBTRANSPORT_CERT`, `TEXEL_WEBTRANSPORT_KEY` | | A certificate (chain) and its key, PEM, for the name users reach Texel at (as the HTTPS one: e.g. cert-manager's); read again when they change |
 | `TEXEL_WEBTRANSPORT_PORT` | the one listened at | The UDP port browsers reach it at, when a load balancer maps another (e.g. 443) |
+| `TEXEL_STUN_URLS` | none | Netplay's direct connections (WebRTC): STUN servers, comma-separated (e.g. `stun:turn.example.org:3478`). With these or TURN, rooms offer them |
+| `TEXEL_TURN_URLS` | none | TURN relays for members no direct path reaches, comma-separated (e.g. `turn:turn.example.org:3478?transport=udp,turns:turn.example.org:5349`); needs `TEXEL_TURN_SECRET` |
+| `TEXEL_TURN_SECRET` | none | The TURN servers' shared secret (coturn's `static-auth-secret`): each member gets a login of its own |
+| `TEXEL_TURN_HOURS` | `12` | How long a member's TURN login lasts, from joining |
 | `TEXEL_FETCH_METADATA` | `true` | Fetch DATs, artwork, game details, and DuckStation's cheat and patch database |
 | `TEXEL_FETCH_OPEN_BIOS` | `true` | Download the open-source BIOSes (OpenBIOS, OpenPS2BIOS) when a newer one is published (checked at start) |
 | `TEXEL_VERIFY` | `true` | Hash games in the background to verify them against Redump |
@@ -164,7 +168,7 @@ A game's page has its Play button, with the memory cards to use (the game's last
 
 **Without an account**: with Visitors on (Admin, Settings tab; off by default), the sign-in page offers "Play without an account". Your discs (also there for users) plays a disc image from the computer: a CUE sheet with its BIN files (and its SBI file), an ISO, a CHD, a PBP or a zip. It stays on the computer, read as the game runs; a zip is indexed the first time it is opened. Discs get their cover, their cheat and patch codes and Redump's LibCrypt data from the server's catalog. Memory cards are created, imported and exported there, and their saves are listed, copied, moved and deleted; cards and save states stay in the browser. The BIOS is the open-source one, a file of the player's own, or for users one of the library. Visitors open rooms too: everyone chooses their copy of the disc, checked to be the same tracks (a CHD, PBP or zip of the same CUE/BIN will do).
 
-Each room's host chooses two netplay settings in the room bar, both on at first: **rollback**, which hides the input delay in PlayStation games (each player runs ahead on the others' last inputs and goes back a few frames when one differs; changed during a game, its session starts again, the others taking the host's state), and **inputs as datagrams** (WebTransport over UDP, where the server is set up with `TEXEL_WEBTRANSPORT_*`), so that a lost packet no longer holds the game back.
+Each room's host chooses three netplay settings in the room bar, all on at first: **rollback**, which hides the input delay in PlayStation games (each player runs ahead on the others' last inputs and goes back a few frames when one differs; changed during a game, its session starts again, the others taking the host's state), **inputs as datagrams** (WebTransport over UDP, where the server is set up with `TEXEL_WEBTRANSPORT_*`), so that a lost packet no longer holds the game back, and **direct connections** (WebRTC data channels between players, where the server has STUN or TURN servers, `TEXEL_STUN_URLS` and `TEXEL_TURN_*`), so that inputs go straight to the other players, through a TURN relay when no direct path reaches them. Rooms opened by visitors offer direct connections, and visitors get TURN logins, only while an administrator allows it (Admin, Settings tab).
 
 ## Documentation
 

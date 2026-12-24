@@ -8,6 +8,7 @@
 // as datagrams, over a WebTransport session next to the WebSocket: they
 // come sooner when packets are lost (see the server's webtransport.rs).
 
+import { type PeerState, Peers } from "./peers";
 import type { ChatLine, CodeSet, Ports, RoomSnapshot, SplitView } from "./protocol";
 
 export interface RoomMember {
@@ -104,6 +105,12 @@ export class Room {
    * server listens for them at all. */
   datagramsOn = false;
   datagramsAvailable = false;
+  /** Inputs go straight to the other members too (WebRTC, the host's
+   * setting), and whether the server offers it to this room. */
+  directOn = false;
+  directAvailable = false;
+  private ice: RTCIceServer[] = [];
+  private peers: Peers | null = null;
   /** Opened while visitors were allowed: one takes over a room without a
    * library game when no member has an account (as the server picks). */
   visitors = false;
@@ -207,7 +214,7 @@ export class Room {
   }
 
   /** Host: the room's settings (either may be left out). */
-  setSettings(settings: { rollback?: boolean; datagrams?: boolean }) {
+  setSettings(settings: { rollback?: boolean; datagrams?: boolean; direct?: boolean }) {
     if (this.isHost) this.sendText({ type: "settings", ...settings });
   }
 
@@ -219,6 +226,35 @@ export class Room {
   /** A datagram from the running game: lost when there is no session. */
   sendDatagram(data: Uint8Array) {
     void this.datagramWriter?.write(data).catch(() => {});
+    this.peers?.send(data);
+  }
+
+  /** A member's direct connection (null: none, or this member). */
+  peerState(id: number): PeerState | null {
+    return this.peers?.state(id) ?? null;
+  }
+
+  /** Direct connections open, of how many (null: off). */
+  get direct(): { open: number; relayed: number; total: number } | null {
+    return this.peers?.counts ?? null;
+  }
+
+  /** Opens or closes the direct connections, as the room's setting says. */
+  private syncPeers() {
+    const on = this.directOn && this.state === "open" && this.me !== null && typeof RTCPeerConnection !== "undefined";
+    if (!on) {
+      this.peers?.close();
+      this.peers = null;
+      return;
+    }
+    this.peers ??= new Peers(
+      this.me!,
+      this.ice,
+      (s) => this.sendText(s),
+      (data) => this.relay?.(data),
+      () => this.on.change(),
+    );
+    this.peers.sync(this.members.keys());
   }
 
   /** Opens the datagram session the server offers, if this browser can. */
@@ -299,6 +335,8 @@ export class Room {
     window.removeEventListener("pagehide", this.onPageHide);
     this.ws.close();
     this.transport?.close();
+    this.peers?.close();
+    this.peers = null;
     this.relay = null;
     this.on.end(why);
   }
@@ -316,6 +354,9 @@ export class Room {
         this.rollback = msg.rollback === true;
         this.datagramsOn = msg.datagramsOn === true;
         this.datagramsAvailable = msg.datagramsAvailable === true;
+        this.directOn = msg.directOn === true;
+        this.directAvailable = msg.directAvailable === true;
+        this.ice = Array.isArray(msg.ice) ? (msg.ice as RTCIceServer[]) : [];
         this.visitors = msg.visitors === true;
         const dg = msg.datagrams as { port: number; path: string } | null;
         if (dg && this.datagrams === "off") void this.openDatagrams(dg.port, dg.path);
@@ -325,6 +366,7 @@ export class Room {
           this.members.set(m.id, { ...m, rtt: null });
         }
         for (const line of msg.chat as ChatLine[]) this.on.chat(line);
+        this.syncPeers();
         this.on.welcome();
         this.on.change();
         return;
@@ -352,12 +394,16 @@ export class Room {
         const previous = this.epoch;
         const rollback = msg.rollback === true;
         const datagrams = msg.datagrams === true;
+        const direct = msg.direct === true;
         const said = [
           rollback !== this.rollback ? `rollback ${rollback ? "on" : "off"}` : null,
           datagrams !== this.datagramsOn ? `datagrams ${datagrams ? "on" : "off"}` : null,
+          direct !== this.directOn ? `direct connections ${direct ? "on" : "off"}` : null,
         ].filter(Boolean);
         this.rollback = rollback;
         this.datagramsOn = datagrams;
+        this.directOn = direct;
+        this.syncPeers();
         this.epoch = Number(msg.epoch);
         if (!datagrams) this.closeDatagrams();
         if (said.length) this.notice(`${this.hostName} turned ${said.join(" and ")}.`);
@@ -365,6 +411,10 @@ export class Room {
         this.on.change();
         return;
       }
+      // Setting up a direct connection: not the game's.
+      case "rtc":
+        if (from !== null) this.peers?.handle(from, msg as never);
+        return;
       case "datagrams": {
         const session = msg.session as { port: number; path: string } | null;
         if (session && this.datagrams !== "on" && this.datagrams !== "opening") void this.openDatagrams(session.port, session.path);
@@ -379,12 +429,14 @@ export class Room {
         this.members.set(id, { id, name: String(msg.name), registered: msg.registered === true, rtt: null });
         if (this.isHost && this.view) this.sendText({ type: "view", to: id, view: this.view });
         this.notice(`${String(msg.name)} joined.`);
+        this.peers?.sync(this.members.keys());
         break;
       }
       case "left": {
         const id = Number(msg.id);
         this.notice(`${this.name(id)} left.`);
         this.members.delete(id);
+        this.peers?.sync(this.members.keys());
         this.ports = this.ports.map((ids) => ids.filter((x) => x !== id)) as Ports;
         break;
       }

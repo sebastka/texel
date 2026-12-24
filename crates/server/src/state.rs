@@ -36,6 +36,8 @@ pub struct AppState {
     /// Netplay rooms, in memory.
     pub rooms: crate::netplay::Rooms,
     pub visitor_limits: crate::limits::VisitorLimits,
+    /// Netplay's direct connections: STUN and TURN servers (see `ice`).
+    pub ice: crate::ice::Ice,
     /// The administrators' settings (see `settings`).
     pub settings: RwLock<crate::settings::Settings>,
     /// The UDP port browsers open netplay's datagram sessions at, once the
@@ -212,6 +214,12 @@ impl AppState {
             _ => None,
         };
         let visitor_limits = crate::limits::VisitorLimits::new(&config);
+        let ice = crate::ice::Ice::new(
+            config.stun_urls.clone(),
+            config.turn_urls.clone(),
+            config.turn_secret.clone(),
+            std::time::Duration::from_secs(config.turn_hours.saturating_mul(3600)),
+        );
         Ok(Self {
             hashes: RwLock::new(hashes),
             db,
@@ -226,6 +234,7 @@ impl AppState {
             zip_indexes: tokio::sync::Notify::new(),
             rooms: crate::netplay::Rooms::default(),
             visitor_limits,
+            ice,
             settings: RwLock::new(settings),
             datagram_port: std::sync::OnceLock::new(),
             auth,
