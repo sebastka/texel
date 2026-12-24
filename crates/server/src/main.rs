@@ -20,7 +20,6 @@ mod pagecache;
 mod settings;
 mod state;
 mod verify;
-mod voice;
 mod webtransport;
 mod zipimage;
 
@@ -192,20 +191,6 @@ pub struct Config {
     /// How long a TURN login lasts, in hours (a member's, from joining).
     #[arg(long, env = "TEXEL_TURN_HOURS", default_value_t = 12)]
     pub turn_hours: u64,
-
-    /// Netplay rooms' voice chat: a LiveKit server's URL, as pages reach it
-    /// (e.g. `wss://livekit.example.org`). With its API key and secret,
-    /// rooms offer voice chat (their host may turn it off).
-    #[arg(long, env = "TEXEL_LIVEKIT_URL", requires_all = ["livekit_api_key", "livekit_api_secret"])]
-    pub livekit_url: Option<String>,
-
-    /// Texel's API key at the LiveKit server (rooms are created with it).
-    #[arg(long, env = "TEXEL_LIVEKIT_API_KEY")]
-    pub livekit_api_key: Option<String>,
-
-    /// That key's secret.
-    #[arg(long, env = "TEXEL_LIVEKIT_API_SECRET", hide_env_values = true)]
-    pub livekit_api_secret: Option<String>,
 
     /// OpenID Connect: the provider's issuer URL (sign-in with it is offered
     /// when set, with the client id).

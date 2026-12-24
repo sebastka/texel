@@ -9,7 +9,6 @@
 // come sooner when packets are lost (see the server's webtransport.rs).
 
 import { type PeerState, Peers } from "./peers";
-import type { VoiceChat } from "./voice";
 import type { ChatLine, CodeSet, Ports, RoomSnapshot, SplitView } from "./protocol";
 
 export interface RoomMember {
@@ -112,14 +111,6 @@ export class Room {
   directAvailable = false;
   private ice: RTCIceServer[] = [];
   private peers: Peers | null = null;
-  /** Voice chat in the room (the host's setting), and whether this member
-   * may join it (the server has a voice server, for this member). */
-  voiceOn = false;
-  voiceAvailable = false;
-  /** This member's voice chat, once it asked to join (null: not in it). */
-  voice: VoiceChat | null = null;
-  /** Asked the server for a voice token: waiting. */
-  voiceAsked = false;
   /** Opened while visitors were allowed: one takes over a room without a
    * library game when no member has an account (as the server picks). */
   visitors = false;
@@ -223,7 +214,7 @@ export class Room {
   }
 
   /** Host: the room's settings (either may be left out). */
-  setSettings(settings: { rollback?: boolean; datagrams?: boolean; direct?: boolean; voice?: boolean }) {
+  setSettings(settings: { rollback?: boolean; datagrams?: boolean; direct?: boolean }) {
     if (this.isHost) this.sendText({ type: "settings", ...settings });
   }
 
@@ -236,38 +227,6 @@ export class Room {
   sendDatagram(data: Uint8Array) {
     void this.datagramWriter?.write(data).catch(() => {});
     this.peers?.send(data);
-  }
-
-  /** Joins the voice chat: the server answers with where, and a token. */
-  joinVoice() {
-    if (!this.voiceOn || !this.voiceAvailable || this.voice || this.voiceAsked) return;
-    this.voiceAsked = true;
-    this.sendText({ type: "voice" });
-    this.on.change();
-  }
-
-  private ended() {
-    return this.state === "ended";
-  }
-
-  leaveVoice() {
-    this.voiceAsked = false;
-    this.voice?.leave();
-    this.voice = null;
-    this.on.change();
-  }
-
-  private async openVoice(url: string, token: string) {
-    if (!this.voiceAsked || this.state === "ended") return;
-    const { VoiceChat } = await import("./voice");
-    // Left meanwhile (the state changes while the module loads).
-    if (!this.voiceAsked || this.ended()) return;
-    this.voiceAsked = false;
-    const voice = new VoiceChat(() => this.on.change());
-    this.voice = voice;
-    this.on.change();
-    await voice.join(url, token);
-    if (voice.state === "failed" && this.voice === voice) this.notice("The voice chat did not open (the microphone refused, or the voice server unreachable).");
   }
 
   /** A member's direct connection (null: none, or this member). */
@@ -378,8 +337,6 @@ export class Room {
     this.transport?.close();
     this.peers?.close();
     this.peers = null;
-    this.voice?.leave();
-    this.voice = null;
     this.relay = null;
     this.on.end(why);
   }
@@ -400,8 +357,6 @@ export class Room {
         this.directOn = msg.directOn === true;
         this.directAvailable = msg.directAvailable === true;
         this.ice = Array.isArray(msg.ice) ? (msg.ice as RTCIceServer[]) : [];
-        this.voiceOn = msg.voiceOn === true;
-        this.voiceAvailable = msg.voiceAvailable === true;
         this.visitors = msg.visitors === true;
         const dg = msg.datagrams as { port: number; path: string } | null;
         if (dg && this.datagrams === "off") void this.openDatagrams(dg.port, dg.path);
@@ -440,19 +395,15 @@ export class Room {
         const rollback = msg.rollback === true;
         const datagrams = msg.datagrams === true;
         const direct = msg.direct === true;
-        const voice = msg.voice === true;
         const said = [
           rollback !== this.rollback ? `rollback ${rollback ? "on" : "off"}` : null,
           datagrams !== this.datagramsOn ? `datagrams ${datagrams ? "on" : "off"}` : null,
           direct !== this.directOn ? `direct connections ${direct ? "on" : "off"}` : null,
-          voice !== this.voiceOn ? `voice chat ${voice ? "on" : "off"}` : null,
         ].filter(Boolean);
         this.rollback = rollback;
         this.datagramsOn = datagrams;
         this.directOn = direct;
         this.syncPeers();
-        this.voiceOn = voice;
-        if (!voice && (this.voice || this.voiceAsked)) this.leaveVoice();
         this.epoch = Number(msg.epoch);
         if (!datagrams) this.closeDatagrams();
         if (said.length) this.notice(`${this.hostName} turned ${said.join(" and ")}.`);
@@ -460,14 +411,6 @@ export class Room {
         this.on.change();
         return;
       }
-      // Where to join the voice chat, and a token: not the game's.
-      case "voice":
-        if (typeof msg.error === "string") {
-          this.voiceAsked = false;
-          this.notice(msg.error);
-          this.on.change();
-        } else if (typeof msg.url === "string" && typeof msg.token === "string") void this.openVoice(msg.url, msg.token);
-        return;
       // Setting up a direct connection: not the game's.
       case "rtc":
         if (from !== null) this.peers?.handle(from, msg as never);

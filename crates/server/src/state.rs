@@ -38,8 +38,6 @@ pub struct AppState {
     pub visitor_limits: crate::limits::VisitorLimits,
     /// Netplay's direct connections: STUN and TURN servers (see `ice`).
     pub ice: crate::ice::Ice,
-    /// Netplay rooms' voice chat, through LiveKit (see `voice`).
-    pub voice: Option<Arc<crate::voice::Voice>>,
     /// The administrators' settings (see `settings`).
     pub settings: RwLock<crate::settings::Settings>,
     /// The UDP port browsers open netplay's datagram sessions at, once the
@@ -222,13 +220,6 @@ impl AppState {
             config.turn_secret.clone(),
             std::time::Duration::from_secs(config.turn_hours.saturating_mul(3600)),
         );
-        let voice = crate::voice::Voice::new(
-            config.livekit_url.clone(),
-            config.livekit_api_key.clone(),
-            config.livekit_api_secret.clone(),
-            http.clone(),
-        )
-        .map(Arc::new);
         Ok(Self {
             hashes: RwLock::new(hashes),
             db,
@@ -244,7 +235,6 @@ impl AppState {
             rooms: crate::netplay::Rooms::default(),
             visitor_limits,
             ice,
-            voice,
             settings: RwLock::new(settings),
             datagram_port: std::sync::OnceLock::new(),
             auth,
