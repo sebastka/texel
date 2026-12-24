@@ -13,7 +13,7 @@ import type { ToVu1 } from "./vu1-worker";
 import { type Painter, painter as makePainter } from "./paint";
 import { SOUND_RATE, Session } from "./netplay";
 import { cardUrl } from "./api";
-import type { Axes, CodeSet, FromWorker, RoomSnapshot, Slots, StartMessage, ToWorker } from "./protocol";
+import { type Axes, type CodeSet, type FromWorker, HIDDEN_CODES, type RoomSnapshot, type Slots, type StartMessage, type ToWorker } from "./protocol";
 
 const scope = self as unknown as DedicatedWorkerGlobalScope;
 const post = (msg: FromWorker) => scope.postMessage(msg);
@@ -26,8 +26,9 @@ const MEMCARD_SLOTS = [0, 1];
 const CARDS_EVERY_MS = 2000;
 
 let emu: Emulator | null = null;
-/** Drawing on the GPU (the PS2's GS, the PlayStation's scaled drawing):
- * frames go to the canvas through WebGPU. */
+/** Drawing on the PS2's GS on the GPU: frames go to the canvas through
+ * WebGPU. (The PlayStation's scaled drawing on the GPU is the drawing
+ * worker's: `drawerGpu`.) */
 let gpu: { present(width: number, height: number, smooth: boolean, hidden: number): void; readonly renderer: string | undefined } | null =
   null;
 /** The PS2's GS on the GPU in a worker of its own (gs-worker.ts), which has
@@ -62,6 +63,11 @@ let ps1Memory: WebAssembly.Memory | null = null;
  * sent yet, a screenshot awaited. */
 let drawer: Worker | null = null;
 let drawerReady = false;
+/** The drawing worker starting (see `startDrawer`). */
+let drawerStarted: Promise<void> | null = null;
+/** The drawing worker on the GPU: the adapter's name (empty when the
+ * browser does not tell); null: in software. */
+let drawerGpu: string | null = null;
 let drawings: ArrayBuffer[] = [];
 let screenshotWanted: ((b: Blob | null) => void) | null = null;
 /** Deferred drawing (see `updateDeferral`): on, and where the drawing
@@ -256,7 +262,8 @@ function fetchSbi(id: string): Promise<Uint8Array | null> {
 /** What the console runs on, for the player's status: drawing on the GPU,
  * code compiled. */
 function renderer(): string | null {
-  const parts = [gpu ? (gpu.renderer ? `WebGPU (${gpu.renderer})` : "WebGPU") : null, compiled];
+  const adapter = gpu ? (gpu.renderer ?? "") : drawerGpu;
+  const parts = [adapter !== null ? (adapter ? `WebGPU (${adapter})` : "WebGPU") : null, compiled];
   const shown = parts.filter((p) => p !== null);
   return shown.length > 0 ? shown.join(" · ") : null;
 }
@@ -302,9 +309,6 @@ async function startVu1Worker(ps2emu: Ps2Emulator) {
     gsData !== undefined,
   );
 }
-
-/** Netplay's hidden half, for the GPU's presentation. */
-const HIDDEN_CODES = { top: 1, bottom: 2, left: 3, right: 4 } as const;
 
 async function start(msg: StartMessage) {
   biosId = msg.biosId;
@@ -388,10 +392,13 @@ async function start(msg: StartMessage) {
     }
   } else {
     ps1Memory = (await init()).memory;
-    // Scaled drawing on the GPU, where the browser has WebGPU.
-    const onGpu = msg.webgpu && (await webgpu()) ? await Emulator.withGpu(bios, msg.canvas).catch(gpuFailed) : null;
-    gpu = onGpu;
-    emu = onGpu ?? new Emulator(bios);
+    emu = new Emulator(bios);
+    // The scaled picture drawn in another worker: on the GPU, where the
+    // browser has WebGPU, else in software where there are cores to spare
+    // (the canvas is then that worker's). Started now, while the disc and
+    // the cards load.
+    const onGpu = msg.webgpu && (await webgpu());
+    if (onGpu || navigator.hardwareConcurrency >= 3) drawerStarted = startDrawer(msg.canvas, onGpu);
     // The CPU's code compiled to WebAssembly as it runs (it runs exactly as
     // interpreted: netplay peers may differ); interpreted if this browser
     // will not make modules.
@@ -432,12 +439,8 @@ async function start(msg: StartMessage) {
     emu.insertMemoryCard(slot, card ?? undefined);
   }
   canvas = msg.canvas;
-  // Without the GPU, the PlayStation's scaled picture is drawn in another
-  // worker where there are cores to spare; the canvas is then its own.
-  if (!gpu && msg.console !== "ps2" && navigator.hardwareConcurrency >= 3) {
-    drawer = new Worker(new URL("./draw-worker.ts", import.meta.url), { type: "module" });
-    drawer.onmessage = (e: MessageEvent<FromDrawer>) => fromDrawer(e.data);
-    drawer.postMessage({ type: "start", canvas } satisfies ToDrawer, [canvas]);
+  if (drawerStarted) {
+    await drawerStarted;
     emu.setDrawingElsewhere(true);
   } else if (!gpu && !gsPaint) {
     // On the GPU, the canvas is WebGPU's: no 2D context. (With the GS
@@ -692,7 +695,22 @@ function sendDrawings(screenshot = false) {
   drawer.postMessage(msg, sent);
 }
 
+/** The drawing worker, given the canvas (on the GPU: `gpu`, if it can):
+ * once it is ready. */
+async function startDrawer(canvas: OffscreenCanvas, gpu: boolean) {
+  const worker = new Worker(new URL("./draw-worker.ts", import.meta.url), { type: "module" });
+  const first = new Promise<FromDrawer>((resolve) => (worker.onmessage = (e: MessageEvent<FromDrawer>) => resolve(e.data)));
+  worker.postMessage({ type: "start", canvas, gpu } satisfies ToDrawer, [canvas]);
+  const ready = await first;
+  if (ready.type === "error") throw new Error(`the drawing worker did not start: ${ready.message}`);
+  if (ready.type === "ready") drawerGpu = ready.gpu;
+  worker.onmessage = (e: MessageEvent<FromDrawer>) => fromDrawer(e.data);
+  drawer = worker;
+  drawerReady = true;
+}
+
 function fromDrawer(msg: FromDrawer) {
+  if (msg.type === "ready") return;
   if (msg.type === "error") {
     post({ type: "error", message: msg.message });
     return;
@@ -769,7 +787,7 @@ async function screenshot(): Promise<Blob | null> {
  * behind the console's pace, and raises it back, up to the one chosen,
  * once there is clearly room for it. */
 function adaptScale() {
-  if (!emu || gpu || fast || paused) return;
+  if (!emu || gpu || drawerGpu !== null || fast || paused) return;
   const budget = 1000 / (emu.isPal ? 50 : 60);
   const behind = emuMs > 0.9 * budget || drawMs > budget;
   behindFor = behind ? behindFor + 1 : 0;

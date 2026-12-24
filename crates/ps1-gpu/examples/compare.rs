@@ -13,7 +13,10 @@
 //! with how many triangles were precise, not compared). `SHOTS=1` writes
 //! the GPU's pictures every second in any case (with `GPU_ONLY`).
 //! `SOFT=1` replays the recording in software (`gpu_record::Replay`), as a
-//! browser's drawing worker does, rather than on the GPU.
+//! browser's drawing worker does, rather than on the GPU. `DEFERRED=1`
+//! defers the native resolution's drawing to a native-only replay, which
+//! passes the GPU what it needs (`Replay::for_gpu`), as a browser's
+//! drawing worker does with WebGPU.
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -89,6 +92,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         })
         .collect();
     let soft = std::env::var("SOFT").is_ok();
+    let deferred = std::env::var("DEFERRED").is_ok();
+    if soft && deferred {
+        return Err("DEFERRED is for the GPU (not with SOFT)".into());
+    }
+    let native = std::rc::Rc::new(std::cell::RefCell::new(texel_ps1::gpu_record::Replay::for_gpu()));
     let mut gpu = if soft { None } else { Some(GpuRenderer::new_blocking()?) };
     let mut replay = texel_ps1::gpu_record::Replay::new();
     let mut replayed = Vec::new();
@@ -103,6 +111,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     recorded.set_precise_geometry(std::env::var("PRECISE").is_ok());
     recorded.set_widescreen(std::env::var("WIDESCREEN").is_ok());
     let (mut precise, mut rounded) = (0u64, 0u64);
+    if deferred {
+        let r = native.clone();
+        recorded.set_gpu_deferred(Some(Box::new(move |commands, vram: &mut [u16]| {
+            let mut r = r.borrow_mut();
+            r.apply(&commands);
+            vram.copy_from_slice(r.native());
+        })));
+    }
     let mut software = if gpu_only || enhanced {
         None
     } else {
@@ -120,7 +136,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .fold(0, |a, (_, b)| a | b);
         recorded.set_buttons(0, held);
         recorded.run_frame();
-        let commands = if soft {
+        let commands = if deferred {
+            let mut r = native.borrow_mut();
+            r.apply(&recorded.take_gpu_commands_for_replay());
+            r.take_forwarded()
+        } else if soft {
             recorded.take_gpu_commands_for_replay()
         } else {
             recorded.take_gpu_commands()
@@ -144,6 +164,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             continue;
         }
         let picture = match gpu.as_ref() {
+            // Deferred, the recorder's native VRAM falls behind.
+            Some(g) if deferred => g.display(recorded.gpu_display(), native.borrow().native()),
             Some(g) => g.display(recorded.gpu_display(), recorded.vram()),
             None => {
                 let (w, h) = replay.render_display(recorded.gpu_display(), &mut replayed);

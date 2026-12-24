@@ -211,6 +211,66 @@ fn union(a: Option<[i32; 4]>, r: [i32; 4]) -> [i32; 4] {
     }
 }
 
+/// A native rectangle, which may wrap around VRAM: the area it covers
+/// (inclusive; all of a dimension when it wraps).
+fn wrapping_area(x: u32, y: u32, w: u32, h: u32) -> [i32; 4] {
+    let (x, y, w, h) = (x as i32, y as i32, w as i32, h as i32);
+    let (x0, x1) = if x + w > VRAM_WIDTH as i32 {
+        (0, VRAM_WIDTH as i32 - 1)
+    } else {
+        (x, x + w - 1)
+    };
+    let (y0, y1) = if y + h > VRAM_HEIGHT as i32 {
+        (0, VRAM_HEIGHT as i32 - 1)
+    } else {
+        (y, y + h - 1)
+    };
+    [x0, y0, x1, y1]
+}
+
+/// The native VRAM in an area (inclusive, clipped to VRAM), for another
+/// renderer's copy of it: nothing when the area is empty.
+fn upload_of(vram: &[u16], [x0, y0, x1, y1]: [i32; 4]) -> Option<Command> {
+    let (x0, y0, x1, y1) = (
+        x0.max(0) as usize,
+        y0.max(0) as usize,
+        x1.min(VRAM_WIDTH as i32 - 1) as usize,
+        y1.min(VRAM_HEIGHT as i32 - 1) as usize,
+    );
+    if x0 > x1 || y0 > y1 {
+        return None;
+    }
+    let mut data = Vec::with_capacity((x1 - x0 + 1) * (y1 - y0 + 1));
+    for y in y0..=y1 {
+        data.extend_from_slice(&vram[y * VRAM_WIDTH + x0..=y * VRAM_WIDTH + x1]);
+    }
+    Some(Command::Upload {
+        x: x0 as u32,
+        y: y0 as u32,
+        w: (x1 - x0 + 1) as u32,
+        h: (y1 - y0 + 1) as u32,
+        data,
+    })
+}
+
+/// Whether a textured primitive reads a native area (inclusive): its
+/// texture page (colour depth, base) or its CLUT (x, y). A page past
+/// VRAM's right edge wraps: then anything may be read.
+fn reads_area(d: [i32; 4], depth: u32, (base_x, base_y): (u32, u32), (clut_x, clut_y): (usize, usize)) -> bool {
+    let (base_x, base_y) = (base_x as i32, base_y as i32);
+    let page_w = match depth {
+        0 => 64,
+        1 => 128,
+        _ => 256,
+    };
+    let page = [base_x, base_y, (base_x + page_w - 1).min(1023), base_y + 255];
+    let clut_w = if depth == 1 { 256 } else { 16 };
+    let (cx, cy) = (clut_x as i32, clut_y as i32);
+    let clut = [cx, cy, (cx + clut_w - 1).min(1023), cy];
+    let overlaps = |r: [i32; 4]| r[0] <= d[2] && d[0] <= r[2] && r[1] <= d[3] && d[1] <= r[3];
+    overlaps(page) || overlaps(clut) || base_x + page_w > 1024 || cx + clut_w > 1024
+}
+
 /// Brings a native VRAM up to date from the renderer the drawing is
 /// recorded for (see `Gpu::set_deferred`): it is given the commands
 /// recorded since the last ones it was sent, draws them, and writes its
@@ -824,68 +884,25 @@ impl Gpu {
 
     /// Marks a native rectangle, which may wrap around VRAM, as drawn.
     fn mark_dirty_wrapping(&mut self, x: u32, y: u32, w: u32, h: u32) {
-        let (x, y, w, h) = (x as i32, y as i32, w as i32, h as i32);
-        let (x0, x1) = if x + w > VRAM_WIDTH as i32 {
-            (0, VRAM_WIDTH as i32 - 1)
-        } else {
-            (x, x + w - 1)
-        };
-        let (y0, y1) = if y + h > VRAM_HEIGHT as i32 {
-            (0, VRAM_HEIGHT as i32 - 1)
-        } else {
-            (y, y + h - 1)
-        };
-        self.mark_dirty([x0, y0, x1, y1]);
+        self.mark_dirty(wrapping_area(x, y, w, h));
     }
 
     /// Sends the native area drawn since the last time (recording).
     fn send_dirty(&mut self) {
-        let Some([x0, y0, x1, y1]) = self.dirty.take() else {
-            return;
-        };
-        let (x0, y0, x1, y1) = (
-            x0.max(0) as usize,
-            y0.max(0) as usize,
-            x1.min(1023) as usize,
-            y1.min(511) as usize,
-        );
-        if x0 > x1 || y0 > y1 {
-            return;
+        if let Some(d) = self.dirty.take()
+            && let Some(upload) = upload_of(&self.vram, d)
+        {
+            self.commands.push(upload);
         }
-        let mut data = Vec::with_capacity((x1 - x0 + 1) * (y1 - y0 + 1));
-        for y in y0..=y1 {
-            data.extend_from_slice(&self.vram[y * VRAM_WIDTH + x0..=y * VRAM_WIDTH + x1]);
-        }
-        self.commands.push(Command::Upload {
-            x: x0 as u32,
-            y: y0 as u32,
-            w: (x1 - x0 + 1) as u32,
-            h: (y1 - y0 + 1) as u32,
-            data,
-        });
     }
 
     /// Sends the native VRAM a textured primitive reads, if drawn since
     /// it was last sent (recording): its texture page and CLUT.
     fn sync_texture(&mut self, mode: &DrawMode) {
         let Some(d) = self.dirty else { return };
-        if !mode.textured {
-            return;
-        }
         let depth = (mode.tpage >> 7) & 3;
-        let (base_x, base_y) = (((mode.tpage & 0xf) * 64) as i32, (((mode.tpage >> 4) & 1) * 256) as i32);
-        let page_w = match depth {
-            0 => 64,
-            1 => 128,
-            _ => 256,
-        };
-        let page = [base_x, base_y, (base_x + page_w - 1).min(1023), base_y + 255];
-        let clut_w = if depth == 1 { 256 } else { 16 };
-        let (cx, cy) = (mode.clut_x as i32, mode.clut_y as i32);
-        let clut = [cx, cy, (cx + clut_w - 1).min(1023), cy];
-        let overlaps = |r: [i32; 4]| r[0] <= d[2] && d[0] <= r[2] && r[1] <= d[3] && d[1] <= r[3];
-        // A page past VRAM's right edge wraps: then anything may be read.
-        if overlaps(page) || overlaps(clut) || base_x + page_w > 1024 || cx + clut_w > 1024 {
+        let base = ((mode.tpage & 0xf) * 64, ((mode.tpage >> 4) & 1) * 256);
+        if mode.textured && reads_area(d, depth, base, (mode.clut_x, mode.clut_y)) {
             self.send_dirty();
         }
     }
@@ -2765,6 +2782,104 @@ mod tests {
         replay_here.render_display(d, &mut a);
         replay_there.borrow().render_display(d, &mut b);
         assert!(a == b, "the scaled pictures differ at {scale}x");
+    }
+
+    /// Deferred drawing for the GPU renderer (`Replay::for_gpu`): what it
+    /// passes on draws the scaled VRAM as the recording without deferral
+    /// does (a software replay stands for the GPU, which draws the same).
+    #[test]
+    fn forwarded_drawing_is_drawing_without_deferral() {
+        for scale in [1, 2] {
+            forwarded_drawing_at(scale);
+        }
+    }
+
+    fn forwarded_drawing_at(scale: usize) {
+        use std::{cell::RefCell, rc::Rc};
+        let mut here = Gpu::new();
+        let mut there = Gpu::new();
+        let mut replay_here = replay::Replay::new();
+        let native = Rc::new(RefCell::new(replay::Replay::for_gpu()));
+        let mut gpu_side = replay::Replay::new();
+        for gpu in [&mut here, &mut there] {
+            gpu.set_scale(scale);
+            gpu.set_recording(true);
+            gpu.set_precise(true);
+            for (x, y) in [(100, 100), (140, 100), (100, 140)] {
+                gpu.exact_vertex(x | (y << 16), [x as f32 + 0.4, y as f32 - 0.3, 200.0 + x as f32]);
+            }
+        }
+        let r = native.clone();
+        there.set_deferred(Some(Box::new(move |commands, vram: &mut [u16]| {
+            let mut r = r.borrow_mut();
+            r.apply(&commands);
+            vram.copy_from_slice(r.native());
+        })));
+        // The scene; VRAM read back; a texture drawn from what was drawn,
+        // a masked copy and transfer over it.
+        let draw = |gpu: &mut Gpu| {
+            for w in scene() {
+                gpu.gp0(w);
+            }
+            gpu.gp0(0xc000_0000);
+            gpu.gp0(96 | (96 << 16));
+            gpu.gp0(64 | (64 << 16));
+            let words: Vec<u32> = (0..64 * 64 / 2).map(|_| gpu.read_data()).collect();
+            // Textured rectangle, 15-bit page at (64, 0): what was drawn.
+            gpu.gp0(0xe100_0101);
+            gpu.gp0(0x6500_0000);
+            gpu.gp0(xy(300, 200));
+            gpu.gp0(0);
+            gpu.gp0(xy(64, 64));
+            gpu.gp0(0xe600_0003);
+            gpu.gp0(0x8000_0000);
+            gpu.gp0(xy(80, 80));
+            gpu.gp0(xy(310, 210));
+            gpu.gp0(xy(48, 48));
+            gpu.gp0(0xa000_0000);
+            gpu.gp0(xy(305, 205));
+            gpu.gp0(xy(4, 2));
+            for k in 0..4u32 {
+                gpu.gp0(0x7c1f_03e0 + k);
+            }
+            gpu.gp0(0xe600_0000);
+            gpu.gp0(0x2000_ff00);
+            gpu.gp0(90 | (90 << 16));
+            gpu.gp0(160 | (100 << 16));
+            gpu.gp0(100 | (170 << 16));
+            words
+        };
+        let words = draw(&mut here);
+        replay_here.apply(&here.take_commands());
+        assert_eq!(draw(&mut there), words);
+        native.borrow_mut().apply(&there.take_commands());
+        let forwarded = native.borrow_mut().take_forwarded();
+        assert!(
+            forwarded.iter().any(|c| matches!(c, Command::Upload { .. })),
+            "nothing uploaded"
+        );
+        gpu_side.apply(&forwarded);
+        there.sync_vram();
+        assert!(here.vram == there.vram, "the native VRAMs differ at {scale}x");
+        let d = Display {
+            x: 0,
+            y: 0,
+            w: VRAM_WIDTH as u32,
+            h: VRAM_HEIGHT as u32,
+            depth24: false,
+            off: false,
+        };
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        replay_here.render_display(d, &mut a);
+        gpu_side.render_display(d, &mut b);
+        let differ = a
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(b.as_chunks::<4>().0)
+            .filter(|(x, y)| x != y)
+            .count();
+        assert_eq!(differ, 0, "the scaled pictures differ at {scale}x");
     }
 
     /// Held scaled drawing (see `Gpu::set_held`): the native VRAM drawn as

@@ -233,4 +233,7 @@ export type FromWorker =
 /** Milliseconds on a clock the page and its workers share (each one's
  * `performance.now()` counts from its own start): for round trips timed by
  * a stamp the page sets and a worker reads. */
+/** Netplay's hidden half, as the GPU's presentation takes it. */
+export const HIDDEN_CODES = { top: 1, bottom: 2, left: 3, right: 4 } as const;
+
 export const sharedNow = () => performance.timeOrigin + performance.now();

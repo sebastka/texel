@@ -1,6 +1,8 @@
 // The PlayStation's scaled picture, drawn in its own worker (another core):
 // the emulation worker records its drawing (Emulator.takeDrawing) and sends
-// it here, where a Replayer draws it in software and paints the canvas.
+// it here, where a Replayer draws it in software and paints the canvas, or
+// has the GPU draw it and show it (WebGPU; the native VRAM drawn here, in
+// software, for the textures the GPU reads).
 // Each message carries every recording since the last one acknowledged:
 // none is dropped (they change what is drawn next), only pictures are.
 // Deferred, the native resolution is drawn here too, and the emulation
@@ -9,10 +11,11 @@
 
 import init, { Replayer } from "./wasm/texel_web.js";
 import { type Painter, painter as makePainter } from "./paint";
-import type { Half } from "./protocol";
+import { HIDDEN_CODES, type Half } from "./protocol";
 
 export type ToDrawer =
-  | { type: "start"; canvas: OffscreenCanvas }
+  /** `gpu`: on the GPU if it can (else in software). */
+  | { type: "start"; canvas: OffscreenCanvas; gpu: boolean }
   | {
       type: "draw";
       drawings: ArrayBuffer[];
@@ -27,21 +30,37 @@ export type ToDrawer =
    * 32 bits set (1, or 2: failed) and notified. */
   | { type: "vram"; drawings: ArrayBuffer[]; commands: ArrayBuffer; shared: SharedArrayBuffer };
 
-/** "drawn": ready for more; `ms`: what drawing took. */
+/** "ready": started, on the GPU (its adapter's name, empty when the
+ * browser does not tell) or in software (null). "drawn": ready for more;
+ * `ms`: what drawing took. */
 export type FromDrawer =
+  | { type: "ready"; gpu: string | null }
   | { type: "drawn"; ms: number; screenshot: Blob | null }
   | { type: "error"; message: string };
 
 const scope = self as unknown as DedicatedWorkerGlobalScope;
 let replayer: Replayer | null = null;
 let painter: Painter | null = null;
+/** On the GPU: the canvas, which it shows pictures on. */
+let gpuCanvas: OffscreenCanvas | null = null;
 /** This module's memory, where the replayer's pictures are. */
 let memory: WebAssembly.Memory | null = null;
 
 async function draw(msg: Extract<ToDrawer, { type: "draw" }>) {
-  if (!replayer || !painter) return;
+  if (!replayer) return;
   const started = performance.now();
-  for (const d of msg.drawings) replayer.apply(new Uint8Array(d));
+  for (const d of msg.drawings) if (d.byteLength > 0) replayer.apply(new Uint8Array(d));
+  if (gpuCanvas) {
+    const { width, height } = msg.viewport;
+    if (gpuCanvas.width !== width || gpuCanvas.height !== height) {
+      gpuCanvas.width = width;
+      gpuCanvas.height = height;
+    }
+    replayer.present(width, height, msg.smooth, msg.hidden ? HIDDEN_CODES[msg.hidden] : 0);
+    scope.postMessage({ type: "drawn", ms: performance.now() - started, screenshot: null } satisfies FromDrawer);
+    return;
+  }
+  if (!painter) return;
   // The 15-bit picture, unconverted, where the painter takes it (WebGL);
   // else RGBA (24-bit pictures, a 2D canvas).
   const layout = painter.takes15 && memory ? replayer.picture() : undefined;
@@ -74,6 +93,24 @@ function vram(msg: Extract<ToDrawer, { type: "vram" }>) {
   }
 }
 
+async function start(msg: Extract<ToDrawer, { type: "start" }>) {
+  memory = (await init()).memory;
+  if (msg.gpu) {
+    try {
+      replayer = await Replayer.withGpu(msg.canvas);
+      gpuCanvas = msg.canvas;
+    } catch (e) {
+      console.warn("Drawing on the GPU failed, drawing in software:", e);
+    }
+  }
+  if (!gpuCanvas) {
+    replayer = new Replayer();
+    painter = makePainter(msg.canvas);
+  }
+  const gpu = gpuCanvas ? (replayer?.renderer ?? "") : null;
+  scope.postMessage({ type: "ready", gpu } satisfies FromDrawer);
+}
+
 scope.onmessage = (e: MessageEvent<ToDrawer>) => {
   const msg = e.data;
   if (msg.type === "vram") {
@@ -81,12 +118,7 @@ scope.onmessage = (e: MessageEvent<ToDrawer>) => {
     return;
   }
   if (msg.type === "start") {
-    void init().then((wasm) => {
-      memory = wasm.memory;
-      replayer = new Replayer();
-      painter = makePainter(msg.canvas);
-      scope.postMessage({ type: "drawn", ms: 0, screenshot: null } satisfies FromDrawer);
-    });
+    void start(msg).catch((err: unknown) => scope.postMessage({ type: "error", message: String(err) } satisfies FromDrawer));
     return;
   }
   draw(msg).catch((err: unknown) => scope.postMessage({ type: "error", message: String(err) } satisfies FromDrawer));

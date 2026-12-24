@@ -70,8 +70,6 @@ pub struct Emulator {
     wrapped: Vec<u16>,
     /// Netplay's rollback: states kept, by slot (see `rewindSave`).
     rewinds: Vec<texel_ps1::Rewind>,
-    #[cfg(target_arch = "wasm32")]
-    gpu: Option<texel_ps1_gpu::GpuRenderer>,
 }
 
 #[wasm_bindgen]
@@ -83,23 +81,7 @@ impl Emulator {
             audio: Vec::with_capacity(4096),
             wrapped: Vec::new(),
             rewinds: Vec::new(),
-            #[cfg(target_arch = "wasm32")]
-            gpu: None,
         })
-    }
-
-    /// Drawing scaled on the GPU, showing pictures on `canvas` (which must
-    /// have no context yet): fails without WebGPU.
-    #[cfg(target_arch = "wasm32")]
-    #[wasm_bindgen(js_name = withGpu)]
-    pub async fn with_gpu(bios: Vec<u8>, canvas: web_sys::OffscreenCanvas) -> Result<Emulator, JsError> {
-        let mut emu = Self::new(&bios)?;
-        let gpu = texel_ps1_gpu::GpuRenderer::with_surface(texel_ps1_gpu::wgpu::SurfaceTarget::OffscreenCanvas(canvas))
-            .await
-            .map_err(|e| JsError::new(&e))?;
-        emu.system.set_gpu_recording(true);
-        emu.gpu = Some(gpu);
-        Ok(emu)
     }
 
     /// Compiles the CPU's code to WebAssembly as it runs (`true`), or
@@ -156,35 +138,6 @@ impl Emulator {
         }
     }
 
-    /// The GPU's name, when drawing there (empty when the browser does not
-    /// tell).
-    #[wasm_bindgen(getter)]
-    pub fn renderer(&self) -> Option<String> {
-        #[cfg(target_arch = "wasm32")]
-        if let Some(gpu) = &self.gpu {
-            return Some(gpu.adapter.clone());
-        }
-        None
-    }
-
-    /// On the GPU: shows the last frame on the canvas, sized `width`×`height`
-    /// (bilinear when `smooth`), with a half hidden (netplay's split screen:
-    /// 1 top, 2 bottom, 3 left, 4 right; 0 none).
-    pub fn present(&mut self, width: u32, height: u32, smooth: bool, hidden: u32) {
-        #[cfg(target_arch = "wasm32")]
-        if let Some(gpu) = &mut self.gpu {
-            gpu.present(
-                self.system.gpu_display(),
-                self.system.vram(),
-                width,
-                height,
-                smooth,
-                hidden,
-            );
-        }
-        let _ = (width, height, smooth, hidden);
-    }
-
     /// Inserts a disc. `cue` is the CUE sheet, or `undefined` for a single
     /// ISO/BIN file; `names` and `sizes` describe the image files (in the
     /// order of the CUE sheet); `read` fetches bytes from them. `sbi` is the
@@ -221,10 +174,6 @@ impl Emulator {
     pub fn run_frame(&mut self) {
         self.system.run_frame();
         self.system.take_audio(&mut self.audio);
-        #[cfg(target_arch = "wasm32")]
-        if let Some(gpu) = &mut self.gpu {
-            gpu.submit(&self.system.take_gpu_commands());
-        }
     }
 
     #[wasm_bindgen(getter, js_name = frameWidth)]
@@ -380,8 +329,9 @@ impl Emulator {
     }
 
     /// Draws the scaled picture elsewhere (`true`): its drawing is recorded
-    /// (`takeDrawing`) for a `Replayer` in another worker, on another core;
-    /// the native resolution is still drawn here. Without the GPU only.
+    /// (`takeDrawing`) for a `Replayer` in another worker, on another core
+    /// (in software, or on the GPU); the native resolution is still drawn
+    /// here.
     #[wasm_bindgen(js_name = setDrawingElsewhere)]
     pub fn set_drawing_elsewhere(&mut self, on: bool) {
         self.system.set_gpu_recording(on);
@@ -507,6 +457,9 @@ impl Emulator {
 #[wasm_bindgen]
 pub struct Replayer {
     replay: texel_ps1::gpu_record::Replay,
+    /// Drawing scaled on the GPU (see `withGpu`), the native VRAM here.
+    #[cfg(target_arch = "wasm32")]
+    gpu: Option<texel_ps1_gpu::GpuRenderer>,
     display: Option<texel_ps1::gpu_record::Display>,
     frame: Vec<u8>,
     size: (usize, usize),
@@ -533,6 +486,8 @@ impl Replayer {
     pub fn new() -> Replayer {
         Self {
             replay: texel_ps1::gpu_record::Replay::new(),
+            #[cfg(target_arch = "wasm32")]
+            gpu: None,
             display: None,
             frame: Vec::new(),
             size: (0, 0),
@@ -540,11 +495,28 @@ impl Replayer {
         }
     }
 
+    /// Drawing scaled on the GPU, showing pictures on `canvas` (which must
+    /// have no context yet; `present`): only the native VRAM is drawn here
+    /// (for `nativeVram`, and the textures the GPU reads). Fails without
+    /// WebGPU.
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen(js_name = withGpu)]
+    pub async fn with_gpu(canvas: web_sys::OffscreenCanvas) -> Result<Replayer, JsError> {
+        let gpu = texel_ps1_gpu::GpuRenderer::with_surface(texel_ps1_gpu::wgpu::SurfaceTarget::OffscreenCanvas(canvas))
+            .await
+            .map_err(|e| JsError::new(&e))?;
+        Ok(Self {
+            replay: texel_ps1::gpu_record::Replay::for_gpu(),
+            gpu: Some(gpu),
+            ..Self::new()
+        })
+    }
+
     /// Runs drawing from `takeDrawing`.
     pub fn apply(&mut self, drawing: &[u8]) -> Result<(), JsError> {
         let (commands, display): (Vec<texel_ps1::gpu_record::Command>, texel_ps1::gpu_record::Display) =
             postcard::from_bytes(drawing).map_err(|e| JsError::new(&e.to_string()))?;
-        self.replay.apply(&commands);
+        self.run(&commands);
         self.display = Some(display);
         Ok(())
     }
@@ -554,8 +526,30 @@ impl Replayer {
     pub fn apply_commands(&mut self, commands: &[u8]) -> Result<(), JsError> {
         let commands: Vec<texel_ps1::gpu_record::Command> =
             postcard::from_bytes(commands).map_err(|e| JsError::new(&e.to_string()))?;
-        self.replay.apply(&commands);
+        self.run(&commands);
         Ok(())
+    }
+
+    /// The GPU's name, when drawing there (empty when the browser does not
+    /// tell).
+    #[wasm_bindgen(getter)]
+    pub fn renderer(&self) -> Option<String> {
+        #[cfg(target_arch = "wasm32")]
+        if let Some(gpu) = &self.gpu {
+            return Some(gpu.adapter.clone());
+        }
+        None
+    }
+
+    /// On the GPU: shows the last picture on the canvas, sized
+    /// `width`×`height` (bilinear when `smooth`), with a half hidden
+    /// (netplay's split screen: 1 top, 2 bottom, 3 left, 4 right; 0 none).
+    pub fn present(&mut self, width: u32, height: u32, smooth: bool, hidden: u32) {
+        #[cfg(target_arch = "wasm32")]
+        if let (Some(gpu), Some(d)) = (&mut self.gpu, self.display) {
+            gpu.present(d, self.replay.native(), width, height, smooth, hidden);
+        }
+        let _ = (width, height, smooth, hidden);
     }
 
     /// The native VRAM as drawn so far (1024 by 512 pixels), for
@@ -594,6 +588,17 @@ impl Replayer {
     pub fn picture(&mut self) -> Option<Vec<u32>> {
         let d = self.display?;
         self.replay.picture(d, &mut self.wrapped).map(|p| layout(&p))
+    }
+}
+
+impl Replayer {
+    /// Runs recorded commands: here, and on the GPU what it is passed.
+    fn run(&mut self, commands: &[texel_ps1::gpu_record::Command]) {
+        self.replay.apply(commands);
+        #[cfg(target_arch = "wasm32")]
+        if let Some(gpu) = &mut self.gpu {
+            gpu.submit(&self.replay.take_forwarded());
+        }
     }
 }
 
