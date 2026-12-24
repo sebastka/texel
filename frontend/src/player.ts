@@ -86,6 +86,8 @@ export class Player {
   private readonly worker: Worker;
   private readonly input = new Input();
   private audio: AudioContext | null = null;
+  /** The microphone SingStar's adapter records, once allowed. */
+  private microphone: MediaStream | null = null;
   private raf = 0;
   private lastButtons = "";
   /** Game input is suspended while a gamepad is being set up. */
@@ -165,10 +167,13 @@ export class Player {
       sbi: false,
       room: null,
       codes: null,
-    });
+    }, platform === "ps2" && /singstar/i.test(`${game?.title ?? ""} ${game?.name ?? ""}`));
   }
 
-  private async launch(what: Pick<StartMessage, "console" | "biosId" | "gameId" | "cards" | "cue" | "files" | "sbi" | "room" | "codes">) {
+  private async launch(
+    what: Pick<StartMessage, "console" | "biosId" | "gameId" | "cards" | "cue" | "files" | "sbi" | "room" | "codes">,
+    singing = false,
+  ) {
     // For the administrators' activity log: never in the game's way.
     if (what.gameId) void api.played(what.gameId).catch(() => undefined);
     const canvas = document.createElement("canvas");
@@ -191,6 +196,7 @@ export class Player {
     // The screen stays on while the game runs.
     keepScreenOn(!this.paused);
     let ring: SharedArrayBuffer | null = null;
+    let microphones: SharedArrayBuffer | null = null;
     if (crossOriginIsolated) {
       try {
         ring = createRing();
@@ -202,6 +208,10 @@ export class Player {
           processorOptions: ring,
         });
         node.connect(this.audio.destination);
+        if (singing) {
+          microphones = createRing();
+          this.listen(this.audio, microphones);
+        }
         // Browsers start audio only once the page was clicked (or a key
         // pressed): do not wait for it, as a page opened from a link may
         // never be. Until then, the worker paces frames with a timer.
@@ -236,6 +246,8 @@ export class Player {
         ...what,
         canvas: offscreen,
         audio: ring,
+        microphones,
+        microphoneRate: this.audio?.sampleRate ?? 48_000,
         smooth: this.smooth,
         scale: this.scale,
         webgpu: webgpuAllowed(),
@@ -451,6 +463,24 @@ export class Player {
     return this.smooth;
   }
 
+  /** A SingStar disc: the microphone recorded into `ring` once the user
+   * allows it (the adapter is plugged in, silent, until then). */
+  private listen(audio: AudioContext, ring: SharedArrayBuffer) {
+    const constraints = { audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } };
+    void navigator.mediaDevices
+      ?.getUserMedia(constraints)
+      .then((stream) => {
+        if (audio.state === "closed") {
+          stream.getTracks().forEach((t) => t.stop());
+          return;
+        }
+        this.microphone = stream;
+        const node = new AudioWorkletNode(audio, "ring-recorder", { numberOfInputs: 1, numberOfOutputs: 0, processorOptions: ring });
+        audio.createMediaStreamSource(stream).connect(node);
+      })
+      .catch((e: unknown) => console.warn("no microphone", e));
+  }
+
   stop() {
     // The worker stops, saves the memory cards the game wrote, and says
     // so: it ends then (or after a while, should the server not answer).
@@ -462,6 +492,7 @@ export class Player {
     keepScreenOn(false);
     document.removeEventListener("visibilitychange", this.onVisibility);
     void this.audio?.close();
+    this.microphone?.getTracks().forEach((t) => t.stop());
     const end = () => this.worker.terminate();
     const timeout = setTimeout(end, STOP_TIMEOUT_MS);
     this.worker.onmessage = (e: MessageEvent<FromWorker>) => {

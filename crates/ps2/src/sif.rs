@@ -118,13 +118,17 @@ pub enum Access {
     Write { pa: u32, width: u8, value: u128 },
 }
 
-/// What the IOP's side runs a controller with, set by the host between
-/// epochs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+/// What the IOP's side runs the controllers and the microphones with,
+/// set by the host between epochs.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Input {
     Buttons(u8, u16),
     Axes(u8, [u8; 4]),
     AnalogButton(u8),
+    /// SingStar's microphones plugged in (the first USB port) or out.
+    Microphones(bool),
+    /// The microphones' samples (left, right) at a rate.
+    Sound(u32, Vec<[i16; 2]>),
 }
 
 /// From the EE's side to the IOP's, before each epoch: what the EE's side

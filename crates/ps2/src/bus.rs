@@ -255,6 +255,10 @@ pub struct Bus {
     /// instruction (0xDA00000n: DMA channel n), as `value_watch`.
     #[serde(skip)]
     pub addr_watch: Option<AddrWatch>,
+    /// Diagnostics: the stores to `addr_watch`'s range in order (frame
+    /// and EE cycles into it, PC, address, the low word), the first 4,096.
+    #[serde(skip)]
+    pub addr_log: Option<Vec<(u64, u32, u32, u32)>>,
     /// Diagnostics: a channel and an address range; the chain tags it reads
     /// there, or pointing there: (TADR, tag), the first 4096.
     #[serde(skip)]
@@ -334,6 +338,7 @@ impl Bus {
             signal_late: 0,
             path3_paced: false,
             addr_watch: None,
+            addr_log: None,
             tag_watch: None,
         }
     }
@@ -528,6 +533,26 @@ impl Bus {
         {
             let hit = hits.entry(self.store_pc).or_insert((0, 0));
             *hit = (pa, hit.1 + 1);
+            if let Some(log) = &mut self.addr_log
+                && log.len() < 4096
+            {
+                let mut low = [0u8; 4];
+                let n = N.min(4);
+                low[..n].copy_from_slice(&data[..n]);
+                // Repeats of the last store left out.
+                let entry = (
+                    self.frames << 32 | self.frame_pos,
+                    self.store_pc,
+                    pa,
+                    u32::from_le_bytes(low),
+                );
+                if log
+                    .last()
+                    .is_none_or(|l| (l.1, l.2, l.3) != (entry.1, entry.2, entry.3))
+                {
+                    log.push(entry);
+                }
+            }
         }
         if self.ipu_watch.iter().any(|&w| pa.wrapping_sub(w) < 64)
             && let Some((log, taken, _)) = &mut self.ipu_sources

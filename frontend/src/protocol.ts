@@ -16,6 +16,10 @@ export interface StartMessage {
   canvas: OffscreenCanvas;
   /** Audio ring buffer (see audio.ts), or null without audio. */
   audio: SharedArrayBuffer | null;
+  /** SingStar's microphones: plugged in, the ring the page records them
+   * into (see audio.ts) at `microphoneRate`; null: not plugged in. */
+  microphones: SharedArrayBuffer | null;
+  microphoneRate: number;
   smooth: boolean;
   scale: number;
   /** Drawing on the GPU allowed, where the browser has WebGPU (the user's

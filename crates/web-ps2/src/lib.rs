@@ -597,6 +597,20 @@ impl Ps2Emulator {
         }
     }
 
+    /// SingStar's microphones plugged into the first USB port, or out.
+    #[wasm_bindgen(js_name = plugMicrophones)]
+    pub fn plug_microphones(&mut self, on: bool) {
+        self.ps2.plug_microphones(on);
+    }
+
+    /// The microphones' samples since the last call: interleaved left
+    /// (the first player's) and right (the second's), taken at `rate`.
+    #[wasm_bindgen(js_name = microphoneSamples)]
+    pub fn microphone_samples(&mut self, rate: u32, samples: &[i16]) {
+        let frames = samples.as_chunks::<2>().0.to_vec();
+        self.ps2.microphone_samples(rate, frames);
+    }
+
     #[wasm_bindgen(js_name = setAxes)]
     pub fn set_axes(&mut self, port: usize, lx: u8, ly: u8, rx: u8, ry: u8) {
         if let Some(pad) = self.ps2.bus.iop.sio2.pads.get_mut(port) {

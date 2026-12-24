@@ -63,6 +63,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::var("NOGFX").is_ok() {
         ps2.bus.gs.rendering = texel_ps2::gs::Rendering::Off;
     }
+    // MIC=1: SingStar's microphones plugged in, silent; MIC=440: singing
+    // a tone of that many hertz.
+    if let Ok(v) = std::env::var("MIC") {
+        let mut mic = texel_ps2::usbmic::Microphones::default();
+        mic.tone = v.parse::<f32>().ok().filter(|&hz| hz > 1.0);
+        ps2.bus
+            .iop
+            .usb
+            .plug(0, Some(texel_ps2::usb::Device::Microphones(Box::new(mic))));
+    }
     for (slot, var) in ["MC1", "MC2"].iter().enumerate() {
         if let Ok(path) = std::env::var(var) {
             let image = std::fs::read(&path).ok();
@@ -197,6 +207,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some((u32::from_str_radix(a, 16).ok()?, u32::from_str_radix(b, 16).ok()?))
     }) {
         ps2.bus.addr_watch = Some((a, b, BTreeMap::new()));
+        // ADDRLOG=1: those stores in order too.
+        if std::env::var("ADDRLOG").is_ok() {
+            ps2.bus.addr_log = Some(Vec::new());
+        }
     }
     // PROBE=x,y (window pixels): the triangles drawn over that pixel
     // (reported with DRAWS, the last ones).
@@ -777,6 +791,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         for (pc, (at, n)) in hits {
             println!("  {pc:08X}: {n} times, last at {at:08X}");
         }
+        for (frame, pc, at, v) in ps2.bus.addr_log.iter().flatten() {
+            println!(
+                "  frame {} +{:.2} ms: {pc:08X} stores {v:08X} at {at:08X}",
+                frame >> 32,
+                (frame & 0xFFFF_FFFF) as f64 / 294_912.0
+            );
+        }
     }
     if let Some((at, hits)) = &ps2.bus.gs.probe {
         println!("Triangles over {at:?}: {}", hits.len());
@@ -1156,6 +1177,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("USB controller accesses ({}):", ps2.bus.iop.usb.log.len());
         for (write, offset, v) in &ps2.bus.iop.usb.log {
             println!("  {} {offset:02X} {v:08X}", if *write { "write" } else { "read " });
+        }
+        let regs = [
+            ps2.bus.iop.usb.read(4),
+            ps2.bus.iop.usb.read(0xC),
+            ps2.bus.iop.usb.read(0x10),
+        ];
+        println!(
+            "USB: general TDs {}, isochronous packets {} TDs {}, write-backs {}, NAKs {}; HcControl {:08X}, interrupts {:08X} enabled {:08X}",
+            ps2.bus.iop.usb.counts[0],
+            ps2.bus.iop.usb.counts[1],
+            ps2.bus.iop.usb.counts[2],
+            ps2.bus.iop.usb.counts[3],
+            ps2.bus.iop.usb.counts[4],
+            regs[0],
+            regs[1],
+            regs[2],
+        );
+        if let Some(mic) = ps2.bus.iop.usb.microphones() {
+            println!("Microphone requests ({}):", mic.requests.len());
+            for r in &mic.requests {
+                println!("  {r:02X?}");
+            }
         }
     }
     println!("SIO2 transfers: {}", ps2.bus.iop.sio2.transfers);

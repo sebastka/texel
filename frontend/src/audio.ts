@@ -38,6 +38,34 @@ export class Ring {
     Atomics.store(this.idx, 1, write);
   }
 
+  /** Writes two channels of float samples (the microphones' ring: the
+   * worklet writes, the worker reads); drops what does not fit. */
+  write(left: Float32Array, right: Float32Array): void {
+    let write = Atomics.load(this.idx, 1);
+    const free = RING_FRAMES - 1 - this.available();
+    const frames = Math.min(left.length, free);
+    for (let i = 0; i < frames; i++) {
+      this.data[write * 2] = left[i] ?? 0;
+      this.data[write * 2 + 1] = right[i] ?? 0;
+      write = (write + 1) % RING_FRAMES;
+    }
+    Atomics.store(this.idx, 1, write);
+  }
+
+  /** Takes all the frames waiting, as interleaved i16 stereo samples. */
+  drain(): Int16Array {
+    let read = Atomics.load(this.idx, 0);
+    const frames = this.available();
+    const out = new Int16Array(frames * 2);
+    for (let i = 0; i < frames * 2; i += 2) {
+      out[i] = Math.max(-32768, Math.min(32767, Math.round((this.data[read * 2] ?? 0) * 32768)));
+      out[i + 1] = Math.max(-32768, Math.min(32767, Math.round((this.data[read * 2 + 1] ?? 0) * 32768)));
+      read = (read + 1) % RING_FRAMES;
+    }
+    Atomics.store(this.idx, 0, read);
+    return out;
+  }
+
   /** Reads into two channels; pads with silence on underrun. */
   pull(left: Float32Array, right: Float32Array): void {
     let read = Atomics.load(this.idx, 0);

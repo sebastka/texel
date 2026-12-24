@@ -1,4 +1,5 @@
-// Audio worklet: plays the ring buffer filled by the emulator worker.
+// Audio worklet: plays the ring buffer filled by the emulator worker, and
+// records the microphone into another for it.
 
 import { Ring } from "./audio";
 
@@ -24,3 +25,21 @@ class RingPlayer extends AudioWorkletProcessor {
 }
 
 registerProcessor("ring-player", RingPlayer);
+
+class RingRecorder extends AudioWorkletProcessor {
+  private readonly ring: Ring;
+
+  constructor(options: { processorOptions: unknown }) {
+    super();
+    this.ring = new Ring(options.processorOptions as SharedArrayBuffer);
+  }
+
+  process(inputs: Float32Array[][]): boolean {
+    // A microphone of one channel sings for both players.
+    const [left, right] = inputs[0] ?? [];
+    if (left) this.ring.write(left, right ?? left);
+    return true;
+  }
+}
+
+registerProcessor("ring-recorder", RingRecorder);

@@ -611,6 +611,9 @@ impl IopBus {
             self.intc.raise(irq::CDVD);
         }
         self.usb.advance(cycles, &mut self.ram, &mut self.intc);
+        for (at, len) in std::mem::take(&mut self.usb.written) {
+            self.wrote_ram(at, len);
+        }
         self.pump_cdvd();
         self.second_cycles += cycles;
         if self.second_cycles >= IOP_CLOCK {

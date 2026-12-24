@@ -29,6 +29,7 @@ pub mod sio2;
 pub mod spu2;
 pub mod timers;
 pub mod usb;
+pub mod usbmic;
 pub mod vif;
 pub mod vu;
 pub mod vu1q;
@@ -111,7 +112,7 @@ fn osd_config(zone: u8) -> u32 {
 /// off, the controller as reset, no configuration, VU0 idle, and no padding
 /// under way.
 const STATE_MAGIC: &[u8; 8] = b"TEXELPS2";
-const STATE_VERSION: u32 = 11;
+const STATE_VERSION: u32 = 12;
 
 #[derive(serde::Serialize)]
 struct StateRef<'a> {
@@ -206,6 +207,7 @@ impl Ps2 {
             .expect("serialising to memory cannot fail");
         core = postcard::to_extend(&(self.bus.vu0.t_enabled, self.bus.vu1.t_enabled), core)
             .expect("serialising to memory cannot fail");
+        core = postcard::to_extend(&self.bus.iop.usb.hub, core).expect("serialising to memory cannot fail");
         core.extend_from_slice(&fnv1a(&self.bus.bios).to_le_bytes());
         core
     }
@@ -327,8 +329,15 @@ impl Ps2 {
                                         postcard::take_from_bytes(more).map_err(|e| e.to_string())?;
                                     // Format 11: FBRST's TE0 and TE1 (D177).
                                     if !after.is_empty() {
-                                        (new.bus.vu0.t_enabled, new.bus.vu1.t_enabled) =
-                                            postcard::from_bytes(after).map_err(|e| e.to_string())?;
+                                        let hub;
+                                        ((new.bus.vu0.t_enabled, new.bus.vu1.t_enabled), hub) =
+                                            postcard::take_from_bytes(after).map_err(|e| e.to_string())?;
+                                        // Format 12: the USB ports and
+                                        // what is plugged in.
+                                        if version >= 12 {
+                                            new.bus.iop.usb.hub =
+                                                postcard::from_bytes(hub).map_err(|e| e.to_string())?;
+                                        }
                                     }
                                 }
                             }
@@ -423,6 +432,20 @@ impl Ps2 {
         for k in 0..EELOAD_TARGET_ROOM {
             self.bus
                 .write8(slot + k as u32, path.as_bytes().get(k).copied().unwrap_or(0));
+        }
+    }
+
+    /// SingStar's microphones plugged into the first USB port, or out.
+    pub fn plug_microphones(&mut self, on: bool) {
+        self.input(sif::Input::Microphones(on));
+    }
+
+    /// The microphones' samples (left: the first player's, right: the
+    /// second's) taken at `rate`, queued for the game (at most a tenth of
+    /// a second is kept).
+    pub fn microphone_samples(&mut self, rate: u32, samples: Vec<[i16; 2]>) {
+        if !samples.is_empty() {
+            self.input(sif::Input::Sound(rate, samples));
         }
     }
 
@@ -746,15 +769,31 @@ impl IopSide<'_> {
     /// The EE's side's message, then the epoch it asks for: the reply.
     pub fn epoch(&mut self, msg: &sif::ToIop) -> sif::ToEe {
         self.bus.sif.take(msg);
-        for &input in &msg.input {
-            let (sif::Input::Buttons(p, _) | sif::Input::Axes(p, _) | sif::Input::AnalogButton(p)) = input;
+        for input in &msg.input {
+            let p = match input {
+                sif::Input::Buttons(p, _) | sif::Input::Axes(p, _) | sif::Input::AnalogButton(p) => *p,
+                sif::Input::Microphones(on) => {
+                    let device = on.then(|| usb::Device::Microphones(Box::default()));
+                    if device.is_some() != self.bus.usb.microphones().is_some() {
+                        self.bus.usb.plug(0, device);
+                    }
+                    continue;
+                }
+                sif::Input::Sound(rate, samples) => {
+                    if let Some(m) = self.bus.usb.microphones() {
+                        m.push(samples, *rate);
+                    }
+                    continue;
+                }
+            };
             let Some(pad) = self.bus.sio2.pads.get_mut(usize::from(p)) else {
                 continue;
             };
-            match input {
+            match *input {
                 sif::Input::Buttons(_, b) => pad.buttons = b,
                 sif::Input::Axes(_, a) => pad.axes = a,
                 sif::Input::AnalogButton(_) => pad.press_analog_button(),
+                _ => {}
             }
         }
         for k in 0..msg.slices {
@@ -1120,6 +1159,36 @@ mod tests {
         assert_eq!(other.bus.iop.dma.sif0_padding(), (0, [0; 4], [0; 4], 0));
     }
 
+    /// The machine as format 11 saved it: without the USB ports (format
+    /// 12, before the BIOS's hash).
+    fn core_before_format_12(ps2: &Ps2) -> Vec<u8> {
+        let mut core = ps2.save_core();
+        let hub = postcard::to_stdvec(&ps2.bus.iop.usb.hub).unwrap().len();
+        core.drain(core.len() - 8 - hub..core.len() - 8);
+        core
+    }
+
+    /// The USB ports come back with the state, the microphones plugged in
+    /// with their address (format 12); a state of format 11 loads with
+    /// nothing plugged in.
+    #[test]
+    fn states_keep_the_microphones() {
+        let mut ps2 = Ps2::new(&counting_bios());
+        ps2.bus.iop.usb.plug(0, Some(usb::Device::Microphones(Box::default())));
+        let mic = ps2.bus.iop.usb.microphones().unwrap();
+        mic.setup([0, 5, 3, 0, 0, 0, 0, 0]);
+        mic.input(0, &mut []);
+        let mut other = Ps2::new(&counting_bios());
+        other.load_state(&ps2.save_state()).unwrap();
+        assert_eq!(other.bus.iop.usb.microphones().map(|m| m.address()), Some(3));
+
+        let core = core_before_format_12(&ps2);
+        let mut v11 = Ps2::pack_state(&core, &ps2.bus.gs.mem.words, ps2.bus.gs.clut());
+        v11[8..12].copy_from_slice(&11u32.to_le_bytes());
+        other.load_state(&v11).unwrap();
+        assert!(other.bus.iop.usb.microphones().is_none());
+    }
+
     /// What the EE ran past its last slice comes back with the state (format
     /// 10); a state of format 9 (without it) loads with nothing owed.
     #[test]
@@ -1132,7 +1201,7 @@ mod tests {
 
         // Format 9: up to SIF0's end held. (The debt is a byte, then
         // format 11's two, before the BIOS's hash.)
-        let mut core = ps2.save_core();
+        let mut core = core_before_format_12(&ps2);
         core.drain(core.len() - 10..core.len() - 8);
         assert_eq!(core.remove(core.len() - 9), 7);
         let mut v9 = Ps2::pack_state(&core, &ps2.bus.gs.mem.words, ps2.bus.gs.clut());
@@ -1153,7 +1222,7 @@ mod tests {
 
         // Format 10: up to the debt (TE0 and TE1 are a byte each, before the
         // BIOS's hash).
-        let mut core = ps2.save_core();
+        let mut core = core_before_format_12(&ps2);
         assert_eq!(core.drain(core.len() - 10..core.len() - 8).collect::<Vec<_>>(), [0, 1]);
         let mut v10 = Ps2::pack_state(&core, &ps2.bus.gs.mem.words, ps2.bus.gs.clut());
         v10[8..12].copy_from_slice(&10u32.to_le_bytes());

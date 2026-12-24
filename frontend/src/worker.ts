@@ -41,6 +41,10 @@ let compiled: string | null = null;
 /** A PS2 game's disc is in the drive (inserted by its own path). */
 let ps2Disc = false;
 let ring: Ring | null = null;
+/** SingStar's microphones (PS2): the ring the page records into, and its
+ * rate. */
+let microphones: Ring | null = null;
+let microphoneRate = 48_000;
 /** Paints pictures drawn here (software, without a drawing worker). */
 let painter: Painter | null = null;
 /** The PlayStation's module's memory, where its pictures are (`picture`);
@@ -322,6 +326,11 @@ async function start(msg: StartMessage) {
         readFile,
       );
     }
+    if (msg.microphones) {
+      ps2emu.plugMicrophones(true);
+      microphones = new Ring(msg.microphones);
+      microphoneRate = msg.microphoneRate;
+    }
   } else {
     ps1Memory = (await init()).memory;
     // Scaled drawing on the GPU, where the browser has WebGPU.
@@ -529,6 +538,10 @@ function runFrame() {
   frameMsMax = Math.max(frameMsMax, took);
   reportPads();
   frames++;
+  if (microphones) {
+    const sung = microphones.drain();
+    if (sung.length) (emu as unknown as Ps2Emulator).microphoneSamples(microphoneRate, sung);
+  }
   const samples = emu.takeAudio();
   // Without audio playing, samples would pile up: drop them; so does
   // fast-forward (sound at several times its speed only crackles).
