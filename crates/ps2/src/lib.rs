@@ -112,7 +112,7 @@ fn osd_config(zone: u8) -> u32 {
 /// off, the controller as reset, no configuration, VU0 idle, and no padding
 /// under way.
 const STATE_MAGIC: &[u8; 8] = b"TEXELPS2";
-const STATE_VERSION: u32 = 12;
+const STATE_VERSION: u32 = 13;
 
 #[derive(serde::Serialize)]
 struct StateRef<'a> {
@@ -208,6 +208,8 @@ impl Ps2 {
         core = postcard::to_extend(&(self.bus.vu0.t_enabled, self.bus.vu1.t_enabled), core)
             .expect("serialising to memory cannot fail");
         core = postcard::to_extend(&self.bus.iop.usb.hub, core).expect("serialising to memory cannot fail");
+        let mic = self.bus.iop.usb.microphones_ref().map(usbmic::Microphones::host_side);
+        core = postcard::to_extend(&mic, core).expect("serialising to memory cannot fail");
         core.extend_from_slice(&fnv1a(&self.bus.bios).to_le_bytes());
         core
     }
@@ -335,8 +337,18 @@ impl Ps2 {
                                         // Format 12: the USB ports and
                                         // what is plugged in.
                                         if version >= 12 {
-                                            new.bus.iop.usb.hub =
-                                                postcard::from_bytes(hub).map_err(|e| e.to_string())?;
+                                            let mic;
+                                            (new.bus.iop.usb.hub, mic) =
+                                                postcard::take_from_bytes(hub).map_err(|e| e.to_string())?;
+                                            // Format 13: the microphones'
+                                            // samples not taken yet.
+                                            if version >= 13 {
+                                                let side: Option<usbmic::HostSide> =
+                                                    postcard::from_bytes(mic).map_err(|e| e.to_string())?;
+                                                if let (Some(side), Some(m)) = (side, new.bus.iop.usb.microphones()) {
+                                                    m.set_host_side(side);
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -1159,10 +1171,20 @@ mod tests {
         assert_eq!(other.bus.iop.dma.sif0_padding(), (0, [0; 4], [0; 4], 0));
     }
 
-    /// The machine as format 11 saved it: without the USB ports (format
-    /// 12, before the BIOS's hash).
-    fn core_before_format_12(ps2: &Ps2) -> Vec<u8> {
+    /// The machine as format 12 saved it: without the microphones' host
+    /// side (format 13, before the BIOS's hash).
+    fn core_before_format_13(ps2: &Ps2) -> Vec<u8> {
         let mut core = ps2.save_core();
+        let mic = ps2.bus.iop.usb.microphones_ref().map(usbmic::Microphones::host_side);
+        let n = postcard::to_stdvec(&mic).unwrap().len();
+        core.drain(core.len() - 8 - n..core.len() - 8);
+        core
+    }
+
+    /// The machine as format 11 saved it: without the USB ports (format
+    /// 12) either.
+    fn core_before_format_12(ps2: &Ps2) -> Vec<u8> {
+        let mut core = core_before_format_13(ps2);
         let hub = postcard::to_stdvec(&ps2.bus.iop.usb.hub).unwrap().len();
         core.drain(core.len() - 8 - hub..core.len() - 8);
         core
@@ -1187,6 +1209,36 @@ mod tests {
         v11[8..12].copy_from_slice(&11u32.to_le_bytes());
         other.load_state(&v11).unwrap();
         assert!(other.bus.iop.usb.microphones().is_none());
+    }
+
+    /// The host's samples the game did not take yet come back with the
+    /// state (format 13), so that netplay's members go on singing the
+    /// same; a state of format 12 loads with none queued.
+    #[test]
+    fn states_keep_the_samples_queued() {
+        let mut ps2 = Ps2::new(&counting_bios());
+        ps2.bus.iop.usb.plug(0, Some(usb::Device::Microphones(Box::default())));
+        ps2.bus
+            .iop
+            .usb
+            .microphones()
+            .unwrap()
+            .push(&[[1, 2], [3, 4], [5, 6]], 16_000);
+        let side = ps2.bus.iop.usb.microphones_ref().unwrap().host_side();
+        assert_eq!(side.0.len(), 3);
+        let mut other = Ps2::new(&counting_bios());
+        other.load_state(&ps2.save_state()).unwrap();
+        assert_eq!(
+            other.bus.iop.usb.microphones_ref().map(usbmic::Microphones::host_side),
+            Some(side)
+        );
+
+        let core = core_before_format_13(&ps2);
+        let mut v12 = Ps2::pack_state(&core, &ps2.bus.gs.mem.words, ps2.bus.gs.clut());
+        v12[8..12].copy_from_slice(&12u32.to_le_bytes());
+        let mut third = Ps2::new(&counting_bios());
+        third.load_state(&v12).unwrap();
+        assert!(third.bus.iop.usb.microphones_ref().unwrap().host_side().0.is_empty());
     }
 
     /// What the EE ran past its last slice comes back with the state (format

@@ -34,7 +34,6 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use crate::auth::{CurrentUser, Viewer};
-use crate::library::Console;
 use crate::state::AppState;
 
 /// Unambiguous characters: no 0/O, 1/I/L.
@@ -306,10 +305,12 @@ fn now_ms() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
-/// Whether rooms can play this game with this BIOS: the PlayStation's.
+/// Whether rooms can play this game with this BIOS: a game of the
+/// library with a BIOS of its console (the PlayStation's or the PS2's).
 fn playable(lib: &crate::library::Library, game: &str, bios: &str) -> bool {
-    lib.game(game).is_some_and(|g| g.console == Console::Ps1)
-        && lib.bios(bios).is_some_and(|b| b.console == Console::Ps1)
+    lib.game(game)
+        .zip(lib.bios(bios))
+        .is_some_and(|(g, b)| g.console == b.console)
 }
 
 /// Opens a room, without a game yet; its creator (signed in) is member 0,
@@ -523,7 +524,7 @@ async fn load(state: &AppState, code: &str, from: u8, msg: &serde_json::Map<Stri
     let refusal = if from != room.host {
         Some("Only the host changes the game.")
     } else if !ok {
-        Some("Rooms play PlayStation games from the library.")
+        Some("Rooms play games from the library, with a BIOS of their console.")
     } else {
         None
     };

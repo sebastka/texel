@@ -29,6 +29,18 @@
 // one lost is covered by the next. The WebSocket copy still comes: the
 // first to arrive counts.
 //
+// SingStar's microphones go with the inputs: each member's own (up to two,
+// one a player) at 16 kHz, a video frame's worth in each input, over the
+// WebSocket only (datagrams carry the inputs without them, and are not
+// counted for those that had some). Each frame's microphone samples are
+// those of the members owning the controllers: the first controller's
+// owners sing on the left (the first player's microphone), the second's on
+// the right; a member owning both sings its own two on both sides. So every
+// member gives the console the same samples at the same frame.
+//
+// The PS2's rooms run in lockstep (its states are too large to keep every
+// frame), whatever the room's mode.
+//
 // Each change of game or host starts an epoch, and messages of earlier
 // ones are dropped. A session lasts one game: the page starts another
 // player for the next. When the host leaves, the member who takes over
@@ -49,6 +61,10 @@ const CHECK = 3;
 /** The last inputs of a member, and its frame (datagrams). */
 const INPUTS = 4;
 const BUNDLE = 8;
+/** The microphones' rate in packets. */
+export const SOUND_RATE = 16_000;
+/** A packet's sound channels when its datagram copy left them out. */
+const SOUND_LEFT_OUT = 0xff;
 
 const CHECK_EVERY = 120;
 /** Frames of input kept, to replay after loading another member's state. */
@@ -82,6 +98,11 @@ interface Packet {
   analog: boolean;
   /** Controller owners: host packets only. */
   ports: Ports;
+  /** The member's microphones for the frame (SOUND_RATE, interleaved by
+   * channel): one channel, or two (the first player's, the second's). */
+  sound?: { channels: 1 | 2; samples: Int16Array } | null;
+  /** A datagram's copy, its sound left out: the WebSocket's counts. */
+  partial?: boolean;
 }
 
 /** A little binary writer. */
@@ -164,13 +185,21 @@ interface Used {
   predicted: Set<number>;
 }
 
-function writePacket(w: Writer, frame: number, p: Packet) {
+/** A packet; `sound` false: without its sound (datagrams), marked so. */
+function writePacket(w: Writer, frame: number, p: Packet, sound = true) {
   w.u32(frame).u16(p.buttons);
   p.axes.forEach((a) => w.u8(a));
   w.u8(p.analog ? 1 : 0);
   for (const ids of p.ports) {
     w.u8(ids.length);
     ids.forEach((id) => w.u8(id));
+  }
+  if (!p.sound) w.u8(0);
+  else if (!sound) w.u8(SOUND_LEFT_OUT);
+  else {
+    const s = p.sound.samples;
+    w.u8(p.sound.channels).u16(s.length);
+    w.bytes(new Uint8Array(s.buffer, s.byteOffset, s.byteLength));
   }
 }
 
@@ -180,7 +209,15 @@ function readPacket(r: Reader): [number, Packet] {
   const axes: Axes = [r.u8(), r.u8(), r.u8(), r.u8()];
   const analog = r.u8() === 1;
   const ports = [0, 1].map(() => Array.from({ length: r.u8() }, () => r.u8())) as Ports;
-  return [frame, { buttons, axes, analog, ports }];
+  const channels = r.u8();
+  const p: Packet = { buttons, axes, analog, ports };
+  if (channels === SOUND_LEFT_OUT) p.partial = true;
+  else if (channels === 1 || channels === 2) {
+    const n = r.u16();
+    // Copied: aligned for the view, and kept after the message.
+    p.sound = { channels, samples: new Int16Array(r.bytes(n * 2).slice().buffer) };
+  }
+  return [frame, p];
 }
 
 const median = (xs: number[]) => (xs.length ? [...xs].sort((a, b) => a - b)[xs.length >> 1]! : null);
@@ -201,7 +238,13 @@ export interface SessionHooks {
   gzip: (data: Uint8Array, decompress?: boolean) => Promise<Uint8Array>;
   /** This member got the game's state and runs it. */
   onStarted?: () => void;
+  /** This member's microphones (SingStar), `frames` frames of them at
+   * SOUND_RATE, interleaved left and right; null without any. */
+  takeSound?: (frames: number) => Int16Array | null;
 }
+
+/** The PS2 module's microphones (the PlayStation's has none). */
+type Singing = { microphoneSamples?: (rate: number, samples: Int16Array) => void };
 
 interface MemberState {
   name: string;
@@ -221,6 +264,8 @@ export class Session {
    * when each was last sent it. */
   private readonly askers = new Set<number>();
   private readonly sentAt = new Map<number, number>();
+  /** Members a state is being made for (a PS2's takes a while). */
+  private readonly sending = new Set<number>();
   private started = false;
   private frame = 0;
   private nextSend = 0;
@@ -277,6 +322,8 @@ export class Session {
   constructor(
     room: RoomSnapshot,
     private readonly hooks: SessionHooks,
+    /** The PS2: lockstep whatever the room's mode. */
+    ps2 = false,
   ) {
     this.me = room.me;
     this.host = room.host;
@@ -288,7 +335,7 @@ export class Session {
     this.wantedPorts = room.ports;
     this.autoAssigned = room.assigned;
     this.view = room.view;
-    this.rollback = room.rollback;
+    this.rollback = room.rollback && !ps2;
     this.timers.push(setInterval(() => this.adapt(), 2000));
     this.timers.push(
       setInterval(() => {
@@ -605,8 +652,17 @@ export class Session {
    * for the frames ahead. */
   private async sendSnapshot(to: number) {
     const emu = this.hooks.emu();
-    if (!emu || !this.started) return;
+    if (!emu || !this.started || this.sending.has(to)) return;
     this.sentAt.set(to, performance.now());
+    this.sending.add(to);
+    try {
+      await this.snapshotTo(to, emu);
+    } finally {
+      this.sending.delete(to);
+    }
+  }
+
+  private async snapshotTo(to: number, emu: Emulator) {
     let frame = this.frame;
     let state: Uint8Array;
     if (this.rollback && this.frontier < this.frame && this.frame - this.frontier < RING) {
@@ -621,7 +677,10 @@ export class Session {
     const pending: [number, number, Packet][] = [];
     for (const [f, set] of this.inputs) if (f >= frame) for (const [id, p] of set) pending.push([id, f, p]);
     const epoch = this.epoch;
-    const gz = await this.hooks.gzip(state);
+    // The PS2's state is the machine's now, its GS memory read back from
+    // where it is drawn (a promise); the cards gzipped too (8 MiB each).
+    const gz = await this.hooks.gzip(await Promise.resolve(state));
+    const gzCards = await Promise.all(cards.map((c) => (c.length ? this.hooks.gzip(c) : Promise.resolve(c))));
     if (epoch !== this.epoch) return;
     const w = new Writer().u8(SNAPSHOT).u8(epoch & 0xff).u32(frame).u16(pending.length);
     for (const [id, f, p] of pending) {
@@ -633,7 +692,7 @@ export class Session {
     w.u8(players.length);
     players.forEach((id) => w.u8(id));
     w.u32(gz.length).bytes(gz);
-    for (const c of cards) w.u32(c.length).bytes(c);
+    for (const c of gzCards) w.u32(c.length).bytes(c);
     this.sendBinary(to, w.done());
   }
 
@@ -682,6 +741,8 @@ export class Session {
   /** An input (over the WebSocket, or in a datagram: the same one may come
    * twice, the first counts), and its sender's frame then (rollback). */
   private onInput(from: number, frame: number, p: Packet, at: number | null) {
+    // Without its sound: the WebSocket's copy, which has it, counts.
+    if (p.partial) return;
     if (this.rollback) {
       const last = this.remoteFrames.get(from);
       if (at !== null && (!last || at >= last.frame)) this.remoteFrames.set(from, { frame: at, at: performance.now() });
@@ -835,11 +896,12 @@ export class Session {
     }
     const players = Array.from({ length: r.u8() }, () => r.u8());
     const gz = r.bytes(r.u32());
-    const cards = [0, 1].map(() => r.bytes(r.u32()));
+    const gzCards = [0, 1].map(() => r.bytes(r.u32()));
     const emu = this.hooks.emu();
     if (!emu) return;
     const epoch = this.epoch;
     const state = await this.hooks.gzip(gz, true);
+    const cards = await Promise.all(gzCards.map((c) => (c.length ? this.hooks.gzip(c, true) : Promise.resolve(c))));
     // A change while it was unpacked: no longer the room's game.
     if (epoch !== this.epoch || this.state === "ended") return;
     emu.loadState(state);
@@ -943,6 +1005,7 @@ export class Session {
         axes: [...this.input.axes],
         analog: this.pendingAnalog,
         ports: this.isHost ? this.wantedPorts : [[], []],
+        sound: this.sound(),
       };
       this.pendingAnalog = false;
       this.store(this.me, this.nextSend, p);
@@ -958,9 +1021,53 @@ export class Session {
     }
     if (sent && this.hooks.sendDatagram) {
       const w = new Writer().u8(EVERYONE).u8(0).u8(INPUTS).u8(this.epoch & 0xff).u32(f).u8(this.sent.length);
-      for (const [frame, p] of this.sent) writePacket(w, frame, p);
+      for (const [frame, p] of this.sent) writePacket(w, frame, p, false);
       this.hooks.sendDatagram(w.done());
     }
+  }
+
+  /** This member's microphones for one frame (none without any): one
+   * channel when both sides are the same. */
+  private sound(): Packet["sound"] {
+    const frames = Math.round(SOUND_RATE / (this.hooks.emu()?.isPal ? 50 : 60));
+    const both = this.hooks.takeSound?.(frames);
+    // Without a controller, nobody hears it (see `sing`): not sent.
+    const ports = this.isHost ? this.wantedPorts : this.ports;
+    if (!both || !ports.some((ids) => ids.includes(this.me))) return null;
+    let same = true;
+    for (let i = 0; i < both.length && same; i += 2) same = both[i] === both[i + 1];
+    if (!same) return { channels: 2, samples: both };
+    return { channels: 1, samples: both.filter((_, i) => i % 2 === 0) };
+  }
+
+  /** The microphones' samples for a frame, from its inputs (see above):
+   * none when nobody owning a controller sent any. */
+  private sing(emu: Emulator, set: Map<number, Packet>, ports: Ports) {
+    const sides = ports.map((ids, side) => {
+      const parts = ids.flatMap((id) => {
+        const sound = set.get(id)?.sound;
+        if (!sound) return [];
+        const { channels, samples } = sound;
+        const frames = samples.length / channels;
+        const both = ports[0].includes(id) && ports[1].includes(id);
+        // One channel, or this side's of two for an owner of both, or two mixed.
+        return [
+          Int16Array.from({ length: frames }, (_, i) =>
+            channels === 1 ? samples[i]! : both ? samples[2 * i + side]! : (samples[2 * i]! + samples[2 * i + 1]!) >> 1,
+          ),
+        ];
+      });
+      return parts;
+    });
+    const frames = Math.max(0, ...sides.flat().map((s) => s.length));
+    if (!frames) return;
+    const out = new Int16Array(frames * 2);
+    sides.forEach((parts, side) => {
+      for (const s of parts) {
+        for (let i = 0; i < s.length; i++) out[2 * i + side] = Math.max(-32768, Math.min(32767, out[2 * i + side]! + s[i]!));
+      }
+    });
+    (emu as unknown as Singing).microphoneSamples?.(SOUND_RATE, out);
   }
 
   /** Rollback: corrects the frames run on predictions that were wrong,
@@ -1022,6 +1129,7 @@ export class Session {
       emu.setAxes(port, axes[0], axes[1], axes[2], axes[3]);
       if (from.some((p) => p.analog)) emu.pressAnalogButton(port);
     });
+    this.sing(emu, set, ports);
   }
 
   /** Who has the last word on the machine's state at a frame: the host if

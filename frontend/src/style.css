@@ -1010,6 +1010,33 @@ table.tracks td {
   display: none;
 }
 
+/* SingStar's microphones: a line a player (its label, the device, whether
+   it records), then a note. */
+.mic-panel {
+  display: grid;
+  gap: 10px;
+  width: min(100%, 960px);
+  padding: 12px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+.mic-panel[hidden] {
+  display: none;
+}
+
+.mic-line {
+  display: grid;
+  grid-template-columns: auto minmax(0, 24rem) auto;
+  gap: 12px;
+  align-items: center;
+}
+
+.mic-panel p {
+  margin: 0;
+}
+
 /* Cheats and patches: tabs, then each group's codes as a grid of cards. */
 .codes-panel {
   display: grid;

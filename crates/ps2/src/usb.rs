@@ -236,6 +236,13 @@ impl Ohci {
     }
 
     /// The microphones, when plugged in.
+    pub fn microphones_ref(&self) -> Option<&crate::usbmic::Microphones> {
+        self.hub
+            .ports
+            .iter()
+            .find_map(|p| p.device.as_ref().map(|Device::Microphones(m)| &**m))
+    }
+
     pub fn microphones(&mut self) -> Option<&mut crate::usbmic::Microphones> {
         self.hub
             .ports

@@ -155,7 +155,8 @@ pub struct Microphones {
     /// Thousandths of a sample owed to the next frame.
     owed: u32,
     /// The host's samples (left, right) at `host_rate`, and how far into
-    /// the first the next one to send is.
+    /// the first the next one to send is: saved apart (`host_side`, format
+    /// 13), after the USB ports.
     #[serde(skip)]
     queue: VecDeque<[i16; 2]>,
     #[serde(skip)]
@@ -193,9 +194,25 @@ impl Default for Microphones {
     }
 }
 
+/// The host's samples not given to the game yet, their rate, and how far
+/// into the first the next one is (`Microphones::host_side`).
+pub type HostSide = (Vec<[i16; 2]>, u32, f64);
+
 impl Microphones {
     pub fn address(&self) -> u8 {
         self.address
+    }
+
+    /// What the host gave and the game did not take yet: for save states
+    /// (netplay's members all go on with the same samples).
+    pub fn host_side(&self) -> HostSide {
+        (self.queue.iter().copied().collect(), self.host_rate, self.at)
+    }
+
+    pub fn set_host_side(&mut self, (queue, rate, at): HostSide) {
+        self.queue = queue.into();
+        self.host_rate = rate;
+        self.at = at;
     }
 
     /// A bus reset: the default address, unconfigured.

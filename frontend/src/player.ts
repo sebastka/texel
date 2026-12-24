@@ -86,8 +86,11 @@ export class Player {
   private readonly worker: Worker;
   private readonly input = new Input();
   private audio: AudioContext | null = null;
-  /** The microphone SingStar's adapter records, once allowed. */
-  private microphone: MediaStream | null = null;
+  /** The microphones SingStar's adapter records (the first player's, the
+   * second's), once allowed, and what records them. */
+  private microphones: (MediaStream | null)[] = [null, null];
+  private recorder: AudioWorkletNode | null = null;
+  private micSources: MediaStreamAudioSourceNode[] = [];
   private raf = 0;
   private lastButtons = "";
   /** Game input is suspended while a gamepad is being set up. */
@@ -155,19 +158,23 @@ export class Player {
   }
 
   /** A console: its BIOS, to its menu, or for the PS2 with a game's disc
-   * (booted directly); with the user's memory `cards`. */
-  async startConsole(platform: Console, biosId: string, cards: Slots, game?: GameDetail) {
-    await this.launch({
-      console: platform,
-      biosId,
-      gameId: game?.id ?? null,
-      cards,
-      cue: game?.cue ?? null,
-      files: game?.files ?? [],
-      sbi: false,
-      room: null,
-      codes: null,
-    }, platform === "ps2" && /singstar/i.test(`${game?.title ?? ""} ${game?.name ?? ""}`));
+   * (booted directly); with the user's memory `cards`, in `room` (a PS2
+   * game). */
+  async startConsole(platform: Console, biosId: string, cards: Slots, game?: GameDetail, room: RoomSnapshot | null = null) {
+    await this.launch(
+      {
+        console: platform,
+        biosId,
+        gameId: game?.id ?? null,
+        cards,
+        cue: game?.cue ?? null,
+        files: game?.files ?? [],
+        sbi: false,
+        room,
+        codes: null,
+      },
+      platform === "ps2" && !!game && isSingStar(game),
+    );
   }
 
   private async launch(
@@ -246,6 +253,7 @@ export class Player {
         ...what,
         canvas: offscreen,
         audio: ring,
+        singstar: singing,
         microphones,
         microphoneRate: this.audio?.sampleRate ?? 48_000,
         smooth: this.smooth,
@@ -463,27 +471,65 @@ export class Player {
     return this.smooth;
   }
 
-  /** A SingStar disc: the microphone recorded into `ring` once the user
-   * allows it (the adapter is plugged in, silent, until then). */
+  /** A SingStar disc: the chosen microphones recorded into `ring` once
+   * the user allows it (the adapter is plugged in, silent, until then). */
   private listen(audio: AudioContext, ring: SharedArrayBuffer) {
+    this.recorder = new AudioWorkletNode(audio, "ring-recorder", { numberOfInputs: 2, numberOfOutputs: 0, processorOptions: ring });
+    void this.setMicrophones(chosenMicrophones(), false);
+  }
+
+  /** The microphones recorded from now on (device ids, "" the browser's
+   * default; null none): the first player's, the second's. Kept for next
+   * time unless `remember` is false. Resolves once both are open (or
+   * refused). */
+  async setMicrophones(ids: MicrophoneChoice, remember = true): Promise<void> {
+    if (remember) saveMicrophones(ids);
+    const audio = this.audio;
+    const recorder = this.recorder;
+    if (!audio || !recorder || !navigator.mediaDevices) return;
+    this.micSources.forEach((s) => s.disconnect());
+    this.micSources = [];
+    this.microphones.forEach((m) => m?.getTracks().forEach((t) => t.stop()));
+    this.microphones = [null, null];
     // Two channels where the device has them (SingStar's own adapter: left
     // the first player's microphone, right the second's); browsers may mix
-    // to one otherwise.
-    const constraints = {
-      audio: { channelCount: { ideal: 2 }, echoCancellation: false, noiseSuppression: false, autoGainControl: false },
-    };
-    void navigator.mediaDevices
-      ?.getUserMedia(constraints)
-      .then((stream) => {
-        if (audio.state === "closed") {
-          stream.getTracks().forEach((t) => t.stop());
-          return;
-        }
-        this.microphone = stream;
-        const node = new AudioWorkletNode(audio, "ring-recorder", { numberOfInputs: 1, numberOfOutputs: 0, processorOptions: ring });
-        audio.createMediaStreamSource(stream).connect(node);
-      })
-      .catch((e: unknown) => console.warn("no microphone", e));
+    // to one otherwise. No processing: it bends the pitch.
+    const open = (id: string) =>
+      navigator.mediaDevices.getUserMedia({
+        audio: {
+          ...(id ? { deviceId: { exact: id } } : {}),
+          channelCount: { ideal: 2 },
+          echoCancellation: false,
+          noiseSuppression: false,
+          autoGainControl: false,
+        },
+      });
+    const streams = await Promise.all(
+      ids.map((id) =>
+        id === null
+          ? Promise.resolve(null)
+          : open(id).catch((e: unknown) => {
+              console.warn("no microphone", id, e);
+              return null;
+            }),
+      ),
+    );
+    if (audio.state === "closed" || this.recorder !== recorder) {
+      streams.forEach((s) => s?.getTracks().forEach((t) => t.stop()));
+      return;
+    }
+    this.microphones = streams;
+    streams.forEach((stream, input) => {
+      if (!stream) return;
+      const source = audio.createMediaStreamSource(stream);
+      source.connect(recorder, 0, input);
+      this.micSources.push(source);
+    });
+  }
+
+  /** The microphones recording, by player (their labels). */
+  get microphonesOpen(): (string | null)[] {
+    return this.microphones.map((m) => m?.getAudioTracks()[0]?.label ?? null);
   }
 
   stop() {
@@ -497,7 +543,7 @@ export class Player {
     keepScreenOn(false);
     document.removeEventListener("visibilitychange", this.onVisibility);
     void this.audio?.close();
-    this.microphone?.getTracks().forEach((t) => t.stop());
+    this.microphones.forEach((m) => m?.getTracks().forEach((t) => t.stop()));
     const end = () => this.worker.terminate();
     const timeout = setTimeout(end, STOP_TIMEOUT_MS);
     this.worker.onmessage = (e: MessageEvent<FromWorker>) => {
@@ -506,4 +552,41 @@ export class Player {
       end();
     };
   }
+}
+
+/** A SingStar disc (its USB adapter and microphones). */
+export function isSingStar(game: { title: string; name?: string | null }): boolean {
+  return /singstar/i.test(`${game.title} ${game.name ?? ""}`);
+}
+
+/** The microphones for SingStar's two players: device ids ("" the
+ * browser's default), null for none. */
+export type MicrophoneChoice = [string | null, string | null];
+
+const MICROPHONES_KEY = "texel.microphones";
+
+/** The microphones last chosen: the default one for the first player,
+ * none for the second, at first. */
+export function chosenMicrophones(): MicrophoneChoice {
+  try {
+    const v: unknown = JSON.parse(localStorage.getItem(MICROPHONES_KEY) ?? "null");
+    if (Array.isArray(v) && v.length === 2 && v.every((x) => x === null || typeof x === "string")) return v as MicrophoneChoice;
+  } catch {
+    // Not remembered, or unreadable: the default.
+  }
+  return ["", null];
+}
+
+function saveMicrophones(ids: MicrophoneChoice) {
+  try {
+    localStorage.setItem(MICROPHONES_KEY, JSON.stringify(ids));
+  } catch {
+    // Private mode: not remembered.
+  }
+}
+
+/** The microphones there are (labelled once one was allowed). */
+export async function microphoneDevices(): Promise<MediaDeviceInfo[]> {
+  const all = (await navigator.mediaDevices?.enumerateDevices().catch(() => [])) ?? [];
+  return all.filter((d) => d.kind === "audioinput" && d.deviceId !== "default" && d.deviceId !== "communications");
 }

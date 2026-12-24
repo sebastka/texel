@@ -3026,6 +3026,7 @@ dependencies = [
 name = "texel-web-ps2"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "js-sys",
  "texel-ps2",
  "texel-ps2-gpu",

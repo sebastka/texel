@@ -334,6 +334,46 @@ impl Ps2Emulator {
         format!("{h:016x}")
     }
 
+    /// A checksum of the machine, for netplay's members to compare: the
+    /// EE's registers and memory, the vector units' state; not the GS's
+    /// memory (drawn elsewhere on some members, and only output). A few
+    /// milliseconds: words, not bytes.
+    #[wasm_bindgen(js_name = stateChecksum)]
+    pub fn state_checksum(&mut self) -> u32 {
+        // VU1's work done, wherever it runs.
+        self.ps2.settle();
+        let mut h: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut eat = |w: u64| h = (h.rotate_left(5) ^ w).wrapping_mul(0x5851_F42D_4C95_7F2D);
+        let ee = &self.ps2.ee;
+        for r in ee.gpr {
+            eat(r as u64);
+            eat((r >> 64) as u64);
+        }
+        eat(u64::from(ee.pc));
+        eat(ee.cycles);
+        for w in self.ps2.bus.ram.as_chunks::<8>().0 {
+            eat(u64::from_le_bytes(*w));
+        }
+        for vu in [&self.ps2.bus.vu0, &self.ps2.bus.vu1] {
+            for r in vu.vf.iter().flatten() {
+                eat(u64::from(*r));
+            }
+            for r in vu.vi {
+                eat(u64::from(r));
+            }
+            for w in vu.data.as_chunks::<8>().0 {
+                eat(u64::from_le_bytes(*w));
+            }
+        }
+        (h ^ (h >> 32)) as u32
+    }
+
+    /// The memory card's image in slot `slot` (0 or 1), if one is in.
+    #[wasm_bindgen(js_name = memoryCard)]
+    pub fn memory_card(&self, slot: usize) -> Option<Vec<u8>> {
+        Some(self.ps2.bus.iop.sio2.cards.get(slot)?.as_ref()?.data.clone())
+    }
+
     /// Diagnostics, VU1 here (no VU1 worker): each compiled VU1 run is run
     /// again interpreted, on a copy (`Vu::shadow`).
     #[wasm_bindgen(js_name = setVuShadow)]
@@ -1232,4 +1272,27 @@ fn vu_fuzz_run(
         fuzz::diff(&interpreted, &vu).map(|d| format!("{d}; compiler {stats:?}")),
         ran,
     ))
+}
+
+/// Gzip at its fastest level, at once: netplay's states (40 MB and the
+/// memory cards) in a few hundred milliseconds, where the browser's
+/// compression streams, a chunk between two frames, take half a minute
+/// when the console runs flat out.
+#[wasm_bindgen]
+pub fn gzip(data: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut out = flate2::write::GzEncoder::new(Vec::with_capacity(data.len() / 3), flate2::Compression::fast());
+    out.write_all(data).expect("writing to memory");
+    out.finish().expect("writing to memory")
+}
+
+/// What `gzip` (or any gzip) compressed.
+#[wasm_bindgen]
+pub fn gunzip(data: &[u8]) -> Result<Vec<u8>, JsError> {
+    use std::io::Read;
+    let mut out = Vec::with_capacity(data.len() * 3);
+    flate2::read::GzDecoder::new(data)
+        .read_to_end(&mut out)
+        .map_err(|e| JsError::new(&e.to_string()))?;
+    Ok(out)
 }

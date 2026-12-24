@@ -16,8 +16,11 @@ export interface StartMessage {
   canvas: OffscreenCanvas;
   /** Audio ring buffer (see audio.ts), or null without audio. */
   audio: SharedArrayBuffer | null;
-  /** SingStar's microphones: plugged in, the ring the page records them
-   * into (see audio.ts) at `microphoneRate`; null: not plugged in. */
+  /** SingStar's USB adapter plugged in (a SingStar disc): the same for
+   * every member of a room, whatever their microphones. */
+  singstar: boolean;
+  /** The ring the page records the microphones into (see audio.ts), at
+   * `microphoneRate`; null without audio. */
   microphones: SharedArrayBuffer | null;
   microphoneRate: number;
   smooth: boolean;

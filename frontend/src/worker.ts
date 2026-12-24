@@ -4,14 +4,14 @@
 import init, { Emulator } from "./wasm/texel_web.js";
 // Types only: the PS2's module is imported when a PS2 session starts.
 import type { Ps2Emulator } from "./wasm/texel_web_ps2.js";
-import { RING_FRAMES, Ring } from "./audio";
+import { Downsampler, RING_FRAMES, Ring } from "./audio";
 import type { FromDrawer, ToDrawer } from "./draw-worker";
 import { GS_DATA_BYTES, OPS_BYTES, Pipe, RECORDS_BYTES, Vu1Link } from "./vu1-pipe";
 import { GsClient } from "./gs-client";
 import type { ToGs } from "./gs-worker";
 import type { ToVu1 } from "./vu1-worker";
 import { type Painter, painter as makePainter } from "./paint";
-import { Session } from "./netplay";
+import { SOUND_RATE, Session } from "./netplay";
 import { cardUrl } from "./api";
 import type { Axes, CodeSet, FromWorker, RoomSnapshot, Slots, StartMessage, ToWorker } from "./protocol";
 
@@ -45,6 +45,13 @@ let ring: Ring | null = null;
  * rate. */
 let microphones: Ring | null = null;
 let microphoneRate = 48_000;
+/** In a room: the microphones at netplay's rate, sent with the inputs
+ * rather than given to the console here. */
+let roomSound: Downsampler | null = null;
+/** The PS2's module runs (no rollback, its own state saving). */
+let ps2Running = false;
+/** The PS2 module's gzip (see netplay's states), once it is loaded. */
+let ps2Gzip: { gzip: (d: Uint8Array) => Uint8Array; gunzip: (d: Uint8Array) => Uint8Array } | null = null;
 /** Paints pictures drawn here (software, without a drawing worker). */
 let painter: Painter | null = null;
 /** The PlayStation's module's memory, where its pictures are (`picture`);
@@ -132,9 +139,23 @@ function joinRoom(room: RoomSnapshot) {
     status: (status) => post({ type: "net", status }),
     send: (data) => scope.postMessage({ type: "net-out", data } satisfies FromWorker, typeof data === "string" ? [] : [data.buffer]),
     sendDatagram: (data) => scope.postMessage({ type: "net-out", data, datagram: true } satisfies FromWorker, [data.buffer]),
-    gzip: (data, decompress = false) => compress(data, "gzip", decompress),
+    // The PS2's states at once (see its gzip), the PlayStation's streamed.
+    gzip: (data, decompress = false) => {
+      const z = ps2Gzip;
+      if (!z) return compress(data, "gzip", decompress);
+      return Promise.resolve().then(() => (decompress ? z.gunzip(data) : z.gzip(data)));
+    },
     onStarted: () => draw(),
-  });
+    takeSound: (frames) => {
+      if (!microphones) return null;
+      const sung = microphones.drain();
+      // No microphone recorded (none, or not allowed): nothing to send.
+      if (!roomSound && !sung.length) return null;
+      roomSound ??= new Downsampler(microphoneRate, SOUND_RATE, SOUND_RATE / 5);
+      roomSound.push(sung);
+      return roomSound.take(frames);
+    },
+  }, ps2Running);
   // Rollback keeps the machine every frame: VRAM drawn here, where it is
   // read (the core fetches it before then).
   updateDeferral();
@@ -278,6 +299,7 @@ async function start(msg: StartMessage) {
     // Its own module, with the PlayStation's interface where they overlap.
     const ps2 = await import("./wasm/texel_web_ps2.js");
     await ps2.default();
+    ps2Gzip = ps2;
     // The GS on the GPU: in a worker of its own where there are cores to
     // spare (setting primitives up and drawing them take a sixth of the
     // emulation worker's time), else here.
@@ -326,8 +348,9 @@ async function start(msg: StartMessage) {
         readFile,
       );
     }
+    ps2Running = true;
+    if (msg.singstar) ps2emu.plugMicrophones(true);
     if (msg.microphones) {
-      ps2emu.plugMicrophones(true);
       microphones = new Ring(msg.microphones);
       microphoneRate = msg.microphoneRate;
     }
@@ -538,7 +561,9 @@ function runFrame() {
   frameMsMax = Math.max(frameMsMax, took);
   reportPads();
   frames++;
-  if (microphones) {
+  // Alone, the microphones go to the console here; in a room, with the
+  // inputs (`takeSound`), for every member's console the same.
+  if (microphones && !inStep()) {
     const sung = microphones.drain();
     if (sung.length) (emu as unknown as Ps2Emulator).microphoneSamples(microphoneRate, sung);
   }

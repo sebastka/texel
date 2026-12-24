@@ -80,3 +80,49 @@ export class Ring {
     Atomics.store(this.idx, 0, read);
   }
 }
+
+/** Interleaved i16 stereo from one rate to a lower one (linear
+ * interpolation), queued: netplay sends the microphones at 16 kHz, a
+ * fixed number of frames each video frame. */
+export class Downsampler {
+  private readonly queue: number[] = [];
+  /** Where the next output frame falls in the input, from the last frame
+   * kept (`prev`). */
+  private at = 0;
+  private prev: [number, number] = [0, 0];
+
+  constructor(
+    private readonly from: number,
+    private readonly to: number,
+    /** Output frames kept at most: older ones are dropped (latency). */
+    private readonly most: number,
+  ) {}
+
+  push(samples: Int16Array): void {
+    const step = this.from / this.to;
+    for (let i = 0; i + 1 < samples.length; i += 2) {
+      const next: [number, number] = [samples[i]!, samples[i + 1]!];
+      // Output frames between the previous input frame and this one.
+      while (this.at < 1) {
+        this.queue.push(
+          Math.round(this.prev[0] + (next[0] - this.prev[0]) * this.at),
+          Math.round(this.prev[1] + (next[1] - this.prev[1]) * this.at),
+        );
+        this.at += step;
+      }
+      this.at -= 1;
+      this.prev = next;
+    }
+    const extra = this.queue.length / 2 - this.most;
+    if (extra > 0) this.queue.splice(0, extra * 2);
+  }
+
+  /** `frames` output frames, silence where there are none yet. */
+  take(frames: number): Int16Array {
+    const out = new Int16Array(frames * 2);
+    const n = Math.min(frames * 2, this.queue.length);
+    for (let i = 0; i < n; i++) out[i] = this.queue[i]!;
+    this.queue.splice(0, n);
+    return out;
+  }
+}

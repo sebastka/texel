@@ -36,7 +36,7 @@ import { controlsDiagram } from "./controls";
 import { showBuild } from "./build";
 import { h, type Child } from "./dom";
 import { gamepadChip } from "./gamepad-ui";
-import { Player } from "./player";
+import { Player, chosenMicrophones, isSingStar, microphoneDevices, type MicrophoneChoice } from "./player";
 import type { NetStatus, Slots } from "./protocol";
 import { cardSlots, parseSlots, slotsParam } from "./card-slots";
 import { roomBar, saveName, savedName } from "./room";
@@ -205,7 +205,19 @@ function renderRoom() {
     const { game, bios } = room.game;
     // The host's own game is at its own address.
     if (room.isHost) location.hash = `#/play/${game}/${bios}`;
-    else renderPlayer(game, bios, true);
+    else if (games.some((g) => g.id === game)) renderPlayer(game, bios, true);
+    else {
+      // A guest without the library: the game's console from its details.
+      stopPlayer();
+      void api.game(game).then(
+        (d) => {
+          if (location.hash !== "#/room" || room?.game?.game !== game) return;
+          if (d.console === "ps2") renderConsole(bios, d, null, true);
+          else renderPlayer(game, bios, true);
+        },
+        () => renderPlayer(game, bios, true),
+      );
+    }
     return;
   }
   stopPlayer();
@@ -226,7 +238,7 @@ function renderRoom() {
       !room
         ? h("a.button.ghost", { href: "#/join" }, "Join a room")
         : room.isHost
-          ? h("a.button.primary", { href: `#/games/ps1` }, "Choose a game")
+          ? h("a.button.primary", { href: `#/games/${shownConsole}` }, "Choose a game")
           : null,
     ),
   );
@@ -1454,7 +1466,7 @@ function renderPlayer(id: string, biosId: string, roomGame = false, cards: Slots
   const bios = biosList.find((b) => b.id === biosId);
   if (game) document.title = `${game.title} · Texel`;
   if (game?.console === "ps2") {
-    renderConsole(biosId, game, cards);
+    renderConsole(biosId, game, cards, roomGame);
     return;
   }
   // A guest runs the room's game; a host's game becomes the room's.
@@ -1762,20 +1774,51 @@ function renderPlayer(id: string, biosId: string, roomGame = false, cards: Slots
 }
 
 /** A console: a BIOS to its menu (with a game's memory cards, `cardsId`,
- * or blank ones), or for the PlayStation 2 with a game's disc. */
-function renderConsole(biosId: string, game?: Game, cards: Slots | null = null) {
+ * or blank ones), or for the PlayStation 2 with a game's disc; `roomGame`:
+ * the room's, for a guest (a host's game becomes the room's, as on the
+ * PlayStation's page). */
+function renderConsole(biosId: string, game?: Game, cards: Slots | null = null, roomGame = false) {
   stopPlayer();
   const bios = [...biosList, ...ps2BiosList].find((b) => b.id === biosId);
   const platform: Console = game?.console ?? bios?.console ?? "ps2";
   shownConsole = platform;
   const consoleName = platform === "ps1" ? "PlayStation" : "PlayStation 2";
   document.title = `${game ? game.title : consoleName} · Texel`;
+  const guest = roomGame && !!room && !room.isHost;
   const status = h("span.status", {}, "Starting…");
   const screen = h("div.screen");
   const pause = h("button.ghost", { onclick: () => player?.togglePause() }, "Pause");
   const full = h("button.ghost", { onclick: () => void screen.requestFullscreen() }, "Fullscreen");
+  const fast = fastToggle();
+  fast.hidden = guest;
   // Save states, for games (they are kept per disc).
-  const states = game ? stateControls(() => game.id, () => biosId, ps2BiosList) : null;
+  const states = game ? stateControls(() => game.id, () => biosId, ps2BiosList, guest) : null;
+  // SingStar: its microphones, one a player.
+  const mics = game && isSingStar(game) ? microphonePanel() : null;
+  // A game is what a room can play: opening one while it runs makes it
+  // the room's.
+  playing = game ? { game: game.id, bios: biosId } : null;
+  // In a room: its chat beside the screen, and what would break the
+  // members' sync locked.
+  const side = h("aside.room-side", { hidden: true, "aria-label": "Room chat" }, h("h2", {}, "Chat"));
+  const lock = () => {
+    const inRoom = !!room && room.state !== "ended";
+    if (inRoom !== !side.hidden) {
+      side.hidden = !inRoom;
+      bar.dock(inRoom ? side : null);
+    }
+    const locked = guest || (inRoom && room!.members.size > 1);
+    if (states) {
+      states.button.disabled = locked;
+      if (locked) states.panel.hidden = true;
+    }
+    if (inRoom && player?.fast) fast.click();
+    fast.disabled = inRoom;
+  };
+  // A guest stays in the room (out of its game); a guest without an
+  // account has nowhere else to go.
+  const quit =
+    guest && !me ? null : h("a.button.ghost", { href: guest ? `#/games/${platform}` : game ? `#/game/${game.id}` : `#/bios/${platform}` }, "Quit");
   app.replaceChildren(
     header(null, h("span.now", {}, game ? game.title : bios ? biosName(bios) : consoleName)),
     h(
@@ -1798,16 +1841,19 @@ function renderConsole(biosId: string, game?: Game, cards: Slots | null = null) 
                 if (player) player.inputSuspended = on;
               }),
               pause,
-              fastToggle(),
+              fast,
               ...(states ? [states.button] : []),
+              ...(mics ? [mics.button] : []),
               full,
-              h("a.button.ghost", { href: game ? `#/game/${game.id}` : `#/bios/${platform}` }, "Quit"),
+              ...(quit ? [quit] : []),
             ),
           ),
           ...(states ? [states.panel] : []),
+          ...(mics ? [mics.panel] : []),
           ...(game ? [] : [consoleCards(platform, biosId, cards ?? [null, null])]),
           screen,
         ),
+        side,
         h(
           "details.controls",
           { open: true },
@@ -1841,16 +1887,105 @@ function renderConsole(biosId: string, game?: Game, cards: Slots | null = null) 
       if (states && !states.panel.hidden) void states.render();
     },
     onAnalog: () => undefined,
+    onNet: (s) => {
+      roomNet = s;
+      if (room && s.state !== "ended") {
+        room.ports = s.ports;
+        room.assigned = s.assigned;
+      }
+      renderBar();
+    },
+    onNetOut: (data, datagram) => {
+      if (!datagram) room?.send(data);
+      else if (typeof data !== "string") room?.sendDatagram(data);
+    },
   });
+  onRoomChange = lock;
+  lock();
   if (!game) {
     void player.startConsole(platform, biosId, cards ?? [null, null]);
     return;
   }
   const p = player;
+  mics?.attach(p);
   void api.game(game.id).then(
-    (detail) => p.startConsole(platform, biosId, cards ?? detail.lastCards, detail),
+    (detail) => {
+      if (player !== p) return;
+      if (guest && room) {
+        // The host's game: its cards come with its state.
+        attach(room);
+        return p.startConsole(platform, biosId, [null, null], detail, room.snapshot());
+      }
+      const done = p.startConsole(platform, biosId, cards ?? detail.lastCards, detail);
+      // A host's game is the room's: everyone follows (see the room's
+      // `game` event).
+      if (room?.isHost && room.state === "open") room.load({ game: game.id, bios: biosId, codes: null });
+      return done;
+    },
     (e: unknown) => showStatus(status, `Cannot load the game: ${String(e)}`, true),
   );
+}
+
+/** SingStar's microphones: a button, and a panel choosing the device of
+ * each player (the first sings on the left, the second on the right; in a
+ * room, each member's own go to the controllers they hold). */
+function microphonePanel() {
+  const panel = h("div.mic-panel", { hidden: true });
+  let player: Player | null = null;
+  const button = h(
+    "button.ghost",
+    {
+      title: "SingStar's microphones: which of this computer's microphones each player sings into.",
+      onclick: () => {
+        panel.hidden = !panel.hidden;
+        if (!panel.hidden) void render();
+      },
+    },
+    "Microphones",
+  ) as HTMLButtonElement;
+  const render = async () => {
+    const devices = await microphoneDevices();
+    const chosen = chosenMicrophones();
+    const pick = (k: 0 | 1) => {
+      const options = [
+        ...(k === 1 ? [h("option", { value: "none", selected: chosen[1] === null }, "None")] : []),
+        h("option", { value: "", selected: chosen[k] === "" }, "The browser's default"),
+        ...devices.map((d, i) => h("option", { value: d.deviceId, selected: chosen[k] === d.deviceId }, d.label || `Microphone ${i + 1}`)),
+      ];
+      return h(
+        "select",
+        {
+          "aria-label": `Player ${k + 1}'s microphone`,
+          onchange: (e: Event) => {
+            const v = (e.target as HTMLSelectElement).value;
+            const next: MicrophoneChoice = [...chosenMicrophones()];
+            next[k] = v === "none" ? null : v;
+            void player?.setMicrophones(next).then(render);
+          },
+        },
+        ...options,
+      );
+    };
+    const open = player?.microphonesOpen ?? [null, null];
+    const line = (k: 0 | 1) =>
+      h("label.mic-line", {}, h("span", {}, `Player ${k + 1}`), pick(k), h("span.muted", {}, open[k] ? "recording" : "not recording"));
+    panel.replaceChildren(
+      line(0),
+      line(1),
+      h(
+        "p.muted",
+        {},
+        "With one microphone, it sings for both players (SingStar's own USB adapter, seen as one stereo microphone, keeps its two apart). " +
+          "Use headphones: the microphones are not filtered, and would hear the song. " +
+          (devices.some((d) => d.label) ? "" : "The microphones' names show once the browser was allowed to use one."),
+      ),
+    );
+  };
+  return {
+    button,
+    panel,
+    attach: (p: Player) => (player = p),
+  };
 }
 
 /** The memory cards a console started without a disc gets: the user's
