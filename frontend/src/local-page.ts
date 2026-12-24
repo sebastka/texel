@@ -170,7 +170,7 @@ export function addDiscButton(shell: Pick<LocalShell, "play">, fail: (e: unknown
   const busy = h("span.muted.small", { hidden: true }, "Reading the disc…");
   const progress = progressLine(busy);
   const button = h(
-    "button.primary",
+    "button.ghost",
     {
       title: "A CUE sheet with its BIN files, an ISO, a CHD, a PBP or a zip. It stays on your computer: the browser reads it as the game runs.",
       onclick: () => {

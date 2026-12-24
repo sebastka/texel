@@ -2147,10 +2147,10 @@ main.page .error,
   gap: 12px;
 }
 
-/* "Add a disc from this computer…", at the end of the Games page's head. */
-.page-head .local-choose {
-  margin-left: auto;
-  align-self: center;
+/* "Add a disc from this computer…", under the Games page's table, as the
+   BIOS page's "Add a BIOS file…" under its list. */
+.games-add {
+  margin-top: 12px;
 }
 
 

@@ -891,15 +891,14 @@ function renderGames(platform: Console = shownConsole) {
         {},
         h("h1", {}, "Games"),
         count,
-        add,
       ),
-      addError,
       consoleTabs("games", platform, me ? (c) => gamesOf(c).length : null),
       filterBar,
       platform === "ps2"
         ? h("p.muted.small.console-note", {}, "The PlayStation 2 emulator is in progress: many games do not get far yet.")
         : null,
       table,
+      add && h("div.local-section.games-add", {}, addError, add),
     ),
   );
   search.focus();
