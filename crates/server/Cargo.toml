@@ -51,7 +51,7 @@ zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2
 
 # posix_fadvise (pagecache.rs).
 [target.'cfg(target_os = "linux")'.dependencies]
-libc = "0.2.191"
+libc = "0.2.192"
 
 [dev-dependencies]
 # Netplay's datagrams, tested with a self-signed certificate and a client.
