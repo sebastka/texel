@@ -87,6 +87,12 @@ impl Subchannel {
         self.entries.is_empty()
     }
 
+    /// Whether the SBI file lists a sector: its Q data was altered, and
+    /// its checksum is wrong (LibCrypt's sectors).
+    pub fn lists(&self, lba: u32) -> bool {
+        self.entries.contains_key(&lba)
+    }
+
     /// The Q data of a sector: `normal` (from its position), with what the
     /// SBI file replaces.
     pub fn q(&self, lba: u32, mut normal: SubQ) -> SubQ {

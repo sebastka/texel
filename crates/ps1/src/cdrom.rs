@@ -579,7 +579,8 @@ impl CdRom {
     /// checks that they differ).
     fn position_report(&self) -> Vec<u8> {
         let Some(disc) = &self.disc else { return vec![0; 8] };
-        let q = disc.sub_q(self.pos.saturating_sub(1));
+        // A LibCrypt sector's: the sector before's (see `kept_sub_q`).
+        let q = disc.kept_sub_q(self.pos.saturating_sub(1));
         // Track, index, relative MSF, absolute MSF (byte 6 is always zero).
         vec![q[1], q[2], q[3], q[4], q[5], q[7], q[8], q[9]]
     }

@@ -7,6 +7,7 @@
 //! Writes a PPM screenshot every 60 frames, and the last one, to OUT_DIR.
 //! `CDLOG=1` prints the CD-ROM's commands and the XA sectors played, with
 //! the SPU's volumes every 250 frames.
+//! `CARD=card.mcd` puts a memory card in the first slot.
 //! `VRAM=FRAME` also writes all of VRAM at that frame (as 15-bit colours).
 //! `SHOTS=FROM:TO` writes a screenshot of every frame in that range.
 //! `WAV=PATH` writes all the sound (44.1 kHz, stereo, 16 bits) to a WAV file.
@@ -108,6 +109,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             system.insert_disc(Some(disc));
         }
+    }
+    // CARD=card.mcd: a memory card in the first slot.
+    if let Ok(path) = std::env::var("CARD") {
+        system.set_memory_card(0, Some(Some(std::fs::read(path)?)))?;
     }
     // LOAD=state.bin: starts from a save state (uncompressed).
     if let Ok(path) = std::env::var("LOAD") {

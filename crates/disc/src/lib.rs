@@ -216,6 +216,18 @@ impl<R: FileReader> Disc<R> {
         self.subchannel.q(lba, normal)
     }
 
+    /// The subchannel Q data a drive reports after reading a sector
+    /// (GetlocP): the sectors an SBI file lists have a wrong checksum, which
+    /// the drive ignores, keeping the last good sector's. That is what
+    /// LibCrypt looks for: the position not moving on at its sectors.
+    pub fn kept_sub_q(&self, lba: u32) -> SubQ {
+        let mut at = lba;
+        while at > 0 && self.subchannel.lists(at) {
+            at -= 1;
+        }
+        self.sub_q(at)
+    }
+
     /// Reads the raw 2352-byte sector at `lba`. Sectors that are not stored
     /// raw get a synthesised sync pattern, header and subheader, so that
     /// callers always see the layout of a Mode 2 disc. EDC/ECC are left as
@@ -301,6 +313,24 @@ mod tests {
             buf.copy_from_slice(src);
             Ok(())
         }
+    }
+
+    /// A LibCrypt sector (listed in the SBI file, its checksum wrong): the
+    /// drive keeps the sector before's position, as for two in a row.
+    #[test]
+    fn libcrypt_sectors_keep_the_position_before() {
+        let layout = Layout::single_file("game.iso", 2048 * 20_000).unwrap();
+        let mut sbi = b"SBI\0".to_vec();
+        // 03:09:56 and 03:09:57 (LBA 14081 and 14082).
+        sbi.extend_from_slice(&[0x03, 0x09, 0x56, 1, 0x41, 1, 1, 0x07, 0x07, 0x56, 0, 0x23, 0x09, 0x56]);
+        sbi.extend_from_slice(&[0x03, 0x09, 0x57, 3, 0x03, 0x29, 0x57]);
+        let disc = Disc::new(layout, MemReader(vec![])).with_subchannel(Subchannel::parse_sbi(&sbi).unwrap());
+        let before = disc.sub_q(14080);
+        assert_eq!(&before[7..10], &[0x03, 0x09, 0x55]);
+        assert_eq!(disc.kept_sub_q(14080), before);
+        assert_eq!(disc.kept_sub_q(14081), before);
+        assert_eq!(disc.kept_sub_q(14082), before);
+        assert_eq!(&disc.kept_sub_q(14083)[7..10], &[0x03, 0x09, 0x58]);
     }
 
     #[test]

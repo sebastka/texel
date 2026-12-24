@@ -125,7 +125,7 @@ The DMA interrupt (IRQ3) is raised when DICR's master flag (bit 31) goes from 0 
 
 ## D19. LibCrypt: SBI files, and the CPU's debug registers
 
-LibCrypt (European discs, from 1999) reads, with GetlocP, the subchannel Q data of 32 sectors that were corrupted on purpose when the disc was pressed; a copy reports their positions correctly, and the game refuses to go on (Disney's Tarzan stops at its copyright screen) or misbehaves later. CUE/BIN and CHD images do not keep subchannel data, so Redump publishes it for each protected disc as an SBI file: the disc crate reads it, and the CD-ROM controller answers GetlocP from it for the sectors it lists. SBI files sit next to the image they belong to, named like it, or in a shared directory (D53); the server serves them with the disc, and verify.py checks their format (Redump's DATs do not list them).
+LibCrypt (European discs, from 1999) reads, with GetlocP, the subchannel Q data of 32 sectors that were corrupted on purpose when the disc was pressed; a copy reports their positions correctly, and the game refuses to go on (Disney's Tarzan stops at its copyright screen) or misbehaves later. CUE/BIN and CHD images do not keep subchannel data, so Redump publishes it for each protected disc as an SBI file: the disc crate reads it, and the CD-ROM controller answers GetlocP from it for the sectors it lists (since D205: with the position before, as a drive ignores their wrong checksums). SBI files sit next to the image they belong to, named like it, or in a shared directory (D53); the server serves them with the disc, and verify.py checks their format (Redump's DATs do not list them).
 
 LibCrypt also keeps its state in the CPU's debug registers (COP0 BPC and BDAM: a pointer to its table of sectors, and the key it builds): they now keep what is written, though their breakpoints are not emulated. They are saved after the rest of save states (format 3; format 2 states load with them at zero).
 
@@ -1777,3 +1777,11 @@ A pass over what the PlayStation costs a frame (.reports/PS1-SPEED.md: our own p
   | Final Fantasy VII (intro) | 1.61 | 0.88 (−45%) |
 
   The drawing's taking and replay measure 2–9% higher after, because the games show other scenes by then (the timing fixes): the same build with the old transfer path measures the same.
+
+## D205. LibCrypt: the drive keeps the position before a protected sector
+
+Spyro 2: Gateway to Glimmer (Europe) crashed when loading a save: past "The Adventure continues…", the screen stayed black. The game decrypts part of its code as each level loads, with a key LibCrypt built at boot (kept in COP0 BPC). The key was wrong, so the decrypted words were garbage, and they overwrote a jump table the game then jumped through (an address error at `f409895a`).
+
+- **Why the key was wrong.** LibCrypt's sectors have altered subchannel Q data with a wrong checksum. A drive ignores Q data whose checksum is wrong, so GetlocP keeps reporting the last good sector's position (psx-spx, "CDROM Protection: LibCrypt"). We answered with the altered data from the SBI file (D19), which games may see as a protected sector or not, depending on how they check. Spyro 2 found 2 of its 16 checks, and Tarzan reached its menus either way.
+- **Now** GetlocP reports the position of the sector before a protected one (`Disc::kept_sub_q`: the sectors the SBI file lists are skipped back over). Spyro 2's key now builds bit by bit to `0x744b`, eight 1 bits and eight 0 bits, as every LibCrypt key has (psx-spx); without the SBI file it is all zeros. The save from the report loads into Summer Forest. Tarzan, Spyro: Year of the Dragon, CTR and Crash Bash (Europe) boot to their menus with the SBI file as before. A test checks the position kept over two protected sectors in a row.
+- **The headless example** takes `CARD=card.mcd`, a memory card in the first slot.
