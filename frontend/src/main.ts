@@ -91,6 +91,7 @@ const bar = roomBar({
     room?.setView(view);
     player?.setNetView(view);
   },
+  setSettings: (settings) => room?.setSettings(settings),
   say: (text) => room?.say(text),
   leave: () => {
     const guest = !room?.isHost;
@@ -177,6 +178,16 @@ function enterRoom(url: string) {
         }
       } else if (g) go("#/room");
       else if (location.hash === "#/room") route();
+    },
+    settings: (previous, restarted) => {
+      // Rollback changed in the game: its session starts again on this
+      // machine (the host plays on, the others take its state).
+      if (restarted && player && playerEpoch === previous) {
+        playerEpoch = r.epoch;
+        roomNet = null;
+        player.attachNetplay(r.snapshot());
+      }
+      renderBar();
     },
     host: () => {
       const running = roomNet?.state === "playing" || roomNet?.state === "stalled";

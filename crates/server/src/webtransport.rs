@@ -121,28 +121,27 @@ async fn session(state: Arc<AppState>, incoming: IncomingSession) {
             return;
         }
     };
-    let on = state.settings.read().await.netplay_datagrams;
-    serve(&state.rooms, on, request).await;
+    serve(&state.rooms, request).await;
 }
 
-/// Serves a session request (`on`: datagrams are turned on).
-async fn serve(rooms: &Rooms, on: bool, request: SessionRequest) {
+/// Serves a session request, for a member of a room with datagrams on.
+async fn serve(rooms: &Rooms, request: SessionRequest) {
     let from = request.remote_address();
     let Some(token) = token(request.path()).map(str::to_owned) else {
         tracing::info!(%from, path = request.path(), "datagram session refused: not ours");
         request.not_found().await;
         return;
     };
-    if !on {
-        tracing::info!(%from, "datagram session refused: datagrams are off (Admin, Features)");
-        request.forbidden().await;
-        return;
-    }
-    let Some((code, id)) = rooms.member_by_token(&token) else {
+    let Some((code, id, on)) = rooms.member_by_token(&token) else {
         tracing::info!(%from, "datagram session refused: no member has this token (left the room?)");
         request.forbidden().await;
         return;
     };
+    if !on {
+        tracing::info!(%from, %code, "datagram session refused: the room has datagrams off");
+        request.forbidden().await;
+        return;
+    }
     let connection = match request.accept().await {
         Ok(c) => c,
         Err(e) => {
@@ -192,7 +191,7 @@ mod tests {
                 let rooms = serving.clone();
                 tokio::spawn(async move {
                     if let Ok(request) = incoming.await {
-                        super::serve(&rooms, true, request).await;
+                        super::serve(&rooms, request).await;
                     }
                 });
             }

@@ -16,14 +16,8 @@ use crate::state::AppState;
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
-    /// Netplay rooms opened from now on hide the input delay: members run
-    /// ahead with the others' last inputs and go back when they differ
-    /// (rollback). Off: lockstep, each frame waits for every input.
-    pub netplay_rollback: bool,
-    /// Netplay inputs also go as datagrams (WebTransport, see
-    /// `webtransport`), where the server listens for them: a lost packet no
-    /// longer holds the game back. Members join with it from now on.
-    pub netplay_datagrams: bool,
+    // Netplay's rollback and datagrams were settings here: each room's
+    // host chooses them now (`netplay::settings`); their rows are ignored.
     /// Visitors play without an account: discs from their own computer,
     /// the open-source BIOSes or their own, memory cards and save states
     /// kept in their browser; they open rooms for such discs too. Nothing
@@ -67,27 +61,8 @@ pub async fn load(db: &crate::db::Db) -> anyhow::Result<Settings> {
     Ok(Settings::from_rows(db.settings().await?))
 }
 
-/// The settings, and what the server can do of them (read only).
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Shown {
-    #[serde(flatten)]
-    settings: Settings,
-    /// The server listens for netplay's datagrams (see `webtransport`).
-    datagrams_listening: bool,
-}
-
-fn shown(state: &AppState, settings: Settings) -> Response {
-    Json(Shown {
-        settings,
-        datagrams_listening: state.datagram_port.get().is_some(),
-    })
-    .into_response()
-}
-
 pub async fn get(State(state): State<Arc<AppState>>, _: Admin) -> Response {
-    let settings = state.settings.read().await.clone();
-    shown(&state, settings)
+    Json(state.settings.read().await.clone()).into_response()
 }
 
 pub async fn put(State(state): State<Arc<AppState>>, Admin(admin): Admin, Json(new): Json<Settings>) -> Response {
@@ -102,7 +77,7 @@ pub async fn put(State(state): State<Arc<AppState>>, Admin(admin): Admin, Json(n
     }
     *current = new.clone();
     drop(current);
-    shown(&state, new)
+    Json(new).into_response()
 }
 
 #[cfg(test)]
@@ -111,14 +86,12 @@ mod tests {
 
     #[test]
     fn rows_round_trip_and_bad_ones_are_left_out() {
-        let on = Settings {
-            netplay_rollback: true,
-            netplay_datagrams: true,
-            visitors: true,
-        };
+        let on = Settings { visitors: true };
         assert_eq!(Settings::from_rows(on.to_rows()), on);
         let rows = vec![
-            ("netplayRollback".to_owned(), "\"yes\"".to_owned()),
+            ("visitors".to_owned(), "\"yes\"".to_owned()),
+            // A setting since moved to rooms.
+            ("netplayRollback".to_owned(), "true".to_owned()),
             ("gone".to_owned(), "true".to_owned()),
             ("broken".to_owned(), "{".to_owned()),
         ];

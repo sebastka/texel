@@ -20,7 +20,8 @@
 //! Text messages are JSON objects. The server stamps them with `from` (the
 //! sender's member id) and sends them to the member in `to`, or to every
 //! other member. It answers `ping` itself, keeps `chat` messages, which go
-//! to everyone, the sender included, and handles `load`. Binary messages
+//! to everyone, the sender included, and handles `load` and `settings`
+//! (the host's choice of rollback and datagrams for the room). Binary messages
 //! start with two bytes, `to` (255: everyone else) and `from`, stamped by
 //! the server.
 //!
@@ -117,9 +118,15 @@ struct Room {
     members: BTreeMap<u8, Member>,
     chat: VecDeque<Value>,
     /// Members run ahead and go back when an input differs (rollback),
-    /// rather than wait for every input: the administrators' setting when
-    /// the room was opened, for its whole life.
+    /// rather than wait for every input. The host's choice (on at first):
+    /// changed during a game, it starts a new epoch, members starting
+    /// their sessions again on the machine they run (guests from the
+    /// host's state).
     rollback: bool,
+    /// Members send their inputs as datagrams too, where the server listens
+    /// for them (see `webtransport`). The host's choice (on at first, where
+    /// it listens): members open or close their sessions as it changes.
+    datagrams: bool,
     /// Visitors were allowed when the room was opened: one may take over
     /// a room without a library game.
     visitors: bool,
@@ -207,10 +214,15 @@ impl Room {
     }
 }
 
-/// Where members open their datagram sessions, when they are on.
-async fn datagram_port(state: &AppState) -> Option<u16> {
-    let on = state.settings.read().await.netplay_datagrams;
-    state.datagram_port.get().copied().filter(|_| on)
+/// The port members open their datagram sessions at, when the server
+/// listens for them.
+fn datagram_port(state: &AppState) -> Option<u16> {
+    state.datagram_port.get().copied()
+}
+
+/// Where a member opens its datagram session, at `port`.
+fn datagram_session(port: u16, member: &Member) -> Value {
+    json!({ "port": port, "path": format!("{}?token={}", crate::webtransport::PATH, member.token) })
 }
 
 impl Rooms {
@@ -229,6 +241,7 @@ impl Rooms {
             members,
             chat: VecDeque::new(),
             rollback: false,
+            datagrams: true,
             visitors: false,
             by_visitor: false,
             address: None,
@@ -238,13 +251,14 @@ impl Rooms {
         tokens
     }
 
-    /// The room and member a datagram session's token is for.
-    pub fn member_by_token(&self, token: &str) -> Option<(String, u8)> {
+    /// The room and member a datagram session's token is for, and whether
+    /// the room has datagrams on.
+    pub fn member_by_token(&self, token: &str) -> Option<(String, u8, bool)> {
         self.lock().iter().find_map(|(code, room)| {
             room.members
                 .iter()
                 .find(|(_, m)| m.token == token)
-                .map(|(id, _)| (code.clone(), *id))
+                .map(|(id, _)| (code.clone(), *id, room.datagrams))
         })
     }
 
@@ -252,7 +266,12 @@ impl Rooms {
     /// when the member is gone.
     pub fn attach_datagrams(&self, code: &str, id: u8, connection: wtransport::Connection) -> bool {
         let mut rooms = self.lock();
-        let Some(member) = rooms.get_mut(code).and_then(|r| r.members.get_mut(&id)) else {
+        // Turned off meanwhile: not attached.
+        let Some(member) = rooms
+            .get_mut(code)
+            .filter(|r| r.datagrams)
+            .and_then(|r| r.members.get_mut(&id))
+        else {
             return false;
         };
         if let Some(old) = member.datagrams.replace(connection) {
@@ -279,7 +298,8 @@ impl Rooms {
         let Some(room) = rooms.get(code).filter(|r| r.members.contains_key(&from)) else {
             return false;
         };
-        if payload.len() < 3 || payload.len() > MAX_DATAGRAM || payload[0] != EVERYONE {
+        // Turned off: dropped (the pages close their sessions).
+        if !room.datagrams || payload.len() < 3 || payload.len() > MAX_DATAGRAM || payload[0] != EVERYONE {
             return true;
         }
         let mut data = payload.to_vec();
@@ -527,16 +547,13 @@ pub async fn host(
     Query(q): Query<JoinQuery>,
     ws: WebSocketUpgrade,
 ) -> Response {
-    let (rollback, visitors) = {
-        let s = state.settings.read().await;
-        (s.netplay_rollback, s.visitors)
-    };
+    let visitors = state.settings.read().await.visitors;
     let registered = viewer.user.is_some();
     if let Some(refused) = refused(&state.rooms, &state.visitor_limits, registered, visitors, client, true) {
         return refused;
     }
     let name = clean_name(viewer.user.as_ref().map_or(&q.name, |u| &u.name));
-    let datagrams = datagram_port(&state).await;
+    let datagrams = datagram_port(&state);
     ws.max_message_size(MAX_MESSAGE).on_upgrade(move |socket| async move {
         let (tx, rx) = mpsc::channel(QUEUE);
         let code = {
@@ -553,7 +570,8 @@ pub async fn host(
                 next_id: 1,
                 members,
                 chat: VecDeque::new(),
-                rollback,
+                rollback: true,
+                datagrams: datagrams.is_some(),
                 visitors,
                 by_visitor: !registered,
                 address: if registered { None } else { client },
@@ -577,11 +595,14 @@ pub async fn host(
 }
 
 /// The room as it is, for a member arriving; with where to open its
-/// datagram session (`datagrams`: the port, when they are on).
+/// datagram session (`datagrams`: the port, when the server listens for
+/// them; offered when the room has them on).
 fn welcome(code: &str, you: u8, room: &Room, datagrams: Option<u16>) -> Value {
+    let available = datagrams.is_some();
     let datagrams = datagrams
+        .filter(|_| room.datagrams)
         .zip(room.members.get(&you))
-        .map(|(port, m)| json!({ "port": port, "path": format!("{}?token={}", crate::webtransport::PATH, m.token) }));
+        .map(|(port, m)| datagram_session(port, m));
     json!({
         "type": "welcome",
         "code": code,
@@ -597,6 +618,8 @@ fn welcome(code: &str, you: u8, room: &Room, datagrams: Option<u16>) -> Value {
         "rollback": room.rollback,
         "visitors": room.visitors,
         "datagrams": datagrams,
+        "datagramsOn": room.datagrams,
+        "datagramsAvailable": available,
     })
 }
 
@@ -657,7 +680,7 @@ pub async fn join(
         }
         Some(_) => {}
     }
-    let datagrams = datagram_port(&state).await;
+    let datagrams = datagram_port(&state);
     ws.max_message_size(MAX_MESSAGE).on_upgrade(move |socket| async move {
         let (tx, rx) = mpsc::channel(QUEUE);
         let name = clean_name(viewer.user.as_ref().map_or(&q.name, |u| &u.name));
@@ -819,6 +842,7 @@ fn route(state: &AppState, code: &str, from: u8, msg: Message) -> Vec<u8> {
                         .map(|()| vec![from])
                         .unwrap_or_default()
                 }
+                Some("settings") => settings(room, from, &obj, datagram_port(state)),
                 Some("chat") => {
                     let said: String = obj
                         .get("text")
@@ -853,6 +877,41 @@ fn route(state: &AppState, code: &str, from: u8, msg: Message) -> Vec<u8> {
         }
         _ => Vec::new(),
     }
+}
+
+/// The host changes the room's settings (`rollback`, `datagrams`; either
+/// may be left out): everyone hears them. Rollback changed during a game
+/// starts a new epoch (members start their sessions again, on the machine
+/// they run). Datagrams turned on: each member is told where to open its
+/// session (when the server listens); off: they are no longer forwarded,
+/// and the pages close their sessions (closed here, a page would hear of
+/// it before the setting, and take it for a failure).
+fn settings(room: &mut Room, from: u8, msg: &serde_json::Map<String, Value>, port: Option<u16>) -> Vec<u8> {
+    if from != room.host {
+        let msg = text(&json!({ "type": "error", "text": "Only the host changes the room's settings." }));
+        return room.send(from, msg).err().map(|()| vec![from]).unwrap_or_default();
+    }
+    let rollback = msg.get("rollback").and_then(Value::as_bool).unwrap_or(room.rollback);
+    let datagrams = msg.get("datagrams").and_then(Value::as_bool).unwrap_or(room.datagrams) && port.is_some();
+    if rollback != room.rollback && room.playing.is_some() {
+        room.epoch += 1;
+    }
+    let datagrams_changed = datagrams != room.datagrams;
+    room.rollback = rollback;
+    room.datagrams = datagrams;
+    let mut slow = room.broadcast(
+        None,
+        &text(&json!({ "type": "settings", "rollback": rollback, "datagrams": datagrams, "epoch": room.epoch })),
+    );
+    if let Some(port) = port.filter(|_| datagrams && datagrams_changed) {
+        for (id, m) in &room.members {
+            let offer = text(&json!({ "type": "datagrams", "session": datagram_session(port, m) }));
+            if let Err(mpsc::error::TrySendError::Full(_)) = m.tx.try_send(offer) {
+                slow.push(*id);
+            }
+        }
+    }
+    slow
 }
 
 /// A `load` message, which `load` handles (it reads the library).
@@ -983,11 +1042,67 @@ mod tests {
             members,
             chat: VecDeque::new(),
             rollback: false,
+            datagrams: false,
             visitors,
             by_visitor: false,
             address: None,
             bios_granted: false,
         }
+    }
+
+    #[test]
+    fn room_settings() {
+        // The host (0) and a guest (1), whose messages are read.
+        let (tx0, mut rx0) = mpsc::channel(8);
+        let (tx1, mut rx1) = mpsc::channel(8);
+        let members = BTreeMap::from([
+            (0, Member::new("H".into(), true, tx0)),
+            (1, Member::new("G".into(), true, tx1)),
+        ]);
+        let mut r = room(members, false);
+        let obj = |v: Value| v.as_object().unwrap().clone();
+        let read = |rx: &mut mpsc::Receiver<Message>| match rx.try_recv() {
+            Ok(Message::Text(t)) => serde_json::from_str::<Value>(&t).unwrap(),
+            other => panic!("no message: {other:?}"),
+        };
+        // Only the host.
+        assert!(settings(&mut r, 1, &obj(json!({ "rollback": true })), Some(4433)).is_empty());
+        assert_eq!(read(&mut rx1)["type"], "error");
+        assert!(!r.rollback);
+        // No game: no new epoch.
+        settings(&mut r, 0, &obj(json!({ "rollback": true })), Some(4433));
+        assert!(r.rollback);
+        assert_eq!(r.epoch, 0);
+        assert_eq!(read(&mut rx1)["type"], "settings");
+        let _ = read(&mut rx0);
+        // During a game: a new epoch, everyone told.
+        r.playing = Some(playing(false));
+        settings(&mut r, 0, &obj(json!({ "rollback": false })), Some(4433));
+        assert_eq!(r.epoch, 1);
+        let told = read(&mut rx1);
+        assert_eq!(
+            (told["rollback"].as_bool(), told["epoch"].as_u64()),
+            (Some(false), Some(1))
+        );
+        let _ = read(&mut rx0);
+        // Datagrams on: each member told where to open its own session.
+        settings(&mut r, 0, &obj(json!({ "datagrams": true })), Some(4433));
+        assert_eq!(r.epoch, 1);
+        assert_eq!(read(&mut rx1)["datagrams"], true);
+        let offer = read(&mut rx1);
+        assert_eq!(offer["type"], "datagrams");
+        assert!(
+            offer["session"]["path"]
+                .as_str()
+                .unwrap()
+                .ends_with(&r.members[&1].token)
+        );
+        let _ = (read(&mut rx0), read(&mut rx0));
+        // Off; and never on where the server does not listen.
+        settings(&mut r, 0, &obj(json!({ "datagrams": false })), Some(4433));
+        assert!(!r.datagrams);
+        settings(&mut r, 0, &obj(json!({ "datagrams": true })), None);
+        assert!(!r.datagrams);
     }
 
     fn member(registered: bool) -> Member {

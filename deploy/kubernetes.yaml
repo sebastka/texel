@@ -20,8 +20,8 @@
 #   emulators need SharedArrayBuffer). With visitors allowed (playing
 #   without an account), set TEXEL_TRUSTED_PROXIES below to the Ingress
 #   controller's pod network: visitors' limits count by address.
-# Optionally, netplay's inputs as datagrams (WebTransport, over UDP; an
-# administrator turns them on in Admin, Features): the `texel-tls` Secret
+# Optionally, netplay's inputs as datagrams (WebTransport, over UDP; each
+# room's host may turn them off): the `texel-tls` Secret
 # with a certificate for the same name (cert-manager's for the Ingress will
 # do), and the `texel-webtransport` Service below reachable on UDP 443 at
 # that name (a load balancer's address, shared with the Ingress's where it

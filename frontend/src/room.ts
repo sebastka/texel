@@ -30,6 +30,8 @@ export const formatCode = (code: string) => `${code.slice(0, 3)}-${code.slice(3)
 export interface BarActions {
   setPorts: (ports: Ports) => void;
   setView: (view: SplitView) => void;
+  /** Host: the room's rollback and datagrams. */
+  setSettings: (settings: { rollback?: boolean; datagrams?: boolean }) => void;
   say: (text: string) => void;
   leave: () => void;
   /** Hides the bar of a room that ended. */
@@ -63,6 +65,10 @@ const time = (ms: number) => {
   const d = new Date(ms);
   return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
 };
+
+const DATAGRAMS_TITLE =
+  "Inputs also go as datagrams (WebTransport over UDP): a lost packet no longer holds the game back. The WebSocket " +
+  "carries everything anyway.";
 
 const OPPOSITE: Record<Half, Half> = { top: "bottom", bottom: "top", left: "right", right: "left" };
 
@@ -114,6 +120,31 @@ export function roomBar(a: BarActions): RoomBar {
   );
   const viewText = h("span.small");
   const split = h("div.room-split", {}, h("span.muted.small", {}, "Split screen:"), viewSelect, viewText);
+  // The room's settings: the host's checkboxes, the others' text.
+  const toggle = (label: string, title: string, key: "rollback" | "datagrams") => {
+    const input = h("input", {
+      type: "checkbox",
+      onchange: (e: Event) => a.setSettings({ [key]: (e.target as HTMLInputElement).checked }),
+    }) as HTMLInputElement;
+    return { input, label: h("label.room-setting", { title }, input, ` ${label}`) as HTMLLabelElement };
+  };
+  const rollbackToggle = toggle(
+    "Rollback",
+    "PlayStation games: everyone runs ahead with the others' last inputs and goes back when one differs, hiding the " +
+      "input delay. Off: each frame waits for every input. Changed during a game, its session starts again: the others " +
+      "take your state.",
+    "rollback",
+  );
+  const datagramsToggle = toggle("Datagrams", DATAGRAMS_TITLE, "datagrams");
+  const settingsText = h("span.small");
+  const settingsLine = h(
+    "div.room-split",
+    {},
+    h("span.muted.small", {}, "Room:"),
+    rollbackToggle.label,
+    datagramsToggle.label,
+    settingsText,
+  );
   // The chat and the split screen: in the bar (`more`), or docked.
   const chatBox = h(
     "div.room-chat",
@@ -134,6 +165,7 @@ export function roomBar(a: BarActions): RoomBar {
       h("button.ghost", { type: "submit" }, "Send"),
     ),
     split,
+    settingsLine,
   );
   const more = h("div.room-more", { hidden: true }, chatBox);
   let docked = false;
@@ -290,6 +322,13 @@ export function roomBar(a: BarActions): RoomBar {
     viewSelect.value = view ?? "";
     viewSelect.hidden = !room.isHost;
     viewText.hidden = room.isHost;
+    rollbackToggle.input.checked = room.rollback;
+    datagramsToggle.input.checked = room.datagramsOn;
+    datagramsToggle.input.disabled = !room.datagramsAvailable;
+    datagramsToggle.label.title = room.datagramsAvailable ? DATAGRAMS_TITLE : `${DATAGRAMS_TITLE} The server does not listen for them.`;
+    rollbackToggle.label.hidden = datagramsToggle.label.hidden = !room.isHost;
+    settingsText.hidden = room.isHost;
+    settingsText.textContent = `rollback ${room.rollback ? "on" : "off"}, datagrams ${room.datagramsOn ? "on" : "off"}.`;
     viewText.textContent = !view
       ? "everyone sees the whole screen."
       : inGame?.hidden

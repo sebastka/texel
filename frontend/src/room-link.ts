@@ -63,6 +63,10 @@ export interface RoomEvents {
   game: (game: RoomGame | null) => void;
   /** Another member hosts now (this one, maybe). */
   host: () => void;
+  /** The host changed the room's settings; `restarted`: rollback changed
+   * during a game, a new epoch (from `previousEpoch`): the running game's
+   * session starts again. */
+  settings: (previousEpoch: number, restarted: boolean) => void;
   /** Out of the room, and why. */
   end: (why: string) => void;
 }
@@ -94,8 +98,12 @@ export class Room {
   assigned = false;
   view: SplitView = null;
   /** Members run ahead and go back on a late input (see netplay.ts): the
-   * server's setting when the room was opened. */
+   * host's setting. */
   rollback = false;
+  /** Inputs go as datagrams too (the host's setting), and whether the
+   * server listens for them at all. */
+  datagramsOn = false;
+  datagramsAvailable = false;
   /** Opened while visitors were allowed: one takes over a room without a
    * library game when no member has an account (as the server picks). */
   visitors = false;
@@ -198,6 +206,11 @@ export class Room {
     this.on.change();
   }
 
+  /** Host: the room's settings (either may be left out). */
+  setSettings(settings: { rollback?: boolean; datagrams?: boolean }) {
+    if (this.isHost) this.sendText({ type: "settings", ...settings });
+  }
+
   /** A message from the running game. */
   send(data: string | Uint8Array) {
     if (this.ws.readyState === WebSocket.OPEN) this.ws.send(data as string | Uint8Array<ArrayBuffer>);
@@ -213,11 +226,14 @@ export class Room {
     if (typeof WebTransport === "undefined") return;
     this.datagrams = "opening";
     this.on.change();
+    let transport: WebTransport | null = null;
+    // This session is still the room's: not closed on purpose, nor replaced.
+    const current = () => transport !== null && this.transport === transport;
     try {
-      const transport = new WebTransport(`https://${location.hostname}:${port}${path}`);
+      transport = new WebTransport(`https://${location.hostname}:${port}${path}`);
       this.transport = transport;
       await transport.ready;
-      if (this.state === "ended") {
+      if (this.state === "ended" || !current()) {
         transport.close();
         return;
       }
@@ -227,19 +243,34 @@ export class Room {
       const reader = transport.datagrams.readable.getReader();
       for (;;) {
         const { value, done } = await reader.read();
-        if (done) break;
+        if (done || !current()) break;
         this.relay?.((value as Uint8Array).slice().buffer);
       }
     } catch (e) {
       // Refused (the page's policy, the server), or UDP blocked: the
       // WebSocket carries everything anyway; the console says why.
-      console.warn("Netplay's datagram session did not open (inputs go over the WebSocket only):", e);
+      if (this.state !== "ended" && (current() || !transport)) console.warn("Netplay's datagram session did not open (inputs go over the WebSocket only):", e);
     }
+    // Closed on purpose, or replaced: the room's state is not this one's.
+    if (!current()) return;
     this.datagramWriter = null;
     this.transport = null;
     if (this.state !== "ended") {
       this.datagrams = "failed";
       this.on.change();
+    }
+  }
+
+  /** Closes the datagram session (the host turned datagrams off). */
+  private closeDatagrams() {
+    const transport = this.transport;
+    this.transport = null;
+    this.datagramWriter = null;
+    this.datagrams = "off";
+    try {
+      transport?.close();
+    } catch {
+      // Closed already.
     }
   }
 
@@ -283,6 +314,8 @@ export class Room {
         this.host = Number(msg.host);
         this.epoch = Number(msg.epoch);
         this.rollback = msg.rollback === true;
+        this.datagramsOn = msg.datagramsOn === true;
+        this.datagramsAvailable = msg.datagramsAvailable === true;
         this.visitors = msg.visitors === true;
         const dg = msg.datagrams as { port: number; path: string } | null;
         if (dg && this.datagrams === "off") void this.openDatagrams(dg.port, dg.path);
@@ -314,6 +347,29 @@ export class Room {
       case "error":
         this.notice(String(msg.text));
         break;
+      // The room's settings: not the running game's (it starts again).
+      case "settings": {
+        const previous = this.epoch;
+        const rollback = msg.rollback === true;
+        const datagrams = msg.datagrams === true;
+        const said = [
+          rollback !== this.rollback ? `rollback ${rollback ? "on" : "off"}` : null,
+          datagrams !== this.datagramsOn ? `datagrams ${datagrams ? "on" : "off"}` : null,
+        ].filter(Boolean);
+        this.rollback = rollback;
+        this.datagramsOn = datagrams;
+        this.epoch = Number(msg.epoch);
+        if (!datagrams) this.closeDatagrams();
+        if (said.length) this.notice(`${this.hostName} turned ${said.join(" and ")}.`);
+        this.on.settings(previous, this.epoch !== previous);
+        this.on.change();
+        return;
+      }
+      case "datagrams": {
+        const session = msg.session as { port: number; path: string } | null;
+        if (session && this.datagrams !== "on" && this.datagrams !== "opening") void this.openDatagrams(session.port, session.path);
+        return;
+      }
     }
     // The game's part of it, for the running game.
     this.relay?.(raw);

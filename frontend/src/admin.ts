@@ -98,7 +98,7 @@ export async function renderAdmin(shell: Shell) {
 
   /** A switch per setting, saved as soon as it changes. */
   const renderFeatures = (settings: Settings) => {
-    const toggle = (key: "netplayRollback" | "netplayDatagrams" | "visitors", title: string, about: string, warning?: string | null) => {
+    const toggle = (key: keyof Settings, title: string, about: string) => {
       const box = h("input.switch", { type: "checkbox", checked: settings[key], "aria-label": title }) as HTMLInputElement;
       box.onchange = () => {
         box.disabled = true;
@@ -118,32 +118,15 @@ export async function renderAdmin(shell: Shell) {
           {},
           h("strong", {}, title),
           h("span.muted.small", {}, about),
-          warning ? h("span.small.error", {}, warning) : null,
         ),
         box,
       );
     };
     features.replaceChildren(
       toggle(
-        "netplayRollback",
-        "Netplay: rollback",
-        "Rooms opened from now on run ahead with the other players' last inputs, and go back a few frames when one " +
-          "turns out otherwise: the input delay is hidden, at the cost of brief corrections and of more work for " +
-          "each player's machine. Off: each frame waits for every player's input (lockstep). Rooms already open keep " +
-          "theirs.",
-      ),
-      toggle(
-        "netplayDatagrams",
-        "Netplay: inputs as datagrams",
-        "Players' inputs also go over WebTransport (UDP), each carrying the last few: a lost packet no longer holds " +
-          "the game back while it is sent again. Needs the server to listen for it (TEXEL_WEBTRANSPORT_LISTEN, with " +
-          "a certificate), and a browser with WebTransport; the others play as before. Players joining from now on.",
-        settings.datagramsListening ? null : "The server does not listen for them: on, this changes nothing.",
-      ),
-      toggle(
         "visitors",
         "Visitors: play without an account",
-        "Anyone reaching the server plays discs from their own computer (CUE/BIN or ISO, never sent to the server), " +
+        "Anyone reaching the server plays discs from their own computer (CUE/BIN, ISO, CHD, PBP or zip, never sent to the server), " +
           "with the open-source BIOSes or a BIOS file of their own; their memory cards and save states stay in their " +
           "browser. They also open rooms for such discs (each member supplies the same copy): the server relays " +
           "their games, its bandwidth. Nothing of the library becomes theirs but the open-source BIOSes.",
