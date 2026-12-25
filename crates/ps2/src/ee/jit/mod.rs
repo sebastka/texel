@@ -312,6 +312,7 @@ impl Jit {
     /// Forgets the blocks of the RAM lines written since they were compiled.
     fn invalidate(&mut self, cop0: &mut super::cop0::Cop0, bus: &mut Bus) {
         for line in bus.take_written_code() {
+            self.direct.unwatch(line);
             let page = line / LINES;
             if !bus.has_code(page) {
                 self.direct.code(cop0, bus, page);
@@ -430,6 +431,13 @@ impl Ee {
             if (bus.vu0.exact_adds, self.exact_fpu) != jit.exact {
                 jit.forget_all((bus.vu0.exact_adds, self.exact_fpu));
             }
+            // Not the anchor of a wait looked for: no block goes on there.
+            if let Some(a) = self.waits.anchor() {
+                let slot = &mut jit.slots[slot_of(a)];
+                if slot.va == a {
+                    *slot = Slot::default();
+                }
+            }
             // The dispatch cache first.
             let slot = jit.slots[slot_of(self.pc)];
             if slot.va == self.pc
@@ -491,12 +499,14 @@ impl Ee {
                     return None;
                 }
                 jit.direct.follow(&mut self.cop0, bus);
-                jit.slots[slot_of(va)] = Slot {
-                    va,
-                    mapping: self.cop0.mapping(),
-                    func,
-                    len,
-                };
+                if self.waits.anchor() != Some(va) {
+                    jit.slots[slot_of(va)] = Slot {
+                        va,
+                        mapping: self.cop0.mapping(),
+                        func,
+                        len,
+                    };
+                }
                 let n = self.call_block(jit, bus, func, left);
                 jit.stats.runs += 1;
                 return Some(n);
@@ -545,6 +555,8 @@ impl Ee {
         }
         let places = Places {
             direct: jit.direct.address() as u32,
+            codes: jit.direct.codes_address() as u32,
+            lines: jit.direct.lines_address() as u32,
             slots: jit.backend.tail_calls().then_some(jit.slots.as_ptr() as u32),
             exact: jit.exact.0,
             exact_fpu: jit.exact.1,
@@ -573,6 +585,7 @@ impl Ee {
                 jit.lines.entry(l).or_default().push(va);
                 let first = !bus.has_code(l / LINES);
                 bus.watch_code(l);
+                jit.direct.watch(l);
                 if first {
                     jit.direct.code(&mut self.cop0, bus, l / LINES);
                 }
@@ -589,8 +602,10 @@ impl Ee {
     fn call_block(&mut self, jit: &mut Jit, bus: &mut Bus, func: u32, left: u64) -> u32 {
         // (`exec` gets it with a flag below.)
         self.block_left = left.min(1 << 30) as u32;
-        // While looking for a wait, every jump comes back to `run`.
-        self.chain = if self.waits.watching() {
+        // While looking for a wait, every jump comes back to `run` until
+        // its anchor is known; then only those to the anchor, whose block
+        // is kept out of the dispatch cache (`run_slice`).
+        self.chain = if self.waits.watching() && self.waits.anchor().is_none() {
             NO_CHAIN
         } else {
             self.cop0.mapping()

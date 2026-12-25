@@ -43,6 +43,11 @@ use texel_ps1::cpu::{Cpu, CpuBus};
 /// (and the IOP's turn, in its slower cycles). See D50.
 const SLICE: u64 = 512;
 
+/// IOP instructions a slice may run past its budget, for its last to be
+/// where a jump lands (D207): the next slice starts with a compiled block.
+/// What ran too many comes off the next slice's budget.
+pub(crate) const IOP_EXTRA: i64 = 16;
+
 /// EE cycles a vertical blank's interrupt waits at most, the EE running
 /// meanwhile, for a read of INTC_STAT (`Intc::fresh`).
 const INTC_LATENCY: u64 = 32;
@@ -878,14 +883,15 @@ impl IopSide<'_> {
         } else {
             self.bus.timers.cycles_to_irq().filter(|&k| (k as i64) < *self.budget)
         };
+        // Up to the timer's interrupt exactly; in a wait, nothing.
         if let Some(k) = split {
             let rest = *self.budget - k as i64;
             *self.budget = k as i64;
-            self.run_part(now, timing, watch, looking);
+            self.run_part(now, timing, watch, looking, 0);
             *self.budget += rest;
             self.bus.timers.early(k, &mut self.bus.intc);
         }
-        self.run_part(now, timing, watch, looking);
+        self.run_part(now, timing, watch, looking, if held { 0 } else { IOP_EXTRA });
         while self.bus.pump_sif1() | self.bus.pump_sif0() {}
         let (cycles, hblanks, blank) = self.clock.advance(SLICE, timing);
         self.bus.advance(cycles, hblanks);
@@ -897,42 +903,51 @@ impl IopSide<'_> {
         }
     }
 
-    /// Runs the slice's budget, or part of it.
+    /// Runs the slice's budget, or part of it, and up to `extra` more.
     #[inline(always)]
-    fn run_part(&mut self, now: u64, timing: (u64, u64, u64), watch: bool, looking: bool) {
+    fn run_part(&mut self, now: u64, timing: (u64, u64, u64), watch: bool, looking: bool, extra: i64) {
         // Looking for a wait, or one found before: the IOP watched where
         // it goes (apart: the usual way is as it was without waits).
         if watch {
-            self.run_watched(now, timing, looking);
+            self.run_watched(now, timing, looking, extra);
         } else {
-            self.run_budget::<false>(now, timing, false);
+            self.run_budget::<false>(now, timing, false, extra);
         }
     }
 
     /// The slice's budget run, wait looked for (`run_budget`).
     #[inline(never)]
-    fn run_watched(&mut self, now: u64, timing: (u64, u64, u64), looking: bool) {
-        self.run_budget::<true>(now, timing, looking);
+    fn run_watched(&mut self, now: u64, timing: (u64, u64, u64), looking: bool, extra: i64) {
+        self.run_budget::<true>(now, timing, looking, extra);
     }
 
-    /// Runs the IOP for the slice's budget; `WATCH`: where it goes looked
-    /// at for a wait (`looking`: its instructions run one by one).
+    /// Runs the IOP for the slice's budget, then until a jump lands, `extra`
+    /// more at most (D207); `WATCH`: where it goes looked at for a wait
+    /// (`looking`: its instructions run one by one). Compiled or not, it
+    /// stops at the same places.
     #[inline(always)]
-    fn run_budget<const WATCH: bool>(&mut self, now: u64, timing: (u64, u64, u64), looking: bool) {
+    fn run_budget<const WATCH: bool>(&mut self, now: u64, timing: (u64, u64, u64), looking: bool, extra: i64) {
         let mut first = true;
-        while *self.budget > 0 {
+        loop {
+            let budget = *self.budget;
+            if budget <= -extra || (budget <= 0 && self.cpu.landed()) {
+                break;
+            }
             // Compiled blocks, after the slice's first step (which may
-            // take an interrupt and find the idle loop): the rest of the
-            // budget, at most, as the steps below would run it (one
-            // after the other: nothing else runs between steps). Not
-            // while looking for a wait (stopped at the last one's anchor).
-            if !first
+            // take an interrupt and find the idle loop), or from the
+            // first when that step could do neither (the same then): the
+            // budget, and to where a jump lands, as the steps below would
+            // run it (one after the other: nothing else runs between
+            // steps). Not while looking for a wait (stopped at the last
+            // one's anchor).
+            if (!first || (!WATCH && self.plain_first()))
                 && !(WATCH && looking)
                 && self.printf.is_none()
                 && let Some(jit) = self.jit
             {
                 self.bus.pending = 0;
-                self.bus.deadline = (*self.budget).min(i64::from(u32::MAX)) as u32;
+                self.bus.deadline = (budget + extra).min(i64::from(u32::MAX)) as u32;
+                self.bus.soft = budget.clamp(0, i64::from(u32::MAX)) as u32;
                 let ran = if WATCH {
                     chained_apart(jit, self.cpu, self.bus)
                 } else {
@@ -942,6 +957,8 @@ impl IopSide<'_> {
                     let n = self.bus.pending;
                     *self.ran += u64::from(n);
                     *self.budget -= i64::from(n);
+                    // (Its first instruction among them: see `Jit::enter`.)
+                    first = false;
                     continue;
                 }
             }
@@ -973,6 +990,7 @@ impl IopSide<'_> {
             if first && self.idle() {
                 *self.budget = (*self.budget).min(0);
                 self.waits.idled = true;
+                break;
             }
             first = false;
             // Where a jump took it: a wait's anchor, maybe.
@@ -1014,6 +1032,20 @@ impl IopSide<'_> {
     /// Whether the IOP spins in an idle loop: a jump to itself, with a NOP
     /// in its delay slot (the IOP kernel's idle thread), which only an
     /// interrupt leaves.
+    /// Whether the slice's first step would neither take an interrupt nor
+    /// find the idle loop after it (`idle`), whatever it runs: compiled code
+    /// may run it then.
+    fn plain_first(&mut self) -> bool {
+        let idle_at = |bus: &mut iop::IopBus, at: u32| {
+            bus.fetch(at) == 0x0800_0000 | ((at & 0x0FFF_FFFF) >> 2) && bus.fetch(at.wrapping_add(4)) == 0
+        };
+        let pc = self.cpu.pc;
+        self.cpu.plain_start(self.bus.irq_active()).is_some()
+            && !idle_at(self.bus, pc)
+            && !idle_at(self.bus, pc.wrapping_add(4))
+            && !idle_at(self.bus, 0x8000_0080)
+    }
+
     fn idle(&mut self) -> bool {
         let pc = self.cpu.pc;
         let jump = if self.cpu.in_delay_slot() {

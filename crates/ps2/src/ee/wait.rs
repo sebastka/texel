@@ -324,7 +324,7 @@ pub struct Waits {
     due: u64,
     /// Passes run again up to now (`Ee::settle`): none reads a count to
     /// come.
-    settling: bool,
+    pub(super) settling: bool,
     /// Places found not to be waits: until which cycle not to try them
     /// again, and how long they were set aside.
     refused: HashMap<u32, (u64, u64)>,
@@ -380,6 +380,12 @@ impl Waits {
 
     pub fn watching(&self) -> bool {
         self.probe.is_some()
+    }
+
+    /// Looking for a wait, its anchor once known: where blocks must come
+    /// back to `Ee::run` (`looked`); elsewhere they may go on.
+    pub(super) fn anchor(&self) -> Option<u32> {
+        self.probe.as_ref().map(|p| p.anchor).filter(|&a| a != 0)
     }
 }
 
@@ -1186,6 +1192,34 @@ mod tests {
                 bus.intc.mask = 1;
                 ee.settle(bus);
                 ee.cop0.regs[cop0::STATUS] = cop0::STATUS_IE | cop0::STATUS_EIE | 1 << 10;
+            }
+            bus.intc.stat = u32::from(k % 29 == 25);
+        };
+        check(&code, true, interrupt);
+    }
+
+    /// A loop turning interrupts on for an instruction each pass (as a
+    /// kernel call's ERET does), a line raised between slices with them
+    /// off: taken at the next pass's MTC0 (D185), skipped or not. Settling
+    /// once took it in a pass run again, before it was raised.
+    #[test]
+    fn interrupts_turned_on_in_passes() {
+        let code = [
+            MFC0_COUNT | 6 << 16,
+            0x4091_6000, // mtc0 s1, Status (on)
+            0x4093_6000, // mtc0 s3, Status (off)
+            i(0x2B, 16, 6, 36),
+            i(0x04, 0, 0, -5),
+            0,
+        ];
+        let interrupt = |k: u32, ee: &mut Ee, bus: &mut Bus| {
+            if k == 0 {
+                for (n, w) in [i(0x09, 18, 18, 1), 0x4200_0018].iter().enumerate() {
+                    bus.write32(0x200 + 4 * n as u32, *w);
+                }
+                bus.intc.mask = 1;
+                ee.settle(bus);
+                ee.gpr[17] = u128::from(cop0::STATUS_IE | cop0::STATUS_EIE | 1 << 10);
             }
             bus.intc.stat = u32::from(k % 29 == 25);
         };

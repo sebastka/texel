@@ -479,6 +479,10 @@ pub struct IopBus {
     pub pending: u32,
     #[serde(skip)]
     pub deadline: u32,
+    /// Past it, the run ends where a jump lands (the slice's end; `deadline`
+    /// is how far it may go on looking for one).
+    #[serde(skip)]
+    pub soft: u32,
     /// RAM's pages' write counts, which compiled stores keep (the IOP's
     /// blocks are checked against RAM before each run instead).
     #[serde(skip, default = "ram_pages")]
@@ -495,6 +499,7 @@ impl texel_ps1::jit::JitBus for IopBus {
         texel_ps1::jit::BusPlaces {
             pending: &self.pending as *const u32 as usize,
             deadline: &self.deadline as *const u32 as usize,
+            soft: &self.soft as *const u32 as usize,
             scratchpad: self.scratchpad.as_ptr() as usize,
             ram: self.ram.as_ptr() as usize,
             ram_mask: IOP_RAM_SIZE as u32 - 1,
@@ -506,6 +511,9 @@ impl texel_ps1::jit::JitBus for IopBus {
     }
     fn deadline(&self) -> u32 {
         self.deadline
+    }
+    fn soft(&self) -> u32 {
+        self.soft
     }
     fn ram(&self) -> &[u8] {
         &self.ram
@@ -566,6 +574,7 @@ impl IopBus {
             unknown: BTreeMap::new(),
             pending: 0,
             deadline: 0,
+            soft: 0,
             ram_writes: ram_pages(),
         }
     }

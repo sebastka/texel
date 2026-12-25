@@ -479,6 +479,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         entries.sort_unstable_by(|a, b| b.cmp(a));
         let places = texel_ps2::ee::jit::Places {
             direct: 0x10_0000,
+            codes: 0x30_0000,
+            lines: 0x30_8000,
             slots: Some(0x20_0000),
             exact_fpu: ps2.ee.exact_fpu,
             exact: ps2.bus.vu0.exact_adds,

@@ -4,7 +4,9 @@
 //! other thread runs: running it took the IOP's whole time. As the EE's
 //! (`ee::wait`), more simply: the IOP's devices change only between slices,
 //! a slice runs as many of its instructions as it has cycles, and its timers'
-//! counts are all its loops see of time.
+//! counts are all its loops see of time. A slice ends where a jump lands,
+//! up to `IOP_EXTRA` instructions late (D207): the passes skipped end their
+//! slices where they would have, from where they land.
 //!
 //! A loop is a wait when its passes, from the same place (the anchor), do
 //! no more than read and write memory and read the timers' counts, follow
@@ -27,7 +29,7 @@ use texel_ps1::cpu::{Cpu, CpuBus};
 
 use crate::ee::jit::Map;
 use crate::iop::{IOP_CLOCK_DIVIDER, IOP_RAM_SIZE, IopBus, Timers};
-use crate::{IopSide, SLICE};
+use crate::{IOP_EXTRA, IopSide, SLICE};
 
 /// A pass's instructions, at most.
 const MAX_PASS: u32 = 512;
@@ -38,7 +40,7 @@ const DEPTH: u64 = 2;
 const STEP: u64 = SLICE / IOP_CLOCK_DIVIDER;
 /// Slices whose counts are kept: those of the passes run again, at most.
 const RING: usize = 64;
-const _: () = assert!(RING as u64 * STEP >= (DEPTH + 1) * MAX_PASS as u64 + 2 * STEP);
+const _: () = assert!(RING as u64 * (STEP - IOP_EXTRA as u64) >= (DEPTH + 1) * MAX_PASS as u64 + 2 * STEP);
 /// Slices a look lasts: long enough for a pass to come back.
 const PROBE_SLICES: u32 = MAX_PASS / STEP as u32 + 2;
 /// Slices between two looks: at first, then twice as many after each look
@@ -81,6 +83,9 @@ struct Log {
     /// Its instructions: how many, and their addresses' hash.
     steps: u32,
     path: u64,
+    /// After which of its instructions (counted from one) the IOP was where
+    /// a jump landed (`Cpu::landed`), in order: where a slice may end.
+    landings: Vec<u32>,
     /// It did what a wait does not.
     out: bool,
 }
@@ -257,6 +262,9 @@ fn pass(cpu: &mut Cpu, bus: &mut IopBus, log: &mut Log, counts: [u32; 6]) -> boo
         if log.out {
             return false;
         }
+        if cpu.landed() {
+            log.landings.push(log.steps);
+        }
         if cpu.pc == anchor && !cpu.in_delay_slot() && cpu.reg(29) == sp {
             return true;
         }
@@ -270,9 +278,15 @@ struct Wait {
     cpu: Cpu,
     /// Its first pass: the memory it reached, as it was then.
     log: Log,
-    /// The slice it began in, and the instructions that slice had left.
+    /// The slice it began in.
     start: u64,
-    left: u64,
+    /// The instructions its passes ran before the next slice, from the
+    /// anchor as it began, and the IOP's budget then (see `slice`).
+    done: u64,
+    budget: i64,
+    /// From each place in a pass, the instructions to its next landing
+    /// (`to_landings`).
+    next: Box<[u32]>,
     /// `Stats::steps` before it was tried.
     steps: u64,
     /// No pass leaves the loop up to this slice.
@@ -281,8 +295,9 @@ struct Wait {
     ahead: u64,
     /// The video timing the counts were foretold by.
     timing: (u64, u64, u64),
-    /// The timers' counts of the last slices, by slice.
-    counts: Box<[(u64, [u32; 6]); RING]>,
+    /// The last slices, by slice: the first of the passes' instructions
+    /// they ran (counted as `done`), and the timers' counts they saw.
+    counts: Box<[(u64, u64, [u32; 6]); RING]>,
 }
 
 impl Wait {
@@ -291,9 +306,43 @@ impl Wait {
         u64::from(self.log.steps).div_ceil(STEP)
     }
 
-    fn keep(&mut self, slice: u64, counts: [u32; 6]) {
-        self.counts[(slice % RING as u64) as usize] = (slice, counts);
+    /// The passes in a slice: from `done`, with `budget` (the slice's own
+    /// added), as `IopSide::run_budget` runs them; its counts kept.
+    fn slice(&mut self, slice: u64, budget: i64, counts: [u32; 6]) {
+        self.counts[(slice % RING as u64) as usize] = (slice, self.done, counts);
+        let mut b = budget;
+        if b > 0 {
+            self.done += b as u64;
+            b = 0;
+        }
+        // On to where it lands, `IOP_EXTRA` late at most.
+        let next = self.next[(self.done % u64::from(self.log.steps)) as usize];
+        let more = next.min((b + IOP_EXTRA).max(0) as u32);
+        self.done += u64::from(more);
+        self.budget = b - i64::from(more);
     }
+}
+
+/// For each place in a pass (instructions run since the anchor), how many
+/// more to where the IOP lands (`u32::MAX`: nowhere).
+fn to_landings(log: &Log) -> Box<[u32]> {
+    let steps = log.steps as usize;
+    // Landed after k of a pass's instructions (none: after a whole one).
+    let mut landed = vec![false; steps];
+    for &l in &log.landings {
+        landed[l as usize % steps] = true;
+    }
+    let mut next = vec![u32::MAX; steps].into_boxed_slice();
+    // Twice round, for the places before a pass's last landing.
+    for k in (0..2 * steps).rev() {
+        let at = k % steps;
+        next[at] = if landed[at] {
+            0
+        } else {
+            next[(at + 1) % steps].saturating_add(1)
+        };
+    }
+    next
 }
 
 /// A look for a wait: a place the IOP went through, whether it comes back.
@@ -535,19 +584,23 @@ impl IopSide<'_> {
         if !same {
             return None;
         }
+        let next = to_landings(&first);
         let mut w = Box::new(Wait {
             cpu: start.clone(),
             log: first,
             start: now,
-            left: (*self.budget).max(0) as u64,
+            done: 0,
+            budget: 0,
+            next,
             steps,
             // Their last went by what the one before it read.
             safe: now + (DEPTH - 1) * gap,
             ahead: AHEAD[1],
             timing,
-            counts: Box::new([(u64::MAX, [0; 6]); RING]),
+            counts: Box::new([(u64::MAX, 0, [0; 6]); RING]),
         });
-        w.keep(now, counts);
+        // The rest of the slice the passes' (the budget it has left).
+        w.slice(now, *self.budget, counts);
         Some(w)
     }
 
@@ -609,7 +662,8 @@ impl IopSide<'_> {
             }
         }
         if holds {
-            w.keep(now, self.bus.timers.counts());
+            let budget = w.budget + STEP as i64;
+            w.slice(now, budget, self.bus.timers.counts());
         }
         self.waits.active = Some(w);
         if !holds {
@@ -635,8 +689,8 @@ impl IopSide<'_> {
             return;
         };
         let steps = u64::from(w.log.steps);
-        // The rest of its first slice, then whole slices.
-        let done = w.left + STEP * (now - w.start - 1);
+        debug_assert!(now > w.start);
+        let done = w.done;
         let from = (done / steps).saturating_sub(DEPTH) * steps;
         let changed: Vec<(u32, u32, u32)> = w
             .log
@@ -656,13 +710,17 @@ impl IopSide<'_> {
             counts: [0; 6],
             log: cfg!(debug_assertions).then_some(&mut log),
         };
+        // The slice of each: the last to start at it or before.
+        let kept = |slice: u64| w.counts[(slice % RING as u64) as usize];
+        let mut slice = now - 1;
+        while slice > w.start && kept(slice).1 > from {
+            slice -= 1;
+        }
         for n in from..done {
-            let slice = if n < w.left {
-                w.start
-            } else {
-                w.start + 1 + (n - w.left) / STEP
-            };
-            let (at, counts) = w.counts[(slice % RING as u64) as usize];
+            while slice + 1 < now && kept(slice + 1).1 <= n {
+                slice += 1;
+            }
+            let (at, _, counts) = kept(slice);
             debug_assert_eq!(at, slice, "the counts of a slice run again");
             seen.counts = counts;
             // (Saved: as the slice's loop leaves it.)
@@ -670,6 +728,8 @@ impl IopSide<'_> {
             self.cpu.step(&mut seen);
         }
         debug_assert!(!log.out, "the passes run again stay in the loop");
+        // The budget as the last slice left it.
+        *self.budget = w.budget;
         *self.ran += done - from;
         self.waits.stats.steps += done - from;
         self.waits.stats.skipped += from;
@@ -816,6 +876,20 @@ mod tests {
         assert!(ram_a == ram_b, "memory");
         assert_eq!(counts_a, counts_b);
         stats
+    }
+
+    /// From each place in a pass, the instructions to the next landing,
+    /// round to the next pass's.
+    #[test]
+    fn instructions_to_the_next_landing() {
+        let log = |steps, landings: &[u32]| Log {
+            steps,
+            landings: landings.to_vec(),
+            ..Log::default()
+        };
+        assert_eq!(*to_landings(&log(5, &[2, 5])), [0, 1, 0, 2, 1]);
+        assert_eq!(*to_landings(&log(4, &[1])), [1, 0, 3, 2]);
+        assert_eq!(*to_landings(&log(3, &[])), [u32::MAX; 3]);
     }
 
     /// Reading timer 4 until it reaches a count: skipped up to then, and

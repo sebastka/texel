@@ -30,6 +30,8 @@ fn compiled_with(words: Vec<u32>, idle: Vec<u32>) -> super::Compiled {
         7,
         Places {
             direct: 0x10_0000,
+            codes: 0x97_0000,
+            lines: 0x98_0000,
             slots: Some(0x90_0000),
             exact: false,
             exact_fpu: false,
@@ -81,8 +83,8 @@ fn loads_stores_and_the_interpreter() {
         i(0x1F, 29, 8, 16),
         // A load to r0: the interpreter's.
         i(0x23, 29, 0, 4),
-        // DIV: the interpreter's; PMADDH.
-        r(4, 5, 0, 0, 0x1A),
+        // MFC0 from Count: the interpreter's; PMADDH.
+        (0x10 << 26) | (4 << 16) | (9 << 11),
         (0x1C << 26) | r(4, 5, 6, 0x10, 0x09),
     ];
     let c = compiled(words);
@@ -182,9 +184,14 @@ fn mmi_instructions() {
     ] {
         words.push(mmi(0x08, sa));
     }
-    for sa in [0x02, 0x03, 0x06, 0x07, 0x0A, 0x12, 0x14, 0x15, 0x16, 0x18, 0x19, 0x1A] {
+    // ..., QFSRV.
+    for sa in [
+        0x02, 0x03, 0x06, 0x07, 0x0A, 0x12, 0x14, 0x15, 0x16, 0x18, 0x19, 0x1A, 0x1B,
+    ] {
         words.push(mmi(0x28, sa));
     }
+    // MTSAB, MTSAH.
+    words.extend([0x18, 0x19].map(|rt| i(0x01, 4, rt, 0x1234)));
     for sa in [0x0E, 0x12, 0x13] {
         words.push(mmi(0x09, sa));
         words.push(mmi(0x29, sa));
@@ -244,6 +251,8 @@ fn fpu_exact_units() {
     let compile = |exact_fpu| {
         let places = Places {
             direct: 0x10_0000,
+            codes: 0x97_0000,
+            lines: 0x98_0000,
             slots: Some(0x90_0000),
             exact: false,
             exact_fpu,
@@ -329,6 +338,23 @@ fn segments_and_stops() {
     assert_eq!(c.words, 1);
 }
 
+/// MTC0 to EPC, ErrorEPC and Status are compiled, the block going on after
+/// them; to other registers, they end it. None goes in a delay slot.
+#[test]
+fn moves_to_cop0() {
+    let nop = 0;
+    let mtc0 = |rt: u32, rd: u32| (0x10 << 26) | (4 << 21) | (rt << 16) | (rd << 11);
+    let c = compiled(vec![mtc0(4, 14), mtc0(4, 30), mtc0(4, 12), nop, mtc0(4, 11), nop]);
+    assert_eq!((c.words, c.native), (5, 4));
+    // MFC0 from Cause: compiled too (the interpreter's when Count may reach
+    // Compare).
+    let c = compiled(vec![(0x10 << 26) | (4 << 16) | (13 << 11), nop]);
+    assert_eq!((c.words, c.native), (2, 2));
+    // Status in a delay slot: the branch is left out.
+    let c = compiled(vec![nop, i(0x04, 4, 5, 4), mtc0(4, 12), nop]);
+    assert_eq!(c.words, 1);
+}
+
 #[test]
 fn idle_loops_stay_with_the_interpreter() {
     let beq_back = i(0x04, 0, 0, rel(2, 0));
@@ -375,4 +401,18 @@ fn mmi_shuffles_are_the_interpreters() {
         }
     }
     assert_eq!(shuffles, 20);
+}
+
+/// DIV, DIVU, DIV1 and DIVU1 are compiled (their results checked against
+/// the interpreter's by the compiler's fuzz).
+#[test]
+fn divides() {
+    let words = vec![
+        r(4, 5, 0, 0, 0x1A),
+        r(4, 5, 0, 0, 0x1B),
+        (0x1C << 26) | r(4, 5, 0, 0, 0x1A),
+        (0x1C << 26) | r(4, 5, 0, 0, 0x1B),
+    ];
+    let c = compiled(words);
+    assert_eq!((c.words, c.native), (4, 4));
 }

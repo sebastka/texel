@@ -978,8 +978,11 @@ impl Ee {
         // not at the slice's end. A thread calling system calls back to
         // back runs only a few instructions between them: slice ends
         // found it in the kernel each time, and its interrupts (a
-        // disc read's callback) never came (EyeToy: Play Sports).
-        if !enabled && self.cop0.interrupts_enabled() {
+        // disc read's callback) never came (EyeToy: Play Sports). Not in
+        // a skipped wait's passes run again (`Ee::settle`): they saw the
+        // lines as the wait did, none taken (a pass taking one is no
+        // wait's); those raised since are taken after.
+        if !enabled && self.cop0.interrupts_enabled() && !self.waits.settling {
             self.check_interrupts(bus);
         }
         let status = self.cop0.regs[cop0::STATUS];

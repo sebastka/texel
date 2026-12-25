@@ -666,40 +666,67 @@ const DEFAULT_INTRA: [u8; 64] = [
 
 /// The 8×8 inverse DCT (as the standard defines it, in double precision),
 /// rounded, clamped to `lo..=hi`.
+///
+/// Each output is the sum of its terms in the definition's order, rows then
+/// columns, as `idct_reference` adds them; done for 8 outputs at a time (so
+/// the compiler vectorises it), leaving out terms that are zeros (rows of
+/// zeros, most of them, and zero coefficients), which change no sum but the
+/// sign of a zero.
 fn idct(f: &[i32; 64], lo: i32, hi: i32) -> [i32; 64] {
+    // c[u][x]: the basis, by frequency, then position.
     static COS: OnceLock<[[f64; 8]; 8]> = OnceLock::new();
     let c = COS.get_or_init(|| {
-        std::array::from_fn(|x| {
-            std::array::from_fn(|u| {
+        std::array::from_fn(|u| {
+            std::array::from_fn(|x| {
                 let cu = if u == 0 { std::f64::consts::FRAC_1_SQRT_2 } else { 1.0 };
                 cu / 2.0 * ((2 * x + 1) as f64 * u as f64 * std::f64::consts::PI / 16.0).cos()
             })
         })
     });
-    // Rows, then columns. Rows of zeros (most of them) are left out of
-    // both: their terms are zeros, which change no sum.
-    let mut tmp = [0f64; 64];
+    let mut tmp = [[0f64; 8]; 8];
     let mut rows = [0usize; 8];
     let mut n = 0;
     for v in 0..8 {
-        if f[v * 8..v * 8 + 8].iter().all(|&a| a == 0) {
+        let row = &f[v * 8..v * 8 + 8];
+        if row.iter().all(|&a| a == 0) {
             continue;
         }
         rows[n] = v;
         n += 1;
-        for x in 0..8 {
-            tmp[v * 8 + x] = (0..8).map(|u| c[x][u] * f64::from(f[v * 8 + u])).sum();
+        let t = &mut tmp[v];
+        for (u, &a) in row.iter().enumerate() {
+            if a != 0 {
+                let a = f64::from(a);
+                for x in 0..8 {
+                    t[x] += c[u][x] * a;
+                }
+            }
         }
     }
-    let rows = &rows[..n];
     let mut out = [0i32; 64];
     for y in 0..8 {
+        let mut s = [0f64; 8];
+        for &v in &rows[..n] {
+            let k = c[v][y];
+            for x in 0..8 {
+                s[x] += k * tmp[v][x];
+            }
+        }
         for x in 0..8 {
-            let s: f64 = rows.iter().map(|&v| c[y][v] * tmp[v * 8 + x]).sum();
-            out[y * 8 + x] = (s.round() as i32).clamp(lo, hi);
+            out[y * 8 + x] = (round(s[x]) as i32).clamp(lo, hi);
         }
     }
     out
+}
+
+/// `f64::round` (half away from zero), for sums far below 2^52: by
+/// `trunc`, one instruction (WebAssembly's `nearest` rounds half to even,
+/// and `round` is a library call).
+#[inline]
+fn round(s: f64) -> f64 {
+    let t = s.trunc();
+    // (Exact: s and t are within 1 of each other.)
+    if (s - t).abs() >= 0.5 { t + 1f64.copysign(s) } else { t }
 }
 
 // --- Colour conversion -----------------------------------------------------------------
@@ -1314,33 +1341,42 @@ impl Decoder {
     /// RGB32 (with alpha by the thresholds) or RGB16 (dithered or not) from
     /// a macroblock's samples.
     fn csc(&self, raw: &Raw8, rgb16: bool, dither: bool, out: &mut Vec<u8>) {
-        // Into a buffer, then the output once.
+        // Into a buffer, then the output once; a row at a time, without
+        // branches (so the compiler vectorises it).
         let mut buf = [0u8; 1024];
         let mut at = 0;
+        let [t0, t1] = [self.th[0], self.th[1]];
         for y in 0..16 {
-            let add: [[i32; 3]; 8] = std::array::from_fn(|x| {
-                let c = (y / 2) * 8 + x;
-                chroma(raw[256 + c], raw[320 + c])
-            });
+            let (mut r, mut g, mut b, mut a) = ([0i32; 16], [0i32; 16], [0i32; 16], [0i32; 16]);
             for x in 0..16 {
-                let [r, g, bl] = rgb(raw[y * 16 + x], add[x / 2]);
-                let below = |t: i32| r < t && g < t && bl < t;
-                let (rgbv, a) = if below(self.th[0]) {
-                    ([0, 0, 0], 0)
-                } else if below(self.th[1]) {
-                    ([r, g, bl], 0x40)
+                let c = (y / 2) * 8 + x / 2;
+                let [cr, cg, cb] = chroma(raw[256 + c], raw[320 + c]);
+                let [vr, vg, vb] = rgb(raw[y * 16 + x], [cr, cg, cb]);
+                // Below the first threshold: black, transparent; below
+                // the second: half.
+                let m = vr.max(vg).max(vb);
+                let keep = if m < t0 { 0 } else { -1 };
+                (r[x], g[x], b[x]) = (vr & keep, vg & keep, vb & keep);
+                a[x] = if m < t0 {
+                    0
+                } else if m < t1 {
+                    0x40
                 } else {
-                    ([r, g, bl], 0x80)
+                    0x80
                 };
-                if rgb16 {
+            }
+            if rgb16 {
+                for x in 0..16 {
                     let d = if dither { DITHER[y & 3][x & 3] } else { 0 };
-                    let p = pack16(rgbv, a, d);
-                    buf[at..at + 2].copy_from_slice(&p.to_le_bytes());
-                    at += 2;
-                } else {
-                    buf[at..at + 4].copy_from_slice(&[rgbv[0] as u8, rgbv[1] as u8, rgbv[2] as u8, a as u8]);
-                    at += 4;
+                    let p = pack16([r[x], g[x], b[x]], a[x] as u32, d);
+                    buf[at + 2 * x..at + 2 * x + 2].copy_from_slice(&p.to_le_bytes());
                 }
+                at += 32;
+            } else {
+                for x in 0..16 {
+                    buf[at + 4 * x..at + 4 * x + 4].copy_from_slice(&[r[x] as u8, g[x] as u8, b[x] as u8, a[x] as u8]);
+                }
+                at += 64;
             }
         }
         out.extend_from_slice(&buf[..at]);
@@ -1557,6 +1593,69 @@ mod tests {
 
     /// The code tables are prefix-free (`Vlc::new` checks), and complete
     /// where the standard's are.
+    /// The definition, term by term (what `idct` was).
+    fn idct_reference(f: &[i32; 64], lo: i32, hi: i32) -> [i32; 64] {
+        let c = |x: usize, u: usize| {
+            let cu = if u == 0 { std::f64::consts::FRAC_1_SQRT_2 } else { 1.0 };
+            cu / 2.0 * ((2 * x + 1) as f64 * u as f64 * std::f64::consts::PI / 16.0).cos()
+        };
+        let mut tmp = [0f64; 64];
+        let mut rows = Vec::new();
+        for v in 0..8 {
+            if f[v * 8..v * 8 + 8].iter().all(|&a| a == 0) {
+                continue;
+            }
+            rows.push(v);
+            for x in 0..8 {
+                tmp[v * 8 + x] = (0..8).map(|u| c(x, u) * f64::from(f[v * 8 + u])).sum();
+            }
+        }
+        std::array::from_fn(|k| {
+            let (y, x) = (k / 8, k % 8);
+            let s: f64 = rows.iter().map(|&v| c(y, v) * tmp[v * 8 + x]).sum();
+            (s.round() as i32).clamp(lo, hi)
+        })
+    }
+
+    /// The IDCT is the definition's, to the bit: random blocks, sparse and
+    /// dense, small and large, and sums at halves.
+    #[test]
+    fn idct_is_the_definitions() {
+        let mut x = 0x2545_F491_4F6C_DD1Du64;
+        let mut r = move |n: u32| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            ((x >> 32) as u32) % n
+        };
+        for case in 0..200_000 {
+            let mut f = [0i32; 64];
+            let (count, range) = match case % 4 {
+                0 => (1 + r(3), 2048),
+                1 => (1 + r(12), 256),
+                2 => (64, 2048),
+                _ => (1 + r(64), 16),
+            };
+            for _ in 0..count {
+                f[r(64) as usize] = r(2 * range) as i32 - range as i32;
+            }
+            let (lo, hi) = if case % 2 == 0 { (-256, 255) } else { (0, 255) };
+            assert_eq!(idct(&f, lo, hi), idct_reference(&f, lo, hi), "{f:?}");
+        }
+        for s in [
+            0.5,
+            -0.5,
+            1.5,
+            -1.5,
+            2.4999999999999996,
+            0.49999999999999994,
+            -0.49999999999999994,
+            255.5,
+        ] {
+            assert_eq!(round(s), s.round(), "{s}");
+        }
+    }
+
     #[test]
     fn tables_build() {
         let t = tables();
@@ -1609,6 +1708,49 @@ mod tests {
         assert_eq!(rgb(16, chroma(128, 128)), [0, 0, 0]);
         let [r, g, b] = rgb(126, chroma(128, 128));
         assert!(r == g && g == b && (127..=129).contains(&r));
+    }
+
+    /// CSC as it was written first, a pixel at a time: random macroblocks
+    /// and thresholds give the same output, in both formats.
+    #[test]
+    fn csc_is_per_pixels() {
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let mut r = move |n: u32| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            ((x >> 32) as u32) % n
+        };
+        let mut ipu = Ipu::default();
+        for case in 0..20_000 {
+            let raw: Raw8 = std::array::from_fn(|_| r(256) as u8);
+            ipu.dec.th = [r(300) as i32, r(300) as i32];
+            let (rgb16, dither) = (case % 2 == 0, case % 4 < 2);
+            let mut got = Vec::new();
+            ipu.dec.csc(&raw, rgb16, dither, &mut got);
+            let mut want = Vec::new();
+            for y in 0..16 {
+                for x in 0..16 {
+                    let c = (y / 2) * 8 + x / 2;
+                    let [r, g, bl] = rgb(raw[y * 16 + x], chroma(raw[256 + c], raw[320 + c]));
+                    let below = |t: i32| r < t && g < t && bl < t;
+                    let (v, a) = if below(ipu.dec.th[0]) {
+                        ([0, 0, 0], 0)
+                    } else if below(ipu.dec.th[1]) {
+                        ([r, g, bl], 0x40)
+                    } else {
+                        ([r, g, bl], 0x80)
+                    };
+                    if rgb16 {
+                        let d = if dither { DITHER[y & 3][x & 3] } else { 0 };
+                        want.extend_from_slice(&pack16(v, a, d).to_le_bytes());
+                    } else {
+                        want.extend_from_slice(&[v[0] as u8, v[1] as u8, v[2] as u8, a as u8]);
+                    }
+                }
+            }
+            assert_eq!(got, want, "{case}");
+        }
     }
 
     /// An intra BDEC of a coded macroblock: DC sizes and EOBs only.

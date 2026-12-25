@@ -50,6 +50,7 @@ pub struct Layout {
     out_regs: u32,
     pc: u32,
     next_pc: u32,
+    current_pc: u32,
     branch: u32,
     load_reg: u32,
     load_val: u32,
@@ -57,6 +58,7 @@ pub struct Layout {
     sr: u32,
     pending: u32,
     deadline: u32,
+    soft: u32,
     scratchpad: u32,
     ram: u32,
     /// RAM's addresses' mask (its size less one: see `Bus::ram_mask`).
@@ -76,6 +78,9 @@ pub struct Layout {
 pub struct BusPlaces {
     pub pending: usize,
     pub deadline: usize,
+    /// Flat: where a jump landing ends the run (see `JitBus::soft`); not
+    /// flat, unused.
+    pub soft: usize,
     pub scratchpad: usize,
     pub ram: usize,
     pub ram_mask: u32,
@@ -93,6 +98,7 @@ impl Layout {
             out_regs: at(cpu.out_regs.as_ptr() as usize, c),
             pc: at(&cpu.pc as *const u32 as usize, c),
             next_pc: at(&cpu.next_pc as *const u32 as usize, c),
+            current_pc: at(&cpu.current_pc as *const u32 as usize, c),
             branch: at(&cpu.branch as *const bool as usize, c),
             load_reg: at(&cpu.load.0 as *const usize as usize, c),
             load_val: at(&cpu.load.1 as *const u32 as usize, c),
@@ -100,6 +106,7 @@ impl Layout {
             sr: at(&cpu.sr as *const u32 as usize, c),
             pending: at(places.pending, b),
             deadline: at(places.deadline, b),
+            soft: at(places.soft, b),
             scratchpad: at(places.scratchpad, b),
             ram: places.ram as u32,
             ram_mask: places.ram_mask,
@@ -152,6 +159,10 @@ const ISOLATED: u32 = KIND;
 /// Whether the next block may go on from the way out taken (see
 /// `Emitter::chain`).
 const GO: u32 = 48;
+/// Flat: whether the way out taken is where a jump landed (`Cpu::landed`),
+/// and the bus's soft deadline, past which such a way out ends the run.
+const LANDED: u32 = 49;
+const SOFT: u32 = 50;
 
 fn reg_local(r: usize) -> u32 {
     REGS + r as u32 - 1
@@ -198,8 +209,8 @@ enum After {
     Plain { pc: u32 },
     /// A branch: its delay slot at `pc`, then NEXT (taken: TAKEN).
     Branch { pc: u32 },
-    /// A delay slot: NEXT.
-    Delay,
+    /// A delay slot (at `slot`): NEXT.
+    Delay { slot: u32 },
 }
 
 struct Emitter<'a> {
@@ -342,6 +353,17 @@ impl Emitter<'_> {
                 .local_get(DEADLINE)
                 .op(op::I32_LT_U)
                 .op(op::I32_AND);
+        } else {
+            // Not where a jump landed past the soft deadline: the run ends
+            // there (`Jit::run_chained`).
+            self.c
+                .local_get(LANDED)
+                .local_get(PEND)
+                .local_get(SOFT)
+                .op(op::I32_GE_U)
+                .op(op::I32_AND)
+                .op(op::I32_EQZ)
+                .op(op::I32_AND);
         }
         self.c.if_();
         self.c
@@ -404,13 +426,33 @@ impl Emitter<'_> {
                 });
                 self.c.local_get(CPU).local_get(TAKEN).mem(op::I32_STORE8, 0, l.branch);
             }
-            After::Delay => {
+            After::Delay { .. } => {
                 self.store_cpu(l.pc, |c| {
                     c.local_get(NEXT);
                 });
                 self.store_cpu(l.next_pc, |c| {
                     c.local_get(NEXT).i32_const(4).op(op::I32_ADD);
                 });
+            }
+        }
+        // Flat: the instruction run last, as `step` leaves it, so that
+        // `Cpu::landed` tells where a jump landed; and whether one did.
+        if l.flat {
+            let last = match after {
+                After::Plain { pc } | After::Branch { pc } => pc.wrapping_sub(4),
+                After::Delay { slot } => slot,
+            };
+            self.store_cpu(l.current_pc, |c| {
+                c.i32_const(last as i32);
+            });
+            if let After::Delay { slot } = after {
+                self.c
+                    .local_get(NEXT)
+                    .i32_const(slot.wrapping_add(4) as i32)
+                    .op(op::I32_NE)
+                    .local_set(LANDED);
+            } else {
+                self.c.i32_const(0).local_set(LANDED);
             }
         }
         if let Some((reg, local)) = load {
@@ -968,6 +1010,9 @@ pub fn compile(
     e.c.local_get(BUS)
         .mem(op::I32_LOAD, 2, layout.deadline)
         .local_set(DEADLINE);
+    if layout.flat {
+        e.c.local_get(BUS).mem(op::I32_LOAD, 2, layout.soft).local_set(SOFT);
+    }
     e.load_regs(used);
     e.c.block();
     e.c.loop_();
@@ -986,7 +1031,7 @@ pub fn compile(
         let at = at(k);
         let next = at.wrapping_add(4);
         let after = if in_delay {
-            After::Delay
+            After::Delay { slot: at }
         } else {
             After::Plain { pc: next }
         };
@@ -1352,7 +1397,7 @@ pub fn compile(
             // destination; not, it goes on.
             e.c.local_get(TAKEN).if_();
             e.depth += 1;
-            e.leave_on(After::Delay, landing);
+            e.leave_on(After::Delay { slot: at }, landing);
             e.depth -= 1;
             e.c.op(op::END);
         }
@@ -1361,7 +1406,9 @@ pub fn compile(
     // The end: the next instruction, or the branch's destination.
     let last = pc.wrapping_add(4 * len as u32);
     let end = if in_delay {
-        After::Delay
+        After::Delay {
+            slot: last.wrapping_sub(4),
+        }
     } else {
         After::Plain { pc: last }
     };
@@ -1403,11 +1450,15 @@ pub fn compile(
             e.c.local_get(PEND).local_set(START);
             e.c.op(op::END);
         }
+        e.c.local_get(TAKEN);
         if layout.flat {
             e.count();
             e.ran = 0;
+            // Each round lands at the start: past the soft deadline, the
+            // run ends there.
+            e.c.local_get(PEND).local_get(SOFT).op(op::I32_LT_U).op(op::I32_AND);
         }
-        e.c.local_get(TAKEN).br_if(0);
+        e.c.br_if(0);
     }
     e.leave_on(end, landing);
     // The loop's end, then the block's.
@@ -1446,7 +1497,7 @@ pub fn batch(blocks: &[&Code]) -> Vec<u8> {
             results: &[I32],
         },
     ];
-    let locals: &[(u32, u8)] = &[(2, I32), (1, I64), (11, I32), (31, I32), (2, I32)];
+    let locals: &[(u32, u8)] = &[(2, I32), (1, I64), (11, I32), (31, I32), (4, I32)];
     let funcs: Vec<_> = blocks.iter().map(|&c| (locals, c)).collect();
     wasm::module_of(&types, &funcs, "r3000.block")
 }

@@ -766,7 +766,8 @@ impl Vif {
         // The usual cases: every vector takes input, none changes the row
         // (MODE 2's do when written straight into VU memory).
         let masked = (self.code >> 24) & 0x10 != 0;
-        let mode_ok = self.mode <= 1 || self.mode == 2 && !masked && vu.data().is_some();
+        // MODE 2 with VU1 elsewhere: its row summed all the same.
+        let mode_ok = self.mode <= 1 || self.mode == 2 && !masked && (vu.data().is_some() || !vu.values());
         if self.wl <= self.cl && mode_ok && self.watch.is_none() {
             at = match elements {
                 1 => self.unpack_fast::<1, BITS>(words, signed, size, get, vu),
@@ -819,7 +820,12 @@ impl Vif {
         let add = if self.mode == 1 { self.row } else { [0; 4] };
         let wl = self.wl.max(1);
         let n = (self.vectors_left() as usize).min(total / size);
-        if !masked && let Some(data) = vu.data() {
+        // Only MODE 2's row wanted (VU1 elsewhere, `unpack_run`): written
+        // into one quadword, over and over.
+        let mut scratch = [0u8; 16];
+        let row_only = self.mode == 2 && !vu.values();
+        let data = if row_only { Some(&mut scratch[..]) } else { vu.data() };
+        if !masked && let Some(data) = data {
             let place = (self.written % wl, self.addr + self.written / wl * self.cl, wl, self.cl);
             // V3's w: where the data starts in its quadword, and whether
             // the last vector's must not be read ahead (`v3_waits`).
@@ -1031,49 +1037,54 @@ fn unpack_plain<const N: usize, const BITS: u32>(
     signed: bool,
     (mode, row): (u32, &mut [u32; 4]),
     data: &mut [u8],
+    place: (u32, u32, u32, u32),
+    v3: (usize, usize, bool),
+) -> usize {
+    match mode {
+        0 => unpack_mode::<N, BITS, 0>(words, n, signed, row, data, place, v3),
+        1 => unpack_mode::<N, BITS, 1>(words, n, signed, row, data, place, v3),
+        _ => unpack_mode::<N, BITS, 2>(words, n, signed, row, data, place, v3),
+    }
+}
+
+/// `unpack_plain` for one MODE: the elements read from the words as they
+/// are (the caller's `n` keeps them inside, V3's w checked here).
+#[inline(always)]
+fn unpack_mode<const N: usize, const BITS: u32, const MODE: u32>(
+    words: &[u32],
+    n: usize,
+    signed: bool,
+    row: &mut [u32; 4],
+    data: &mut [u8],
     (mut cycle, mut base, wl, cl): (u32, u32, u32, u32),
     (qbyte, left, stall_next): (usize, usize, bool),
 ) -> usize {
     let size = N * BITS as usize / 8;
     let total = words.len() * 4;
     let qmask = data.len() / 16 - 1;
-    // The input's bytes, 64 words at a time (the rest of the buffer for
-    // reading a whole 16 bytes anywhere in them).
-    let mut buf = [0u8; 4 * 64 + 16];
-    let (mut from, mut filled) = (0, 0);
+    // The element at byte `b` of the input (16-bit ones at even bytes, so
+    // within a word).
+    let el = |b: usize| -> u32 {
+        let w = words[b / 4];
+        match BITS {
+            32 => w,
+            16 => {
+                let v = (w >> (8 * (b % 4))) as u16;
+                if signed { v as i16 as i32 as u32 } else { u32::from(v) }
+            }
+            _ => {
+                let v = (w >> (8 * (b % 4))) as u8;
+                if signed { v as i8 as i32 as u32 } else { u32::from(v) }
+            }
+        }
+    };
+    let step = BITS as usize / 8;
     let mut at = 0;
     for k in 0..n {
-        // V3's w may be the next element.
-        let need = if N == 3 { size + size / 3 } else { size };
-        if at + need > from + filled && from + filled < total {
-            from = at & !3;
-            let w = &words[from / 4..(from / 4 + 64).min(words.len())];
-            for (j, x) in w.iter().enumerate() {
-                buf[4 * j..4 * j + 4].copy_from_slice(&x.to_le_bytes());
-            }
-            filled = w.len() * 4;
-        }
-        let b: &[u8; 16] = buf[at - from..at - from + 16].try_into().unwrap_or(&[0; 16]);
-        let el = |j: usize| -> u32 {
-            match BITS {
-                32 => u32::from_le_bytes([b[4 * j], b[4 * j + 1], b[4 * j + 2], b[4 * j + 3]]),
-                16 => {
-                    let v = u16::from_le_bytes([b[2 * j], b[2 * j + 1]]);
-                    if signed { v as i16 as i32 as u32 } else { u32::from(v) }
-                }
-                _ => {
-                    if signed {
-                        b[j] as i8 as i32 as u32
-                    } else {
-                        u32::from(b[j])
-                    }
-                }
-            }
-        };
         let v: [u32; 4] = match N {
-            1 => [el(0); 4],
+            1 => [el(at); 4],
             2 => {
-                let (x, y) = (el(0), el(1));
+                let (x, y) = (el(at), el(at + step));
                 [x, y, x, y]
             }
             3 => {
@@ -1081,18 +1092,18 @@ fn unpack_plain<const N: usize, const BITS: u32>(
                 let w = if (qbyte + end).is_multiple_of(16) {
                     0
                 } else if end + size / 3 <= total && (k + 1 < left || !stall_next) {
-                    el(3)
+                    el(at + 3 * step)
                 } else {
                     return k;
                 };
-                [el(0), el(1), el(2), w]
+                [el(at), el(at + step), el(at + 2 * step), w]
             }
-            _ => [el(0), el(1), el(2), el(3)],
+            _ => [el(at), el(at + step), el(at + 2 * step), el(at + 3 * step)],
         };
         let q = ((base + cycle) as usize & qmask) * 16;
         let out: &mut [u8; 16] = (&mut data[q..q + 16]).try_into().expect("a quadword");
         for j in 0..4 {
-            let x = match mode {
+            let x = match MODE {
                 0 => v[j],
                 1 => v[j].wrapping_add(row[j]),
                 _ => {

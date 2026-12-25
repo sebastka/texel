@@ -37,6 +37,7 @@ const F32_ABS: u8 = 0x8B;
 const F32_SQRT: u8 = 0x91;
 const F32_DIV: u8 = 0x95;
 const I32_REINTERPRET_F32: u8 = 0xBC;
+const I32_EXTEND16_S: u8 = 0xC1;
 const F32_REINTERPRET_I32: u8 = 0xBE;
 
 /// SIMD opcodes (after the 0xFD prefix).
@@ -153,17 +154,22 @@ const VP: u32 = 34;
 /// The constants of `KONSTS`, set once: browsers build one at each use.
 const KONST: u32 = 35;
 const KONSTS: [i32; 9] = [ABS, MAX, DENORMAL, SIGN, EXP, ONE, ALIGN_MIN, ALIGN_OVER, ALIGN_G];
-const PROGRAM_V128_LOCALS: u32 = 9 + KONSTS.len() as u32 + 1 + 2 * 33;
+const PROGRAM_V128_LOCALS: u32 = 9 + KONSTS.len() as u32 + 1 + 2 * 33 + 1;
 /// `rz`'s: f64s' bits down to an f32's mantissa.
 const KONST_RZ: u32 = KONST + KONSTS.len() as u32;
 /// The VF registers and ACC as the block loaded or wrote them (memory is
 /// written at once too), and sanitized.
 const REG: u32 = KONST_RZ + 1;
 const REG_CLEAN: u32 = REG + 33;
+/// A broadcast operand's lanes as f64s (both halves the same).
+const VW: u32 = REG_CLEAN + 33;
 /// Whether LAST and ACC_* hold flags from the blocks before.
-const HELD: u32 = REG_CLEAN + 33;
+const HELD: u32 = VW + 1;
 /// What the group's function returns when no block of its own comes next.
 const OUT: u32 = HELD + 1;
+/// The VI registers as the block loaded or wrote them (memory is written
+/// at once too), their 16 bits (VI0's unused).
+const VI_L: u32 = OUT + 1;
 /// Functions' results, besides 0 (the program ended): stopped for the
 /// interpreter; and, groups' only, on to another group's block.
 const STOPPED: i32 = 1;
@@ -232,6 +238,14 @@ fn vf(r: usize) -> u32 {
 
 fn vi(r: usize) -> u32 {
     field(offset_of!(Vu, vi)) + 2 * r as u32
+}
+
+/// How `rz_binary` and `rz_madd` promote their second operand.
+#[derive(Clone, Copy)]
+enum Operand64 {
+    Halves,
+    Low,
+    Kept,
 }
 
 /// What a lower instruction is to the program's flow.
@@ -514,6 +528,7 @@ pub fn compile(
             flags_before: false,
             held: [false; 33],
             held_clean: [false; 33],
+            held_vi: [false; 16],
             clean: UNKNOWN,
             up_clean: 0xF,
             i_known: None,
@@ -578,10 +593,18 @@ pub fn compile(
         };
         for (k, b) in group.iter().map(|&b| &blocks[b]).enumerate() {
             e.code.op(op::END);
+            // Where the block's code falls through to: the next block's.
+            let next_block = group.get(k + 1).map(|&nb| blocks[nb].start);
+            // A block branching to itself (a loop): in a loop of its own, so
+            // the branch back is a branch, not the dispatch's table.
+            let self_loop = matches!(b.end, End::Goto(t) | End::Cond { target: t, .. } if t == b.start);
+            if self_loop {
+                e.code.op(LOOP).op(0x40);
+            }
             let k = k as u32;
-            // From here: depth 0 is the next block's label, n-1-k the stop,
-            // n-k the dispatch loop.
-            let (stop, dispatch) = (n - 1 - k, n - k);
+            // From here: depth 0 is the next block's label (or the block's
+            // loop, then 1), then the stop, then the dispatch loop.
+            let (stop, dispatch) = (n - 1 - k + u32::from(self_loop), n - k + u32::from(self_loop));
             // Nothing known of the pipeline from before the block.
             e.pipe = Pipe::new(true);
             e.forget_registers();
@@ -664,6 +687,11 @@ pub fn compile(
             }
             e.at = 0;
             match b.end {
+                End::Goto(t) if t == b.start => {
+                    e.code.br(0);
+                }
+                // Falls through to it.
+                End::Goto(t) if Some(t) == next_block => {}
                 End::Goto(t) => {
                     e.code.i32_const(t as i32).local_set(PC).br(dispatch);
                 }
@@ -674,6 +702,22 @@ pub fn compile(
                         .op(op::I32_AND)
                         .local_set(PC)
                         .br(dispatch);
+                }
+                End::Cond { target, next } if target == b.start || Some(next) == next_block => {
+                    if target == b.start {
+                        e.code.local_get(COND).br_if(0);
+                    } else {
+                        e.code
+                            .local_get(COND)
+                            .if_()
+                            .i32_const(target as i32)
+                            .local_set(PC)
+                            .br(dispatch + 1)
+                            .op(op::END);
+                    }
+                    if Some(next) != next_block {
+                        e.code.i32_const(next as i32).local_set(PC).br(dispatch);
+                    }
                 }
                 End::Cond { target, next } => {
                     e.code
@@ -699,6 +743,9 @@ pub fn compile(
                     e.code.i32_const(stop_at.unwrap_or(pc) as i32).local_set(PC);
                     e.code.i32_const(STOPPED).local_set(OUT).br(stop);
                 }
+            }
+            if self_loop {
+                e.code.op(op::END);
             }
         }
         e.code.op(op::END);
@@ -744,7 +791,7 @@ pub fn compile(
         (V128_LOCALS, V128),
         (PROGRAM_I32_LOCALS, I32),
         (PROGRAM_V128_LOCALS, V128),
-        (2, I32),
+        (2 + 16, I32),
     ];
     let mut funcs: Vec<(&[(u32, u8)], &Code)> = codes.iter().map(|c| (&locals[..], c)).collect();
     funcs.push((&[(1, I32)], &entry));
@@ -798,6 +845,7 @@ pub(crate) fn macro_upper(code: &mut Code, instr: u32, vu: u32, exact: bool) -> 
         flags_before: false,
         held: [false; 33],
         held_clean: [false; 33],
+        held_vi: [false; 16],
         clean: UNKNOWN,
         up_clean: 0xF,
         i_known: None,
@@ -843,6 +891,8 @@ struct Emitter {
     /// The registers whose value REG and REG_CLEAN hold.
     held: [bool; 33],
     held_clean: [bool; 33],
+    /// The VI registers held in VI_L.
+    held_vi: [bool; 16],
     /// The lanes (x: bit 3) of each VF register and ACC known to be as
     /// `sanitize` leaves them, within a block: results are, data loaded may
     /// not be.
@@ -969,28 +1019,60 @@ impl Emitter {
     /// (exact), the mantissa cut to the f32's, then converted. Only the
     /// halves with lanes of `mask` (the others' are anything). Uses VX, VY
     /// and VZ.
-    fn rz_binary(&mut self, op64: u32, mask: u32) {
+    /// `splat`: the second operand's four lanes are the same (a broadcast,
+    /// Q, I), so are its halves as f64s.
+    fn rz_binary(&mut self, op64: u32, mask: u32, splat: bool) {
         self.code.local_set(VZ).local_set(VY);
-        if self.exact && op64 != simd::F64X2_MUL {
+        let aligned = self.exact && op64 != simd::F64X2_MUL;
+        if aligned {
             self.align();
         }
+        // Aligned, a broadcast's lanes may differ.
+        let z = self.splat_operand(splat && !aligned, mask);
         self.halves(mask, |e, high| {
             e.promote(VY, high);
-            e.promote(VZ, high);
+            e.promote_operand(z, high);
             e.simd(op64);
             e.rz_demote();
         });
     }
 
+    /// How the second operand, in VZ, is promoted (`promote_operand`): a
+    /// broadcast's halves once, into VW, when both are needed (in programs);
+    /// else its low lanes for either half.
+    fn splat_operand(&mut self, splat: bool, mask: u32) -> Operand64 {
+        if !splat {
+            return Operand64::Halves;
+        }
+        if self.pipe.on && mask & 3 != 0 && mask & 0xC != 0 {
+            self.code.local_get(VZ);
+            self.simd(simd::F64X2_PROMOTE_LOW_F32X4);
+            self.code.local_set(VW);
+            return Operand64::Kept;
+        }
+        Operand64::Low
+    }
+
+    fn promote_operand(&mut self, how: Operand64, high: bool) {
+        match how {
+            Operand64::Halves => self.promote(VZ, high),
+            Operand64::Low => self.promote(VZ, false),
+            Operand64::Kept => {
+                self.code.local_get(VW);
+            }
+        }
+    }
+
     /// ACC and the second operand on the stack: ACC `op` VS * it, each step
     /// rounded as `rz_binary` does (in programs only, adds not exact). Uses
     /// VP, VX, VY and VZ.
-    fn rz_madd(&mut self, op64: u32, mask: u32) {
+    fn rz_madd(&mut self, op64: u32, mask: u32, splat: bool) {
         self.code.local_set(VZ).local_set(VP);
+        let z = self.splat_operand(splat, mask);
         self.halves(mask, |e, high| {
             e.promote(VP, high);
             e.promote(VS, high);
-            e.promote(VZ, high);
+            e.promote_operand(z, high);
             e.simd(simd::F64X2_MUL);
             e.rz_demote();
             e.simd(simd::F64X2_PROMOTE_LOW_F32X4);
@@ -1209,6 +1291,7 @@ impl Emitter {
         self.clean = UNKNOWN;
         self.held = [false; 33];
         self.held_clean = [false; 33];
+        self.held_vi = [false; 16];
     }
 
     fn load_vu_i32(&mut self, offset: u32) {
@@ -1222,11 +1305,24 @@ impl Emitter {
     }
 
     fn load_vi(&mut self, r: usize) {
-        self.code.local_get(self.vu).mem(op::I32_LOAD16_U, 1, vi(r));
+        if !self.pipe.on || r == 0 {
+            self.code.local_get(self.vu).mem(op::I32_LOAD16_U, 1, vi(r));
+        } else if self.held_vi[r] {
+            self.code.local_get(VI_L + r as u32);
+        } else {
+            self.code.local_get(self.vu).mem(op::I32_LOAD16_U, 1, vi(r));
+            self.code.local_tee(VI_L + r as u32);
+            self.held_vi[r] = true;
+        }
     }
 
     fn load_vi_signed(&mut self, r: usize) {
-        self.code.local_get(self.vu).mem(op::I32_LOAD16_S, 1, vi(r));
+        if !self.pipe.on || r == 0 {
+            self.code.local_get(self.vu).mem(op::I32_LOAD16_S, 1, vi(r));
+        } else {
+            self.load_vi(r);
+            self.code.op(I32_EXTEND16_S);
+        }
     }
 
     /// VI r = the i32 `value` pushes (its low 16 bits); VI0 stays 0.
@@ -1237,6 +1333,10 @@ impl Emitter {
         }
         self.code.local_get(self.vu);
         value(self);
+        if self.pipe.on {
+            self.code.i32_const(0xFFFF).op(op::I32_AND).local_tee(VI_L + r as u32);
+            self.held_vi[r] = true;
+        }
         self.code.mem(op::I32_STORE16, 1, vi(r));
     }
 
@@ -1358,6 +1458,7 @@ impl Emitter {
     /// An arithmetic upper instruction: its result into VUP (sanitized) and
     /// its flags into FLAGS.
     fn arith(&mut self, op: Op, src: Src, mask: u32) {
+        let splat = !matches!(src, Src::T);
         match op {
             Op::Add | Op::Sub | Op::Mul => {
                 self.code.local_get(VS);
@@ -1369,6 +1470,7 @@ impl Emitter {
                         _ => simd::F64X2_MUL,
                     },
                     mask,
+                    splat,
                 );
             }
             Op::Madd | Op::Msub => {
@@ -1380,13 +1482,13 @@ impl Emitter {
                 self.operand_vf(ACC, mask);
                 if self.pipe.on && !self.exact {
                     self.operand(src);
-                    self.rz_madd(then, mask);
+                    self.rz_madd(then, mask, splat);
                 } else {
                     // The product rounded, then (exact) aligned with ACC.
                     self.code.local_get(VS);
                     self.operand(src);
-                    self.rz_binary(simd::F64X2_MUL, mask);
-                    self.rz_binary(then, mask);
+                    self.rz_binary(simd::F64X2_MUL, mask, splat);
+                    self.rz_binary(then, mask, false);
                 }
             }
         }
@@ -2025,13 +2127,13 @@ impl Emitter {
         self.shuffle([1, 2, 0, 3]);
         self.code.local_get(VT).local_get(VT);
         self.shuffle([2, 0, 1, 3]);
-        self.rz_binary(simd::F64X2_MUL, mask);
+        self.rz_binary(simd::F64X2_MUL, mask, false);
         self.code.op(op::I32_CONST);
         wasm::sleb(&mut self.code.bytes, 0);
         self.code.op(F32_REINTERPRET_I32);
         self.lane_op(simd::F32X4_REPLACE, 3);
         if sub {
-            self.rz_binary(simd::F64X2_SUB, mask);
+            self.rz_binary(simd::F64X2_SUB, mask, false);
         }
         self.result_with_flags(mask);
     }

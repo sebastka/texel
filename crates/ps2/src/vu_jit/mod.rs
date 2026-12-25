@@ -78,8 +78,10 @@ struct Program {
     generation: u64,
 }
 
-/// Entries a program is recompiled with, at most.
-const ENTRIES: usize = 16;
+/// Entries a program is recompiled with, at most: jump tables have more
+/// than 16 (Midnight Club 3's VU1 renderer: past 16, two of its targets
+/// stopped it for the interpreter, which ran the rest, 2.5% of VU1's time).
+const ENTRIES: usize = 64;
 
 #[derive(Default)]
 struct Start {

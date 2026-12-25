@@ -98,7 +98,7 @@ pub struct Cpu {
     pub(crate) next_pc: u32,
     /// Address of the instruction being executed, for EPC.
     #[serde(serialize_with = "scratch")]
-    current_pc: u32,
+    pub(crate) current_pc: u32,
     pub(crate) regs: [u32; 32],
     /// The same as `regs` between instructions: kept for the save states'
     /// format (it once held the current instruction's writes).
@@ -444,6 +444,14 @@ impl Cpu {
     /// Whether the next instruction is a branch's delay slot.
     pub fn in_delay_slot(&self) -> bool {
         self.branch
+    }
+
+    /// Whether the CPU is where a jump took it: its last instruction was a
+    /// jump's delay slot (or one raised an exception), and the pc is not
+    /// the next instruction's. Compiled code leaves `current_pc` as `step`
+    /// does for this (flat, see `jit`).
+    pub fn landed(&self) -> bool {
+        !self.branch && self.pc != self.current_pc.wrapping_add(4)
     }
 
     pub fn step<B: CpuBus>(&mut self, bus: &mut B) -> u32 {

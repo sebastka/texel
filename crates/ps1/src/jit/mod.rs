@@ -39,6 +39,11 @@ pub trait JitBus: CpuBus {
     fn places(&self) -> BusPlaces;
     fn pending(&self) -> u32;
     fn deadline(&self) -> u32;
+    /// Flat: past this many, a run ends where a jump lands (`Cpu::landed`),
+    /// the deadline at the latest.
+    fn soft(&self) -> u32 {
+        self.deadline()
+    }
     /// RAM (`ram_mask` + 1 bytes).
     fn ram(&self) -> &[u8];
     /// RAM's pages' write counts (see `RAM_PAGE_BITS`).
@@ -50,6 +55,7 @@ impl JitBus for Bus {
         BusPlaces {
             pending: &self.pending as *const u32 as usize,
             deadline: &self.deadline as *const u32 as usize,
+            soft: &self.deadline as *const u32 as usize,
             scratchpad: self.scratchpad.as_ptr() as usize,
             ram: self.ram.as_ptr() as usize,
             ram_mask: self.ram_mask(),
@@ -376,7 +382,8 @@ impl<B: JitBus> Jit<B> {
         if !self.run(cpu, bus) {
             return false;
         }
-        while bus.pending() < bus.deadline() && more(bus) {
+        let ended = |cpu: &Cpu, bus: &B| B::FLAT && bus.pending() >= bus.soft() && cpu.landed();
+        while bus.pending() < bus.deadline() && !ended(cpu, bus) && more(bus) {
             let Some(cause) = cpu.plain_start(bus.irq_active()) else {
                 break;
             };
@@ -384,8 +391,10 @@ impl<B: JitBus> Jit<B> {
                 break;
             }
         }
-        // (A block leaves before a segment that does not fit.)
-        self.natural = !B::FLAT || bus.deadline().saturating_sub(bus.pending()) > compile::SEGMENT as u32;
+        // (A block leaves before a segment that does not fit; where a jump
+        // landed, a block starts.)
+        self.natural =
+            !B::FLAT || cpu.landed() || bus.deadline().saturating_sub(bus.pending()) > compile::SEGMENT as u32;
         true
     }
 

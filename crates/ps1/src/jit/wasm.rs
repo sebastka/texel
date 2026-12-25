@@ -16,6 +16,7 @@ pub mod op {
     pub const BR: u8 = 0x0C;
     pub const BR_IF: u8 = 0x0D;
     pub const RETURN: u8 = 0x0F;
+    pub const CALL: u8 = 0x10;
     pub const CALL_INDIRECT: u8 = 0x11;
     pub const DROP: u8 = 0x1A;
     pub const SELECT: u8 = 0x1B;
@@ -56,7 +57,10 @@ pub mod op {
     pub const I32_ADD: u8 = 0x6A;
     pub const I32_SUB: u8 = 0x6B;
     pub const I32_MUL: u8 = 0x6C;
+    pub const I32_DIV_S: u8 = 0x6D;
     pub const I32_DIV_U: u8 = 0x6E;
+    pub const I32_REM_S: u8 = 0x6F;
+    pub const I32_REM_U: u8 = 0x70;
     pub const I32_AND: u8 = 0x71;
     pub const I32_OR: u8 = 0x72;
     pub const I32_XOR: u8 = 0x73;
@@ -216,6 +220,13 @@ impl Code {
         self
     }
 
+    /// A call of function `f` of the module.
+    pub fn call(&mut self, f: u32) -> &mut Self {
+        self.op(op::CALL);
+        uleb(&mut self.bytes, u64::from(f));
+        self
+    }
+
     pub fn call_indirect(&mut self, ty: u32) -> &mut Self {
         self.op(op::CALL_INDIRECT);
         uleb(&mut self.bytes, u64::from(ty));
@@ -257,31 +268,44 @@ fn declare(locals: &[(u32, u8)]) -> Vec<u8> {
 /// `end` included). It imports `env.memory` and `env.table` (funcref).
 /// `label` names the function (the name section: what profilers show).
 pub fn module(types: &[FuncType], locals: &[(u32, u8)], code: &Code, label: &str) -> Vec<u8> {
-    encode(types, &[(locals, code)], |_| "block".into(), label)
+    encode(types, &[(locals, code)], |_| Some("block".into()), label)
 }
 
 /// A module of several functions, all of type 0, exported as `b0`, `b1`
 /// and so on, in order: fewer modules than functions (browsers' costs are
 /// per module, Firefox's growing with how many there are).
 pub fn module_of(types: &[FuncType], funcs: &[(&[(u32, u8)], &Code)], label: &str) -> Vec<u8> {
-    encode(types, funcs, |k| format!("b{k}"), label)
+    encode(types, funcs, |k| Some(format!("b{k}")), label)
+}
+
+/// `module_of`, with `helpers` before the functions: functions 0, 1 and so
+/// on, which they may call, not exported (the functions still `b0`, `b1`).
+pub fn module_helped(
+    types: &[FuncType],
+    helpers: &[(&[(u32, u8)], &Code)],
+    funcs: &[(&[(u32, u8)], &Code)],
+    label: &str,
+) -> Vec<u8> {
+    let n = helpers.len();
+    let all: Vec<_> = helpers.iter().chain(funcs).copied().collect();
+    encode(types, &all, |k| k.checked_sub(n).map(|k| format!("b{k}")), label)
 }
 
 /// A module of several functions, all of type 0, calling one another: the
 /// last one exported as `entry`, the others as `g0`, `g1` and so on.
 pub fn module_entry(types: &[FuncType], funcs: &[(&[(u32, u8)], &Code)], entry: &str, label: &str) -> Vec<u8> {
     let last = funcs.len() - 1;
-    let export = |k| if k == last { entry.into() } else { format!("g{k}") };
+    let export = |k| Some(if k == last { entry.into() } else { format!("g{k}") });
     encode(types, funcs, export, label)
 }
 
 /// The module: the types, the memory and the table imported from `env`,
-/// the functions (all of type 0) exported by `export`'s names, each named
-/// `label` in the name section.
+/// the functions (all of type 0) exported by `export`'s names (`None`: not
+/// exported), each named `label` in the name section.
 fn encode(
     types: &[FuncType],
     funcs: &[(&[(u32, u8)], &Code)],
-    export: impl Fn(usize) -> String,
+    export: impl Fn(usize) -> Option<String>,
     label: &str,
 ) -> Vec<u8> {
     let mut out = b"\0asm\x01\0\0\0".to_vec();
@@ -316,9 +340,10 @@ fn encode(
     section(&mut out, 3, &body);
 
     body.clear();
-    uleb(&mut body, funcs.len() as u64);
-    for k in 0..funcs.len() {
-        name(&mut body, &export(k));
+    let exports: Vec<_> = (0..funcs.len()).filter_map(|k| Some((k, export(k)?))).collect();
+    uleb(&mut body, exports.len() as u64);
+    for (k, e) in exports {
+        name(&mut body, &e);
         body.push(0x00);
         uleb(&mut body, k as u64);
     }
