@@ -91,13 +91,15 @@ struct Log {
     /// The timers whose counts it read, a bit each.
     timers: u8,
     /// Where a slice may end in it (`Ee::landed`): after how many of its
-    /// instructions.
+    /// cycles.
     landings: Vec<u32>,
     /// What it did with the counters (see `Counters`).
     counters: Option<Counters>,
-    /// Its instructions: how many, and their addresses' hash.
+    /// Its instructions: how many, and their addresses' hash; the cycles
+    /// they take (`cost`).
     steps: u32,
     path: u64,
+    time: u32,
     /// It read the time: Count, a performance counter, a timer.
     timed: bool,
     /// What it added to the performance counters.
@@ -512,7 +514,7 @@ impl Ee {
     /// Puts `r` back, at the time `n` passes like `log` later.
     fn set_regs_after(&mut self, r: &Regs, n: u64, log: &Log) {
         self.set_regs(r);
-        let time = n * u64::from(log.steps);
+        let time = n * u64::from(log.time);
         self.cycles += time;
         let count = &mut self.cop0.regs[cop0::COUNT];
         *count = count.wrapping_add(time as u32);
@@ -583,6 +585,7 @@ impl Ee {
             .wrapping_mul(0x9E37_79B9_7F4A_7C15)
             .rotate_left(23);
         log.steps += 1;
+        let before = self.cycles;
         log.timed |= matches!(i & 0xFFE0_F800, 0x4000_4800 | 0x4000_C800);
         self.waits.stats.steps += 1;
         if let Some((rt, v)) = register {
@@ -593,14 +596,16 @@ impl Ee {
             self.pc = self.next_pc;
             self.next_pc = self.pc.wrapping_add(4);
             self.set64(rt, v);
-            self.cycles += 1;
-            self.unticked += 1;
+            let c = super::cost(i);
+            self.cycles += u64::from(c);
+            self.unticked += c;
             self.land_di(di);
         } else {
             self.step(bus);
         }
+        log.time += (self.cycles - before) as u32;
         if self.landed() {
-            log.landings.push(log.steps);
+            log.landings.push(log.time);
         }
         true
     }
@@ -684,7 +689,7 @@ impl Ee {
             if steps.is_some() {
                 return Some(Wait {
                     regs: start.clone(),
-                    safe: start.cycles + 2 * u64::from(first.steps),
+                    safe: start.cycles + 2 * u64::from(first.time),
                     log: first,
                     ahead: 512,
                     depth: 0,
@@ -705,7 +710,7 @@ impl Ee {
         }
         first.undo(bus);
         all?;
-        let steps = u64::from(first.steps);
+        let time = u64::from(first.time);
         self.set_regs_after(start, 1, &first);
         let mut logs = Vec::new();
         let again = self.passes(bus, &first, &mut logs);
@@ -715,7 +720,7 @@ impl Ee {
         }
         same.then(|| Wait {
             regs: start.clone(),
-            safe: start.cycles + (1 + DEPTH) * steps,
+            safe: start.cycles + (1 + DEPTH) * time,
             log: first,
             ahead: 512,
             depth: DEPTH,
@@ -866,7 +871,7 @@ impl Ee {
     /// of the wait.
     pub(super) fn hold(&mut self, bus: &mut Bus, cycles: u64, extra: u64) -> Option<u64> {
         let mut w = self.waits.active.take()?;
-        let pass = u64::from(w.log.steps);
+        let pass = u64::from(w.log.time);
         let at = (self.cycles + cycles - w.regs.cycles) % pass;
         let over = w
             .log
@@ -881,18 +886,18 @@ impl Ee {
             && w.log.registers.iter().all(|r| read(bus, r.0, r.1) == r.2);
         while holds && end > w.safe {
             // The passes up to that time: is the loop left?
-            let steps = u64::from(w.log.steps);
-            let passes = (self.cycles.max(w.safe) + w.ahead.max(cycles) - w.regs.cycles) / steps;
-            let at = w.regs.cycles + passes * steps;
+            let time = u64::from(w.log.time);
+            let passes = (self.cycles.max(w.safe) + w.ahead.max(cycles) - w.regs.cycles) / time;
+            let at = w.regs.cycles + passes * time;
             // Not past a timer's return to zero: a count may be reached
             // and gone.
             let back = w.ahead > cycles
                 && (0..4).any(|t| {
                     w.log.timers >> t & 1 != 0
-                        && self.waits.count(bus, t, at + steps) < self.waits.count(bus, t, self.cycles)
+                        && self.waits.count(bus, t, at + time) < self.waits.count(bus, t, self.cycles)
                 });
             if !back && self.stays(bus, &w, passes) {
-                w.safe = at + steps;
+                w.safe = at + time;
                 w.ahead = (w.ahead * 2).min(MAX_AHEAD);
             } else if w.ahead > cycles {
                 w.ahead = (w.ahead / 4).max(cycles);
@@ -920,8 +925,7 @@ impl Ee {
         self.flush_ticks();
         let now = self.cycles;
         let lines = self.cop0.regs[cop0::CAUSE] & LINES;
-        let steps = u64::from(w.log.steps);
-        let passes = (now - w.regs.cycles) / steps;
+        let passes = (now - w.regs.cycles) / u64::from(w.log.time);
         let changed: Vec<(u32, u128, u128)> = w
             .log
             .memory
@@ -935,7 +939,7 @@ impl Ee {
         self.put(bus, &w.regs, &w.log, w.steps.as_ref(), passes.saturating_sub(w.depth));
         if passes > 0 {
             // At the anchor as the last pass left it.
-            self.in_delay = w.log.landings.contains(&w.log.steps);
+            self.in_delay = w.log.landings.contains(&w.log.time);
             self.current_pc = NOWHERE;
         }
         let mut log = Log::default();
@@ -943,7 +947,10 @@ impl Ee {
         while self.cycles < now && self.pass_step(bus, &mut log, &w.log.registers) {}
         self.waits.settling = false;
         self.rest();
-        debug_assert_eq!(self.cycles, now);
+        // An instruction taking more than a cycle may end past it: taken
+        // off the next slice, as `run` does.
+        debug_assert!(self.cycles >= now && self.cycles < now + 14);
+        self.debt += self.cycles - now;
         self.flush_ticks();
         for &(quad, old, new) in &changed {
             // The bytes others wrote.

@@ -277,3 +277,23 @@ fn di_lands_an_instruction_late() {
     });
     assert_ne!(ee.cop0.regs[cop0::STATUS] & cop0::STATUS_EIE, 0);
 }
+
+#[test]
+fn loads_stores_and_divisions_take_longer() {
+    // ADDU r1, r0, r0; LW r2, 0(r0); SW r2, 0(r0); DIV r2, r1; DIV1 r2, r1;
+    // LQ r3, 0(r0)
+    let program = [
+        r(0, 0, 0, 1, 0, 0x21),
+        imm(0x23, 0, 2, 0),
+        imm(0x2B, 0, 2, 0),
+        r(0, 2, 1, 0, 0, 0x1A),
+        r(0x1C, 2, 1, 0, 0, 0x1A),
+        imm(0x1E, 0, 3, 0),
+    ];
+    let mut cycles = Vec::new();
+    for n in 1..=program.len() {
+        let (ee, _) = run(&program, n, |_, _| {});
+        cycles.push(ee.cycles);
+    }
+    assert_eq!(cycles, [1, 3, 5, 19, 33, 35]);
+}

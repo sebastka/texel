@@ -416,3 +416,113 @@ fn divides() {
     let c = compiled(words);
     assert_eq!((c.words, c.native), (4, 4));
 }
+
+#[test]
+fn jumps_within_the_block() {
+    // strcasecmp's loop (a game's hottest): back to word 1, forward over
+    // the lower-casing twice.
+    let words = vec![
+        0x2408_005A,
+        0x9087_0000,
+        0x28E2_0041,
+        0x1440_0004,
+        0x2484_0001,
+        0x24E3_0020,
+        0x0107_102A,
+        0x0062_380A,
+        0x90A6_0000,
+        0x28C2_0041,
+        0x1440_0004,
+        0x24A5_0001,
+        0x24C3_0020,
+        0x0106_102A,
+        0x0062_300A,
+        0x10E0_0003,
+        0x0000_0000,
+        0x50E6_FFF0,
+        0x9087_0000,
+        0x03E0_0008,
+        0x00E6_1023,
+    ];
+    let src = Source {
+        va: 0x0043_2850,
+        words: words.clone(),
+        idle: Vec::new(),
+    };
+    let (end, jumps) = super::compile::walk(&src);
+    assert_eq!(end, 21);
+    // And the branch to the return (word 19), past the loop's end.
+    assert_eq!(jumps, vec![(3, 8), (10, 15), (15, 19), (17, 2)]);
+    let (scopes, kept) = super::compile::scopes(jumps.clone());
+    assert_eq!(kept, jumps);
+    assert_eq!(scopes.len(), 4);
+    let c = compile(
+        &src,
+        7,
+        Places {
+            direct: 0x10_0000,
+            codes: 0x97_0000,
+            lines: 0x98_0000,
+            slots: Some(0x90_0000),
+            exact: false,
+            exact_fpu: false,
+        },
+    )
+    .expect("a block");
+    wasmparser::Validator::new()
+        .validate_all(&super::batch(&[&c]))
+        .expect("valid");
+    assert_eq!(c.words, 21);
+}
+
+#[test]
+fn jumps_nest_whatever_their_order() {
+    // Branches anywhere in a block of adds: their scopes nest (or the
+    // jumps leave), and the module is valid.
+    let mut x = 0x1234_5678_9ABC_DEF1u64;
+    let mut rnd = |n: u32| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        (x % u64::from(n)) as u32
+    };
+    for _ in 0..3000 {
+        let n = 4 + rnd(40) as usize;
+        let mut words = vec![r(4, 5, 6, 0, 0x21); n];
+        for k in 0..n - 1 {
+            if rnd(3) == 0 && words[k] == r(4, 5, 6, 0, 0x21) {
+                let to = rnd(n as u32 + 2) as usize;
+                let op = [0x04, 0x05, 0x14, 0x15, 0x02][rnd(5) as usize];
+                words[k] = if op == 0x02 {
+                    (0x02 << 26) | (((VA + 4 * to as u32) >> 2) & 0x03FF_FFFF)
+                } else {
+                    i(op, 4, 5, rel(k, to))
+                };
+                words[k + 1] = r(4, 5, 7, 0, 0x21);
+            }
+        }
+        let src = Source {
+            va: VA,
+            words: words.clone(),
+            idle: Vec::new(),
+        };
+        let (end, jumps) = super::compile::walk(&src);
+        let (scopes, kept) = super::compile::scopes(jumps.clone());
+        assert!(kept.iter().all(|j| jumps.contains(j)));
+        for a in &scopes {
+            assert!(a.start < a.end && a.end <= end);
+            for b in &scopes {
+                assert!(!(a.start < b.start && b.start < a.end && a.end < b.end), "{scopes:?}");
+            }
+        }
+        for &(p, t) in &kept {
+            if t <= p {
+                assert!(scopes.iter().any(|s| s.back && s.start == t && s.end >= p + 2));
+            } else {
+                assert!(scopes.iter().any(|s| !s.back && s.end == t && s.start <= p));
+            }
+        }
+        let c = compiled(words);
+        assert_eq!(c.words as usize, end);
+    }
+}

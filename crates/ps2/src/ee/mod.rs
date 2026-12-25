@@ -113,6 +113,11 @@ pub struct Ee {
     /// (`NO_CHAIN`: none does).
     #[serde(skip)]
     chain: u32,
+    /// Where a block's jumps to its own instructions may not stay in it
+    /// (`jit::FENCED`: anywhere): the wait looked for's anchor, as
+    /// `chain` for other blocks.
+    #[serde(skip)]
+    fence: u32,
     /// Cycles not yet counted in COP0's Count: it is ticked in bulk, before
     /// anything reads COP0 (its instructions, interrupts).
     unticked: u32,
@@ -218,6 +223,7 @@ impl Ee {
             counted: 0,
             block_left: 0,
             chain: 0,
+            fence: 0,
             poll: (0, 0),
             polling: false,
             intc_watch: false,
@@ -448,8 +454,9 @@ impl Ee {
         self.pc = self.next_pc;
         self.next_pc = self.pc.wrapping_add(4);
         self.execute(instr, bus);
-        self.cycles += 1;
-        self.unticked += 1;
+        let c = cost(instr);
+        self.cycles += u64::from(c);
+        self.unticked += c;
         self.land_di(di);
     }
 
@@ -1149,5 +1156,21 @@ fn get_vf(vu: &crate::vu::Vu, r: usize) -> u128 {
 fn set_vf(vu: &mut crate::vu::Vu, r: usize, v: u128) {
     if r & 31 != 0 {
         vu.vf[r & 31] = std::array::from_fn(|k| (v >> (32 * k)) as u32);
+    }
+}
+
+/// The EE cycles instruction `i` takes: two for a load or a store, 14 for
+/// an integer division, one for the rest. (As PCSX2's EE, which counts in
+/// eighths: 14 for loads and stores, 9 for most others, 14 cycles for a
+/// division.) One cycle each ran the game's code faster than the console:
+/// SingStar Take That's menu loop, unpaced for a frame after the converter
+/// screen, then filled its 1 MB packet buffer and wrote past it.
+pub(crate) fn cost(i: u32) -> u32 {
+    match i >> 26 {
+        // LDL, LDR, LQ, SQ; LB to LWU; SB to SWR; LWC1, LQC2, LD, SWC1, SQC2, SD.
+        0x1A | 0x1B | 0x1E | 0x1F | 0x20..=0x27 | 0x28..=0x2E | 0x31 | 0x36 | 0x37 | 0x39 | 0x3E | 0x3F => 2,
+        // DIV, DIVU; MMI's DIV1, DIVU1.
+        0x00 | 0x1C if matches!(i & 0x3F, 0x1A | 0x1B) => 14,
+        _ => 1,
     }
 }

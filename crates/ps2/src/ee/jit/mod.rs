@@ -37,6 +37,11 @@ const BLOCK_TYPE: u32 = 0;
 /// those count up from 0).
 const NO_CHAIN: u32 = u32::MAX;
 
+/// `Ee::fence` while a block's jumps must all leave it; `UNFENCED` when
+/// none need to (neither is an instruction's address).
+const FENCED: u32 = 1;
+const UNFENCED: u32 = 3;
+
 /// Instructions a slice may run past its end, at most, to where a jump
 /// lands (`Ee::run`): more than most blocks have.
 pub(super) const EXTRA: u64 = 80;
@@ -341,7 +346,7 @@ fn compilable(pa: u32) -> bool {
 }
 
 impl Ee {
-    /// Runs a slice of `cycles` instructions, compiled where they can be. In
+    /// Runs a slice of `cycles` cycles, compiled where it can be. In
     /// the idle loop, or polling INTC_STAT, the rest of the time passes
     /// without running it.
     ///
@@ -364,8 +369,8 @@ impl Ee {
         self.debt += self.run_slice(bus, cycles - owed, extra);
     }
 
-    /// Runs `cycles` instructions and up to `extra` more, until a jump
-    /// lands: how many more.
+    /// Runs `cycles` cycles and up to `extra` more, until a jump lands (or
+    /// an instruction's cost goes beyond): how many more.
     fn run_slice(&mut self, bus: &mut Bus, cycles: u64, extra: u64) -> u64 {
         if self.waits.on {
             if let Some(over) = self.hold(bus, cycles, extra) {
@@ -374,6 +379,7 @@ impl Ee {
             self.look();
         }
         let mut left = cycles + extra;
+        let mut over = 0;
         let Some(mut jit) = self.jit.take() else {
             while left > extra || (left > 0 && !self.landed()) {
                 if self.idling() || std::mem::take(&mut self.polling) {
@@ -390,11 +396,10 @@ impl Ee {
                 {
                     return over;
                 }
-                self.step(bus);
-                left -= 1;
+                left = self.step_within(bus, left, &mut over);
             }
             self.rest();
-            return extra - left;
+            return extra - left + over;
         };
         // Whether the EE is where a block may start: not where a block ended
         // for want of time (each such place would get a block of its own,
@@ -459,15 +464,25 @@ impl Ee {
                 left -= u64::from(n);
                 natural = left > SEGMENT as u64;
             } else {
-                self.step(bus);
+                left = self.step_within(bus, left, &mut over);
                 jit.stats.interpreted += 1;
-                left -= 1;
                 natural = std::mem::take(&mut jit.resume) || self.jumped();
             }
         }
         self.jit = Some(jit);
         self.rest();
-        extra - left
+        extra - left + over
+    }
+
+    /// Runs an instruction with `left` cycles to go: those left after it.
+    /// What it took beyond them (it costs more than one: `cost`) is added
+    /// to `over`.
+    fn step_within(&mut self, bus: &mut Bus, left: u64, over: &mut u64) -> u64 {
+        let before = self.cycles;
+        self.step(bus);
+        let took = self.cycles - before;
+        *over += took.saturating_sub(left);
+        left.saturating_sub(took)
     }
 
     /// Runs the block at pc if it is compiled and fits in `left` cycles
@@ -597,18 +612,17 @@ impl Ee {
         None
     }
 
-    /// Runs block `func`, and those it goes on with: the instructions they
-    /// ran.
+    /// Runs block `func`, and those it goes on with: the cycles they took.
     fn call_block(&mut self, jit: &mut Jit, bus: &mut Bus, func: u32, left: u64) -> u32 {
         // (`exec` gets it with a flag below.)
         self.block_left = left.min(1 << 30) as u32;
         // While looking for a wait, every jump comes back to `run` until
         // its anchor is known; then only those to the anchor, whose block
         // is kept out of the dispatch cache (`run_slice`).
-        self.chain = if self.waits.watching() && self.waits.anchor().is_none() {
-            NO_CHAIN
+        (self.chain, self.fence) = if self.waits.watching() && self.waits.anchor().is_none() {
+            (NO_CHAIN, FENCED)
         } else {
-            self.cop0.mapping()
+            (self.cop0.mapping(), self.waits.anchor().unwrap_or(UNFENCED))
         };
         // Blocks end with a jump (`landed`), unless they say otherwise.
         (self.current_pc, self.in_delay) = (NOWHERE, true);
@@ -618,8 +632,8 @@ impl Ee {
         n
     }
 
-    /// Counts the instructions blocks ran up to `index` (from the call)
-    /// that are not counted yet: as `step` would have, one cycle each.
+    /// Counts the cycles blocks took up to `index` (from the call) that are
+    /// not counted yet, as `step` would have (`cost`).
     fn catch_up(&mut self, index: u32) {
         let n = index - self.counted;
         self.cycles += u64::from(n);
@@ -634,7 +648,7 @@ pub mod helpers {
 
     /// Runs one instruction of a compiled block through the interpreter:
     /// `instr`, at `pc`; `flags`: bit 0, it is a delay slot; above, how many
-    /// instructions are left from it on. The block has set pc and
+    /// cycles are left from it on. The block has set pc and
     /// next_pc as `step` would have. Returns 1 when the block must stop
     /// there: an exception, a change of where the EE goes next, or a poll
     /// of INTC_STAT found, or compiled code written (the rest of the slice then passes at once, from
