@@ -47,7 +47,7 @@ tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", default-features = false, features = ["std", "fmt", "ansi", "env-filter", "json"] }
 # Netplay inputs as datagrams (WebTransport over HTTP/3, see webtransport.rs).
 wtransport = { version = "0.7.2", default-features = false, features = ["aws-lc-rs"] }
-zip = { version = "9.10.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+zip = { version = "9.10.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 # posix_fadvise (pagecache.rs).
 [target.'cfg(target_os = "linux")'.dependencies]
