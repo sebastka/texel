@@ -170,8 +170,6 @@ const OUT: u32 = HELD + 1;
 /// The VI registers as the block loaded or wrote them (memory is written
 /// at once too), their 16 bits (VI0's unused).
 const VI_L: u32 = OUT + 1;
-/// Which loop's registers REG_CLEAN holds (see `Hoist`): its index + 1, or 0.
-const LOOPV: u32 = VI_L + 16;
 /// Functions' results, besides 0 (the program ended): stopped for the
 /// interpreter; and, groups' only, on to another group's block.
 const STOPPED: i32 = 1;
@@ -414,118 +412,6 @@ fn needed_after(
     }
 }
 
-/// A group's loops (blocks reaching one another, or a block branching to
-/// itself), and for each the registers (a bit each, ACC's 32) its blocks
-/// sanitize as operands but none writes. On entering a loop's block, they
-/// are sanitized into REG_CLEAN unless LOOPV says that loop's are there
-/// already; any other block clears LOOPV. A loop's blocks write none of
-/// its registers and leave the interpreter no instruction that may, so
-/// what LOOPV says holds however a block is entered (from the dispatch
-/// table, another group, or the interpreter: LOOPV starts at 0). Registers
-/// a loop only reads, loaded before it (a renderer's matrix, its
-/// constants), are then sanitized once a run rather than once a pass.
-struct Hoist {
-    /// For each of the group's blocks, its loop.
-    of: Vec<Option<usize>>,
-    regs: Vec<u64>,
-}
-
-impl Hoist {
-    /// The loops worth it, from what each block of the group sanitized,
-    /// wrote, and whether it forgot the registers (an instruction left to
-    /// the interpreter that may write one); `None` when there are none.
-    fn find(group: &[usize], blocks: &[Block], seen: &[(u64, u64, bool)]) -> Option<Self> {
-        let place: BTreeMap<u32, usize> = group.iter().enumerate().map(|(k, &b)| (blocks[b].start, k)).collect();
-        let next: Vec<Vec<usize>> = group
-            .iter()
-            .map(|&b| {
-                let to = match blocks[b].end {
-                    End::Goto(t) => vec![t],
-                    End::Cond { target, next } => vec![target, next],
-                    End::Computed | End::Done(_) | End::Stop(_) => vec![],
-                };
-                to.iter().filter_map(|t| place.get(t).copied()).collect()
-            })
-            .collect();
-        let mut of = vec![None; group.len()];
-        let mut regs = Vec::new();
-        for part in strongly_connected(&next) {
-            let looped = part.len() > 1 || next[part[0]].contains(&part[0]);
-            if !looped || part.iter().any(|&k| seen[k].2) {
-                continue;
-            }
-            let read = part.iter().fold(0, |m, &k| m | seen[k].0);
-            let written = part.iter().fold(0, |m, &k| m | seen[k].1);
-            if read & !written != 0 {
-                for &k in &part {
-                    of[k] = Some(regs.len());
-                }
-                regs.push(read & !written);
-            }
-        }
-        (!regs.is_empty()).then_some(Self { of, regs })
-    }
-}
-
-/// The strongly connected parts of a graph (`next`: each node's successors),
-/// by Tarjan's algorithm.
-fn strongly_connected(next: &[Vec<usize>]) -> Vec<Vec<usize>> {
-    struct Walk<'a> {
-        next: &'a [Vec<usize>],
-        index: Vec<Option<usize>>,
-        low: Vec<usize>,
-        on: Vec<bool>,
-        stack: Vec<usize>,
-        count: usize,
-        out: Vec<Vec<usize>>,
-    }
-    fn visit(w: &mut Walk, v: usize) {
-        w.index[v] = Some(w.count);
-        w.low[v] = w.count;
-        w.count += 1;
-        w.stack.push(v);
-        w.on[v] = true;
-        for k in 0..w.next[v].len() {
-            let u = w.next[v][k];
-            match w.index[u] {
-                None => {
-                    visit(w, u);
-                    w.low[v] = w.low[v].min(w.low[u]);
-                }
-                Some(i) if w.on[u] => w.low[v] = w.low[v].min(i),
-                Some(_) => {}
-            }
-        }
-        if Some(w.low[v]) == w.index[v] {
-            let mut part = Vec::new();
-            while let Some(u) = w.stack.pop() {
-                w.on[u] = false;
-                part.push(u);
-                if u == v {
-                    break;
-                }
-            }
-            w.out.push(part);
-        }
-    }
-    let n = next.len();
-    let mut w = Walk {
-        next,
-        index: vec![None; n],
-        low: vec![0; n],
-        on: vec![false; n],
-        stack: Vec::new(),
-        count: 0,
-        out: Vec::new(),
-    };
-    for v in 0..n {
-        if w.index[v].is_none() {
-            visit(&mut w, v);
-        }
-    }
-    w.out
-}
-
 /// The blocks, by address, in groups compiled to a function each, of about
 /// `GROUP` instructions. Browsers optimise a function at a time, and large
 /// ones late or never (Firefox counts its turns against its size), while
@@ -625,316 +511,264 @@ pub fn compile(
     let mut codes = Vec::new();
     for group in &groups {
         let n = group.len() as u32;
-        let words_mark = words.len();
-        // The group's loops and the registers sanitized on entering them:
-        // found compiling it once (see `Hoist`).
-        let mut hoist: Option<Hoist> = None;
-        let code = loop {
-            let mut e = Emitter {
-                code: Code::default(),
-                vu: VU,
-                helper: helpers[0],
-                quotient: helpers[1],
-                exact,
-                divider,
-                wrap,
-                qmask: qwords.max(1) - 1,
-                cond_early: false,
-                pipe: Pipe::new(true),
-                at: 0,
-                history: HISTORY_ALL,
-                flags_pending: 0,
-                flags_before: false,
-                held: [false; 33],
-                held_clean: [false; 33],
-                held_vi: [false; 16],
-                clean: UNKNOWN,
-                up_clean: 0xF,
-                i_known: None,
-                sanitized: 0,
-                written: 0,
-                forgot: false,
-            };
+        let mut e = Emitter {
+            code: Code::default(),
+            vu: VU,
+            helper: helpers[0],
+            quotient: helpers[1],
+            exact,
+            divider,
+            wrap,
+            qmask: qwords.max(1) - 1,
+            cond_early: false,
+            pipe: Pipe::new(true),
+            at: 0,
+            history: HISTORY_ALL,
+            flags_pending: 0,
+            flags_before: false,
+            held: [false; 33],
+            held_clean: [false; 33],
+            held_vi: [false; 16],
+            clean: UNKNOWN,
+            up_clean: 0xF,
+            i_known: None,
+        };
 
-            // The PC, N, the VI register written before, the cycle count and Q's
-            // pending result in locals; the dispatch loop.
-            for (at, local) in [
-                (field(offset_of!(Vu, pc)), PC),
-                (field(offset_of!(Vu, run_n)), N),
-                (vi_before + field(offset_of!(crate::vu::ViBefore, reg)), VB_R),
-                (vi_before + field(offset_of!(crate::vu::ViBefore, value)), VB_V),
-            ] {
-                e.load_vu_i32(at);
-                e.code.local_set(local);
+        // The PC, N, the VI register written before, the cycle count and Q's
+        // pending result in locals; the dispatch loop.
+        for (at, local) in [
+            (field(offset_of!(Vu, pc)), PC),
+            (field(offset_of!(Vu, run_n)), N),
+            (vi_before + field(offset_of!(crate::vu::ViBefore, reg)), VB_R),
+            (vi_before + field(offset_of!(crate::vu::ViBefore, value)), VB_V),
+        ] {
+            e.load_vu_i32(at);
+            e.code.local_set(local);
+        }
+        e.code.i32_const(LEFT_GROUP).local_set(OUT);
+        e.load_vu_i32(field(offset_of!(Vu, cycle)));
+        e.code.local_set(CYC);
+        e.load_vu_i32(field(offset_of!(Vu, pending_q) + offset_of!(PendingQ, left)));
+        e.code.local_tee(T0).i32_const(0).op(op::I32_NE).local_set(QP);
+        e.code.local_get(CYC).local_get(T0).op(op::I32_ADD).local_set(XQ);
+        for (k, v) in KONSTS.into_iter().enumerate() {
+            e.v128_const([v; 4]);
+            e.code.local_set(KONST + k as u32);
+        }
+        e.v128_const(RZ);
+        e.code.local_set(KONST_RZ);
+        e.no_flags_held();
+        e.code.op(LOOP).op(0x40);
+        e.code.block(); // the stop
+        for _ in 0..n {
+            e.code.block();
+        }
+        // The table, over the group's PCs: a block's index, else the stop.
+        let low = blocks[group[0]].start;
+        let high = blocks[group[group.len() - 1]].start;
+        let place: BTreeMap<u32, u32> = group
+            .iter()
+            .enumerate()
+            .map(|(k, &b)| (blocks[b].start, k as u32))
+            .collect();
+        e.code.local_get(PC).i32_const(low as i32).op(op::I32_SUB).op(BR_TABLE);
+        uleb(&mut e.code.bytes, u64::from(high - low) + 1);
+        for pc in low..=high {
+            uleb(&mut e.code.bytes, u64::from(place.get(&pc).copied().unwrap_or(n)));
+        }
+        uleb(&mut e.code.bytes, u64::from(n));
+        // The flags of the instructions a flag instruction may read (the four
+        // before it) go to the history, and those of the program's last four.
+        // FCEQ, FCAND, FCOR and FCGET read only the clip flag's.
+        let flags_read = |at: u32| {
+            let w = word_at(micro, at & wrap);
+            if (w >> 32) as u32 & (1 << 31) != 0 {
+                return 0;
             }
-            e.code.i32_const(LEFT_GROUP).local_set(OUT);
-            e.load_vu_i32(field(offset_of!(Vu, cycle)));
-            e.code.local_set(CYC);
-            e.load_vu_i32(field(offset_of!(Vu, pending_q) + offset_of!(PendingQ, left)));
-            e.code.local_tee(T0).i32_const(0).op(op::I32_NE).local_set(QP);
-            e.code.local_get(CYC).local_get(T0).op(op::I32_ADD).local_set(XQ);
-            for (k, v) in KONSTS.into_iter().enumerate() {
-                e.v128_const([v; 4]);
-                e.code.local_set(KONST + k as u32);
+            match w as u32 >> 25 {
+                0x10 | 0x12 | 0x13 | 0x1C => HISTORY_CLIP,
+                0x14 | 0x16..=0x18 | 0x1A | 0x1B => HISTORY_ALL,
+                _ => 0,
             }
-            e.v128_const(RZ);
-            e.code.local_set(KONST_RZ);
-            e.no_flags_held();
-            if hoist.is_some() {
-                e.code.i32_const(0).local_set(LOOPV);
+        };
+        for (k, b) in group.iter().map(|&b| &blocks[b]).enumerate() {
+            e.code.op(op::END);
+            // Where the block's code falls through to: the next block's.
+            let next_block = group.get(k + 1).map(|&nb| blocks[nb].start);
+            // A block branching to itself (a loop): in a loop of its own, so
+            // the branch back is a branch, not the dispatch's table.
+            let self_loop = matches!(b.end, End::Goto(t) | End::Cond { target: t, .. } if t == b.start);
+            if self_loop {
+                e.code.op(LOOP).op(0x40);
             }
-            e.code.op(LOOP).op(0x40);
-            e.code.block(); // the stop
-            for _ in 0..n {
-                e.code.block();
-            }
-            // The table, over the group's PCs: a block's index, else the stop.
-            let low = blocks[group[0]].start;
-            let high = blocks[group[group.len() - 1]].start;
-            let place: BTreeMap<u32, u32> = group
-                .iter()
-                .enumerate()
-                .map(|(k, &b)| (blocks[b].start, k as u32))
-                .collect();
-            e.code.local_get(PC).i32_const(low as i32).op(op::I32_SUB).op(BR_TABLE);
-            uleb(&mut e.code.bytes, u64::from(high - low) + 1);
-            for pc in low..=high {
-                uleb(&mut e.code.bytes, u64::from(place.get(&pc).copied().unwrap_or(n)));
-            }
-            uleb(&mut e.code.bytes, u64::from(n));
-            // The flags of the instructions a flag instruction may read (the four
-            // before it) go to the history, and those of the program's last four.
-            // FCEQ, FCAND, FCOR and FCGET read only the clip flag's.
-            let flags_read = |at: u32| {
-                let w = word_at(micro, at & wrap);
-                if (w >> 32) as u32 & (1 << 31) != 0 {
-                    return 0;
-                }
-                match w as u32 >> 25 {
-                    0x10 | 0x12 | 0x13 | 0x1C => HISTORY_CLIP,
-                    0x14 | 0x16..=0x18 | 0x1A | 0x1B => HISTORY_ALL,
-                    _ => 0,
-                }
+            let k = k as u32;
+            // From here: depth 0 is the next block's label (or the block's
+            // loop, then 1), then the stop, then the dispatch loop.
+            let (stop, dispatch) = (n - 1 - k + u32::from(self_loop), n - k + u32::from(self_loop));
+            // Nothing known of the pipeline from before the block.
+            e.pipe = Pipe::new(true);
+            e.forget_registers();
+            e.i_known = None;
+            e.flags_before = true;
+            // Too many instructions for the program's budget: the
+            // interpreter's (which ends it where it should), with four left at
+            // least: the flag history may miss instructions nothing reads
+            // (`needed_after`), and those write all of it again.
+            e.code
+                .local_get(N)
+                .i32_const((MAX_STEPS as u32).saturating_sub(b.len + 4) as i32)
+                .op(op::I32_GT_U);
+            e.code
+                .if_()
+                .i32_const(b.start as i32)
+                .local_set(PC)
+                .i32_const(STOPPED)
+                .local_set(OUT)
+                .br(stop + 1)
+                .op(op::END);
+            let mut pc = b.start;
+            let stop_at = match b.end {
+                End::Stop(at) => Some(at),
+                _ => None,
             };
-            // What each block sanitized as operands, wrote, and whether it forgot
-            // the registers (for `Hoist::find`).
-            let mut seen = Vec::with_capacity(group.len());
-            for (k, b) in group.iter().map(|&b| &blocks[b]).enumerate() {
-                e.code.op(op::END);
-                // Where the block's code falls through to: the next block's.
-                let next_block = group.get(k + 1).map(|&nb| blocks[nb].start);
-                // A block branching to itself (a loop): in a loop of its own, so
-                // the branch back is a branch, not the dispatch's table.
-                let self_loop = matches!(b.end, End::Goto(t) | End::Cond { target: t, .. } if t == b.start);
-                // A loop's registers: sanitized on entering it from elsewhere.
-                let hoisted = hoist.as_ref().and_then(|h| h.of[k].map(|l| (l, h.regs[l])));
-                if hoist.is_some() {
-                    match hoisted {
-                        Some((l, regs)) => {
-                            e.code.local_get(LOOPV).i32_const(l as i32 + 1).op(op::I32_NE).if_();
-                            e.forget_registers();
-                            for r in (0..33).filter(|r| regs >> r & 1 != 0) {
-                                e.load_reg(r);
-                                e.sanitize();
-                                e.code.local_set(REG_CLEAN + r as u32);
-                            }
-                            e.code.i32_const(l as i32 + 1).local_set(LOOPV).op(op::END);
+            for k in 0..b.len {
+                let w = word_at(micro, pc);
+                words.push((pc, w));
+                e.at = k;
+                // Read in its block, then (its last four) in those after.
+                let inside = (1..=4)
+                    .filter(|&j| k + j < b.len)
+                    .fold(0, |h, j| h | flags_read(pc + j));
+                e.history = if k + 4 >= b.len {
+                    inside | needed_after(&b.end, k + 5 - b.len, &blocks, &index, &flags_read)
+                } else {
+                    inside
+                };
+                let (upper, lower) = ((w >> 32) as u32, w as u32);
+                let ibit = upper & (1 << 31) != 0;
+                // A conditional branch first: the VI register the instruction
+                // before (in another block) wrote, as it was.
+                if k == 0 && !ibit && crate::vu::is_cond_branch(lower) {
+                    e.branch_cond_before(lower);
+                    e.cond_early = true;
+                }
+                // The last instruction: what it writes, for the next block.
+                if k + 1 == b.len {
+                    match crate::vu::vi_written(lower).filter(|_| !ibit) {
+                        Some(r) => {
+                            e.load_vi(r);
+                            e.code.local_set(VB_V);
+                            e.code.i32_const(r as i32).local_set(VB_R);
                         }
                         None => {
-                            e.code.i32_const(0).local_set(LOOPV);
+                            e.code.i32_const(0).local_set(VB_R);
                         }
                     }
                 }
-                if self_loop {
-                    e.code.op(LOOP).op(0x40);
+                // A conditional branch next reads the VI registers as they are
+                // before this instruction (unless `branch_sees_result`), `Vu::vi_before`:
+                // its condition now.
+                let after = word_at(micro, (pc + 1) & wrap);
+                if k + 1 < b.len
+                    && (after >> 32) as u32 & (1 << 31) == 0
+                    && crate::vu::is_cond_branch(after as u32)
+                    && (upper & (1 << 31) != 0 || !crate::vu::branch_sees_result(w as u32))
+                {
+                    e.branch_cond(after as u32);
+                    e.cond_early = true;
                 }
-                let k = k as u32;
-                // From here: depth 0 is the next block's label (or the block's
-                // loop, then 1), then the stop, then the dispatch loop.
-                let (stop, dispatch) = (n - 1 - k + u32::from(self_loop), n - k + u32::from(self_loop));
-                // Nothing known of the pipeline from before the block.
-                e.pipe = Pipe::new(true);
-                e.forget_registers();
-                if let Some((_, regs)) = hoisted {
-                    for r in (0..33).filter(|r| regs >> r & 1 != 0) {
-                        e.held_clean[r] = true;
-                    }
+                e.instruction(pc, w);
+                pc = (pc + 1) & wrap;
+            }
+            e.flags_out();
+            e.rebase();
+            if b.len != 0 {
+                e.code.local_get(N).i32_const(b.len as i32).op(op::I32_ADD).local_set(N);
+            }
+            e.at = 0;
+            match b.end {
+                End::Goto(t) if t == b.start => {
+                    e.code.br(0);
                 }
-                (e.sanitized, e.written, e.forgot) = (0, 0, false);
-                e.i_known = None;
-                e.flags_before = true;
-                // Too many instructions for the program's budget: the
-                // interpreter's (which ends it where it should), with four left at
-                // least: the flag history may miss instructions nothing reads
-                // (`needed_after`), and those write all of it again.
-                e.code
-                    .local_get(N)
-                    .i32_const((MAX_STEPS as u32).saturating_sub(b.len + 4) as i32)
-                    .op(op::I32_GT_U);
-                e.code
-                    .if_()
-                    .i32_const(b.start as i32)
-                    .local_set(PC)
-                    .i32_const(STOPPED)
-                    .local_set(OUT)
-                    .br(stop + 1)
-                    .op(op::END);
-                let mut pc = b.start;
-                let stop_at = match b.end {
-                    End::Stop(at) => Some(at),
-                    _ => None,
-                };
-                for k in 0..b.len {
-                    let w = word_at(micro, pc);
-                    words.push((pc, w));
-                    e.at = k;
-                    // Read in its block, then (its last four) in those after.
-                    let inside = (1..=4)
-                        .filter(|&j| k + j < b.len)
-                        .fold(0, |h, j| h | flags_read(pc + j));
-                    e.history = if k + 4 >= b.len {
-                        inside | needed_after(&b.end, k + 5 - b.len, &blocks, &index, &flags_read)
+                // Falls through to it.
+                End::Goto(t) if Some(t) == next_block => {}
+                End::Goto(t) => {
+                    e.code.i32_const(t as i32).local_set(PC).br(dispatch);
+                }
+                End::Computed => {
+                    e.code
+                        .local_get(TARGET)
+                        .i32_const(wrap as i32)
+                        .op(op::I32_AND)
+                        .local_set(PC)
+                        .br(dispatch);
+                }
+                End::Cond { target, next } if target == b.start || Some(next) == next_block => {
+                    if target == b.start {
+                        e.code.local_get(COND).br_if(0);
                     } else {
-                        inside
-                    };
-                    let (upper, lower) = ((w >> 32) as u32, w as u32);
-                    let ibit = upper & (1 << 31) != 0;
-                    // A conditional branch first: the VI register the instruction
-                    // before (in another block) wrote, as it was.
-                    if k == 0 && !ibit && crate::vu::is_cond_branch(lower) {
-                        e.branch_cond_before(lower);
-                        e.cond_early = true;
-                    }
-                    // The last instruction: what it writes, for the next block.
-                    if k + 1 == b.len {
-                        match crate::vu::vi_written(lower).filter(|_| !ibit) {
-                            Some(r) => {
-                                e.load_vi(r);
-                                e.code.local_set(VB_V);
-                                e.code.i32_const(r as i32).local_set(VB_R);
-                            }
-                            None => {
-                                e.code.i32_const(0).local_set(VB_R);
-                            }
-                        }
-                    }
-                    // A conditional branch next reads the VI registers as they are
-                    // before this instruction (unless `branch_sees_result`), `Vu::vi_before`:
-                    // its condition now.
-                    let after = word_at(micro, (pc + 1) & wrap);
-                    if k + 1 < b.len
-                        && (after >> 32) as u32 & (1 << 31) == 0
-                        && crate::vu::is_cond_branch(after as u32)
-                        && (upper & (1 << 31) != 0 || !crate::vu::branch_sees_result(w as u32))
-                    {
-                        e.branch_cond(after as u32);
-                        e.cond_early = true;
-                    }
-                    e.instruction(pc, w);
-                    pc = (pc + 1) & wrap;
-                }
-                e.flags_out();
-                e.rebase();
-                if b.len != 0 {
-                    e.code.local_get(N).i32_const(b.len as i32).op(op::I32_ADD).local_set(N);
-                }
-                e.at = 0;
-                match b.end {
-                    End::Goto(t) if t == b.start => {
-                        e.code.br(0);
-                    }
-                    // Falls through to it.
-                    End::Goto(t) if Some(t) == next_block => {}
-                    End::Goto(t) => {
-                        e.code.i32_const(t as i32).local_set(PC).br(dispatch);
-                    }
-                    End::Computed => {
                         e.code
-                            .local_get(TARGET)
-                            .i32_const(wrap as i32)
-                            .op(op::I32_AND)
-                            .local_set(PC)
-                            .br(dispatch);
-                    }
-                    End::Cond { target, next } if target == b.start || Some(next) == next_block => {
-                        if target == b.start {
-                            e.code.local_get(COND).br_if(0);
-                        } else {
-                            e.code
-                                .local_get(COND)
-                                .if_()
-                                .i32_const(target as i32)
-                                .local_set(PC)
-                                .br(dispatch + 1)
-                                .op(op::END);
-                        }
-                        if Some(next) != next_block {
-                            e.code.i32_const(next as i32).local_set(PC).br(dispatch);
-                        }
-                    }
-                    End::Cond { target, next } => {
-                        e.code
-                            .i32_const(target as i32)
-                            .i32_const(next as i32)
                             .local_get(COND)
-                            .op(op::SELECT);
-                        e.code.local_set(PC).br(dispatch);
+                            .if_()
+                            .i32_const(target as i32)
+                            .local_set(PC)
+                            .br(dispatch + 1)
+                            .op(op::END);
                     }
-                    End::Done(after) => {
-                        e.flags_before = true;
-                        e.flush_flags();
-                        e.pipeline_out();
-                        e.store_i32(field(offset_of!(Vu, pc)), |c| {
-                            c.i32_const(after as i32);
-                        });
-                        e.store_i32(field(offset_of!(Vu, run_n)), |c| {
-                            c.local_get(N);
-                        });
-                        e.code.i32_const(0).op(op::RETURN);
-                    }
-                    End::Stop(_) => {
-                        e.code.i32_const(stop_at.unwrap_or(pc) as i32).local_set(PC);
-                        e.code.i32_const(STOPPED).local_set(OUT).br(stop);
+                    if Some(next) != next_block {
+                        e.code.i32_const(next as i32).local_set(PC).br(dispatch);
                     }
                 }
-                if self_loop {
-                    e.code.op(op::END);
+                End::Cond { target, next } => {
+                    e.code
+                        .i32_const(target as i32)
+                        .i32_const(next as i32)
+                        .local_get(COND)
+                        .op(op::SELECT);
+                    e.code.local_set(PC).br(dispatch);
                 }
-                if let Some((_, regs)) = hoisted {
-                    debug_assert!(e.written & regs == 0 && !e.forgot, "a loop's block wrote its registers");
+                End::Done(after) => {
+                    e.flags_before = true;
+                    e.flush_flags();
+                    e.pipeline_out();
+                    e.store_i32(field(offset_of!(Vu, pc)), |c| {
+                        c.i32_const(after as i32);
+                    });
+                    e.store_i32(field(offset_of!(Vu, run_n)), |c| {
+                        c.local_get(N);
+                    });
+                    e.code.i32_const(0).op(op::RETURN);
                 }
-                seen.push((e.sanitized, e.written, e.forgot));
+                End::Stop(_) => {
+                    e.code.i32_const(stop_at.unwrap_or(pc) as i32).local_set(PC);
+                    e.code.i32_const(STOPPED).local_set(OUT).br(stop);
+                }
             }
-            e.code.op(op::END);
-            // The stop: another group goes on from PC, or the interpreter.
-            e.flags_before = true;
-            e.flush_flags();
-            e.pipeline_out();
-            e.store_i32(field(offset_of!(Vu, pc)), |c| {
-                c.local_get(PC);
-            });
-            e.store_i32(vi_before + field(offset_of!(crate::vu::ViBefore, reg)), |c| {
-                c.local_get(VB_R);
-            });
-            e.store_i32(vi_before + field(offset_of!(crate::vu::ViBefore, value)), |c| {
-                c.local_get(VB_V);
-            });
-            e.store_i32(field(offset_of!(Vu, run_n)), |c| {
-                c.local_get(N);
-            });
-            e.code.local_get(OUT).op(op::RETURN);
-            e.code.op(op::END); // the loop
-            e.code.i32_const(STOPPED).op(op::END); // unreachable: the loop never falls through
-            if hoist.is_none()
-                && let Some(h) = Hoist::find(group, &blocks, &seen)
-            {
-                words.truncate(words_mark);
-                hoist = Some(h);
-                continue;
+            if self_loop {
+                e.code.op(op::END);
             }
-            break e.code;
-        };
-        codes.push(code);
+        }
+        e.code.op(op::END);
+        // The stop: another group goes on from PC, or the interpreter.
+        e.flags_before = true;
+        e.flush_flags();
+        e.pipeline_out();
+        e.store_i32(field(offset_of!(Vu, pc)), |c| {
+            c.local_get(PC);
+        });
+        e.store_i32(vi_before + field(offset_of!(crate::vu::ViBefore, reg)), |c| {
+            c.local_get(VB_R);
+        });
+        e.store_i32(vi_before + field(offset_of!(crate::vu::ViBefore, value)), |c| {
+            c.local_get(VB_V);
+        });
+        e.store_i32(field(offset_of!(Vu, run_n)), |c| {
+            c.local_get(N);
+        });
+        e.code.local_get(OUT).op(op::RETURN);
+        e.code.op(op::END); // the loop
+        e.code.i32_const(STOPPED).op(op::END); // unreachable: the loop never falls through
+        codes.push(e.code);
     }
     let entry = dispatcher(&blocks, &groups, wrap);
 
@@ -957,7 +791,7 @@ pub fn compile(
         (V128_LOCALS, V128),
         (PROGRAM_I32_LOCALS, I32),
         (PROGRAM_V128_LOCALS, V128),
-        (2 + 16 + 1, I32),
+        (2 + 16, I32),
     ];
     let mut funcs: Vec<(&[(u32, u8)], &Code)> = codes.iter().map(|c| (&locals[..], c)).collect();
     funcs.push((&[(1, I32)], &entry));
@@ -1015,9 +849,6 @@ pub(crate) fn macro_upper(code: &mut Code, instr: u32, vu: u32, exact: bool) -> 
         clean: UNKNOWN,
         up_clean: 0xF,
         i_known: None,
-        sanitized: 0,
-        written: 0,
-        forgot: false,
     };
     if let Some((reg, mask, flags)) = e.upper(instr) {
         e.commit(reg, mask, flags);
@@ -1070,12 +901,6 @@ struct Emitter {
     up_clean: u8,
     /// I's bits, when the block set it.
     i_known: Option<i32>,
-    /// What a block did, for `hoisted`: the registers (a bit each, ACC's
-    /// 32) it sanitized as operands, those it wrote, and whether it forgot
-    /// them all (the interpreter ran an instruction).
-    sanitized: u64,
-    written: u64,
-    forgot: bool,
 }
 
 /// Q's pending result (`Vu::pending_q`), as the compiler knows it.
@@ -1456,7 +1281,6 @@ impl Emitter {
             self.held_clean[r] = false;
         }
         self.simd_mem(simd::STORE, reg_at(r));
-        self.written |= 1 << r;
         let m = mask as u8;
         self.clean[r] = (self.clean[r] & !m) | (clean & m);
     }
@@ -1464,7 +1288,6 @@ impl Emitter {
     /// Nothing is known of the registers: before a block, and after the
     /// interpreter's instructions.
     fn forget_registers(&mut self) {
-        self.forgot = true;
         self.clean = UNKNOWN;
         self.held = [false; 33];
         self.held_clean = [false; 33];
@@ -1587,7 +1410,6 @@ impl Emitter {
         }
         self.load_reg(r);
         if u32::from(self.clean[r]) & need != need {
-            self.sanitized |= 1 << r;
             self.sanitize();
             if self.pipe.on {
                 self.code.local_tee(REG_CLEAN + r as u32);
@@ -2890,9 +2712,9 @@ impl Emitter {
             }),
             // The random numbers, XGKICK, the rest of the EFU: the
             // interpreter's.
-            0x40..=0x43 | 0x6C => self.helper(instr, pc, matches!(op_, 0x40 | 0x41)),
+            0x40..=0x43 | 0x6C => self.helper(instr, pc),
             0x71 | 0x74..=0x7A | 0x7C..=0x7E => {
-                self.helper(instr, pc, false);
+                self.helper(instr, pc);
                 self.pipe.p_landed = false;
             }
             _ => {}
@@ -2907,14 +2729,11 @@ impl Emitter {
         });
     }
 
-    /// The interpreter runs the lower instruction (its pc as it has it);
-    /// `writes`: it may write a VF register (RNEXT, RGET; not RINIT, RXOR,
-    /// XGKICK nor the EFU's, which write no VF or VI register either).
-    fn helper(&mut self, instr: u32, pc: u32, writes: bool) {
+    /// The interpreter runs the lower instruction (its pc as it has it).
+    fn helper(&mut self, instr: u32, pc: u32) {
         self.flush_flags();
-        if writes {
-            self.forget_registers();
-        }
+        // It may write a VF register.
+        self.forget_registers();
         let next = pc.wrapping_add(1) & self.wrap;
         // The cycle it runs at (P's latency counts from it).
         let now = self.pipe.now;
