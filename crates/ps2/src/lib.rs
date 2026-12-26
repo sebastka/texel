@@ -608,7 +608,12 @@ impl Ps2 {
             self.bus.intc.fresh = 0;
             self.ee.check_interrupts(&mut self.bus);
         }
+        let before = self.ee.cycles;
         self.run_ee(left);
+        // VU0 ran beside the EE's time in the slice (not its stalls for
+        // VU0, which caught up already).
+        let ran = (self.ee.cycles - before).saturating_sub(std::mem::take(&mut self.ee.vu0_stall));
+        self.bus.vu0.pass(ran);
         // VU0 running (a paused program) goes on beside the EE.
         if self.bus.vu0.busy() {
             let bus = &mut self.bus;

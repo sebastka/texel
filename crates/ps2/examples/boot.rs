@@ -13,6 +13,9 @@
 //!
 //! `LOAD=state` starts from a save state (with the same BIOS and disc),
 //! `SAVE=state` saves one at the end.
+//!
+//! `GSDUMP=file.gs` saves what reaches the GS during the run as a PCSX2 GS
+//! dump (uncompressed), for PCSX2 or the `gsdump` example to replay.
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -88,6 +91,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ps2.load_state(&std::fs::read(&path)?)?;
         println!("Loaded {path}");
     }
+    // GSDUMP=file: the GS's state now, then what reaches it (see the top).
+    let gs_dump = std::env::var("GSDUMP").ok().map(|path| {
+        ps2.bus.gs.dump = Some(texel_ps2::gs::DumpStream::default());
+        (path, gs_dump_start(&ps2.bus.gs))
+    });
     // EXACT_FPU=1 or 0: the FPU's multiplier and divider, and the VUs'
     // divider, as the console's (`Ee::exact_fpu`, `Vu::exact_divider`) or
     // not, whatever the disc (ps2autotests' FPU and VU tests).
@@ -533,6 +541,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01B3)
     });
     println!("Ran in {ran:.2} s; state {hash:016x}");
+    if let Some((path, mut bytes)) = gs_dump
+        && let Some(d) = ps2.bus.gs.dump.take()
+    {
+        bytes.extend_from_slice(&d.bytes);
+        std::fs::write(&path, &bytes)?;
+        println!("GS dump: {path} ({} bytes)", bytes.len());
+    }
     if let Ok(path) = std::env::var("SAVE") {
         let state = ps2.save_state();
         std::fs::write(&path, &state)?;
@@ -1342,6 +1357,46 @@ fn print_lines(out: &mut impl Write, prefix: &str, text: &[u8], done: &mut usize
     Ok(())
 }
 
+/// A PCSX2 GS dump's start (GSDump.h): 0xFFFFFFFF, the header's size, the
+/// header (no serial, CRC or screenshot), the GS's state as
+/// `GSState::Freeze` writes it (version 9; no transfer under way, the GIF
+/// paths between packets) and the privileged registers.
+fn gs_dump_start(gs: &texel_ps2::gs::Gs) -> Vec<u8> {
+    let mut state = 9u32.to_le_bytes().to_vec();
+    let mut regs = vec![
+        0x00u8, 0x1A, 0x1C, 0x22, 0x3B, 0x3D, 0x44, 0x45, 0x46, 0x49, 0x50, 0x53, 0x51, 0x52, 0x52,
+    ];
+    for i in 0..2 {
+        // XYOFFSET, TEX0, TEX1, CLAMP, MIPTBP1, MIPTBP2, SCISSOR, ALPHA,
+        // TEST, FBA, FRAME, ZBUF.
+        regs.extend([0x18u8, 0x06, 0x14, 0x08, 0x34, 0x36, 0x40, 0x42, 0x47, 0x4A, 0x4C, 0x4E].map(|a| a + i));
+    }
+    // RGBAQ, ST, UV, FOG, XYZ2.
+    regs.extend([0x01u8, 0x02, 0x03, 0x0A, 0x05]);
+    for a in regs {
+        state.extend_from_slice(&gs.regs[usize::from(a)].to_le_bytes());
+    }
+    state.extend_from_slice(&[0; 8]); // obsolete
+    state.extend_from_slice(&[0; 16]); // the transfer's x, y, w, h
+    for a in [0x50, 0x51, 0x52] {
+        state.extend_from_slice(&gs.regs[a].to_le_bytes());
+    }
+    state.extend_from_slice(&[0; 16 + 12 + 1]); // rectangle; start, end, total; writing
+    for w in gs.mem.words.iter() {
+        state.extend_from_slice(&w.to_le_bytes());
+    }
+    state.extend_from_slice(&[0; 4 * (16 + 2)]); // the GIF paths
+    state.extend_from_slice(&1f32.to_le_bytes()); // Q
+    let mut out = 0xFFFF_FFFFu32.to_le_bytes().to_vec();
+    out.extend_from_slice(&36u32.to_le_bytes());
+    for v in [9, state.len() as u32, 36, 0, 0, 0, 0, 36, 0] {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out.extend_from_slice(&state);
+    out.extend_from_slice(&texel_ps2::gs::DumpStream::privileged(gs));
+    out
+}
+
 /// Writes RGBA pixels as a binary PPM.
 fn write_ppm(path: &std::path::Path, w: usize, h: usize, rgba: &[u8]) -> std::io::Result<()> {
     let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
@@ -1620,6 +1675,17 @@ fn dump_draws(ps2: &mut Ps2, frames: u64) {
                     );
                 }
             }
+        }
+    }
+    // VU0CODE=1: VU0's micro memory at the end, as PROG prints VU1's.
+    if std::env::var("VU0CODE").is_ok() {
+        let micro = &ps2.bus.vu0.micro;
+        println!("--- VU0's code:");
+        for pc in 0..micro.len() as u32 / 8 {
+            let at = pc as usize * 8;
+            let lo = u32::from_le_bytes(micro[at..at + 4].try_into().unwrap_or_default());
+            let hi = u32::from_le_bytes(micro[at + 4..at + 8].try_into().unwrap_or_default());
+            println!("CODE {pc:04x} {hi:08x} {lo:08x}");
         }
     }
     if let Some(w) = std::env::var("PROG")

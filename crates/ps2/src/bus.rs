@@ -407,6 +407,11 @@ impl Bus {
                 self.sync_vu1(Why::VBlank);
             }
             self.gs.vblank();
+            // A mask a VIF1 DMA list left on holds from the next frame: the
+            // list is done on the console too (TOCA Race Driver 3 ends a
+            // frame's lists masking path 3, starts the next frame's
+            // textures, and lets one go between each batch of draws).
+            self.path3_mask_by_dma = false;
         }
         if self.frame_pos >= frame_cycles {
             self.frame_pos -= frame_cycles;
@@ -1393,12 +1398,13 @@ impl Bus {
     }
 
     /// Path 3 is masked, by GIF_MODE or VIF1's MSKPATH3. A mask a VIF1
-    /// DMA list left on does not hold transfers started after the list:
-    /// VIF1 runs its lists at once here, where on the console the list
-    /// would still be running, the transfer going before it reaches the
-    /// mask (games end a list masking path 3, start an upload, and wait
-    /// for it before the next list, which unmasks it). One the EE writes
-    /// to VIF1's FIFO holds, as on the console.
+    /// DMA list left on does not hold transfers started after the list in
+    /// the same frame: VIF1 runs its lists at once here, where on the
+    /// console the list would still be running, the transfer going before
+    /// it reaches the mask (games end a list masking path 3, start an
+    /// upload, and wait for it before the next list, which unmasks it).
+    /// From the next vertical blank it holds (see `advance`). One the EE
+    /// writes to VIF1's FIFO holds, as on the console.
     fn path3_masked(&self) -> bool {
         self.reg(GIF_MODE) & 1 != 0 || (self.vif1.mask_path3 && !self.path3_mask_by_dma)
     }

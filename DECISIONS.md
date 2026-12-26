@@ -1905,3 +1905,27 @@ D216 gave loads, stores and integer divisions PCSX2's costs and left the rest at
 A compiled VU block sanitizes each VF operand (the largest exponent to ±max, denormals to ±0) at its first use in the block, again in every block and every pass of a loop. Tried: a group's loops (strongly connected blocks) sanitize the registers they read but never write once, on entering the loop, and keep them in locals. It found Jak II's two main loops (7 registers each), Midnight Club 3's busiest program and a dozen loops in Kya, and changed no result (VU fuzz: 0 of 80,000 differ; compiled against interpreted VU1 from four games' states, the same).
 
 - **Reverted** because it gained nothing: VU1's busy time a frame in Jak II 17.3 → 17.8 ms, frames a second within 1% in every game measured (Chromium and Firefox, 2 rounds), for about 400 more lines in the VU compiler. The sanitizing is evidently a small part of a loop's pass. The change is kept as a patch outside the repository.
+
+## D219. GS dumps: PCSX2's replayed in our GS, ours written for PCSX2
+
+A picture that differs from PCSX2's could come from the GS or from anything feeding it. A GS dump answers that: the GS's state and memory at a frame's start, then everything sent to it.
+
+- **`gsdump` (example)** replays an uncompressed PCSX2 dump (state version 9; PCSX2's Shift+F8 with compression off) in our GS: one PPM a vertical blank, the dump's own screenshot beside them. Our GS keeps memory in the console's swizzled layout, so PCSX2's memory loads as it is. Options for study: each primitive's frame and depth (`DRAWS`), the commands (`CMDS`), a palette (`CLUT`, `PALETTE`), the transfers (`TRANSFERS`).
+- **`boot` with `GSDUMP=file.gs`** writes our own dump in PCSX2's format: the GS's state at the start, every GIF quadword by path (split at tags, as PCSX2 needs), the privileged registers at each vertical blank. PCSX2 replays it.
+- **Why both.** If our GS draws PCSX2's dump right but PCSX2 draws ours wrong, the fault is before the GS (D220 found so); if both draw the same, it is in our GS.
+- Not in the browser build: the recording costs nothing unless `Gs::dump` is set.
+
+## D220. A path 3 mask a VIF1 list left on holds from the next frame
+
+TOCA Race Driver 3's races had a sepia sky and olive grass. PCSX2 replaying our GS dump drew the same; our GS replaying PCSX2's drew them right (D219), so the GS was not at fault. The palettes were: every frame, the game's last two VIF1 lists end with MSKPATH3 set; after the vertical blank the GIF DMA starts the next frame's textures and palettes (16 groups), and the next VIF1 list clears and sets the mask 16 times, letting one group go between each batch of draws. Our heuristic for SSX on Tour (`path3_mask_by_dma`: a mask set by a list does not hold path 3 transfers started after that list) let all 16 go at once, so the sky was drawn with the last palette uploaded.
+
+- **Now** the heuristic ends at the next vertical blank: a list's mask holds from the next frame, when the list is long done on the console too.
+- **Checked.** TOCA Race Driver 3's frames from our dump: blue sky, green grass, the tyre walls. texel-ps2's tests. Play runs of Burnout 3, Kya, SSX on Tour and TOCA Race Driver 2 and 3 against PCSX2 references: the same as before or closer (TOCA 3's play distance is now from its races, not its fog).
+
+## D221. VU0's programs take the EE's time when it waits for them
+
+Ratchet & Clank (PAL) slowed to a crawl 38 s in, on its loading screen: 0.15 console seconds took 58 s, with 3.4 billion VU0 instructions. Its VU0 program loops, taking items from the EE (its loop waits on a VI register with branches alone), and ends after about 4 million instructions; we ran each at once when the EE waited for it (COP2 macro instructions), without the EE losing any time, so the game's time-paced loop started some 826 of them where the console fits about 11.
+
+- **Now** VU0 keeps a lag: the instructions its programs ran ahead of the EE (`Vu::run`, `Vu::resume`), less the EE's cycles since (each slice). A COP2 instruction that waits for VU0 stalls the EE for the lag. PCSX2 too adds VU0's cycles to the EE's as it waits.
+- **And** a VU0 program spinning in a loop of branches and NOPs pauses at once, rather than run its 4 million instructions (which would now cost the EE their time): nothing changes until the EE writes a register.
+- **Checked.** From the 38.8 s state, 20 console seconds now run in 147 s (with drawing) and reach Planet Veldin's Kyzil Plateau, as PCSX2 does. texel-ps2's tests. The play test's 92 discs plus the six Ratchet & Clank discs, 5 console minutes each, against PCSX2's references: no regression; the discs that score high do so by timing and menu branches already known from the first play test, and Nightfire is closer than before (play distance 8.6, against 19.7 at the previous commit). Ratchet & Clank (PAL) now plays to Veldin in 5 console minutes, but with wrong textures (Ratchet & Clank 1 and 2 share it: DEFERRED). Found on the way, and as before the change: some frames of Kingdom Hearts' intro movie garbled (DEFERRED).

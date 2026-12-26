@@ -821,6 +821,12 @@ pub struct Vu {
     /// format 5), so older states load.
     #[serde(skip)]
     pub(crate) paused: Option<(u64, bool)>,
+    /// VU0: the instructions its programs ran (at once, here) that the
+    /// EE's time has not yet caught up with: a program takes as many
+    /// cycles on the console, beside the EE, which waits for the rest when
+    /// it needs VU0 (`take_lag`). Not in save states.
+    #[serde(skip)]
+    lag: u64,
     /// Quadwords the running program sent the GIF (XGKICK).
     #[serde(skip)]
     kicked: u64,
@@ -940,6 +946,7 @@ impl Vu {
             slot_of: None,
             vi_before: ViBefore::default(),
             paused: None,
+            lag: 0,
             kicked: 0,
             steps: 0,
             runaways: 0,
@@ -1044,6 +1051,14 @@ impl Vu {
     /// Runs the microprogram at `pc` (in 64-bit units) until its end:
     /// compiled, when it is (and no diagnostics are on).
     pub fn run(&mut self, pc: u32, gif: &mut Gif, gs: &mut Gs) {
+        let before = self.steps;
+        self.run_counted(pc, gif, gs);
+        if self.is_vu0() {
+            self.lag += self.steps - before;
+        }
+    }
+
+    fn run_counted(&mut self, pc: u32, gif: &mut Gif, gs: &mut Gs) {
         let Some(mut found) = self.shadow.take() else {
             return self.run_here(pc, gif, gs);
         };
@@ -1172,8 +1187,24 @@ impl Vu {
     /// (`MAX_STEPS`: to its end, as an instruction waiting for VU0 does).
     pub fn resume(&mut self, budget: u64, gif: &mut Gif, gs: &mut Gs) {
         if let Some((n, ending)) = self.paused.take() {
+            let before = self.steps;
             self.interpret(n, ending, n.saturating_add(budget), gif, gs);
+            self.lag += self.steps - before;
         }
+    }
+
+    /// VU0: time passes for the EE (`cycles`): VU0 ran beside it, its lag
+    /// shrinks.
+    pub fn pass(&mut self, cycles: u64) {
+        self.lag = self.lag.saturating_sub(cycles);
+    }
+
+    /// VU0: the EE waits for it (a COP2 instruction that waits for VU0's
+    /// program): the cycles its programs still run ahead of the EE, which
+    /// the EE then stalls for (PCSX2 adds VU0's cycles to the EE's as it
+    /// waits too).
+    pub fn take_lag(&mut self) -> u64 {
+        std::mem::take(&mut self.lag)
     }
 
     /// Whether a program is paused (VU0 running, for the EE).
@@ -1268,6 +1299,16 @@ impl Vu {
             self.steps += 1;
             if let Some(target) = branch {
                 self.pc = target & wrap;
+                // VU0 spinning, waiting for the EE: a loop back of
+                // branches and NOPs alone changes nothing, so it would go
+                // on until the EE writes a VI register. It pauses at once,
+                // rather than run millions of instructions first (as the
+                // EE waits, they would count as VU0's work): Ratchet &
+                // Clank's VU0 takes each item from the EE so.
+                if self.is_vu0() && !ending && self.spins(self.pc, (at / 8) as u32) {
+                    n += 1;
+                    break;
+                }
             }
             if ending {
                 ended = true;
@@ -1308,6 +1349,28 @@ impl Vu {
     /// test once a vertex so, from a loop's branch).
     fn link(&self) -> u32 {
         self.slot_of.unwrap_or(self.pc).wrapping_add(1)
+    }
+
+    /// Whether the instructions from `from` to `to` (a loop's start and
+    /// its last, the branch's delay slot) are branches that read VI
+    /// registers alone and NOPs: a loop of them changes nothing.
+    fn spins(&self, from: u32, to: u32) -> bool {
+        if from > to || to - from > 8 {
+            return false;
+        }
+        (from..=to).all(|pc| {
+            let at = pc as usize * 8;
+            let Some(word) = self.micro.get(at..at + 8) else {
+                return false;
+            };
+            let lower = u32::from_le_bytes(word[..4].try_into().unwrap());
+            let upper = u32::from_le_bytes(word[4..].try_into().unwrap());
+            // Upper NOP, no I, E, M, D or T bit.
+            let nop = upper == 0x0000_02FF;
+            // Lower NOP; B, JR, IBEQ, IBNE, IBLTZ, IBGTZ, IBLEZ, IBGEZ.
+            let quiet = lower == 0x8000_033C || matches!(lower >> 25, 0x20 | 0x24 | 0x28 | 0x29 | 0x2C..=0x2F);
+            nop && quiet
+        })
     }
 
     fn is_vu0(&self) -> bool {

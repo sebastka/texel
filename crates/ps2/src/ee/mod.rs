@@ -121,6 +121,10 @@ pub struct Ee {
     /// Cycles not yet counted in COP0's Count: it is ticked in bulk, before
     /// anything reads COP0 (its instructions, interrupts).
     unticked: u32,
+    /// Cycles stalled for VU0 in this slice (`cop2_op`), which VU0's lag
+    /// does not count as time passing (`Ps2`'s slice).
+    #[serde(skip)]
+    pub(crate) vu0_stall: u64,
     /// Other waits, found and skipped (`wait`).
     #[serde(skip)]
     pub waits: Waits,
@@ -218,6 +222,7 @@ impl Ee {
             fpu: fpu::Fpu::default(),
             cycles: 0,
             unticked: 0,
+            vu0_stall: 0,
             jit: None,
             debt: 0,
             counted: 0,
@@ -1042,10 +1047,21 @@ impl Ee {
         // VU0 running (a paused program): macro instructions, and moves
         // with their interlock bit, wait for it to end; others let it go
         // on a little, so an EE polling a VI register sees it move.
+        let wait = rs & 0x10 != 0 || (matches!(rs, 0x01 | 0x02 | 0x05 | 0x06) && i & 1 != 0);
         if bus.vu0.busy() {
-            let wait = rs & 0x10 != 0 || (matches!(rs, 0x01 | 0x02 | 0x05 | 0x06) && i & 1 != 0);
             let budget = if wait { crate::vu::MAX_STEPS } else { VU0_SLICE };
             bus.vu0.resume(budget, &mut bus.gif, &mut bus.gs);
+        }
+        // Waiting, the EE stalls for as long as VU0's programs still run
+        // on the console (they ran at once here): a loop starting one and
+        // waiting for it runs at the console's pace (Ratchet & Clank's
+        // loading screen started hundreds of 4-million-instruction programs
+        // a frame).
+        if wait {
+            let lag = bus.vu0.take_lag();
+            self.cycles += lag;
+            self.unticked += lag as u32;
+            self.vu0_stall += lag;
         }
         if rs & 0x10 != 0 {
             return self.vu0_macro(i, bus);

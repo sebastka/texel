@@ -116,6 +116,13 @@ impl Gif {
     pub(crate) fn write_bytes(&mut self, path: usize, bytes: &[u8], gs: &mut Gs) {
         let Some(f) = self.forward.as_mut() else {
             let qwords = bytes.as_chunks::<16>().0;
+            if gs.dump.is_some() {
+                // Recording a dump: each quadword through `write`.
+                for q in qwords {
+                    self.write(path, u128::from_le_bytes(*q), gs);
+                }
+                return;
+            }
             let mut k = 0;
             while k < qwords.len() {
                 // PACKED data, not recorded: the packet's quadwords in this
@@ -254,6 +261,9 @@ impl Gif {
             c.path(path, qword);
             Self::skip(&mut self.paths[path], qword);
             return;
+        }
+        if let Some(d) = gs.dump.as_mut() {
+            d.qword(path, qword, self.paths[path].nloop == 0);
         }
         if self.paths[path].nloop == 0
             && let Some(log) = self.tag_log.as_mut()

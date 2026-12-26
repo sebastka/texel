@@ -172,6 +172,65 @@ pub struct Gs {
     /// samples it (level 0, CLUT applied: width, height, RGBA8 texels).
     #[serde(skip)]
     pub tex_snap: Option<(u64, Option<TexSnap>)>,
+    /// Diagnostics: what reaches the GS, as a PCSX2 GS dump's packets (the
+    /// boot example's `GSDUMP`, the `gsdump` example's format).
+    #[serde(skip)]
+    pub dump: Option<DumpStream>,
+}
+
+/// A PCSX2 GS dump's packets: the GIF's quadwords in the order they reach
+/// the GS, as transfers on their paths (PCSX2's Path1New, Path2, Path3: 3,
+/// 1, 2), and the vsyncs, each after the privileged registers.
+#[derive(Default)]
+pub struct DumpStream {
+    pub bytes: Vec<u8>,
+    /// Where the open transfer's size is, if the last packet is one.
+    open: Option<usize>,
+    path: usize,
+}
+
+impl DumpStream {
+    /// A quadword on a GIF path; `tag`: a GIF tag, where a transfer may
+    /// end (PCSX2's buffers for them are a few megabytes).
+    pub fn qword(&mut self, path: usize, q: u128, tag: bool) {
+        if let Some(at) = self.open
+            && tag
+            && (path != self.path || self.bytes.len() - at > 16 * 1024)
+        {
+            self.open = None;
+        }
+        self.path = path;
+        match self.open {
+            Some(at) => {
+                let size = u32::from_le_bytes(self.bytes[at..at + 4].try_into().unwrap()) + 16;
+                self.bytes[at..at + 4].copy_from_slice(&size.to_le_bytes());
+            }
+            None => {
+                self.bytes.extend_from_slice(&[0, [3, 1, 2][path]]);
+                self.open = Some(self.bytes.len());
+                self.bytes.extend_from_slice(&16u32.to_le_bytes());
+            }
+        }
+        self.bytes.extend_from_slice(&q.to_le_bytes());
+    }
+
+    /// The privileged registers as PCSX2 keeps them (8 KiB: PMODE to
+    /// BGCOLOR every 16 bytes from 0, CSR, IMR, BUSDIR, SIGLBLID every 16
+    /// from 0x1000).
+    pub fn privileged(gs: &Gs) -> Vec<u8> {
+        let mut p = vec![0u8; 8192];
+        for off in (0..0xF0).step_by(16).chain((0x1000..0x1090).step_by(16)) {
+            p[off..off + 8].copy_from_slice(&gs.read64(off as u32).to_le_bytes());
+        }
+        p
+    }
+
+    fn vsync(&mut self, privileged: &[u8], field: u8) {
+        self.open = None;
+        self.bytes.push(3);
+        self.bytes.extend_from_slice(privileged);
+        self.bytes.extend_from_slice(&[1, field]);
+    }
 }
 
 /// See `Gs::tex_snap`: a texture's width, height and RGBA8 texels.
@@ -209,6 +268,7 @@ impl Default for Gs {
             probe: None,
             reg_log: None,
             tex_snap: None,
+            dump: None,
         }
     }
 }
@@ -229,6 +289,13 @@ impl Gs {
 
     pub fn vblank(&mut self) {
         self.privileged.vblank();
+        if self.dump.is_some() {
+            let p = DumpStream::privileged(self);
+            let field = (self.read64(0x1000) >> 13 & 1) as u8;
+            if let Some(d) = self.dump.as_mut() {
+                d.vsync(&p, field);
+            }
+        }
         // VSINT, unless masked by IMR bit 11.
         if self.privileged.imr & (1 << 11) == 0 {
             self.irq = true;
