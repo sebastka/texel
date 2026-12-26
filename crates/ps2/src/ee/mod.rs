@@ -1159,18 +1159,84 @@ fn set_vf(vu: &mut crate::vu::Vu, r: usize, v: u128) {
     }
 }
 
-/// The EE cycles instruction `i` takes: two for a load or a store, 14 for
-/// an integer division, one for the rest. (As PCSX2's EE, which counts in
-/// eighths: 14 for loads and stores, 9 for most others, 14 cycles for a
-/// division.) One cycle each ran the game's code faster than the console:
-/// SingStar Take That's menu loop, unpaced for a frame after the converter
-/// screen, then filled its 1 MB packet buffer and wrote past it.
+/// The most cycles `cost` gives an instruction (MMI's divisions).
+pub(crate) const MAX_COST: u32 = 22;
+
+/// The EE cycles instruction `i` takes, as PCSX2's EE counts them (in
+/// eighths there, rounded here to the nearest cycle): two for a load or a
+/// store, for MULT and MADD and their pipeline 1 forms, and for MMI's
+/// parallel operations (14 eighths); 14 for an integer division; MMI's
+/// multiplies three, its divisions 22; the FPU's multiplies four, DIV.S
+/// and SQRT.S six, RSQRT.S eight; one for the rest (9 eighths, branches
+/// 11, coprocessor moves 7). One cycle each ran the game's code faster
+/// than the console: SingStar Take That's menu loop, unpaced for a frame
+/// after the converter screen, then filled its 1 MB packet buffer and
+/// wrote past it.
 pub(crate) fn cost(i: u32) -> u32 {
+    let funct = i & 0x3F;
     match i >> 26 {
         // LDL, LDR, LQ, SQ; LB to LWU; SB to SWR; LWC1, LQC2, LD, SWC1, SQC2, SD.
         0x1A | 0x1B | 0x1E | 0x1F | 0x20..=0x27 | 0x28..=0x2E | 0x31 | 0x36 | 0x37 | 0x39 | 0x3E | 0x3F => 2,
-        // DIV, DIVU; MMI's DIV1, DIVU1.
-        0x00 | 0x1C if matches!(i & 0x3F, 0x1A | 0x1B) => 14,
+        0x00 => match funct {
+            // MULT, MULTU.
+            0x18 | 0x19 => 2,
+            // DIV, DIVU.
+            0x1A | 0x1B => 14,
+            _ => 1,
+        },
+        0x1C => match funct {
+            // MADD, MADDU, MULT1, MULTU1, MADD1, MADDU1.
+            0x00 | 0x01 | 0x18 | 0x19 | 0x20 | 0x21 => 2,
+            // DIV1, DIVU1.
+            0x1A | 0x1B => 14,
+            // PLZCW, PMFHL, PMTHL, the halfword and word shifts.
+            0x04 | 0x30 | 0x31 | 0x34 | 0x36 | 0x37 | 0x3C | 0x3E | 0x3F => 2,
+            // MMI0 to MMI3, by their operation (bits 6 to 10).
+            0x08 | 0x09 | 0x28 | 0x29 => mmi_cost(funct, (i >> 6) & 0x1F),
+            // MFHI1 to MTLO1, and what is not an instruction.
+            _ => 1,
+        },
+        // COP1's single-precision operations.
+        0x11 if (i >> 21) & 0x1F == 0x10 => match funct {
+            // MUL.S, MULA.S, MADD.S, MSUB.S, MADDA.S, MSUBA.S.
+            0x02 | 0x1A | 0x1C..=0x1F => 4,
+            // DIV.S, SQRT.S.
+            0x03 | 0x04 => 6,
+            // RSQRT.S.
+            0x16 => 8,
+            _ => 1,
+        },
         _ => 1,
+    }
+}
+
+/// MMI0 to MMI3's operations' cycles (`cost`): two, three for the
+/// multiplies and for reading HI and LO, 22 for the divisions, one for
+/// what is not an operation.
+fn mmi_cost(group: u32, op: u32) -> u32 {
+    const NONE: [u32; 4] = [
+        // MMI0: 11, 12 to 15, 28, 29.
+        1 << 11 | 0xF << 12 | 1 << 28 | 1 << 29,
+        // MMI2: 1, 5 to 7, 11, 15, 22 to 25.
+        1 << 1 | 0x7 << 5 | 1 << 11 | 1 << 15 | 0xF << 22,
+        // MMI1: 0, 8, 9, 11 to 15, 19, 23, 28 to 31.
+        1 | 1 << 8 | 1 << 9 | 0x1F << 11 | 1 << 19 | 1 << 23 | 0xF << 28,
+        // MMI3: 1, 2, 4 to 7, 11, 15 to 17, 20 to 25, 28, 29, 31.
+        0x6 | 0xF << 4 | 1 << 11 | 0x7 << 15 | 0x3F << 20 | 0x3 << 28 | 1 << 31,
+    ];
+    let k = match group {
+        0x08 => 0,
+        0x09 => 1,
+        0x28 => 2,
+        _ => 3,
+    };
+    match (k, op) {
+        _ if NONE[k] >> op & 1 != 0 => 1,
+        // PDIVW, PDIVBW; PDIVUW.
+        (1, 0x0D | 0x1D) | (3, 0x0D) => 22,
+        // PMADDW, PMSUBW, PMFHI, PMFLO, PMULTW, PMADDH, PHMADH, PMSUBH,
+        // PHMSBH, PMULTH; PMADDUW, PMULTUW.
+        (1, 0x00 | 0x04 | 0x08 | 0x09 | 0x0C | 0x10 | 0x11 | 0x14 | 0x15 | 0x1C) | (3, 0x00 | 0x0C) => 3,
+        _ => 2,
     }
 }

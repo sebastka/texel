@@ -278,28 +278,44 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::fs::create_dir_all(dir)?;
     }
     let mut frame = Vec::new();
-    // PRESS="16:cross,20.5:down": hold a button for 0.2 s from a time (in
-    // seconds of console time).
-    let presses: Vec<(f64, u16)> = std::env::var("PRESS")
+    // PRESS="16:cross,20.5:down,30:lup/4": hold a button (or the left
+    // stick, lup/ldown/lleft/lright) for 0.2 s from a time (in seconds of
+    // console time), or for the seconds after a slash.
+    // Each press: its time, how long, its buttons, and the stick's axis
+    // (0 x, 1 y) and value.
+    type Press = (f64, f64, u16, Option<(usize, u8)>);
+    let presses: Vec<Press> = std::env::var("PRESS")
         .unwrap_or_default()
         .split(',')
         .filter_map(|p| {
             let (at, name) = p.split_once(':')?;
+            let (name, hold) = match name.split_once('/') {
+                Some((n, d)) => (n, d.parse().ok()?),
+                None => (name, 0.2),
+            };
             use texel_ps1::button as b;
-            let button = match name {
-                "cross" => b::CROSS,
-                "circle" => b::CIRCLE,
-                "square" => b::SQUARE,
-                "triangle" => b::TRIANGLE,
-                "start" => b::START,
-                "select" => b::SELECT,
-                "up" => b::UP,
-                "down" => b::DOWN,
-                "left" => b::LEFT,
-                "right" => b::RIGHT,
+            let (button, stick) = match name {
+                "cross" => (b::CROSS, None),
+                "circle" => (b::CIRCLE, None),
+                "square" => (b::SQUARE, None),
+                "triangle" => (b::TRIANGLE, None),
+                "start" => (b::START, None),
+                "select" => (b::SELECT, None),
+                "up" => (b::UP, None),
+                "down" => (b::DOWN, None),
+                "left" => (b::LEFT, None),
+                "right" => (b::RIGHT, None),
+                "l1" => (b::L1, None),
+                "r1" => (b::R1, None),
+                "l2" => (b::L2, None),
+                "r2" => (b::R2, None),
+                "lup" => (0, Some((1, 0x00))),
+                "ldown" => (0, Some((1, 0xFF))),
+                "lleft" => (0, Some((0, 0x00))),
+                "lright" => (0, Some((0, 0xFF))),
                 _ => return None,
             };
-            Some((at.parse().ok()?, button))
+            Some((at.parse().ok()?, hold, button, stick))
         })
         .collect();
     let mut break_saved = false;
@@ -340,11 +356,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     while done < total {
         let now = done as f64 / EE_CLOCK as f64;
+        let mut axes = [0x80; 4];
         let held = presses
             .iter()
-            .filter(|(at, _)| now >= *at && now < at + 0.2)
-            .fold(0, |acc, (_, b)| acc | b);
-        ps2.set_pad(0, held, [0x80; 4]);
+            .filter(|(at, hold, ..)| now >= *at && now < at + hold)
+            .fold(0, |acc, &(_, _, b, stick)| {
+                if let Some((axis, value)) = stick {
+                    axes[axis] = value;
+                }
+                acc | b
+            });
+        ps2.set_pad(0, held, axes);
         ps2.run(slice.min(total - done));
         // BREAKRAM=path: the EE's memory when BREAK's instruction ran,
         // saved there once (as near as a slice).
@@ -1053,10 +1075,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
-        let first: Vec<String> = (0..w.min(16))
-            .map(|x| format!("{:08X}", mem.read(psm, tbp, tbw, x, 0)))
-            .collect();
-        println!("  first row, raw: {}", first.join(" "));
+        // TEXRAW=rows: that many rows raw (the first one otherwise).
+        let rows = std::env::var("TEXRAW")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1u32);
+        for y in 0..rows.min(h) {
+            let row: Vec<String> = (0..w.min(16))
+                .map(|x| format!("{:08X}", mem.read(psm, tbp, tbw, x, y)))
+                .collect();
+            println!("  row {y}, raw: {}", row.join(" "));
+        }
         let path = if indexed { "texture.pgm" } else { "texture.ppm" };
         std::fs::write(path, out)?;
         println!("Texture {tex0:#x}: {w}x{h}, format {psm:#x}, at block {tbp:#x} (width {tbw}), in {path}");
@@ -1423,7 +1452,9 @@ fn dump_draws(ps2: &mut Ps2, frames: u64) {
     // The context's changes, and the draws near the origin in the main
     // view's (offset 0x7000) between them.
     let log = ps2.bus.gif.context_log.take().unwrap_or_default();
-    println!("--- FRAME_1 / XYOFFSET_1 / TEX0_1 / TEX2_1 writes (path, register, value, at command):");
+    println!(
+        "--- FRAME_1 / XYOFFSET_1 / TEX0_1 / TEX2_1 / ZBUF_1 / TEST_1 writes (path, register, value, at command):"
+    );
     let near = |c: &Command| {
         matches!(c, Command::Draw { regs, vertices, .. }
         if recording.regs(*regs).xyoffset & 0xFFFF == 0x7000 && vertices.iter().any(|v| v.x < 0x100 || v.y < 0x100))
@@ -1439,6 +1470,27 @@ fn dump_draws(ps2: &mut Ps2, frames: u64) {
             path + 1,
             until.saturating_sub(*at)
         );
+    }
+    // CMDS=from,to: those commands, with their registers and first vertices.
+    if let Some((a, b)) = std::env::var("CMDS").ok().and_then(|v| {
+        let (a, b) = v.split_once(',')?;
+        Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?))
+    }) {
+        for (i, c) in commands.iter().enumerate().take(b.min(commands.len())).skip(a) {
+            match c {
+                Command::Draw { kind, regs, vertices } => {
+                    let r = recording.regs(*regs);
+                    println!(
+                        "  {i}: draw {kind} PRIM {:x} FRAME {:x} ZBUF {:x} TEST {:x} ALPHA {:x} TEX0 {:x} TEXA {:x}",
+                        r.prim, r.frame, r.zbuf, r.test, r.alpha, r.tex0, r.texa
+                    );
+                    for v in vertices.iter().take(3) {
+                        println!("      {v:x?}");
+                    }
+                }
+                _ => println!("  {i}: transfer or copy"),
+            }
+        }
     }
     // By program: packets, vertices, and vertices far off the screen's area
     // (window coordinates under 0x100 or over 0xF000: not ones the games'

@@ -279,9 +279,11 @@ fn di_lands_an_instruction_late() {
 }
 
 #[test]
-fn loads_stores_and_divisions_take_longer() {
+fn instructions_take_pcsx2s_cycles() {
     // ADDU r1, r0, r0; LW r2, 0(r0); SW r2, 0(r0); DIV r2, r1; DIV1 r2, r1;
-    // LQ r3, 0(r0)
+    // LQ r3, 0(r0); MULT r2, r1; PADDW r3, r2, r1; PMULTW r3, r2, r1;
+    // PDIVW r2, r1; MUL.S f3, f2, f1; SQRT.S f3, f1; RSQRT.S f3, f2, f1;
+    // ADD.S f3, f2, f1; MFHI1 r4
     let program = [
         r(0, 0, 0, 1, 0, 0x21),
         imm(0x23, 0, 2, 0),
@@ -289,11 +291,20 @@ fn loads_stores_and_divisions_take_longer() {
         r(0, 2, 1, 0, 0, 0x1A),
         r(0x1C, 2, 1, 0, 0, 0x1A),
         imm(0x1E, 0, 3, 0),
+        r(0, 2, 1, 0, 0, 0x18),
+        r(0x1C, 2, 1, 3, 0, 0x08),
+        r(0x1C, 2, 1, 3, 0x0C, 0x09),
+        r(0x1C, 2, 1, 0, 0x0D, 0x09),
+        r(0x11, 0x10, 1, 2, 3, 0x02),
+        r(0x11, 0x10, 1, 0, 3, 0x04),
+        r(0x11, 0x10, 1, 2, 3, 0x16),
+        r(0x11, 0x10, 1, 2, 3, 0x00),
+        r(0x1C, 0, 0, 4, 0, 0x10),
     ];
     let mut cycles = Vec::new();
     for n in 1..=program.len() {
         let (ee, _) = run(&program, n, |_, _| {});
         cycles.push(ee.cycles);
     }
-    assert_eq!(cycles, [1, 3, 5, 19, 33, 35]);
+    assert_eq!(cycles, [1, 3, 5, 19, 33, 35, 37, 39, 42, 64, 68, 74, 82, 83, 84]);
 }

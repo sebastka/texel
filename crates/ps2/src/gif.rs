@@ -435,7 +435,10 @@ impl Gif {
             0xE => {
                 let r = (w(2) & 0xFF) as u8;
                 if let Some(log) = self.context_log.as_mut()
-                    && matches!(r, reg::FRAME_1 | reg::XYOFFSET_1 | reg::TEX0_1 | reg::TEX2_1)
+                    && matches!(
+                        r,
+                        reg::FRAME_1 | reg::XYOFFSET_1 | reg::TEX0_1 | reg::TEX2_1 | reg::ZBUF_1 | reg::TEST_1
+                    )
                 {
                     log.push((self.path, r, q as u64, gs.recorded()));
                 }

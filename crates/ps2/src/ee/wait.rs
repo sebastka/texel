@@ -949,7 +949,7 @@ impl Ee {
         self.rest();
         // An instruction taking more than a cycle may end past it: taken
         // off the next slice, as `run` does.
-        debug_assert!(self.cycles >= now && self.cycles < now + 14);
+        debug_assert!(self.cycles >= now && self.cycles < now + u64::from(super::MAX_COST));
         self.debt += self.cycles - now;
         self.flush_ticks();
         for &(quad, old, new) in &changed {
