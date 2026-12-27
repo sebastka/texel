@@ -1990,3 +1990,14 @@ Burnout 3's demo of Need for Speed Underground 2 stopped on a black screen. The 
 - **Not known:** what a console's controller does meanwhile. Ours keeps counting its frames and raising their status, as before.
 - **Found with** the BIOS's modules decompiled (DMACMAN's start), a log of the IOP's first fault, and a trap on the writes to the two words of the interrupt manager that had changed.
 - **Checked.** The demo, started from Burnout's own launch routine by a patch in memory (not through its menus), gets to its EA intro; before, it stopped 5 seconds in. texel-ps2's tests, with one for a controller without its DMA. The USB drivers on five SingStar discs and Gran Turismo 4 set the bit (read in their code, not run).
+
+## D229. The IOP's DMA channels stop, start and end as the BIOS has them
+
+Three differences found by reading the BIOS's DMACMAN, INTRMAN, SIFMAN, SIFCMD and the EE kernel, decompiled, beside `iop.rs`. No game is known to have shown them.
+
+- **A stopped SIF channel forgets its packet.** Clearing channel 9's or 10's start bit left the words still to move, and the next chain's tag was taken for them: an IOP restarted inside a transfer would have read nonsense from then on. The words SIF1 already had of the packet go too.
+- **A channel switched off waits.** DPCR and DPCR2 have an enable for each channel, which only the USB controller's DMA followed (D228). A channel started while off now begins when it is switched on; the CDVD's and the SIF's also pause when it is switched off, an SPU2 transfer under way goes on. DMACEN (0x1F801578), over all the channels, is still only kept: whether every version of the modules sets it is not known.
+- **An interrupt tag does not end SIF0.** Bits 30 and 31 of a tag both ended the chain. SIFMAN sets bit 30 on any block asked to interrupt, and bit 31 on the chain's last only: the blocks after the first were lost. Now bit 31 ends it, and bit 30 interrupts if DICR2's low bit for the channel asks for it.
+- **SIF1 still stops at bit 30 when that interrupt is asked for**, as SIFCMD does. Its handler restarts the channel at each interrupt, whatever it is doing, and would cut the next packet. What the console does there is not known. When not asked for, SIF1 goes on.
+- **Save states** keep their format.
+- **Checked.** A test for each, which fail on the code before. Ten games (Nightfire, Burnout 3, Jak and Daxter, Jak II, Jak X, Kya, Midnight Club 3, R-Type Final, Ratchet & Clank, Tony Hawk's Pro Skater 4), 12 console seconds from a cold boot: states identical, byte for byte, to those of the code before. Counted in those and Grooverider, for 14 to 30 seconds: no channel started while off, no tag with bit 30 alone, no SIF packet cut. Burnout 3's demo, which restarts the IOP, still gets to its EA intro.

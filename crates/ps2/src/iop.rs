@@ -383,6 +383,12 @@ const SIF0_HOLD: u32 = 4;
 /// DPCR2: the USB controller's DMA enabled.
 const USB_DMA: u32 = 1 << 27;
 
+/// A SIF chain's tag: the last of its chain; interrupt after its block.
+/// sifman's `sceSifSetDma` sets the second on any tag asked to, and the
+/// first on the chain's last only.
+const TAG_END: u32 = 1 << 31;
+const TAG_IRQ: u32 = 1 << 30;
+
 /// CHCR: the channel is busy.
 pub const CHCR_BUSY: u32 = 1 << 24;
 
@@ -395,9 +401,37 @@ impl Dma {
         }
     }
 
+    /// Whether the channel is switched on: bit 3 of its four in DPCR or
+    /// DPCR2. Channel 13's is in DPCR3, which is only kept as written: on.
+    /// DMACEN, over all of them, is not applied: whether every version of
+    /// the kernel's modules sets it is not known.
+    fn enabled(&self, ch: usize) -> bool {
+        match ch {
+            0..7 => self.dpcr & (8 << (4 * ch)) != 0,
+            7..13 => self.dpcr2 & (8 << (4 * (ch - 7))) != 0,
+            _ => true,
+        }
+    }
+
+    /// Whether the channel's transfer has begun: busy without it, the
+    /// channel was started while off.
+    fn under_way(&self, ch: usize) -> bool {
+        match ch {
+            3 => self.cdvd_bytes > 0,
+            4 | 7 => self.adma[usize::from(ch == 7)] || self.pending.iter().any(|&(c, _)| c == ch),
+            12 => self.sio2_out_waiting,
+            _ => false,
+        }
+    }
+
     /// A channel finished: its flag, and the DMA interrupt if enabled.
     pub fn complete(&mut self, ch: usize, intc: &mut Intc) {
         self.ch[ch][2] &= !CHCR_BUSY;
+        self.interrupt(ch, intc);
+    }
+
+    /// A channel's flag, and the DMA interrupt, if enabled.
+    fn interrupt(&mut self, ch: usize, intc: &mut Intc) {
         let (dicr, bit) = if ch < 7 {
             (&mut self.dicr, ch)
         } else {
@@ -410,6 +444,12 @@ impl Dma {
                 intc.raise(irq::DMA);
             }
         }
+    }
+
+    /// Whether the channel interrupts at its tags too, not only at its end:
+    /// DICR2's low bits, one per channel.
+    fn tag_interrupts(&self, ch: usize) -> bool {
+        self.dicr2 & (1 << ch) != 0
     }
 
     fn write_dicr(old: u32, v: u32) -> u32 {
@@ -816,6 +856,9 @@ impl IopBus {
                 self.dma.spu2_reads[usize::from(ch == 7)] = None;
                 self.spu2.dma_stopped(usize::from(ch == 7));
             }
+            if reg == 2 && mask & CHCR_BUSY != 0 && v & CHCR_BUSY == 0 {
+                self.channel_stopped(ch);
+            }
             if start && (ch == 9 || ch == 10) {
                 self.sif.log_tag(
                     if ch == 9 { "IOP start ch9" } else { "IOP start ch10" },
@@ -824,25 +867,10 @@ impl IopBus {
                 );
             }
             if start && ch != 9 && ch != 10 {
-                // No data moves yet. Channels 4 and 7 (the SPU2's two
-                // cores) take time, as the sound libraries expect to see
-                // them under way; the others are done at once.
                 self.note_unknown(pa);
-                if ch == 12 && !self.sio2.has_replies() {
-                    // SIO2's replies: once its transfer has run.
-                    self.dma.sio2_out_waiting = true;
-                } else if ch == 11 || ch == 12 {
-                    self.sio2_dma(ch);
-                } else if ch == 3 {
-                    // CDVD: blocks as the drive reads them.
-                    let bcr = self.dma.ch[3][1];
-                    self.dma.cdvd_bytes = 4 * u64::from((bcr & 0xFFFF).max(1)) * u64::from((bcr >> 16).max(1));
-                    self.pump_cdvd();
-                } else if ch == 4 || ch == 7 {
-                    self.spu2_dma(ch);
-                } else {
-                    self.dma.complete(ch, &mut self.intc);
-                }
+            }
+            if start && self.dma.enabled(ch) {
+                self.start_channel(ch);
             }
             return;
         }
@@ -865,9 +893,9 @@ impl IopBus {
                 self.intc.mask = v;
             }
             0x1F80_1078 => self.intc.ctrl = v & 1,
-            0x1F80_10F0 => self.dma.dpcr = v,
+            0x1F80_10F0 => self.switch_channels(v, self.dma.dpcr2),
             0x1F80_10F4 => self.dma.write(false, v, &mut self.intc),
-            0x1F80_1570 => self.dma.dpcr2 = v,
+            0x1F80_1570 => self.switch_channels(self.dma.dpcr, v),
             0x1F80_1574 => self.dma.write(true, v, &mut self.intc),
             0x1F80_1578 => self.dma.dmacen = v,
             0x1F80_157C => self.dma.dmacinten = v,
@@ -877,6 +905,72 @@ impl IopBus {
                     self.note_unknown(pa);
                 }
                 self.regs.insert(pa, v);
+            }
+        }
+    }
+
+    /// A channel's start bit set, and the channel on.
+    fn start_channel(&mut self, ch: usize) {
+        // The SIF's move with their FIFOs (`pump_sif0`, `pump_sif1`).
+        if ch == 9 || ch == 10 {
+            return;
+        }
+        // Channels 4 and 7 (the SPU2's two cores) take time, as the sound
+        // libraries expect to see them under way, and the CDVD's its
+        // drive's; the others are done at once.
+        if ch == 12 && !self.sio2.has_replies() {
+            // SIO2's replies: once its transfer has run.
+            self.dma.sio2_out_waiting = true;
+        } else if ch == 11 || ch == 12 {
+            self.sio2_dma(ch);
+        } else if ch == 3 {
+            // CDVD: blocks as the drive reads them.
+            let bcr = self.dma.ch[3][1];
+            self.dma.cdvd_bytes = 4 * u64::from((bcr & 0xFFFF).max(1)) * u64::from((bcr >> 16).max(1));
+            self.pump_cdvd();
+        } else if ch == 4 || ch == 7 {
+            self.spu2_dma(ch);
+        } else {
+            self.dma.complete(ch, &mut self.intc);
+        }
+    }
+
+    /// A channel's start bit cleared: the next transfer begins afresh, a
+    /// SIF chain by reading a tag. (Left as it was, a chain cut off by an
+    /// IOP restart would take the next one's first words for the rest of
+    /// its packet.)
+    fn channel_stopped(&mut self, ch: usize) {
+        match ch {
+            3 => self.dma.cdvd_bytes = 0,
+            9 => {
+                // The FIFO holds whole quadwords.
+                while self.dma.sif0_fill != 0 {
+                    self.push_sif0(0);
+                }
+                self.dma.sif0_words = 0;
+                self.dma.sif0_pad = 0;
+                self.dma.sif0_end = false;
+                self.dma.sif0_held = 0;
+            }
+            10 => {
+                // What has come of the packet goes with it.
+                let n = (self.dma.sif1_words as usize).min(self.sif.sif1.len());
+                self.sif.sif1.drain(..n);
+                self.dma.sif1_words = 0;
+                self.dma.sif1_end = false;
+            }
+            12 => self.dma.sio2_out_waiting = false,
+            _ => {}
+        }
+    }
+
+    /// Writes DPCR and DPCR2: a channel started while off begins once on.
+    fn switch_channels(&mut self, dpcr: u32, dpcr2: u32) {
+        let before: [bool; 14] = std::array::from_fn(|ch| self.dma.enabled(ch));
+        (self.dma.dpcr, self.dma.dpcr2) = (dpcr, dpcr2);
+        for (ch, was) in before.into_iter().enumerate() {
+            if !was && self.dma.enabled(ch) && self.dma.ch[ch][2] & CHCR_BUSY != 0 && !self.dma.under_way(ch) {
+                self.start_channel(ch);
             }
         }
     }
@@ -973,7 +1067,7 @@ impl IopBus {
     /// when it is under way; completes it once it has moved all it was
     /// set for.
     fn pump_cdvd(&mut self) {
-        while self.dma.ch[3][2] & CHCR_BUSY != 0 && self.dma.cdvd_bytes > 0 {
+        while self.dma.enabled(3) && self.dma.ch[3][2] & CHCR_BUSY != 0 && self.dma.cdvd_bytes > 0 {
             let Some(block) = self.cdvd.blocks.pop_front() else {
                 return;
             };
@@ -1023,7 +1117,7 @@ impl IopBus {
     /// Returns whether anything moved.
     pub fn pump_sif0(&mut self) -> bool {
         let mut moved = false;
-        while self.dma.ch[9][2] & CHCR_BUSY != 0 {
+        while self.dma.enabled(9) && self.dma.ch[9][2] & CHCR_BUSY != 0 {
             // The channel is done once its last word is in the FIFO, room
             // or not; when the IOP can take the interrupt (see
             // `interruptible`).
@@ -1079,7 +1173,7 @@ impl IopBus {
                 self.dma.ch[9][0] = tag & 0x00FF_FFFF;
                 self.dma.sif0_words = words & 0xF_FFFF;
                 self.dma.sif0_pad = self.dma.sif0_words.wrapping_neg() & 3;
-                self.dma.sif0_end = tag & 0xC000_0000 != 0;
+                self.dma.sif0_end = tag & TAG_END != 0;
                 moved = true;
                 continue;
             }
@@ -1088,6 +1182,15 @@ impl IopBus {
             self.push_sif0(w);
             self.dma.ch[9][0] = madr.wrapping_add(4);
             self.dma.sif0_words -= 1;
+            // A block done inside the chain: its interrupt, if it and the
+            // channel ask for one. The tag is behind TADR.
+            if self.dma.sif0_words == 0
+                && !self.dma.sif0_end
+                && self.dma.tag_interrupts(9)
+                && self.ram_word(self.dma.ch[9][3].wrapping_sub(16)) & TAG_IRQ != 0
+            {
+                self.dma.interrupt(9, &mut self.intc);
+            }
             moved = true;
         }
         moved
@@ -1124,7 +1227,7 @@ impl IopBus {
     /// a 4-word IOP tag: address and flags, word count.
     pub fn pump_sif1(&mut self) -> bool {
         let mut moved = false;
-        while self.dma.ch[10][2] & CHCR_BUSY != 0 {
+        while self.dma.enabled(10) && self.dma.ch[10][2] & CHCR_BUSY != 0 {
             if self.dma.sif1_words == 0 {
                 if self.dma.sif1_end {
                     self.dma.sif1_end = false;
@@ -1141,7 +1244,10 @@ impl IopBus {
                 self.sif.log_tag("IOP sif1", tag, words);
                 self.dma.ch[10][0] = tag & 0x00FF_FFFF;
                 self.dma.sif1_words = (words + 3) & !3;
-                self.dma.sif1_end = tag & 0xC000_0000 != 0;
+                // The console likely goes on past an interrupt; sifcmd's
+                // handler restarts the channel at each, whatever it is
+                // doing, so ours waits for it there.
+                self.dma.sif1_end = tag & TAG_END != 0 || (tag & TAG_IRQ != 0 && self.dma.tag_interrupts(10));
                 moved = true;
                 continue;
             }
@@ -1250,6 +1356,135 @@ mod tests {
         assert_eq!(timers.read(0, 4) & MODE_TARGET_REACHED, 0);
     }
 
+    /// Every channel on, as the modules that use them set them.
+    fn channels_on(bus: &mut IopBus) {
+        bus.store32(0xBF80_10F0, 0x0888_8888);
+        bus.store32(0xBF80_1570, 0x0088_8888);
+    }
+
+    /// A tag at `at` for SIF0: `words` at `from`, all of value `v`.
+    fn sif0_tag(bus: &mut IopBus, at: u32, flags: u32, from: u32, words: u32, v: u32) {
+        for (k, w) in [flags | from, words, v, 0].into_iter().enumerate() {
+            bus.store32(at + 4 * k as u32, w);
+        }
+        for k in 0..words {
+            bus.store32(from + 4 * k, v);
+        }
+    }
+
+    /// Bit 30 in the middle of a chain interrupts when DICR2 asks for it,
+    /// and the chain goes on to its end tag either way.
+    #[test]
+    fn sif0_goes_on_past_an_interrupt_tag() {
+        for asked in [false, true] {
+            let mut bus = IopBus::new(&[]);
+            channels_on(&mut bus);
+            sif0_tag(&mut bus, 0x1000, TAG_IRQ, 0x2000, 8, 0x11);
+            sif0_tag(&mut bus, 0x1010, TAG_END, 0x3000, 4, 0x22);
+            bus.store32(0xBF80_10F4, 1 << 23);
+            bus.store32(0xBF80_1574, 1 << (16 + 2) | u32::from(asked) << 9);
+            bus.store32(0xBF80_1078, 1);
+            bus.store32(0xBF80_152C, 0x1000);
+            bus.store32(0xBF80_1528, CHCR_BUSY | 0x701);
+            // Room for the first block, not the second.
+            bus.sif.sif0_room = 12;
+            bus.pump_sif0();
+            assert_ne!(bus.dma.ch[9][2] & CHCR_BUSY, 0);
+            assert_eq!(bus.intc.stat != 0, asked);
+            bus.sif.sif0_room = 64;
+            bus.pump_sif0();
+            assert_eq!(bus.sif.sif0_out.len(), 4 + 8 + 4 + 4);
+            assert_eq!(bus.sif.sif0_out[16..], [0x22; 4]);
+            assert_eq!(bus.dma.ch[9][2] & CHCR_BUSY, 0);
+            assert_eq!(bus.intc.stat, 1 << irq::DMA);
+        }
+    }
+
+    /// SIF1 stops at an interrupt tag for sifcmd to restart it, if DICR2
+    /// asks for the interrupt; otherwise it goes on.
+    #[test]
+    fn sif1_waits_at_an_interrupt_tag_if_asked() {
+        for asked in [false, true] {
+            let mut bus = IopBus::new(&[]);
+            channels_on(&mut bus);
+            bus.store32(0xBF80_1574, 1 << (16 + 3) | u32::from(asked) << 10);
+            bus.sif.sif1.extend([TAG_IRQ | 0x3000, 4, 0, 0, 1, 2, 3, 4]);
+            bus.sif.sif1.extend([TAG_END | 0x4000, 4, 0, 0, 5, 6, 7, 8]);
+            bus.store32(0xBF80_1538, CHCR_BUSY | 0x300);
+            bus.pump_sif1();
+            assert_eq!(bus.load32(0x300C), 4);
+            assert_eq!(bus.load32(0x400C), if asked { 0 } else { 8 });
+            assert_eq!(bus.dma.ch[10][2] & CHCR_BUSY, 0);
+            bus.store32(0xBF80_1538, CHCR_BUSY | 0x300);
+            bus.pump_sif1();
+            assert_eq!(bus.load32(0x400C), 8);
+        }
+    }
+
+    /// A SIF chain stopped inside a packet (an IOP restart) leaves nothing
+    /// of it to the next one.
+    #[test]
+    fn a_stopped_sif_chain_starts_afresh() {
+        let mut bus = IopBus::new(&[]);
+        channels_on(&mut bus);
+        bus.store32(0xBF80_1078, 1);
+        sif0_tag(&mut bus, 0x1000, TAG_END, 0x2000, 64, 0x11);
+        sif0_tag(&mut bus, 0x1100, TAG_END, 0x3000, 4, 0x22);
+        bus.store32(0xBF80_152C, 0x1000);
+        bus.store32(0xBF80_1528, CHCR_BUSY | 0x701);
+        bus.sif.sif0_room = 16;
+        bus.pump_sif0();
+        assert_eq!(bus.dma.sif0_words, 64 - 12);
+        bus.store32(0xBF80_1528, 0);
+        bus.sif.sif0_out.clear();
+        bus.store32(0xBF80_152C, 0x1100);
+        bus.store32(0xBF80_1528, CHCR_BUSY | 0x701);
+        bus.pump_sif0();
+        assert_eq!(bus.sif.sif0_out.len(), 8);
+        assert_eq!(bus.sif.sif0_out[0], 0x22);
+        assert_eq!(bus.sif.sif0_out[4..], [0x22; 4]);
+        assert_eq!(bus.dma.ch[9][2] & CHCR_BUSY, 0);
+        // SIF1: a packet of 8 words, 4 of them come.
+        bus.sif.sif1.extend([TAG_END | 0x4000, 8, 0, 0, 1, 1, 1, 1]);
+        bus.store32(0xBF80_1538, CHCR_BUSY | 0x300);
+        bus.pump_sif1();
+        assert_eq!(bus.dma.sif1_words, 4);
+        bus.store32(0xBF80_1538, 0);
+        bus.sif.sif1.extend([TAG_END | 0x5000, 4, 0, 0, 2, 2, 2, 2]);
+        bus.store32(0xBF80_1538, CHCR_BUSY | 0x300);
+        bus.pump_sif1();
+        assert_eq!(bus.load32(0x500C), 2);
+        assert_eq!(bus.load32(0x4010), 0);
+        assert_eq!(bus.dma.ch[10][2] & CHCR_BUSY, 0);
+    }
+
+    /// A channel started while off in DPCR or DPCR2 moves nothing until it
+    /// is switched on, and then begins once.
+    #[test]
+    fn a_channel_started_while_off_waits() {
+        let mut bus = IopBus::new(&[]);
+        bus.store32(0xBF80_10F4, 1 << 20 | 1 << 23);
+        bus.store32(0xBF80_10C4, 0x0001_0010);
+        bus.store32(0xBF80_10C8, CHCR_BUSY | 0x0201);
+        bus.sif.sif1.extend([TAG_END | 0x3000, 4, 0, 0, 1, 2, 3, 4]);
+        bus.store32(0xBF80_1538, CHCR_BUSY | 0x300);
+        bus.advance(1_000_000, 0);
+        assert!(!bus.pump_sif1());
+        assert_ne!(bus.dma.ch[4][2] & CHCR_BUSY, 0);
+        assert_eq!(bus.dma.dicr & (1 << 28), 0);
+        channels_on(&mut bus);
+        assert_eq!(bus.dma.pending.len(), 1);
+        // Off and on again: not begun twice.
+        bus.store32(0xBF80_10F0, 0);
+        channels_on(&mut bus);
+        assert_eq!(bus.dma.pending.len(), 1);
+        bus.advance(1_000_000, 0);
+        assert_eq!(bus.dma.ch[4][2] & CHCR_BUSY, 0);
+        assert_ne!(bus.dma.dicr & (1 << 28), 0);
+        assert!(bus.pump_sif1());
+        assert_eq!(bus.load32(0x300C), 4);
+    }
+
     /// The sound library writes an SPU2 channel's BCR as two halfwords,
     /// block size then count: both stay (GTA III's movie sound took a
     /// sixteenth of its data per transfer, and the movie skipped ahead to
@@ -1257,6 +1492,7 @@ mod tests {
     #[test]
     fn dma_registers_take_halfwords() {
         let mut bus = IopBus::new(&[]);
+        channels_on(&mut bus);
         bus.store16(0xBF80_10C4, 16);
         bus.store16(0xBF80_10C6, 0xC0);
         assert_eq!(bus.dma.ch[4][1], 0x00C0_0010);
@@ -1274,6 +1510,7 @@ mod tests {
     #[test]
     fn auto_dma_moves_a_block_at_a_time() {
         let mut bus = IopBus::new(&[]);
+        channels_on(&mut bus);
         bus.store32(0xBF80_10F4, 1 << 20 | 1 << 23);
         // Core 0's ADMAS: auto-DMA to its sound data input.
         bus.store16(0xBF90_01B0, 1);
@@ -1314,6 +1551,7 @@ mod tests {
     #[test]
     fn a_stopped_spu2_transfer_raises_nothing() {
         let mut bus = IopBus::new(&[]);
+        channels_on(&mut bus);
         // Channel 4's interrupt, and the master enable.
         bus.store32(0xBF80_10F4, 1 << 20 | 1 << 23);
         bus.store32(0xBF80_10C0, 0x1000);
@@ -1343,6 +1581,7 @@ mod tests {
     #[test]
     fn sif0_chain_and_sif1_blocks() {
         let mut bus = IopBus::new(&[]);
+        channels_on(&mut bus);
         // SIF0: one tag at 0x1000, ending, with 2 words at 0x2000; the
         // quadword's last two come from the tag's (the next IOP tag's).
         bus.store32(0x1000, 0x8000_2000);
