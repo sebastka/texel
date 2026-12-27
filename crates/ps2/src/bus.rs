@@ -358,7 +358,14 @@ impl Bus {
 
     /// Advances the timers and video timing by `cycles` EE cycles.
     pub fn advance(&mut self, cycles: u64) {
-        if self.ipu.busy() || !self.ipu.output.is_empty() || self.reg(IPU_TO) & CHCR_STR != 0 {
+        // Only when the IPU may move on: a command under way, room for
+        // channel 4's input, output for channel 3 (or channel 3 to end).
+        // Games leave channel 4 running with the FIFO full between
+        // commands, or output waiting for channel 3: a quarter of a
+        // million calls a second for nothing in Ratchet & Clank's levels.
+        let to = self.reg(IPU_TO) & CHCR_STR != 0;
+        let from = self.reg(IPU_FROM) & CHCR_STR != 0;
+        if self.ipu.busy() || (to && (self.ipu.wants_input() || from)) || (from && !self.ipu.output.is_empty()) {
             self.run_ipu();
         }
         // VU1's work writing an unmasked SIGNAL: at the GS within
@@ -533,8 +540,15 @@ impl Bus {
             let hit = hits.entry(self.store_pc).or_insert((0, 0));
             *hit = (pa, hit.1 + 1);
         }
+        // The scratchpad by its own address here (`SCRATCHPAD`), the rest
+        // by its physical one.
+        let watched = if (SCRATCHPAD..SCRATCHPAD + SCRATCHPAD_SIZE as u32).contains(&pa) {
+            pa
+        } else {
+            pa & 0x1FFF_FFFF
+        };
         if let Some((from, to, hits)) = &mut self.addr_watch
-            && (*from..*to).contains(&(pa & 0x1FFF_FFFF))
+            && (*from..*to).contains(&watched)
         {
             let hit = hits.entry(self.store_pc).or_insert((0, 0));
             *hit = (pa, hit.1 + 1);
@@ -693,6 +707,11 @@ impl Bus {
                     8 | 16 => u128::from(self.gs.read64(off & !7)),
                     _ => u128::from(self.gs.read32(off & !3) >> ((off & 3) * 8)),
                 }
+            }
+            // VIF1's FIFO towards the EE: a readback's data (`Gs::local_to_host`).
+            0x1000_5000..0x1000_5010 if width == 16 => {
+                self.sync_vu1(Why::Gs);
+                self.gs.read_download().unwrap_or(0)
             }
             // The IPU's output FIFO.
             0x1000_7000..0x1000_7010 if width == 16 => {
@@ -1154,7 +1173,9 @@ impl Bus {
                 let madr = self.reg(SIF0_BASE + MADR);
                 let v =
                     u128::from(w[0]) | (u128::from(w[1]) << 32) | (u128::from(w[2]) << 64) | (u128::from(w[3]) << 96);
+                let pc = std::mem::replace(&mut self.store_pc, 0xDA00_0005);
                 self.write128(Self::dma_address(madr), v);
+                self.store_pc = pc;
                 self.regs.insert(SIF0_BASE + MADR, madr.wrapping_add(16));
                 self.regs.insert(SIF0_BASE + QWC, qwc - 1);
             }
@@ -1225,7 +1246,9 @@ impl Bus {
             }
             let Some(q) = self.ipu.output.pop_front() else { break };
             let madr = self.reg(IPU_FROM + MADR);
+            let pc = std::mem::replace(&mut self.store_pc, 0xDA00_0003);
             self.write128(Self::dma_address(madr), q);
+            self.store_pc = pc;
             self.regs.insert(IPU_FROM + MADR, madr.wrapping_add(16));
             self.regs.insert(IPU_FROM + QWC, qwc - 1);
         }
@@ -1430,8 +1453,24 @@ impl Bus {
         if ch == 2 && self.path3_masked() {
             return;
         }
-        // VIF1 towards memory (reading the GS back): not emulated.
+        // VIF1 towards memory: a readback's data from the GS
+        // (`Gs::local_to_host`), in normal mode. Past its end (or with none:
+        // the GPU's rendering has no readback, see DEFERRED.md) memory stays
+        // as it was, as before readbacks: the console's transfer would wait
+        // for data that never comes.
         if ch == 1 && self.reg(base) & 1 == 0 {
+            self.sync_vu1(Why::Gs);
+            let (mut madr, qwc) = (self.reg(base + MADR), self.qwc(base));
+            let pc = std::mem::replace(&mut self.store_pc, 0xDA00_0001);
+            for _ in 0..qwc {
+                if let Some(q) = self.gs.read_download() {
+                    self.write128(Self::dma_address(madr), q);
+                }
+                madr = madr.wrapping_add(16);
+            }
+            self.store_pc = pc;
+            self.regs.insert(base + MADR, madr);
+            self.regs.insert(base + QWC, 0);
             self.dma_complete(ch);
             return;
         }
@@ -1737,7 +1776,9 @@ impl Bus {
                 let sadr_reg = CHANNELS[ch as usize].0 + 0x80;
                 let sadr = self.reg(sadr_reg);
                 self.regs.insert(sadr_reg, sadr.wrapping_add(16) & 0x3FF0);
+                let pc = std::mem::replace(&mut self.store_pc, 0xDA00_0009);
                 self.write128(SCRATCHPAD + (sadr & 0x3FF0), q);
+                self.store_pc = pc;
             }
         }
     }

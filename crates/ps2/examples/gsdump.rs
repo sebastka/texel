@@ -19,6 +19,9 @@
 //!   that TEX0_1, the CLUT the GS holds (256 entries).
 //! - TRANSFERS=1: the transfers as they start (direction; destination
 //!   base, width, format, x, y; width, height), after how many primitives.
+//! - VRAM=path: the dump's local memory at its start, as stored (4 MiB).
+//! - TEXSNAP=tex0 (hex): that texture as the first draw with it samples
+//!   it (level 0, CLUT applied), to OUT/texsnap.ppm.
 //! - CMDS=1: prints each primitive with PRIM, FRAME_1, ZBUF_1, TEST_1,
 //!   ALPHA_1, TEX0_1 and its last vertex's XYZ2 and RGBAQ.
 //!
@@ -70,6 +73,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let state = r.bytes(state_size)?;
     let mut gs = Gs::default();
     load_state(&mut gs, state)?;
+    gs.tex_snap = std::env::var("TEXSNAP")
+        .ok()
+        .and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok())
+        .map(|t| (t, None));
     let privileged = r.bytes(8192)?;
     load_privileged(&mut gs, privileged);
 
@@ -204,6 +211,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     log.flush()?;
+    if let Some((_, Some((w, h, texels)))) = &gs.tex_snap {
+        let px: Vec<u8> = texels.iter().flat_map(|t| t.to_le_bytes()).collect();
+        write_ppm(&out.join("texsnap.ppm"), *w as usize, *h as usize, &px)?;
+    }
     println!(
         "{packets} transfers, {frame} vsyncs, {} primitives; frames in {}",
         gs.drawn,
@@ -269,15 +280,20 @@ fn load_state(gs: &mut Gs, s: &[u8]) -> Result<(), String> {
             regs.push((a + i, next(&mut r)?));
         }
     }
-    for a in [reg::RGBAQ, reg::ST, reg::UV, reg::FOG, reg::XYZ2] {
-        regs.push((a, next(&mut r)?));
-    }
+    // The vertex's RGBAQ and ST (8 bytes each), UV and FOG (4 bytes each:
+    // GSVertex keeps UV's low word and FOG's F alone), XYZ (8 bytes).
+    regs.push((reg::RGBAQ, next(&mut r)?));
+    regs.push((reg::ST, next(&mut r)?));
+    regs.push((reg::UV, u64::from(r.u32()?)));
+    regs.push((reg::FOG, u64::from(r.u32()?) << 56));
+    regs.push((reg::XYZ2, next(&mut r)?));
     r.at += 8; // obsolete
     // Then the transfer's state (x, y, w, h; BITBLTBUF, TRXPOS, TRXREG; a
     // rectangle; start, end, total; a byte), the local memory, and the
-    // paths' 4 × (16-byte tag + 2-byte register) and Q (4 bytes).
+    // paths' 4 × (16-byte tag + 4-byte register) and Q
+    // (4 bytes).
     let vram_at = r.at + 16 + 24 + 16 + 12 + 1;
-    if s.len() != vram_at + VRAM + 4 * (16 + 2) + 4 {
+    if s.len() != vram_at + VRAM + 4 * (16 + 4) + 4 {
         return Err(format!("state of {} bytes: not version 9's size", s.len()));
     }
     for (w, b) in gs
@@ -287,6 +303,9 @@ fn load_state(gs: &mut Gs, s: &[u8]) -> Result<(), String> {
         .zip(s[vram_at..vram_at + VRAM].as_chunks::<4>().0)
     {
         *w = u32::from_le_bytes(*b);
+    }
+    if let Ok(path) = std::env::var("VRAM") {
+        std::fs::write(path, &s[vram_at..vram_at + VRAM]).map_err(|e| e.to_string())?;
     }
     // Registers after the memory, so TEX0's CLUT loads read it. Not TRXDIR
     // (it would start a transfer) nor XYZ2 (it would draw).

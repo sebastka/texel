@@ -128,6 +128,13 @@ pub struct Gs {
     /// Q from the last ST (packed mode) or RGBAQ.
     q: f32,
     transfer: Transfer,
+    /// A local to host transfer's data (a readback), packed as the GS sends
+    /// it, for VIF1's FIFO (channel 1 towards memory, or the EE reading
+    /// it). Read whole when TRXDIR starts it. Not in save states: a state
+    /// is saved between frames, and a game waits on its readback's DMA
+    /// within one.
+    #[serde(skip)]
+    download: std::collections::VecDeque<u128>,
     /// The CLUT buffer: 256 entries, as stored (32 or 16 bits).
     /// Kept beside the rest in save states (see `Ps2::save_state`).
     #[serde(skip, default = "no_clut")]
@@ -254,6 +261,7 @@ impl Default for Gs {
             vertices: Vec::with_capacity(4),
             q: 1.0,
             transfer: Transfer::default(),
+            download: std::collections::VecDeque::new(),
             clut: [0; 256],
             cbp0: u32::MAX,
             cbp1: u32::MAX,
@@ -615,9 +623,65 @@ impl Gs {
         self.transfer = Transfer::default();
         match dir {
             0 => self.transfer.active = true,
+            1 => self.local_to_host(),
             2 => self.local_to_local(),
             _ => {}
         }
+    }
+
+    /// The source rectangle of a local to host transfer, packed into
+    /// quadwords: pixels in rows, 32-bit formats a word each, 24-bit ones
+    /// 3 bytes, 16-bit ones a halfword, 8-bit a byte and 4-bit a nibble
+    /// (the low first); the last quadword padded with zeros. In software
+    /// rendering only: elsewhere the GS memory is the GPU's.
+    fn local_to_host(&mut self) {
+        self.download.clear();
+        let b = self.regs[reg::BITBLTBUF as usize];
+        let p = self.regs[reg::TRXPOS as usize];
+        let r = self.regs[reg::TRXREG as usize];
+        let (sbp, sbw, spsm) = (field(b, 0, 14), field(b, 16, 6), field(b, 24, 6));
+        let (sx, sy) = (field(p, 0, 11), field(p, 16, 11));
+        let (w, h) = (field(r, 0, 12), field(r, 32, 12));
+        if !self.rendering.software() {
+            return;
+        }
+        let bpp = bits(spsm);
+        let packed24 = bpp == 32 && (spsm == psm::CT24 || spsm == psm::Z24);
+        let mut bytes: Vec<u8> = Vec::with_capacity((w * h * bpp / 8) as usize + 16);
+        let mut nibble = None;
+        for y in 0..h {
+            for x in 0..w {
+                let v = self.mem.read(spsm, sbp, sbw, (sx + x) % 2048, (sy + y) % 2048);
+                match bpp {
+                    32 if packed24 => bytes.extend_from_slice(&v.to_le_bytes()[..3]),
+                    32 => bytes.extend_from_slice(&v.to_le_bytes()),
+                    16 => bytes.extend_from_slice(&(v as u16).to_le_bytes()),
+                    8 => bytes.push(v as u8),
+                    _ => match nibble.take() {
+                        None => nibble = Some(v as u8 & 0xF),
+                        Some(lo) => bytes.push(lo | (v as u8 & 0xF) << 4),
+                    },
+                }
+            }
+        }
+        if let Some(lo) = nibble {
+            bytes.push(lo);
+        }
+        for q in bytes.chunks(16) {
+            let mut b = [0u8; 16];
+            b[..q.len()].copy_from_slice(q);
+            self.download.push_back(u128::from_le_bytes(b));
+        }
+    }
+
+    /// The next quadword of a local to host transfer, if any is left.
+    pub fn read_download(&mut self) -> Option<u128> {
+        self.download.pop_front()
+    }
+
+    /// The quadwords of a local to host transfer left to read.
+    pub fn download_left(&self) -> usize {
+        self.download.len()
     }
 
     /// The destination of host to local transfers: base, width, format,
@@ -994,6 +1058,31 @@ mod tests {
         assert_eq!(gs.mem.read(psm::CT32, 0, 1, 2, 3), 0x1111_1111);
         assert_eq!(gs.mem.read(psm::CT32, 0, 1, 5, 3), 0x4444_4444);
         assert!(!gs.transfer.active);
+    }
+
+    /// A local to host transfer (a readback) packs the pixels into
+    /// quadwords for VIF1's FIFO: 32-bit ones a word each, 24-bit ones 3
+    /// bytes, the last quadword padded with zeros.
+    #[test]
+    fn local_to_host_transfer() {
+        let mut gs = Gs::default();
+        gs.write_reg(reg::BITBLTBUF, (1 << 48) | (u64::from(psm::CT32) << 56));
+        gs.write_reg(reg::TRXPOS, (2 << 32) | (3 << 48));
+        gs.write_reg(reg::TRXREG, 4 | (1 << 32));
+        gs.write_reg(reg::TRXDIR, 0);
+        gs.write_reg(reg::HWREG, 0x2222_2222_1111_1111);
+        gs.write_reg(reg::HWREG, 0x4444_4444_3333_3333);
+        // The same 4×1 back, from (2, 3) as source.
+        gs.write_reg(reg::BITBLTBUF, (1 << 16) | (u64::from(psm::CT32) << 24));
+        gs.write_reg(reg::TRXPOS, 2 | (3 << 16));
+        gs.write_reg(reg::TRXDIR, 1);
+        assert_eq!(gs.download_left(), 1);
+        assert_eq!(gs.read_download(), Some(0x4444_4444_3333_3333_2222_2222_1111_1111));
+        assert_eq!(gs.read_download(), None);
+        // As CT24: 3 bytes a pixel, 12 bytes in one quadword.
+        gs.write_reg(reg::BITBLTBUF, (1 << 16) | (u64::from(psm::CT24) << 24));
+        gs.write_reg(reg::TRXDIR, 1);
+        assert_eq!(gs.read_download(), Some(0x0000_0000_4444_4433_3333_2222_2211_1111));
     }
 
     /// Two quads at the same Z overlapping, the depth test GEQUAL: the

@@ -184,13 +184,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         ps2.bus.value_watch = Some((v, std::collections::BTreeMap::new()));
     }
-    // READWATCH=hex: the EE's 32-bit loads of that address (reported with
-    // EXC).
-    if let Some(a) = std::env::var("READWATCH")
-        .ok()
-        .and_then(|v| u32::from_str_radix(&v, 16).ok())
-    {
-        ps2.ee.read_watch = Some((a, BTreeMap::new()));
+    // READWATCH=hex or from,to (hex, physical; the scratchpad at
+    // 20000000): the EE's loads there, any size, by instruction.
+    if let Some((a, b)) = std::env::var("READWATCH").ok().and_then(|v| {
+        let (a, b) = v.split_once(',').unwrap_or((&v, ""));
+        let a = u32::from_str_radix(a, 16).ok()?;
+        Some((
+            a,
+            if b.is_empty() {
+                a + 4
+            } else {
+                u32::from_str_radix(b, 16).ok()?
+            },
+        ))
+    }) {
+        ps2.ee.read_watch = Some((a, b, BTreeMap::new()));
     }
     // SYSCALLS=1: every EE syscall, by number and address (reported with
     // EXC).
@@ -209,7 +217,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ps2.bus.gs.reg_log = Some((r, Vec::new()));
     }
     // ADDRWATCH=from,to (hex): the EE instructions (or DMA channels,
-    // 0xDA00000n) storing there.
+    // 0xDA00000n) storing there; the scratchpad is at 20000000.
     if let Some((a, b)) = std::env::var("ADDRWATCH").ok().and_then(|v| {
         let (a, b) = v.split_once(',')?;
         Some((u32::from_str_radix(a, 16).ok()?, u32::from_str_radix(b, 16).ok()?))
@@ -865,10 +873,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::var("SPU2").is_ok() {
         print!("{}", ps2.bus.iop.spu2.describe());
     }
-    if let Some((a, reads)) = &ps2.ee.read_watch {
-        println!("Loads of {a:08x}, by EE instruction:");
-        for (pc, (n, last, any)) in reads {
-            println!("  {pc:08X}: {n} times, last {last:08X}, bits seen {any:08X}");
+    if let Some((a, b, reads)) = &ps2.ee.read_watch {
+        println!("Loads of {a:08x}..{b:08x}, by EE instruction:");
+        for (pc, (n, last, any, first)) in reads {
+            println!(
+                "  {pc:08X}: {n} times, last {last:08X}, bits seen {any:08X}, first at {:.3} s",
+                *first as f64 / EE_CLOCK as f64
+            );
         }
     }
     if let Some(log) = &ps2.ee.eie_log {
@@ -1371,11 +1382,16 @@ fn gs_dump_start(gs: &texel_ps2::gs::Gs) -> Vec<u8> {
         // TEST, FBA, FRAME, ZBUF.
         regs.extend([0x18u8, 0x06, 0x14, 0x08, 0x34, 0x36, 0x40, 0x42, 0x47, 0x4A, 0x4C, 0x4E].map(|a| a + i));
     }
-    // RGBAQ, ST, UV, FOG, XYZ2.
-    regs.extend([0x01u8, 0x02, 0x03, 0x0A, 0x05]);
     for a in regs {
         state.extend_from_slice(&gs.regs[usize::from(a)].to_le_bytes());
     }
+    // The vertex as GSVertex keeps it: RGBAQ and ST (8 bytes each), UV's
+    // low word and FOG's F (4 bytes each), XYZ2 (8 bytes).
+    state.extend_from_slice(&gs.regs[0x01].to_le_bytes());
+    state.extend_from_slice(&gs.regs[0x02].to_le_bytes());
+    state.extend_from_slice(&((gs.regs[0x03] as u32) & 0x3FFF_3FFF).to_le_bytes());
+    state.extend_from_slice(&((gs.regs[0x0A] >> 56) as u32).to_le_bytes());
+    state.extend_from_slice(&gs.regs[0x05].to_le_bytes());
     state.extend_from_slice(&[0; 8]); // obsolete
     state.extend_from_slice(&[0; 16]); // the transfer's x, y, w, h
     for a in [0x50, 0x51, 0x52] {
@@ -1385,7 +1401,7 @@ fn gs_dump_start(gs: &texel_ps2::gs::Gs) -> Vec<u8> {
     for w in gs.mem.words.iter() {
         state.extend_from_slice(&w.to_le_bytes());
     }
-    state.extend_from_slice(&[0; 4 * (16 + 2)]); // the GIF paths
+    state.extend_from_slice(&[0; 4 * (16 + 4)]); // the GIF paths: tag and register
     state.extend_from_slice(&1f32.to_le_bytes()); // Q
     let mut out = 0xFFFF_FFFFu32.to_le_bytes().to_vec();
     out.extend_from_slice(&36u32.to_le_bytes());

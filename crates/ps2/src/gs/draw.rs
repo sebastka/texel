@@ -188,7 +188,9 @@ impl Gs {
         let env = self.env();
         if let Some((want, None)) = &self.tex_snap
             && let Some(tex) = &env.tex
-            && self.regs[reg::TEX0_1 as usize + field(self.regs[reg::PRIM as usize], 9, 1) as usize] == *want
+            && [reg::TEX0_1, reg::TEX0_2]
+                .iter()
+                .any(|&a| self.regs[a as usize] == *want && tex.tbp == field(*want, 0, 14))
         {
             let texels = (0..tex.h)
                 .flat_map(|y| (0..tex.w).map(move |x| (x, y)))

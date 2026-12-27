@@ -1483,10 +1483,12 @@ fn idec(dec: &mut Decoder, b: &mut Bits, job: &mut Job, out: &mut Vec<u8>) -> St
         }
     }
     let (mbt, _) = t.mbt[0].read(b)?.ok_or(Halt::Error)?;
+    // The DCT type follows the type, before the quantiser step (the
+    // manual's IDEC symbols, MPEG-2's macroblock_modes).
+    let field = opt & (1 << 24) != 0 && b.get(1)? == 1;
     if mbt & MB_QUANT != 0 {
         job.qsc = b.get(5)?;
     }
-    let field = opt & (1 << 24) != 0 && b.get(1)? == 1;
     debug_assert!(mbt & MB_INTRA != 0);
     let qs = dec.qscale(job.qsc);
     let mb = dec.macroblock(b, true, 0x3F, qs, field)?;
@@ -1774,5 +1776,41 @@ mod tests {
         let first = ipu.output[0].to_le_bytes();
         assert_eq!(i16::from_le_bytes([first[0], first[1]]), 128);
         assert_eq!(ipu.read_bp() as usize & 0x7F, bits.len());
+    }
+
+    /// IDEC reads a macroblock's DCT type (with DTD) before its quantiser
+    /// step: Kingdom Hearts' intro movie, whose frames were garbled when
+    /// the two were read the other way round.
+    #[test]
+    fn idec_reads_the_dct_type_before_the_quantiser_step() {
+        // Intra + Q ("01"), [DCT type 0], quantiser step 2; a luma block
+        // with an AC coefficient (dc size 0 "100", run 0 level 1 "110",
+        // EOB "10"), three without, two chroma; then a start code.
+        let decode = |dtd: bool| {
+            let mut ipu = Ipu::default();
+            let mut v = String::from("01") + if dtd { "0" } else { "" } + "00010";
+            v += "10011010";
+            v += &"10010".repeat(3);
+            v += &"0010".repeat(2);
+            while !v.len().is_multiple_of(8) {
+                v.push('0');
+            }
+            v += "00000000000000000000000110110011";
+            while !v.len().is_multiple_of(128) {
+                v.push('0');
+            }
+            for q in v.as_bytes().chunks(128) {
+                let q = u128::from_str_radix(std::str::from_utf8(q).unwrap(), 2).unwrap();
+                ipu.write_fifo(q.swap_bytes());
+            }
+            ipu.write_cmd(0x1000_0000 | u32::from(dtd) << 24 | 2 << 16);
+            run(&mut ipu);
+            assert!(!ipu.busy(), "done");
+            assert_eq!(ipu.dec.ctrl & CTRL_ECD, 0);
+            ipu.output.clone()
+        };
+        let with = decode(true);
+        assert_eq!(with.len(), 64, "one macroblock, RGB32");
+        assert_eq!(with, decode(false));
     }
 }

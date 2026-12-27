@@ -67,6 +67,16 @@ pub(crate) fn is_cond_branch(lower: u32) -> bool {
     matches!(lower >> 25, 0x28 | 0x29 | 0x2C..=0x2F)
 }
 
+/// Whether an instruction pair's lower one is XGKICK.
+pub fn is_xgkick(word: u64) -> bool {
+    let (upper, lower) = ((word >> 32) as u32, word as u32);
+    upper & (1 << 31) == 0 && lower >> 25 == 0x40 && lower & 0x3F == 0x3C && (lower >> 6) & 0x1F == 0x1B
+}
+
+/// The compiled code's instruction that sends a pending XGKICK's packet
+/// (special2 0x6F: undefined on the console).
+pub const FLUSH_KICK: u32 = (0x40 << 25) | (0x1B << 6) | 0x3F;
+
 /// Whether a lower instruction waits for Q: WAITQ, and DIV, SQRT and
 /// RSQRT, which wait for the division under way.
 pub(crate) fn waits_for_q(lower: u32) -> bool {
@@ -830,6 +840,18 @@ pub struct Vu {
     /// Quadwords the running program sent the GIF (XGKICK).
     #[serde(skip)]
     kicked: u64,
+    /// An XGKICK's packet not sent yet (`kick_on` 1), at `kick_addr` (the
+    /// XGKICK at `kick_pc`): it goes when the
+    /// next instruction ends (`flush_kick`). The console's GIF reads VU1's
+    /// memory as it sends, so a store just after an XGKICK lands before the
+    /// GIF gets there: Ratchet & Clank's sprites set their last tag's EOP
+    /// bit in the delay slot of the E bit on their XGKICK.
+    #[serde(skip)]
+    pub(crate) kick_on: u32,
+    #[serde(skip)]
+    kick_addr: u32,
+    #[serde(skip)]
+    kick_pc: u32,
     /// Instructions run, and runs stopped for running too long (no end),
     /// for diagnostics.
     pub steps: u64,
@@ -948,6 +970,9 @@ impl Vu {
             paused: None,
             lag: 0,
             kicked: 0,
+            kick_on: 0,
+            kick_addr: 0,
+            kick_pc: 0,
             steps: 0,
             runaways: 0,
             t_enabled: false,
@@ -1171,7 +1196,10 @@ impl Vu {
             self.jit = Some(jit);
             match ran {
                 // Ended: as the interpreter ends.
-                Some(crate::vu_jit::Ran::Ended) => return self.finish(),
+                Some(crate::vu_jit::Ran::Ended) => {
+                    self.flush_kick(gif, gs);
+                    return self.finish();
+                }
                 // Stopped at pc, for the interpreter to go on (`vi_before`
                 // as the compiled code left it).
                 Some(crate::vu_jit::Ran::Stopped) => {
@@ -1265,6 +1293,8 @@ impl Vu {
             }
             self.pc = (self.pc + 1) & wrap;
             let branch = self.branch.take();
+            // A packet an earlier XGKICK left goes when this one ends.
+            let kick_before = self.kick_on != 0;
             self.stall(upper, lower);
             self.tick();
             if upper & (1 << 31) == 0 && waits_for_q(lower) {
@@ -1297,6 +1327,9 @@ impl Vu {
             self.flag_history[(n % 4) as usize] = self.flags();
             self.flag_ready[(n % 4) as usize] = self.cycle.wrapping_add(4);
             self.steps += 1;
+            if kick_before {
+                self.flush_kick(gif, gs);
+            }
             if let Some(target) = branch {
                 self.pc = target & wrap;
                 // VU0 spinning, waiting for the EE: a loop back of
@@ -1332,6 +1365,7 @@ impl Vu {
             }
             n += 1;
         }
+        self.flush_kick(gif, gs);
         if !ended {
             if self.is_vu0() {
                 self.paused = Some((n, ending));
@@ -1734,6 +1768,42 @@ impl Vu {
         }
     }
 
+    /// Sends the pending XGKICK's packet (`kick_on`), if any.
+    pub fn flush_kick(&mut self, gif: &mut Gif, gs: &mut Gs) {
+        if self.kick_on == 0 {
+            return;
+        }
+        self.kick_on = 0;
+        let (addr, pc) = (self.kick_addr, self.kick_pc);
+        // A run that kicked more than KICK_LIMIT quadwords loops on data it
+        // should not have (Vice City Stories, ours wrong): its packets are
+        // dropped, rather than recorded to no end.
+        if self.kicked >= KICK_LIMIT {
+            return;
+        }
+        let n = gif.kick_path1(self, addr, gs);
+        self.kicked += u64::from(n);
+        if self.kicks.is_some() {
+            let packet = (0..n).map(|k| self.read_q(addr + k)).collect();
+            let kick = Kick {
+                start: self.start,
+                pc,
+                addr,
+                packet,
+                trace: self.trace.clone(),
+                micro: if self.trace.is_empty() {
+                    Vec::new()
+                } else {
+                    self.micro.to_vec()
+                },
+                mem: self.trace_snapshot.clone(),
+            };
+            if let Some(kicks) = self.kicks.as_mut() {
+                kicks.push(kick);
+            }
+        }
+    }
+
     /// Runs a lower instruction alone (not a branch): compiled programs
     /// leave the rare ones (the EFU, XGKICK, the random numbers) to it.
     pub fn exec_lower(&mut self, instr: u32, gif: &mut Gif, gs: &mut Gs) {
@@ -1855,32 +1925,18 @@ impl Vu {
             0x68 => self.set_vi(it, self.top),
             0x69 => self.set_vi(it, self.itop),
             0x6C => {
-                // A run that kicked more than KICK_LIMIT quadwords loops on
-                // data it should not have (Vice City Stories, ours wrong):
-                // its packets are dropped, rather than recorded to no end.
-                if let Some((gif, gs)) = out.filter(|_| self.kicked < KICK_LIMIT) {
-                    let addr = u32::from(self.vi[is]);
-                    let n = gif.kick_path1(self, addr, gs);
-                    self.kicked += u64::from(n);
-                    if self.kicks.is_some() {
-                        let packet = (0..n).map(|k| self.read_q(addr + k)).collect();
-                        let kick = Kick {
-                            start: self.start,
-                            pc: self.pc.wrapping_sub(1) & 0x7FF,
-                            addr,
-                            packet,
-                            trace: self.trace.clone(),
-                            micro: if self.trace.is_empty() {
-                                Vec::new()
-                            } else {
-                                self.micro.to_vec()
-                            },
-                            mem: self.trace_snapshot.clone(),
-                        };
-                        if let Some(kicks) = self.kicks.as_mut() {
-                            kicks.push(kick);
-                        }
-                    }
+                if let Some((gif, gs)) = out {
+                    self.flush_kick(gif, gs);
+                    self.kick_on = 1;
+                    self.kick_addr = u32::from(self.vi[is]);
+                    self.kick_pc = self.pc.wrapping_sub(1) & 0x7FF;
+                }
+            }
+            // Not an instruction of the console's (an undefined one): the
+            // compiled code's, which sends the pending XGKICK's packet.
+            0x6F => {
+                if let Some((gif, gs)) = out {
+                    self.flush_kick(gif, gs);
                 }
             }
             // WAITP: P gets the EFU's result.
@@ -2027,6 +2083,47 @@ mod tests {
 
     fn f(v: [f32; 4]) -> [u32; 4] {
         v.map(f32::to_bits)
+    }
+
+    /// An XGKICK's packet goes after the next instruction: Ratchet &
+    /// Clank sets its last tag's EOP bit in the delay slot of the E bit on
+    /// the XGKICK, and the GIF must stop there rather than send what
+    /// follows (here a packet setting TRXPOS to 0x1234).
+    #[test]
+    fn xgkick_sends_after_the_next_instruction() {
+        let iaddiu = |it: u32, imm: u32| (0x08 << 25) | (it << 16) | imm;
+        // ISUBIU vi2, vi0, 0x7FFF: 0x8001, NLOOP 1 with EOP.
+        let isubiu = |it: u32, imm: u32| (0x09 << 25) | ((imm >> 11) << 21) | (it << 16) | (imm & 0x7FF);
+        let xgkick = |is: u32| (0x40 << 25) | (is << 11) | (0x1B << 6) | 0x3C;
+        // ISW.x vi2, 0(vi1).
+        let isw_x = (0x05 << 25) | (1 << 24) | (2 << 16) | (1 << 11);
+        let prog = [
+            (NOP, iaddiu(1, 0x10)),
+            (NOP, isubiu(2, 0x7FFF)),
+            (NOP | E, xgkick(1)),
+            (NOP, isw_x),
+        ];
+        let mut vu = Vu::new(1);
+        for (k, (u, l)) in prog.iter().enumerate() {
+            vu.micro[k * 8..k * 8 + 4].copy_from_slice(&l.to_le_bytes());
+            vu.micro[k * 8 + 4..k * 8 + 8].copy_from_slice(&u.to_le_bytes());
+        }
+        // 1 loop, no EOP yet, A+D: TRXPOS 5; then 1 loop, EOP: TRXPOS 0x1234.
+        let tag = [1, 1 << 28, 0xE, 0];
+        let packets = [
+            tag,
+            [5, 0, 0x51, 0],
+            [1 | (1 << 15), 1 << 28, 0xE, 0],
+            [0x1234, 0, 0x51, 0],
+        ];
+        for (k, q) in packets.into_iter().enumerate() {
+            vu.write_q(0x10 + k as u32, q, 0xF);
+        }
+        let mut gif = Gif::default();
+        let mut gs = Gs::default();
+        vu.run(0, &mut gif, &mut gs);
+        assert_eq!(vu.read_q(0x10)[0], 0x8001);
+        assert_eq!(gs.regs[0x51], 5);
     }
 
     /// MAXi and MINI keep the operands' bits, denormals included:

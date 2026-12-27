@@ -94,6 +94,29 @@ fn every_lower_instruction() {
     assert_eq!(c.words.len(), prog.len());
 }
 
+/// XGKICK's packet goes after the next instruction: a call after it in
+/// its block, or, the XGKICK a block's last (a delay slot), one if pending
+/// after each block's first instruction.
+#[test]
+fn xgkick_sends_after_the_next_instruction() {
+    let xgkick = |is: u32| (0x40 << 25) | (is << 11) | (0x1B << 6) | 0x3C;
+    let ibne = |it: u32, is: u32, off: i32| (0x29 << 25) | (it << 16) | (is << 11) | (off as u32 & 0x7FF);
+    let prog = [
+        (NOP, xgkick(1)),
+        (NOP, LNOP),
+        // 2: a loop whose delay slot kicks.
+        (NOP, ibne(1, 0, -1)),
+        (NOP, xgkick(1)),
+        (NOP | E, LNOP),
+        (NOP, LNOP),
+    ];
+    let c = compiled(&prog);
+    let mut pcs: Vec<u32> = c.words.iter().map(|&(pc, _)| pc).collect();
+    pcs.sort_unstable();
+    pcs.dedup();
+    assert_eq!(pcs, (0..6).collect::<Vec<_>>());
+}
+
 #[test]
 fn loops_branches_and_subroutines() {
     let iaddiu = |it: u32, is: u32, imm: u32| (0x08 << 25) | (it << 16) | (is << 11) | imm;

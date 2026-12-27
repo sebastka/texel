@@ -162,14 +162,15 @@ pub struct Ee {
     /// it as any program, the IOP set up as for one.
     #[serde(skip)]
     pub exec_elf: Option<Vec<u8>>,
-    /// Diagnostics, when on: an address, and its 32-bit loads by EE
-    /// instruction: how many, the last value, the values' OR.
+    /// Diagnostics, when on: a range of physical addresses, and the loads
+    /// there (any size) by EE instruction: how many, the last value (its
+    /// low 32 bits), the values' OR, and the EE's cycle at the first.
     #[serde(skip)]
     pub read_watch: Option<ReadWatch>,
 }
 
 /// See `Ee::read_watch`.
-pub type ReadWatch = (u32, BTreeMap<u32, (u64, u32, u32)>);
+pub type ReadWatch = (u32, u32, BTreeMap<u32, (u64, u32, u32, u64)>);
 
 /// See `Ee::syscalls`.
 pub type SyscallLog = BTreeMap<(u32, u32), (u64, u32, u64, u32)>;
@@ -806,23 +807,34 @@ impl Ee {
         }
     }
 
+    /// `read_watch`'s count, for a load of `v` at `pa`.
+    #[inline(always)]
+    fn watch_read(&mut self, pa: u32, v: u32) {
+        if let Some((from, to, reads)) = &mut self.read_watch
+            && (*from..*to).contains(&pa)
+        {
+            let first = self.cycles;
+            let r = reads.entry(self.current_pc).or_insert((0, 0, 0, first));
+            *r = (r.0 + 1, v, r.2 | v, r.3);
+        }
+    }
+
     fn load8(&mut self, bus: &mut Bus, va: u32) -> Option<u8> {
         let pa = self.data_addr(va, false)?;
-        Some(bus.read8(pa))
+        let v = bus.read8(pa);
+        self.watch_read(pa, u32::from(v));
+        Some(v)
     }
     fn load16(&mut self, bus: &mut Bus, va: u32) -> Option<u16> {
         let pa = self.data_addr(va, false)?;
-        Some(bus.read16(pa))
+        let v = bus.read16(pa);
+        self.watch_read(pa, u32::from(v));
+        Some(v)
     }
     fn load32(&mut self, bus: &mut Bus, va: u32) -> Option<u32> {
         let pa = self.data_addr(va, false)?;
         let v = bus.read32(pa);
-        if let Some((at, reads)) = &mut self.read_watch
-            && *at == pa
-        {
-            let r = reads.entry(self.current_pc).or_default();
-            *r = (r.0 + 1, v, r.2 | v);
-        }
+        self.watch_read(pa, v);
         if pa == crate::bus::INTC_STAT {
             self.note_poll(v);
             if std::mem::take(&mut self.intc_watch) {
@@ -846,11 +858,15 @@ impl Ee {
     }
     fn load64(&mut self, bus: &mut Bus, va: u32) -> Option<u64> {
         let pa = self.data_addr(va, false)?;
-        Some(bus.read64(pa))
+        let v = bus.read64(pa);
+        self.watch_read(pa, v as u32);
+        Some(v)
     }
     fn load128(&mut self, bus: &mut Bus, va: u32) -> Option<u128> {
         let pa = self.data_addr(va, false)?;
-        Some(bus.read128(pa))
+        let v = bus.read128(pa);
+        self.watch_read(pa, v as u32);
+        Some(v)
     }
     fn store8(&mut self, bus: &mut Bus, va: u32, v: u8) -> Option<()> {
         let pa = self.data_addr(va, true)?;

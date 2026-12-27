@@ -506,6 +506,12 @@ pub fn compile(
     }
     let mut words = Vec::new();
     let index: BTreeMap<u32, u32> = blocks.iter().enumerate().map(|(k, b)| (b.start, k as u32)).collect();
+    // An XGKICK's packet goes when the next instruction ends (`Vu::kick_on`):
+    // after the next in its block, or, a block's last, after the first of
+    // whichever block runs next, if the program has such an XGKICK.
+    let kick_ends_block = blocks
+        .iter()
+        .any(|b| b.len != 0 && crate::vu::is_xgkick(word_at(micro, (b.start + b.len - 1) & wrap)));
     let vi_before = field(offset_of!(Vu, vi_before));
     let groups = groups(&blocks);
     let mut codes = Vec::new();
@@ -678,6 +684,11 @@ pub fn compile(
                     e.cond_early = true;
                 }
                 e.instruction(pc, w);
+                if k > 0 && crate::vu::is_xgkick(word_at(micro, pc.wrapping_sub(1) & wrap)) {
+                    e.flush_kick(pc);
+                } else if k == 0 && kick_ends_block {
+                    e.flush_kick_if_pending(pc);
+                }
                 pc = (pc + 1) & wrap;
             }
             e.flags_out();
@@ -2727,6 +2738,23 @@ impl Emitter {
             e.load_vi(r);
             e.code.i32_const(delta).op(op::I32_ADD);
         });
+    }
+
+    /// The interpreter sends the pending XGKICK's packet (`Vu::flush_kick`),
+    /// as the instruction at `pc` after the XGKICK ends.
+    fn flush_kick(&mut self, pc: u32) {
+        self.helper(crate::vu::FLUSH_KICK, pc);
+    }
+
+    /// The same, if one is pending: a block's first instruction, after a
+    /// block that may have ended with an XGKICK.
+    fn flush_kick_if_pending(&mut self, pc: u32) {
+        self.flush_flags();
+        self.forget_registers();
+        self.load_vu_i32(field(offset_of!(Vu, kick_on)));
+        self.code.if_();
+        self.helper(crate::vu::FLUSH_KICK, pc);
+        self.code.op(op::END);
     }
 
     /// The interpreter runs the lower instruction (its pc as it has it).

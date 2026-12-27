@@ -40,6 +40,15 @@ const DEPTH: u64 = 2;
 const PROBE_EVERY: [u32; 2] = [1, 20];
 /// Slices a look lasts, at most.
 const PROBE_SLICES: u32 = 5;
+/// What an instruction run for a look or a settling costs, in the EE's
+/// cycles it would have run instead: an interpreted, logged step against
+/// compiled code. Looks are for waits that skip more than they cost.
+const STEP_COST: i64 = 128;
+/// The account of cycles skipped less looks' costs, at most either way
+/// (and at first, full).
+const CREDIT: i64 = 1 << 24;
+/// Slices between two looks while they cost more than they skip.
+const POOR_EVERY: u32 = 4096;
 /// The time checked ahead, at most, in cycles.
 const MAX_AHEAD: u64 = 1 << 16;
 /// Cause's interrupt lines in use: INTC, DMAC, Count.
@@ -330,6 +339,17 @@ pub struct Waits {
     /// Places found not to be waits: until which cycle not to try them
     /// again, and how long they were set aside.
     refused: HashMap<u32, (u64, u64)>,
+    /// Cycles skipped less what looking and settling cost (`STEP_COST`),
+    /// kept as what was spent of a full credit, and the steps counted in it
+    /// so far: looks are rare while it is below zero (`spent` above
+    /// `CREDIT`). Games waiting for a moment only, again and again,
+    /// would spend more time on looks than they save (Ratchet & Clank,
+    /// 26 cycles skipped a step), others mostly in loops that are not
+    /// waits (Midnight Club 3, Jak X); Nightfire skips 375 a step.
+    spent: i64,
+    charged: u64,
+    /// The last look was put off for want of credit.
+    put_off: bool,
     /// Diagnostics: cycles skipped, waits found, passes tried in vain,
     /// instructions run for trying and settling.
     pub stats: Stats,
@@ -378,6 +398,13 @@ impl Waits {
             .map(|k| &self.counts[(self.latest + n - k) % n])
             .find(|c| c.0 <= cycle)
             .map_or(0, |c| c.1[timer])
+    }
+
+    /// The steps run since the last time, against the credit.
+    fn charge(&mut self) {
+        let steps = self.stats.steps - self.charged;
+        self.charged = self.stats.steps;
+        self.spent = (self.spent + steps as i64 * STEP_COST).min(2 * CREDIT);
     }
 
     pub fn watching(&self) -> bool {
@@ -909,6 +936,7 @@ impl Ee {
         if holds {
             self.skip(cycles);
             self.waits.stats.skipped += cycles;
+            self.waits.spent = (self.waits.spent - cycles as i64).max(0);
         } else {
             self.settle(bus);
         }
@@ -988,6 +1016,13 @@ impl Ee {
         } else if w.rest > 0 {
             w.rest -= 1;
         } else {
+            w.charge();
+            if w.spent > CREDIT && !w.put_off {
+                w.put_off = true;
+                w.rest = POOR_EVERY;
+                return;
+            }
+            w.put_off = false;
             w.probe = Some(Probe {
                 anchor: 0,
                 sp: 0,
