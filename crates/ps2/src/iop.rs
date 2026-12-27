@@ -380,6 +380,9 @@ const SPU2_DMA_CYCLES_PER_WORD: u64 = 48;
 /// critical sections last a few hundred instructions.
 const SIF0_HOLD: u32 = 4;
 
+/// DPCR2: the USB controller's DMA enabled.
+const USB_DMA: u32 = 1 << 27;
+
 /// CHCR: the channel is busy.
 pub const CHCR_BUSY: u32 = 1 << 24;
 
@@ -619,7 +622,8 @@ impl IopBus {
         if self.cdvd.advance(cycles) {
             self.intc.raise(irq::CDVD);
         }
-        self.usb.advance(cycles, &mut self.ram, &mut self.intc);
+        let usb_dma = self.dma.dpcr2 & USB_DMA != 0;
+        self.usb.advance(cycles, usb_dma, &mut self.ram, &mut self.intc);
         for (at, len) in std::mem::take(&mut self.usb.written) {
             self.wrote_ram(at, len);
         }

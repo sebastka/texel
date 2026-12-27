@@ -344,8 +344,11 @@ impl Ohci {
 
     /// Advances `cycles` IOP cycles: frames go by while operational, each
     /// written to the HCCA (`ram`, the IOP's), its lists walked, raising
-    /// SF.
-    pub fn advance(&mut self, cycles: u64, ram: &mut [u8], intc: &mut Intc) {
+    /// SF. Without its DMA (`dma`, DPCR2's bit 27) it reaches no memory:
+    /// the BIOS's DMACMAN turns that off each time the IOP starts, and the
+    /// USB driver on. A program that starts another leaves the controller
+    /// running, its lists where the next one's kernel goes.
+    pub fn advance(&mut self, cycles: u64, dma: bool, ram: &mut [u8], intc: &mut Intc) {
         if self.reg(CONTROL) & HCFS != OPERATIONAL {
             return;
         }
@@ -354,10 +357,12 @@ impl Ohci {
             self.cycles -= FRAME_CYCLES;
             let n = (self.reg(FM_NUMBER) + 1) & 0xFFFF;
             self.regs[(FM_NUMBER / 4) as usize] = n;
-            // The HCCA's frame number (and its pad, zero), at 0x80.
-            let hcca = self.reg(HCCA);
-            self.store(ram, hcca + 0x80, n);
-            self.frame(ram, n);
+            if dma {
+                // The HCCA's frame number (and its pad, zero), at 0x80.
+                let hcca = self.reg(HCCA);
+                self.store(ram, hcca + 0x80, n);
+                self.frame(ram, n);
+            }
             let mut status = SF;
             if n & 0x7FFF == 0 {
                 status |= FNO;
@@ -670,18 +675,35 @@ mod tests {
         o.write(HCCA, 0x1_0000, &mut intc);
         o.write(INTERRUPT_ENABLE, MIE | SF, &mut intc);
         // Suspended: no frames.
-        o.advance(10 * FRAME_CYCLES, &mut ram, &mut intc);
+        o.advance(10 * FRAME_CYCLES, true, &mut ram, &mut intc);
         assert_eq!(o.read(FM_NUMBER), 0);
         o.write(CONTROL, OPERATIONAL, &mut intc);
-        o.advance(3 * FRAME_CYCLES + 5, &mut ram, &mut intc);
+        o.advance(3 * FRAME_CYCLES + 5, true, &mut ram, &mut intc);
         assert_eq!(o.read(FM_NUMBER), 3);
         assert_eq!(&ram[0x1_0080..0x1_0084], &[3, 0, 0, 0]);
         assert_ne!(intc.stat & (1 << IRQ), 0);
         // Acknowledged: the line falls, and rises with the next frame.
         intc.stat = 0;
         o.write(INTERRUPT_STATUS, SF, &mut intc);
-        o.advance(FRAME_CYCLES, &mut ram, &mut intc);
+        o.advance(FRAME_CYCLES, true, &mut ram, &mut intc);
         assert_ne!(intc.stat & (1 << IRQ), 0);
+    }
+
+    /// Without its DMA (another program started, the IOP's kernel anew):
+    /// frames still count, no memory is written.
+    #[test]
+    fn without_its_dma_it_writes_no_memory() {
+        let mut intc = Intc::default();
+        let mut ram = vec![0xA5u8; 0x20_0000];
+        let mut o = Ohci::default();
+        o.write(HCCA, 0x5200, &mut intc);
+        o.write(CONTROL_HEAD, 0x5280, &mut intc);
+        o.write(CONTROL, OPERATIONAL | PLE | CLE | BLE, &mut intc);
+        o.advance(5 * FRAME_CYCLES, false, &mut ram, &mut intc);
+        assert_eq!(o.read(FM_NUMBER), 5);
+        assert!(ram.iter().all(|&b| b == 0xA5));
+        o.advance(FRAME_CYCLES, true, &mut ram, &mut intc);
+        assert_eq!(&ram[0x5280..0x5284], &[6, 0, 0, 0]);
     }
 
     fn put(ram: &mut [u8], at: u32, words: &[u32]) {
@@ -724,7 +746,7 @@ mod tests {
         // bytes a packet.
         put(&mut ram, 0x1000, &[8 << 16, 0x2030, 0x2000, 0]);
         o.write(CONTROL_HEAD, 0x1000, &mut intc);
-        o.advance(2 * FRAME_CYCLES, &mut ram, &mut intc);
+        o.advance(2 * FRAME_CYCLES, true, &mut ram, &mut intc);
         assert_eq!(&ram[0x3108..0x310C], &[0x15, 0x14, 0, 0]);
         // All three done, last first, the endpoint empty and not halted.
         assert_eq!(load(&ram, 0x1008), 0x2030);
@@ -763,10 +785,10 @@ mod tests {
         for k in 0..32 {
             put(&mut ram, 0x1_0000 + 4 * k, &[0x1000]);
         }
-        o.advance(FRAME_CYCLES, &mut ram, &mut intc);
+        o.advance(FRAME_CYCLES, true, &mut ram, &mut intc);
         // Frame 1: too early.
         assert_eq!(load(&ram, 0x5010) & 0xFFFF, base);
-        o.advance(2 * FRAME_CYCLES, &mut ram, &mut intc);
+        o.advance(2 * FRAME_CYCLES, true, &mut ram, &mut intc);
         // 48 samples a millisecond, mono.
         assert_eq!(load(&ram, 0x5010), 96 | 96 << 16);
         assert_eq!(load(&ram, 0x1008) & !0xF, 0x5020);
