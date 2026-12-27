@@ -2001,3 +2001,28 @@ Three differences found by reading the BIOS's DMACMAN, INTRMAN, SIFMAN, SIFCMD a
 - **SIF1 still stops at bit 30 when that interrupt is asked for**, as SIFCMD does. Its handler restarts the channel at each interrupt, whatever it is doing, and would cut the next packet. What the console does there is not known. When not asked for, SIF1 goes on.
 - **Save states** keep their format.
 - **Checked.** A test for each, which fail on the code before. Ten games (Nightfire, Burnout 3, Jak and Daxter, Jak II, Jak X, Kya, Midnight Club 3, R-Type Final, Ratchet & Clank, Tony Hawk's Pro Skater 4), 12 console seconds from a cold boot: states identical, byte for byte, to those of the code before. Counted in those and Grooverider, for 14 to 30 seconds: no channel started while off, no tag with bit 30 alone, no SIF packet cut. Burnout 3's demo, which restarts the IOP, still gets to its EA intro.
+
+## D230. The SIF's control register says when SIF0 is moving data
+
+EELOAD, starting a program with SIF0's interrupt pending, restarts channel 5 and waits for bits 12 and 13 of 0x1000F240 to be 0. Bit 13 went up at the IOP's first transfer here and stayed up, so that wait never ended.
+
+- **The EE now reads bit 13** as 1 only while channel 5 is on and has data to take, and bit 12 as 0. The meaning is inferred from EELOAD's wait: no document found says what these bits are. The IOP's side and what is stored are unchanged, and so are save states.
+- **Found with** the BIOS decompiled. No game is known to have hung there: whether the interrupt is pending depends on timing.
+- **Checked.** With EELOAD's test on the interrupt patched out of the BIOS, so that it always waits, Burnout 3's demo hung in that loop before and starts now. The same ten games as D229, 12 console seconds: states identical to those of the code before.
+
+## D231. The CD/DVD drive's interrupt and BREAK, as the BIOS's drivers expect them
+
+From the BIOS's CDVDMAN and XCDVDMAN, decompiled, beside `cdvd.rs`.
+
+- **Every command ends with bit 0 of the interrupt's reason**, not only reads. CDVDMAN gives a game's callback the command's reason (a seek, a pause, the table of contents...) only when that bit is set. With bit 1 alone, which is what we gave, it says 10, the power button. Bit 1 stays set too, as it was for reads.
+- **BREAK drops the blocks already read.** Those DMA had not taken stayed in line, and the next read got them first.
+- **Left as they were** (.reports/PS2-CDVD-DRIVER.md): reading audio sectors (N command 7) gives no data; the subchannel, the console's ID and the error bit of the N status are not emulated.
+- **Checked.** A test for each. The ten games of D229, 12 console seconds: states identical or 1 to 14 bytes apart; the frames shown each second, up to 23 seconds, all the same. No game is known to have shown either fault.
+
+## D232. The PlayStation 2 core makes no function from text
+
+Launching a PlayStation 2 game failed in browsers with "EvalError: call to Function() blocked by CSP" since D226: `js_sys::Function::default()`, put where a link has nothing to read from, is `new Function("")`, which our Content-Security-Policy refuses.
+
+- **The policy stays.** `'unsafe-eval'` would have allowed any script to be made from text, for an empty function never called. The link's reader is now an `Option`.
+- **The build checks it** (`frontend/scripts/check-csp.sh`, at the end of `pnpm wasm`): it fails if the generated JavaScript can build a function from text.
+- **Checked** in headless Chromium under the server's policy: the error before, the core starting after.

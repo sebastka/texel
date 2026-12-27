@@ -10,9 +10,11 @@ use std::collections::VecDeque;
 
 use texel_disc::{DATA_SECTOR_SIZE, Disc, FileReader, RAW_SECTOR_SIZE};
 
-/// INTR_STAT: data read (with a completed read), an N command completed.
-const INTR_DATA_READY: u8 = 0x01;
-const INTR_COMMAND_COMPLETE: u8 = 0x02;
+/// INTR_STAT when an N command ends, of any kind. Bit 0 is the end itself,
+/// not only a read's: with it the BIOS's CDVDMAN gives a game's callback the
+/// command's reason, and it takes bit 1 alone for the power button. Both are
+/// set, as they always were for reads.
+const INTR_COMMAND_END: u8 = 0x03;
 /// N command status: ready for a command, busy with one.
 const N_READY: u8 = 0x40;
 const N_BUSY: u8 = 0x80;
@@ -358,13 +360,15 @@ impl Cdvd {
                 self.n_params.clear();
             }
             0x05 => self.n_params.push(v),
-            // BREAK: the N command under way stops.
+            // BREAK: the N command under way stops, and what it had read
+            // goes (the next read's DMA would get it first).
             0x07 => {
                 if self.busy.take().is_some() {
                     self.read = None;
+                    self.blocks.clear();
                     self.cancel_read_ahead();
                     self.drive = drive::PAUSED;
-                    self.intr_stat |= INTR_COMMAND_COMPLETE;
+                    self.intr_stat |= INTR_COMMAND_END;
                     return true;
                 }
             }
@@ -830,7 +834,7 @@ impl Cdvd {
                 self.error = 0x32;
                 self.set_drive(drive::PAUSED);
                 self.cancel_read_ahead();
-                self.intr_stat |= INTR_COMMAND_COMPLETE;
+                self.intr_stat |= INTR_COMMAND_END;
                 return true;
             }
             if let Some(r) = &mut self.read
@@ -893,7 +897,7 @@ impl Cdvd {
             self.read = None;
             self.busy = None;
             self.set_drive(drive::PAUSED);
-            self.intr_stat |= INTR_DATA_READY | INTR_COMMAND_COMPLETE;
+            self.intr_stat |= INTR_COMMAND_END;
             return true;
         }
         if wait > cycles {
@@ -904,7 +908,7 @@ impl Cdvd {
         if self.drive == drive::SEEKING {
             self.set_drive(drive::PAUSED);
         }
-        self.intr_stat |= INTR_COMMAND_COMPLETE;
+        self.intr_stat |= INTR_COMMAND_END;
         true
     }
 
@@ -1112,9 +1116,37 @@ mod tests {
         assert_eq!(c.read(0x05), N_BUSY);
         assert!(c.advance(ms(2)));
         assert_eq!(c.read(0x05), N_READY);
-        assert_eq!(c.read(0x08), INTR_COMMAND_COMPLETE);
-        c.write(0x08, INTR_COMMAND_COMPLETE);
+        // Bit 0 too: the BIOS's CDVDMAN takes bit 1 alone for the power
+        // button. It acknowledges bit 0 only.
+        assert_eq!(c.read(0x08), 0x03);
+        c.write(0x08, 0x01);
+        assert_eq!(c.read(0x08) & 0x01, 0);
+        c.write(0x08, 0x02);
         assert_eq!(c.read(0x08), 0);
+    }
+
+    #[test]
+    fn break_drops_the_blocks_read() {
+        let mut c = Cdvd::default();
+        c.insert(Some(disc(100, DiscKind::Dvd)));
+        let read = |c: &mut Cdvd, lsn: u8| {
+            for b in [lsn, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0] {
+                c.write(0x05, b);
+            }
+            c.write(0x04, 0x08);
+            for _ in 0..1000 {
+                c.advance(ms(1));
+            }
+        };
+        read(&mut c, 5);
+        assert_eq!(c.blocks.len(), 2);
+        assert!(c.write(0x07, 1));
+        assert_eq!(c.read(0x08), INTR_COMMAND_END);
+        assert_eq!(c.read(0x05), N_READY);
+        // The next read's first block is its own.
+        read(&mut c, 40);
+        assert_eq!(c.blocks.len(), 2);
+        assert_eq!(c.blocks[0][12], 40);
     }
 
     /// A disc of `sectors` sectors, each filled with its number's low byte.
@@ -1153,7 +1185,7 @@ mod tests {
         // DMA takes them: then it is.
         let b: Vec<_> = c.blocks.drain(..).collect();
         assert!(c.advance(ms(1)));
-        assert_eq!(c.read(0x08), INTR_DATA_READY | INTR_COMMAND_COMPLETE);
+        assert_eq!(c.read(0x08), INTR_COMMAND_END);
         assert_eq!(c.read(0x0A), drive::PAUSED);
         assert_eq!(b.len(), 3);
         assert_eq!(b[0].len(), 2064);

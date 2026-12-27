@@ -52,7 +52,8 @@ pub struct Ps2Emulator {
 #[cfg(target_arch = "wasm32")]
 struct GsLink {
     send: js_sys::Function,
-    read: js_sys::Function,
+    /// None for a link that only sends (`install_fetch`).
+    read: Option<js_sys::Function>,
     /// The message being made, kept for its room.
     out: Vec<u8>,
 }
@@ -193,7 +194,7 @@ impl Ps2Emulator {
         self.install_fetch();
         let mut link = GsLink {
             send,
-            read,
+            read: Some(read),
             out: Vec::new(),
         };
         // From the machine as it is.
@@ -458,7 +459,10 @@ impl Ps2Emulator {
         if let Some(link) = &mut self.gs_worker {
             link.frame(&mut self.ps2.bus.gif, &self.ps2.bus.gs);
             let core = self.ps2.save_core();
-            let read = link.read.call0(&JsValue::NULL);
+            let read = match &link.read {
+                Some(read) => read.call0(&JsValue::NULL),
+                None => Err(JsError::new("no way to read the GS worker's state").into()),
+            };
             return wasm_bindgen_futures::future_to_promise(async move {
                 let bytes = wasm_bindgen_futures::JsFuture::from(js_sys::Promise::from(read?)).await?;
                 let bytes = js_sys::Uint8Array::from(bytes).to_vec();
@@ -1025,7 +1029,7 @@ impl Ps2Emulator {
         self.ps2.bus.fetch_vram = self.fetch_vram.clone().map(|(send, fetch)| {
             let mut link = GsLink {
                 send,
-                read: js_sys::Function::default(),
+                read: None,
                 out: Vec::new(),
             };
             let f = move |gif: &mut texel_ps2::gif::Gif, gs: &texel_ps2::gs::Gs, to: &mut [u32]| {

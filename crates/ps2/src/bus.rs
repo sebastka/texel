@@ -867,6 +867,10 @@ impl Bus {
                 self.ipu = ipu;
                 if pa == IPU_TOP { top } else { u32::from(short) << 31 }
             }
+            SBUS_F240 => {
+                let v = self.sif.ee_read(0x40) & !0x3000;
+                if self.sif0_arriving() { v | 0x2000 } else { v }
+            }
             0x1000_F200..0x1000_F270 => self.sif.ee_read(pa - 0x1000_F200),
             // MCH_RICM, and the register next to it: never busy.
             MCH_RICM | MCH_STATUS => 0,
@@ -1091,6 +1095,8 @@ const TADR: u32 = 0x30;
 const ASR0: u32 = 0x40;
 const ASR1: u32 = 0x50;
 
+/// The SIF's control register.
+const SBUS_F240: u32 = 0x1000_F240;
 const IPU_FROM: u32 = 0x1000_B000;
 const IPU_TO: u32 = 0x1000_B400;
 const VIF0_STAT: u32 = 0x1000_3800;
@@ -1160,6 +1166,15 @@ impl Bus {
     /// Moves data through the SIF, both ways, as far as it goes.
     pub fn pump_sif(&mut self) {
         while self.pump_ee_sif1() | self.pump_ee_sif0() {}
+    }
+
+    /// Whether SIF0 has data that channel 5 is taking: bits 12 and 13 of
+    /// the SIF's control register, for the EE. No document has them; the
+    /// BIOS's EELOAD, starting a program with SIF0's interrupt pending,
+    /// restarts channel 5 and waits until they are 0. Never up for data
+    /// that cannot move, so that such a wait ends.
+    fn sif0_arriving(&self) -> bool {
+        self.reg(SIF0_BASE) & CHCR_STR != 0 && !self.sif.sif0.is_empty()
     }
 
     /// Channel 5: from the SIF0 FIFO into EE memory, by destination chain:
@@ -1993,6 +2008,23 @@ mod tests {
         assert_ne!(bus.read32(VIF1_STAT) & (1 << 11), 0);
         bus.write32(VIF1_FBRST, 1 << 3);
         assert_eq!(bus.read32(VIF1_STAT) & (1 << 11), 0);
+    }
+
+    /// The SIF's control register tells the EE of SIF0's data only while
+    /// channel 5 is taking it: EELOAD waits for that to end (it waited for
+    /// good, bit 13 staying up from the IOP's first transfer on).
+    #[test]
+    fn sif_control_tells_of_arriving_data() {
+        let mut bus = Bus::new(&[]);
+        bus.sif.regs.iop_write(0x40, 0x20);
+        assert_eq!(bus.read32(SBUS_F240) & 0x3020, 0x20);
+        // A quadword of data, channel 5 stopped: nothing is moving.
+        bus.sif.sif0.extend([0; 4]);
+        assert_eq!(bus.read32(SBUS_F240) & 0x3000, 0);
+        bus.write32(SIF0_BASE, CHCR_STR | 0x84);
+        assert_eq!(bus.read32(SBUS_F240) & 0x3000, 0x2000);
+        bus.pump_sif();
+        assert_eq!(bus.read32(SBUS_F240) & 0x3000, 0);
     }
 
     /// A readback with the GS elsewhere (`fetch_vram`): the data comes from
