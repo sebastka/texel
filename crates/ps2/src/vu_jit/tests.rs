@@ -117,6 +117,38 @@ fn xgkick_sends_after_the_next_instruction() {
     assert_eq!(pcs, (0..6).collect::<Vec<_>>());
 }
 
+/// VU0's loops that change nothing (`vu::spins`), closed by a conditional
+/// branch, a branch to itself and a jump through a register: the module is
+/// valid, and all of it compiled.
+#[test]
+fn vu0_loops_that_wait() {
+    let ibeq = |it: u32, is: u32, off: i32| (0x28 << 25) | (it << 16) | (is << 11) | (off as u32 & 0x7FF);
+    let b = |off: i32| (0x20 << 25) | (off as u32 & 0x7FF);
+    let jr = |is: u32| (0x24 << 25) | (is << 11);
+    let prog = [
+        // 0: until VI1 is not 0.
+        (NOP, LNOP),
+        (NOP, ibeq(0, 1, -2)),
+        (NOP, LNOP),
+        // 3: past 6 unless VI2 is 0; there, itself.
+        (NOP, ibeq(0, 2, 3)),
+        (NOP, LNOP),
+        (NOP, jr(3)),
+        (NOP, LNOP),
+        (NOP, b(-1)),
+        (NOP, LNOP),
+    ];
+    let c = compile(&micro(&prog)[..4096], 0, &[], 256, [7, 8], true, false).expect("a program");
+    let mut v = wasmparser::Validator::new();
+    if let Err(e) = v.validate_all(&c.module) {
+        panic!("invalid module: {e}");
+    }
+    let mut pcs: Vec<u32> = c.words.iter().map(|&(pc, _)| pc).collect();
+    pcs.sort_unstable();
+    pcs.dedup();
+    assert_eq!(pcs, (0..9).collect::<Vec<_>>());
+}
+
 #[test]
 fn loops_branches_and_subroutines() {
     let iaddiu = |it: u32, is: u32, imm: u32| (0x08 << 25) | (it << 16) | (is << 11) | imm;

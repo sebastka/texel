@@ -9,6 +9,10 @@ import type { FromGs, ToGs } from "./gs-worker";
 /** Frames sent and not shown yet past which emulation waits. */
 const MOST_AHEAD = 2;
 
+const GS_MEMORY_BYTES = 4 << 20;
+/** How long a game's readback waits for the GS worker (ms). */
+const FETCH_MS = 5_000;
+
 export class GsClient {
   readonly renderer: string;
   /** The GPU's counts after the last frame shown (see `GsWorker.gpuStats`). */
@@ -22,6 +26,15 @@ export class GsClient {
   /** Buffers back from the GS worker, for the next messages (a new one of
    * several megabytes each frame would be allocated and zeroed each time). */
   private spare: ArrayBuffer[] = [];
+
+  /** `fetch`'s flag (a word, and one unused), then GS memory. */
+  private shared: SharedArrayBuffer | null = null;
+  /** A fetch got no answer: no more are asked for (each would wait). */
+  private fetchLost = false;
+  /** Readbacks fetched, and the time spent waiting for them (ms), for
+   * diagnostics. */
+  fetches = 0;
+  fetchMs = 0;
 
   private constructor(
     private readonly worker: Worker,
@@ -71,6 +84,25 @@ export class GsClient {
       this.reads.set(id, { resolve, reject });
       this.worker.postMessage({ type: "read", id } satisfies ToGs);
     });
+  }
+
+  /** GS memory after everything sent so far, waiting for it (a game reads
+   * it back in the middle of a frame); null when it cannot be had. Valid
+   * until the next call: the core copies it at once. */
+  fetch(): Uint8Array | null {
+    if (this.fetchLost) return null;
+    this.shared ??= new SharedArrayBuffer(8 + GS_MEMORY_BYTES);
+    const flag = new Int32Array(this.shared, 0, 1);
+    Atomics.store(flag, 0, 0);
+    const started = performance.now();
+    this.worker.postMessage({ type: "fetch", shared: this.shared } satisfies ToGs);
+    Atomics.wait(flag, 0, 0, FETCH_MS);
+    this.fetches++;
+    this.fetchMs += performance.now() - started;
+    if (Atomics.load(flag, 0) === 1) return new Uint8Array(this.shared, 8);
+    this.fetchLost = true;
+    this.onError("the GS worker did not give its memory back: what the game reads from it will be missing");
+    return null;
   }
 
   /** Shows the last frame sent, sized so. */

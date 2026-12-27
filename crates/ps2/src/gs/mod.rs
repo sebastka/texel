@@ -135,6 +135,10 @@ pub struct Gs {
     /// within one.
     #[serde(skip)]
     download: std::collections::VecDeque<u128>,
+    /// A local to host transfer started whose data is not there: the GS
+    /// memory is the GPU's (`serve_download`).
+    #[serde(skip)]
+    download_wanted: bool,
     /// The CLUT buffer: 256 entries, as stored (32 or 16 bits).
     /// Kept beside the rest in save states (see `Ps2::save_state`).
     #[serde(skip, default = "no_clut")]
@@ -262,6 +266,7 @@ impl Default for Gs {
             q: 1.0,
             transfer: Transfer::default(),
             download: std::collections::VecDeque::new(),
+            download_wanted: false,
             clut: [0; 256],
             cbp0: u32::MAX,
             cbp1: u32::MAX,
@@ -633,25 +638,45 @@ impl Gs {
     /// quadwords: pixels in rows, 32-bit formats a word each, 24-bit ones
     /// 3 bytes, 16-bit ones a halfword, 8-bit a byte and 4-bit a nibble
     /// (the low first); the last quadword padded with zeros. In software
-    /// rendering only: elsewhere the GS memory is the GPU's.
+    /// rendering at once; else the GS memory is the GPU's, and the data
+    /// comes when it is read (`serve_download`).
     fn local_to_host(&mut self) {
         self.download.clear();
+        self.download_wanted = !self.rendering.software();
+        if !self.download_wanted {
+            self.download = self.pack_download(&self.mem);
+        }
+    }
+
+    /// Whether a local to host transfer waits for the GPU's memory.
+    pub fn download_wanted(&self) -> bool {
+        self.download_wanted
+    }
+
+    /// The data of the transfer waiting, from a copy of the GPU's memory
+    /// (`None`: there is no copy to be had, the transfer gives nothing).
+    pub fn serve_download(&mut self, mem: Option<&Memory>) {
+        if std::mem::take(&mut self.download_wanted)
+            && let Some(mem) = mem
+        {
+            self.download = self.pack_download(mem);
+        }
+    }
+
+    fn pack_download(&self, mem: &Memory) -> std::collections::VecDeque<u128> {
         let b = self.regs[reg::BITBLTBUF as usize];
         let p = self.regs[reg::TRXPOS as usize];
         let r = self.regs[reg::TRXREG as usize];
         let (sbp, sbw, spsm) = (field(b, 0, 14), field(b, 16, 6), field(b, 24, 6));
         let (sx, sy) = (field(p, 0, 11), field(p, 16, 11));
         let (w, h) = (field(r, 0, 12), field(r, 32, 12));
-        if !self.rendering.software() {
-            return;
-        }
         let bpp = bits(spsm);
         let packed24 = bpp == 32 && (spsm == psm::CT24 || spsm == psm::Z24);
         let mut bytes: Vec<u8> = Vec::with_capacity((w * h * bpp / 8) as usize + 16);
         let mut nibble = None;
         for y in 0..h {
             for x in 0..w {
-                let v = self.mem.read(spsm, sbp, sbw, (sx + x) % 2048, (sy + y) % 2048);
+                let v = mem.read(spsm, sbp, sbw, (sx + x) % 2048, (sy + y) % 2048);
                 match bpp {
                     32 if packed24 => bytes.extend_from_slice(&v.to_le_bytes()[..3]),
                     32 => bytes.extend_from_slice(&v.to_le_bytes()),
@@ -667,11 +692,12 @@ impl Gs {
         if let Some(lo) = nibble {
             bytes.push(lo);
         }
-        for q in bytes.chunks(16) {
+        let quadword = |q: &[u8]| {
             let mut b = [0u8; 16];
             b[..q.len()].copy_from_slice(q);
-            self.download.push_back(u128::from_le_bytes(b));
-        }
+            u128::from_le_bytes(b)
+        };
+        bytes.chunks(16).map(quadword).collect()
     }
 
     /// The next quadword of a local to host transfer, if any is left.

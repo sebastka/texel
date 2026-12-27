@@ -21,7 +21,7 @@ pub(crate) use compile::{MACRO_I32_LOCALS, MACRO_V128_LOCALS, V128_TYPE, macro_u
 
 use crate::gif::Gif;
 use crate::gs::Gs;
-use crate::vu::Vu;
+use crate::vu::{MAX_STEPS, Vu};
 
 /// Runs a program before compiling it this many times.
 const HOT: u32 = 2;
@@ -29,6 +29,9 @@ const HOT: u32 = 2;
 /// another to the same addresses, every frame: Jak and Daxter more than
 /// a dozen).
 const VERSIONS: usize = 64;
+/// Times a paused program goes on without coming to a block compiled,
+/// before one is compiled where it is.
+const LOST: u32 = 16;
 
 /// What compiles modules and runs their function: the browser, through the
 /// module running the emulator.
@@ -41,7 +44,8 @@ pub trait VuBackend {
     fn release(&mut self, func: u32);
 
     /// Runs program `func` on `vu` (its XGKICKs feeding `gif` and `gs`):
-    /// 0 when it ended, 1 when it stopped for the interpreter.
+    /// 0 when it ended, 1 when it stopped for the interpreter, `SPUN` when
+    /// VU0 waits for the EE (`Ran::Spun`).
     fn call(&mut self, func: u32, vu: &mut Vu, gif: &mut Gif, gs: &mut Gs) -> u32;
 
     /// The function-table index of the function compiled programs call for
@@ -64,6 +68,16 @@ pub enum Ran {
     /// It stopped at `vu.pc`, after `vu.run_n` instructions: the
     /// interpreter goes on.
     Stopped,
+    /// VU0's waits for the EE in a loop that changes nothing (`vu::spins`),
+    /// at `vu.pc`: it pauses.
+    Spun,
+}
+
+/// PCs, a bit each (VU0's: a program goes on after a pause there alone).
+pub type Pcs = [u64; 8];
+
+pub fn holds(pcs: &Pcs, pc: u32) -> bool {
+    pcs.get(pc as usize / 64).is_some_and(|w| w >> (pc % 64) & 1 != 0)
 }
 
 struct Program {
@@ -74,6 +88,8 @@ struct Program {
     /// besides its start (where jumps through registers went).
     starts: Vec<u32>,
     entries: Vec<u32>,
+    /// `starts`, for a paused program to go on at (`VuJit::places`).
+    pcs: Pcs,
     /// The micro memory generation it was last found the same at.
     generation: u64,
 }
@@ -109,6 +125,8 @@ pub struct VuJit {
     /// The `Vu::exact_adds` and `Vu::exact_divider` its programs were
     /// compiled for.
     exact: (bool, bool),
+    /// See `LOST`.
+    lost: u32,
     pub stats: Stats,
 }
 
@@ -118,13 +136,14 @@ impl VuJit {
             backend,
             starts: HashMap::new(),
             exact: (false, false),
+            lost: 0,
             stats: Stats::default(),
         }
     }
 
-    /// Runs the program at `vu.pc` compiled, if it is (compiling it when
-    /// it is hot): None when the interpreter runs it.
-    pub fn run(&mut self, vu: &mut Vu, gif: &mut Gif, gs: &mut Gs) -> Option<Ran> {
+    /// The program from `pc` as micro memory has it now, if it is compiled:
+    /// put first of its versions (it is checked first next time).
+    fn find(&mut self, pc: u32, vu: &Vu) -> bool {
         if (vu.exact_adds, vu.exact_divider) != self.exact {
             // Another game: its programs compiled again.
             for (_, start) in self.starts.drain() {
@@ -134,9 +153,10 @@ impl VuJit {
             }
             self.exact = (vu.exact_adds, vu.exact_divider);
         }
-        let pc = vu.pc;
         let generation = vu.micro_gen;
-        let start = self.starts.entry(pc).or_default();
+        let Some(start) = self.starts.get_mut(&pc) else {
+            return false;
+        };
         let found = start.programs.iter_mut().position(|p| {
             if p.generation == generation {
                 return true;
@@ -147,63 +167,110 @@ impl VuJit {
             }
             same
         });
-        if let Some(k) = found {
-            // The most recent first: it is checked first next time.
-            if k != 0 {
-                let p = start.programs.remove(k);
-                start.programs.insert(0, p);
+        if let Some(k) = found
+            && k != 0
+        {
+            let p = start.programs.remove(k);
+            start.programs.insert(0, p);
+        }
+        found.is_some()
+    }
+
+    /// Where VU0's paused program (`vu.start`'s) may go on compiled: the
+    /// PCs of its blocks (None: it is not compiled).
+    pub(crate) fn places(&mut self, start: u32, vu: &Vu) -> Option<Pcs> {
+        self.find(start, vu).then(|| self.starts[&start].programs[0].pcs)
+    }
+
+    /// VU0's paused program went on without coming to a block (compiled,
+    /// or its start not known: a state loaded): now and then, one is
+    /// compiled from where it is. Whether one was: that is its start then.
+    pub(crate) fn lost(&mut self, vu: &Vu) -> bool {
+        self.lost += 1;
+        if self.lost < LOST {
+            return false;
+        }
+        self.lost = 0;
+        !self.find(vu.pc, vu) && self.compile(vu.pc, vu)
+    }
+
+    /// Runs the program from `start`, found (`find`), at `vu.pc`: from its
+    /// instruction `vu.run_n`, to `vu.run_limit` at most.
+    pub(crate) fn call(&mut self, start: u32, vu: &mut Vu, gif: &mut Gif, gs: &mut Gs) -> Ran {
+        self.lost = 0;
+        let programs = &mut self.starts.get_mut(&start).expect("a program found").programs;
+        let from = vu.run_n;
+        let ran = self.backend.call(programs[0].func, vu, gif, gs);
+        let n = u64::from(vu.run_n - from);
+        vu.steps += n;
+        self.stats.runs += 1;
+        self.stats.instructions += n;
+        if ran == 0 {
+            return Ran::Ended;
+        }
+        if ran == compile::SPUN as u32 {
+            return Ran::Spun;
+        }
+        self.stats.stopped += 1;
+        // Stopped where no block starts (a jump through a register,
+        // to a PC found at run time): compiled again with a block
+        // there, for the next run.
+        let p = &programs[0];
+        let at = vu.pc;
+        if !p.starts.contains(&at) && p.entries.len() < ENTRIES {
+            let mut entries = p.entries.clone();
+            entries.push(at);
+            let qwords = (vu.data.len() / 16) as u32;
+            if let Some(c) = compile(
+                &vu.micro,
+                start,
+                &entries,
+                qwords,
+                [self.backend.helper_index(), self.backend.quotient_index()],
+                self.exact.0,
+                self.exact.1,
+            ) && let Some(func) = self.backend.install(&c.module)
+            {
+                self.stats.compiled += 1;
+                let old = std::mem::replace(
+                    &mut programs[0],
+                    Program {
+                        func,
+                        words: c.words,
+                        pcs: pcs(&c.starts),
+                        starts: c.starts,
+                        entries,
+                        generation: vu.micro_gen,
+                    },
+                );
+                self.backend.release(old.func);
             }
-            let func = start.programs[0].func;
-            vu.run_n = 0;
-            let ended = self.backend.call(func, vu, gif, gs) == 0;
-            vu.steps += u64::from(vu.run_n);
-            self.stats.runs += 1;
-            self.stats.instructions += u64::from(vu.run_n);
-            if ended {
-                return Some(Ran::Ended);
-            }
-            self.stats.stopped += 1;
-            // Stopped where no block starts (a jump through a register,
-            // to a PC found at run time): compiled again with a block
-            // there, for the next run.
-            let p = &start.programs[0];
-            let at = vu.pc;
-            if !p.starts.contains(&at) && p.entries.len() < ENTRIES {
-                let mut entries = p.entries.clone();
-                entries.push(at);
-                let qwords = (vu.data.len() / 16) as u32;
-                if let Some(c) = compile(
-                    &vu.micro,
-                    pc,
-                    &entries,
-                    qwords,
-                    [self.backend.helper_index(), self.backend.quotient_index()],
-                    self.exact.0,
-                    self.exact.1,
-                ) && let Some(func) = self.backend.install(&c.module)
-                {
-                    self.stats.compiled += 1;
-                    let old = std::mem::replace(
-                        &mut start.programs[0],
-                        Program {
-                            func,
-                            words: c.words,
-                            starts: c.starts,
-                            entries,
-                            generation,
-                        },
-                    );
-                    self.backend.release(old.func);
-                }
-            }
-            return Some(Ran::Stopped);
+        }
+        Ran::Stopped
+    }
+
+    /// Runs the program at `vu.pc` compiled, if it is (compiling it when
+    /// it is hot): None when the interpreter runs it.
+    pub fn run(&mut self, vu: &mut Vu, gif: &mut Gif, gs: &mut Gs) -> Option<Ran> {
+        let pc = vu.pc;
+        if self.find(pc, vu) {
+            (vu.run_n, vu.run_limit) = (0, MAX_STEPS as u32);
+            return Some(self.call(pc, vu, gif, gs));
         }
         self.stats.interpreted += 1;
+        let start = self.starts.entry(pc).or_default();
         start.runs += 1;
         if start.runs < HOT {
             return None;
         }
         start.runs = 0;
+        // It runs compiled the next time.
+        self.compile(pc, vu);
+        None
+    }
+
+    /// Compiles the program at `pc`: whether it could.
+    fn compile(&mut self, pc: u32, vu: &Vu) -> bool {
         let qwords = (vu.data.len() / 16) as u32;
         let Some(c) = compile(
             &vu.micro,
@@ -215,13 +282,14 @@ impl VuJit {
             self.exact.1,
         ) else {
             self.stats.failed += 1;
-            return None;
+            return false;
         };
         let Some(func) = self.backend.install(&c.module) else {
             self.stats.failed += 1;
-            return None;
+            return false;
         };
         self.stats.compiled += 1;
+        let start = self.starts.entry(pc).or_default();
         if start.programs.len() >= VERSIONS
             && let Some(old) = start.programs.pop()
         {
@@ -232,14 +300,24 @@ impl VuJit {
             Program {
                 func,
                 words: c.words,
+                pcs: pcs(&c.starts),
                 starts: c.starts,
                 entries: Vec::new(),
-                generation,
+                generation: vu.micro_gen,
             },
         );
-        // It runs compiled the next time.
-        None
+        true
     }
+}
+
+fn pcs(starts: &[u32]) -> Pcs {
+    let mut out = Pcs::default();
+    for &pc in starts {
+        if let Some(w) = out.get_mut(pc as usize / 64) {
+            *w |= 1 << (pc % 64);
+        }
+    }
+    out
 }
 
 fn word(micro: &[u8], pc: u32) -> u64 {

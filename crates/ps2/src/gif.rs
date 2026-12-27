@@ -55,6 +55,12 @@ pub struct Gif {
     /// FINISH and LABEL (for the EE).
     #[serde(skip)]
     forward: Option<crate::vu1q::Stream>,
+    /// When the GS is elsewhere: whether nothing that may write GS memory
+    /// (a primitive, a transfer's data, VU1's packets) went to it since
+    /// the copy of its memory a readback took (`Bus::readback`), so that
+    /// the next readback can be served from that copy. False at first.
+    #[serde(skip)]
+    pub(crate) memory_unchanged: bool,
 }
 
 impl Gif {
@@ -201,6 +207,7 @@ impl Gif {
                 let n = (p.nloop as usize).min(len - k);
                 p.nloop -= n as u32;
                 k += n;
+                self.memory_unchanged = false;
                 continue;
             }
             if p.nloop != 0 && p.format == 0 && !(0..p.nreg).any(|i| (p.regs >> (4 * i)) & 15 == 0xE) {
@@ -209,6 +216,7 @@ impl Gif {
                 let n = (p.nloop as usize * p.nreg as usize - p.index as usize).min(len - k);
                 Self::advance_by(p, n as u32);
                 k += n;
+                self.memory_unchanged = false;
                 continue;
             }
             self.follow(path, q(k), ad);
@@ -229,14 +237,25 @@ impl Gif {
             0 => {
                 let desc = ((p.regs >> (4 * p.index)) & 15) as u8;
                 Self::advance(p);
-                if desc == 0xE {
-                    let r = (qword >> 64) as u8;
-                    if matches!(r, reg::SIGNAL | reg::FINISH | reg::LABEL) {
-                        ad(r, qword as u64);
-                    }
+                if desc != 0xE {
+                    // A vertex's register: it may draw.
+                    self.memory_unchanged = false;
+                    return;
+                }
+                let (r, v) = ((qword >> 64) as u8, qword as u64);
+                match r {
+                    reg::SIGNAL | reg::FINISH | reg::LABEL => ad(r, v),
+                    // A readback's registers, for the GS here to ask for
+                    // its data (`Gs::local_to_host`); other transfers
+                    // write GS memory.
+                    reg::BITBLTBUF | reg::TRXPOS | reg::TRXREG => ad(r, v),
+                    reg::TRXDIR if v & 3 == 1 => ad(r, v),
+                    reg::TRXDIR | reg::XYZ2 | reg::XYZF2 | reg::XYZ3 | reg::XYZF3 => self.memory_unchanged = false,
+                    _ => {}
                 }
             }
             1 => {
+                self.memory_unchanged = false;
                 for _ in 0..2 {
                     if p.nloop == 0 {
                         break;
@@ -244,7 +263,10 @@ impl Gif {
                     Self::advance(p);
                 }
             }
-            _ => p.nloop -= 1,
+            _ => {
+                self.memory_unchanged = false;
+                p.nloop -= 1;
+            }
         }
     }
 
@@ -378,10 +400,12 @@ impl Gif {
     }
 
     /// VU1's GIF data up to its engine's batch `upto` (from `first`) goes
-    /// to the GS here (see `vu1q::rec::VU1`), when it is elsewhere.
-    pub(crate) fn forward_vu1(&mut self, first: u32, upto: u32) {
+    /// to the GS here (see `vu1q::rec::VU1`), when it is elsewhere;
+    /// `still`: none of it writes GS memory.
+    pub(crate) fn forward_vu1(&mut self, first: u32, upto: u32, still: bool) {
         if let Some(f) = self.forward.as_mut() {
             f.vu1(first, upto);
+            self.memory_unchanged &= still;
         }
     }
 

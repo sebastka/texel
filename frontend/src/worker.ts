@@ -357,6 +357,7 @@ async function start(msg: StartMessage) {
       ps2emu.setGsWorker(
         (bytes: Uint8Array) => client.send(bytes),
         () => client.read(),
+        typeof SharedArrayBuffer !== "undefined" && scope.crossOriginIsolated ? () => client.fetch() : undefined,
       );
       client.onError = (message) => post({ type: "error", message: `drawing: ${message}` });
     }

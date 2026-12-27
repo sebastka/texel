@@ -24,7 +24,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::mem::offset_of;
 
 use crate::ee::jit::wasm::{self, Code, FuncType, I32, op, uleb};
-use crate::vu::{Flags, MAX_STEPS, PendingP, PendingQ, Vu};
+use crate::vu::{Flags, PendingP, PendingQ, Vu};
 
 const V128: u8 = 0x7B;
 
@@ -170,10 +170,14 @@ const OUT: u32 = HELD + 1;
 /// The VI registers as the block loaded or wrote them (memory is written
 /// at once too), their 16 bits (VI0's unused).
 const VI_L: u32 = OUT + 1;
+/// The instruction the run may not go past (`Vu::run_limit`).
+const LIMIT: u32 = VI_L + 16;
 /// Functions' results, besides 0 (the program ended): stopped for the
 /// interpreter; and, groups' only, on to another group's block.
 const STOPPED: i32 = 1;
 const LEFT_GROUP: i32 = 2;
+/// VU0 waits for the EE (`Ran::Spun`).
+pub(super) const SPUN: i32 = 3;
 
 /// Instructions in a group of blocks, about (see `groups`).
 const GROUP: u32 = 400;
@@ -289,6 +293,9 @@ struct Block {
     start: u32,
     len: u32,
     end: End,
+    /// VU0's, ending with a branch: the targets, first and last, that make
+    /// a loop changing nothing (`vu::spins`), where the program pauses.
+    spin: Option<(u32, u32)>,
 }
 
 enum End {
@@ -379,7 +386,19 @@ fn blocks(micro: &[u8], start: u32, entries: &[u32], wrap: u32) -> Vec<Block> {
             }
         };
         total += len as usize;
-        out.push(Block { start: first, len, end });
+        let last = (first + len.max(1) - 1) & wrap;
+        let vu0 = micro.len() == 4096;
+        let spin = (0..=8)
+            .map_while(|d| last.checked_sub(d).filter(|&from| crate::vu::spins(micro, from, last)))
+            .last()
+            .filter(|_| vu0 && len >= 2)
+            .map(|from| (from, last));
+        out.push(Block {
+            start: first,
+            len,
+            end,
+            spin,
+        });
     }
     out
 }
@@ -399,7 +418,9 @@ fn needed_after(
         };
         let b = &blocks[k as usize];
         let here = (0..b.len.min(n)).fold(0, |h, j| h | flags_read(b.start + j));
-        if b.len < n {
+        if b.len < n && b.spin.is_some() {
+            HISTORY_ALL
+        } else if b.len < n {
             here | needed_after(&b.end, n - b.len, blocks, index, flags_read)
         } else {
             here
@@ -545,6 +566,7 @@ pub fn compile(
         for (at, local) in [
             (field(offset_of!(Vu, pc)), PC),
             (field(offset_of!(Vu, run_n)), N),
+            (field(offset_of!(Vu, run_limit)), LIMIT),
             (vi_before + field(offset_of!(crate::vu::ViBefore, reg)), VB_R),
             (vi_before + field(offset_of!(crate::vu::ViBefore, value)), VB_V),
         ] {
@@ -622,7 +644,9 @@ pub fn compile(
             // (`needed_after`), and those write all of it again.
             e.code
                 .local_get(N)
-                .i32_const((MAX_STEPS as u32).saturating_sub(b.len + 4) as i32)
+                .i32_const((b.len + 4) as i32)
+                .op(op::I32_ADD)
+                .local_get(LIMIT)
                 .op(op::I32_GT_U);
             e.code
                 .if_()
@@ -645,7 +669,9 @@ pub fn compile(
                 let inside = (1..=4)
                     .filter(|&j| k + j < b.len)
                     .fold(0, |h, j| h | flags_read(pc + j));
-                e.history = if k + 4 >= b.len {
+                e.history = if k + 4 >= b.len && b.spin.is_some() {
+                    HISTORY_ALL
+                } else if k + 4 >= b.len {
                     inside | needed_after(&b.end, k + 5 - b.len, &blocks, &index, &flags_read)
                 } else {
                     inside
@@ -697,7 +723,27 @@ pub fn compile(
                 e.code.local_get(N).i32_const(b.len as i32).op(op::I32_ADD).local_set(N);
             }
             e.at = 0;
+            // Taken, a branch back to a loop that changes nothing pauses VU0.
+            let spins = |t: u32| b.spin.is_some_and(|(from, to)| (from..=to).contains(&t));
             match b.end {
+                End::Goto(t) if spins(t) => {
+                    e.code.i32_const(t as i32).local_set(PC);
+                    e.code.i32_const(SPUN).local_set(OUT).br(stop);
+                }
+                End::Cond { target, next } if spins(target) => {
+                    e.code
+                        .local_get(COND)
+                        .if_()
+                        .i32_const(target as i32)
+                        .local_set(PC)
+                        .i32_const(SPUN)
+                        .local_set(OUT)
+                        .br(stop + 1)
+                        .op(op::END);
+                    if Some(next) != next_block {
+                        e.code.i32_const(next as i32).local_set(PC).br(dispatch);
+                    }
+                }
                 End::Goto(t) if t == b.start => {
                     e.code.br(0);
                 }
@@ -711,8 +757,21 @@ pub fn compile(
                         .local_get(TARGET)
                         .i32_const(wrap as i32)
                         .op(op::I32_AND)
-                        .local_set(PC)
-                        .br(dispatch);
+                        .local_set(PC);
+                    if let Some((from, to)) = b.spin {
+                        e.code
+                            .local_get(PC)
+                            .i32_const(from as i32)
+                            .op(op::I32_SUB)
+                            .i32_const((to - from + 1) as i32)
+                            .op(op::I32_LT_U)
+                            .if_()
+                            .i32_const(SPUN)
+                            .local_set(OUT)
+                            .br(stop + 1)
+                            .op(op::END);
+                    }
+                    e.code.br(dispatch);
                 }
                 End::Cond { target, next } if target == b.start || Some(next) == next_block => {
                     if target == b.start {
@@ -802,7 +861,7 @@ pub fn compile(
         (V128_LOCALS, V128),
         (PROGRAM_I32_LOCALS, I32),
         (PROGRAM_V128_LOCALS, V128),
-        (2 + 16, I32),
+        (2 + 16 + 1, I32),
     ];
     let mut funcs: Vec<(&[(u32, u8)], &Code)> = codes.iter().map(|c| (&locals[..], c)).collect();
     funcs.push((&[(1, I32)], &entry));

@@ -10,6 +10,7 @@
 // two consoles run the game from there instead, the VUs' code compiled.
 // The GS draws nothing (it would take most of the time); GFX=1 draws in
 // software. COMPILED_ONLY=1 runs only the compiled console (to measure it).
+// WASM_DIR: the wasm-bindgen output to test (default src/wasm).
 import { fstatSync, openSync, readFileSync, readSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
@@ -18,7 +19,7 @@ if (!biosPath || (discPath && !statePath)) {
   console.error("usage: node scripts/check-ps2-compiler.mjs PS2-BIOS [SECONDS] [DISC.iso STATE]");
   process.exit(2);
 }
-const dir = fileURLToPath(new URL("../src/wasm/", import.meta.url));
+const dir = process.env.WASM_DIR ? `${process.env.WASM_DIR}/` : fileURLToPath(new URL("../src/wasm/", import.meta.url));
 const mod = await import(`${dir}texel_web_ps2.js`);
 await mod.default({ module_or_path: readFileSync(`${dir}texel_web_ps2_bg.wasm`) });
 const bios = readFileSync(biosPath);

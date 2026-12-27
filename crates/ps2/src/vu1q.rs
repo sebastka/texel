@@ -66,7 +66,8 @@ mod rec {
     pub const KICK_END: u8 = 2;
     /// VU1's state: u32 n, n bytes (postcard).
     pub const STATE: u8 = 3;
-    /// The GS's SIGNAL, FINISH or LABEL written by VU1's GIF data, when
+    /// The GS's SIGNAL, FINISH or LABEL (or a readback's registers, see
+    /// `Gif::follow`) written by VU1's GIF data, when
     /// that data goes to the GS directly (`Vu1Engine::set_split`): u8 path,
     /// u8 register, u64 value.
     pub const REG: u8 = 4;
@@ -313,7 +314,8 @@ fn signal_data(words: &[u32], range: std::ops::Range<usize>) -> bool {
 /// to `vu`. Whether the GS's SIGNAL, FINISH or LABEL were among it, apart
 /// (`rec::REG`: an engine whose data goes to the GS elsewhere), on path 1.
 /// The first `applied` on path 2 were written already (`Vu1Queue::signal`).
-fn replay(records: &[u8], vu: &mut Vu, gif: &mut Gif, gs: &mut Gs, mut applied: usize) -> (bool, bool) {
+/// `still`: none of it writes GS memory.
+fn replay(records: &[u8], vu: &mut Vu, gif: &mut Gif, gs: &mut Gs, mut applied: usize, still: bool) -> (bool, bool) {
     let mut r = Reader(records);
     let mut signals = false;
     let mut t_stop = false;
@@ -333,7 +335,12 @@ fn replay(records: &[u8], vu: &mut Vu, gif: &mut Gif, gs: &mut Gs, mut applied: 
                 let path = r.u8();
                 let reg = r.u8();
                 let value = r.u64();
-                signals |= path == 0;
+                // (A readback's registers come this way too, not signals.)
+                signals |= path == 0
+                    && matches!(
+                        reg,
+                        crate::gs::reg::SIGNAL | crate::gs::reg::FINISH | crate::gs::reg::LABEL
+                    );
                 if path == 1 && applied > 0 {
                     applied -= 1;
                 } else {
@@ -342,7 +349,7 @@ fn replay(records: &[u8], vu: &mut Vu, gif: &mut Gif, gs: &mut Gs, mut applied: 
             }
             rec::VU1 => {
                 let first = r.u32();
-                gif.forward_vu1(first, r.u32());
+                gif.forward_vu1(first, r.u32(), still);
             }
             rec::T_STOP => t_stop = true,
             t => panic!("VU1 queue: unknown record {t}"),
@@ -672,7 +679,8 @@ pub struct Vu1Queue {
     /// With a backend: path 2's packets, followed in DIRECT's data as the
     /// engine's GIF does, and the GS's SIGNAL, FINISH and LABEL written there
     /// since the last sync: those not written yet here, and how many were
-    /// (`signal`).
+    /// (`signal`). Its `memory_unchanged` tells whether the work since the
+    /// last sync may write GS memory: path 2 does, or a program ran.
     path2: Gif,
     signals: Vec<(u8, u64)>,
     signaled: usize,
@@ -944,7 +952,15 @@ impl Vu1Queue {
         };
         #[cfg(not(target_arch = "wasm32"))]
         let replaying = std::time::Instant::now();
-        let (signals, t_stop) = replay(&records, vu, gif, gs, std::mem::take(&mut self.signaled));
+        let (signals, t_stop) = replay(
+            &records,
+            vu,
+            gif,
+            gs,
+            std::mem::take(&mut self.signaled),
+            self.path2.memory_unchanged,
+        );
+        self.path2.memory_unchanged = true;
         self.t_stopped |= t_stop;
         self.signals.clear();
         self.unforeseen |= signals && !self.signal_data;
@@ -994,6 +1010,13 @@ impl Vu1Queue {
         true
     }
 
+    /// Whether path 2's data queued writes a transfer's registers, not
+    /// written yet here (`signal`): path 3's must not go before them.
+    pub fn transfer_queued(&self) -> bool {
+        use crate::gs::reg::{BITBLTBUF, TRXDIR};
+        self.signals.iter().any(|&(r, _)| (BITBLTBUF..=TRXDIR).contains(&r))
+    }
+
     /// What comes next on the GIF's path 3 goes after what is queued:
     /// where the GS gets VU1's data directly, only its place is needed, not
     /// its end. Else (false), the caller runs it.
@@ -1003,7 +1026,8 @@ impl Vu1Queue {
         }
         self.send();
         if let Some((first, upto)) = self.backend.as_mut().and_then(|b| b.place()) {
-            gif.forward_vu1(first, upto);
+            gif.forward_vu1(first, upto, self.path2.memory_unchanged);
+            self.path2.memory_unchanged = true;
         }
         true
     }
@@ -1046,6 +1070,7 @@ impl Feed<'_> {
     /// The EE starts a program (CMSAR1).
     pub fn start_at(&mut self, pc: u32) {
         self.q.stats.starts += 1;
+        self.q.path2.memory_unchanged = false;
         if self.q.backend.is_some() {
             self.q.enc_start(Some(pc), None, None);
         } else {
@@ -1133,6 +1158,7 @@ impl VuSink for Feed<'_> {
 
     fn start(&mut self, pc: Option<u32>, itop: u16, top: Option<u16>) {
         self.q.stats.starts += 1;
+        self.q.path2.memory_unchanged = false;
         if self.q.backend.is_none() {
             self.q.begin();
             self.q.here(self.vu).start(pc, itop, top);
@@ -1158,8 +1184,11 @@ impl VuSink for Feed<'_> {
             }
         } else {
             let signals = &mut self.q.signals;
-            self.q.path2.follow_words(1, words, &mut |r, v| signals.push((r, v)));
-            self.q.direct_signals |= self.q.signals.iter().any(|&(r, _)| r == 0x60);
+            let seen = &mut self.q.direct_signals;
+            self.q.path2.follow_words(1, words, &mut |r, v| {
+                *seen |= r == 0x60;
+                signals.push((r, v));
+            });
         }
     }
 

@@ -26,8 +26,13 @@ if (!statePath) {
 }
 const src = fileURLToPath(new URL("../src/", import.meta.url));
 // The session as the page's bundle has it (its imports are types only).
-const code = (await transformWithOxc(readFileSync(`${src}netplay.ts`, "utf8"), "netplay.ts", { lang: "ts" })).code;
-const { Session, SOUND_RATE } = await import(`data:text/javascript;base64,${Buffer.from(code).toString("base64")}`);
+// (With the modules it imports: `load` gives each as a data URL.)
+async function load(name) {
+  let { code } = await transformWithOxc(readFileSync(`${src}${name}.ts`, "utf8"), `${name}.ts`, { lang: "ts" });
+  for (const [, from] of [...code.matchAll(/from "\.\/([\w-]+)"/g)]) code = code.replace(`from "./${from}"`, `from "${await load(from)}"`);
+  return `data:text/javascript;base64,${Buffer.from(code).toString("base64")}`;
+}
+const { Session, SOUND_RATE } = await import(await load("netplay"));
 const mod = await import(`${src}wasm/texel_web_ps2.js`);
 await mod.default({ module_or_path: readFileSync(`${src}wasm/texel_web_ps2_bg.wasm`) });
 const bios = readFileSync(biosPath);

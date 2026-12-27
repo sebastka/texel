@@ -120,8 +120,9 @@ const STATE_MAGIC: &[u8; 8] = b"TEXELPS2";
 /// Format 14: the memory cards' sides of the conversation after the
 /// rest (`MemoryCard::session`): a machine given the state went on
 /// differently from a card's last command (netplay members fell out of
-/// step).
-const STATE_VERSION: u32 = 14;
+/// step). Format 15: VU0's pace after them (`vu::Pace`): how far it is
+/// ahead of the EE, which waits for it, was lost with a state.
+const STATE_VERSION: u32 = 15;
 
 #[derive(serde::Serialize)]
 struct StateRef<'a> {
@@ -227,6 +228,7 @@ impl Ps2 {
             .each_ref()
             .map(|c| c.as_ref().map(|c| c.session()));
         core = postcard::to_extend(&cards, core).expect("serialising to memory cannot fail");
+        core = postcard::to_extend(&self.bus.vu0.pace(), core).expect("serialising to memory cannot fail");
         core.extend_from_slice(&fnv1a(&self.bus.bios).to_le_bytes());
         core
     }
@@ -318,7 +320,7 @@ impl Ps2 {
             // Format 5: VU0's paused program.
             if !more.is_empty() {
                 let (paused, more) = postcard::take_from_bytes(more).map_err(|e| e.to_string())?;
-                new.bus.vu0.paused = paused;
+                new.bus.vu0.set_paused(paused);
                 // Format 6: SIF0's padding.
                 if !more.is_empty() {
                     let (padding, more) = postcard::take_from_bytes(more).map_err(|e| e.to_string())?;
@@ -361,14 +363,22 @@ impl Ps2 {
                                             // Format 13: the microphones'
                                             // samples not taken yet.
                                             if version >= 13 {
-                                                let (side, more): (Option<usbmic::HostSide>, _) =
+                                                let (side, rest_of_mic): (Option<usbmic::HostSide>, _) =
                                                     postcard::take_from_bytes(mic).map_err(|e| e.to_string())?;
                                                 if let (Some(side), Some(m)) = (side, new.bus.iop.usb.microphones()) {
                                                     m.set_host_side(side);
                                                 }
                                                 // Format 14: the cards' conversations.
                                                 if version >= 14 {
-                                                    cards = postcard::from_bytes(more).map_err(|e| e.to_string())?;
+                                                    let more;
+                                                    (cards, more) = postcard::take_from_bytes(rest_of_mic)
+                                                        .map_err(|e| e.to_string())?;
+                                                    // Format 15: VU0's pace.
+                                                    if version >= 15 {
+                                                        let pace =
+                                                            postcard::from_bytes(more).map_err(|e| e.to_string())?;
+                                                        new.bus.vu0.set_pace(pace);
+                                                    }
                                                 }
                                             }
                                         }
@@ -1212,7 +1222,7 @@ mod tests {
     #[test]
     fn states_keep_vu0_paused() {
         let mut ps2 = Ps2::new(&counting_bios());
-        ps2.bus.vu0.paused = Some((4_000_000, true));
+        ps2.bus.vu0.set_paused(Some((4_000_000, true)));
         let state = ps2.save_state();
         let mut other = Ps2::new(&counting_bios());
         other.load_state(&state).unwrap();
@@ -1260,11 +1270,44 @@ mod tests {
         assert_eq!(other.bus.iop.dma.sif0_padding(), (0, [0; 4], [0; 4], 0));
     }
 
-    /// The machine as format 12 saved it: without the microphones' host
-    /// side (format 13, before the BIOS's hash).
+    /// The machine as format 14 saved it: without VU0's pace (before the
+    /// BIOS's hash).
+    fn core_before_format_15(ps2: &Ps2) -> Vec<u8> {
+        let mut core = ps2.save_core();
+        let n = postcard::to_stdvec(&ps2.bus.vu0.pace()).unwrap().len();
+        core.drain(core.len() - 8 - n..core.len() - 8);
+        core
+    }
+
+    /// VU0's pace comes back with the state (format 15); a state of format
+    /// 14 loads with VU0 abreast of the EE.
+    #[test]
+    fn states_keep_vu0s_pace() {
+        let mut ps2 = Ps2::new(&counting_bios());
+        // A program of 21 instructions, the EE not having caught up.
+        for k in 0..21 {
+            let e = if k == 19 { 1u32 << 30 } else { 0 };
+            ps2.bus.vu0.micro[8 * k + 4..8 * k + 8].copy_from_slice(&(e | 0x2FF).to_le_bytes());
+            ps2.bus.vu0.micro[8 * k..8 * k + 4].copy_from_slice(&0x8000_033Cu32.to_le_bytes());
+        }
+        let bus = &mut ps2.bus;
+        bus.vu0.run(0, &mut bus.gif, &mut bus.gs);
+        let mut other = Ps2::new(&counting_bios());
+        other.load_state(&ps2.save_state()).unwrap();
+        assert_eq!(other.bus.vu0.pace(), ps2.bus.vu0.pace());
+        assert_eq!(other.bus.vu0.apart, 2);
+        assert_eq!(other.bus.vu0.take_lag(), 21);
+
+        let core = core_before_format_15(&ps2);
+        let mut v14 = Ps2::pack_state(&core, &ps2.bus.gs.mem.words, ps2.bus.gs.clut());
+        v14[8..12].copy_from_slice(&14u32.to_le_bytes());
+        other.load_state(&v14).unwrap();
+        assert_eq!(other.bus.vu0.take_lag(), 0);
+    }
+
     /// The machine as format 13 saved it: without the cards' conversations.
     fn core_before_format_14(ps2: &Ps2) -> Vec<u8> {
-        let mut core = ps2.save_core();
+        let mut core = core_before_format_15(ps2);
         let cards = ps2
             .bus
             .iop
@@ -1277,6 +1320,8 @@ mod tests {
         core
     }
 
+    /// The machine as format 12 saved it: without the microphones' host
+    /// side (format 13) either.
     fn core_before_format_13(ps2: &Ps2) -> Vec<u8> {
         let mut core = core_before_format_14(ps2);
         let mic = ps2.bus.iop.usb.microphones_ref().map(usbmic::Microphones::host_side);

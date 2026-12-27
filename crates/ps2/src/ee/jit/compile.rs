@@ -460,6 +460,11 @@ struct Gen {
     /// The registers whose local has their value (a bit each). Memory has
     /// it too, always: what is kept is never to be written back.
     held: u32,
+    /// Whether VU0 is known to be done and the EE caught up with it
+    /// (`Vu::apart` 0): an instruction that waits for it ran since the last
+    /// label, none that starts a program after (`helpers::exec` stops the
+    /// block otherwise).
+    vu0_done: bool,
     /// Where the EE goes after the branch being compiled.
     dest: Dest,
     /// The scopes open for jumps within the block (`Scope`): how many
@@ -603,6 +608,9 @@ impl Gen {
         self.code.op(op::RETURN).op(op::END);
         // It may have written any register.
         self.held = 0;
+        if i >> 26 == 0x12 {
+            self.vu0_done = !super::super::starts_vu0(i) && (self.vu0_done || super::super::waits_for_vu0(i));
+        }
     }
 
     /// Pushes how many cycles are left after `ran` of the block's.
@@ -1455,12 +1463,65 @@ impl Gen {
             || self.multiply(i, pc, index, slot)
             || self.status(i, pc, index, slot)
             || self.cause(i, pc, index, slot)
+            || self.vu0(i, pc, index, slot)
             || self.native(i)
             || (i >> 26 == 0x1C && self.mmi(i))
         {
             self.natives += 1;
         } else {
             self.exec(i, pc, index, slot);
+            self.charge(i);
+        }
+    }
+
+    /// Compiles the COP2 instructions `native` does, for when VU0 has
+    /// nothing to wait for (`Vu::apart`: a paused program goes on with any
+    /// of them, the EE's time catches up with VU0's at those that wait);
+    /// else the interpreter's. False if `i` is not one.
+    fn vu0(&mut self, i: u32, pc: u32, index: u32, slot: bool) -> bool {
+        let rs = (i >> 21) & 31;
+        if i >> 26 != 0x12
+            || !(matches!(rs, 0x01 | 0x05)
+                || rs & 0x10 != 0 && macro_upper(&mut Code::default(), i, VU0, self.places.exact))
+        {
+            return false;
+        }
+        if rs == 0x05 {
+            // Read before the paths part, as both leave it.
+            self.hold((i >> 16) & 31);
+        }
+        if self.vu0_done {
+            return self.native(i);
+        }
+        let apart = offset_of!(crate::bus::Bus, vu0) + offset_of!(crate::vu::Vu, apart);
+        self.code.local_get(BUS).mem(op::I32_LOAD, 2, field(apart));
+        if !super::super::waits_for_vu0(i) {
+            self.code.i32_const(1).op(op::I32_AND);
+        }
+        self.code.op(op::I32_EQZ).hint(true).if_();
+        let native = self.native(i);
+        debug_assert!(native, "a COP2 instruction known");
+        let held = self.held;
+        self.code.op(op::ELSE);
+        self.exec(i, pc, index, slot);
+        self.charge(i);
+        self.code.op(op::END);
+        // (The interpreter writes no other register than `native` does.)
+        self.held = held;
+        self.vu0_done = super::super::waits_for_vu0(i);
+        true
+    }
+
+    /// After `exec` of a COP2 instruction that waits for VU0: what it stalled
+    /// goes off the cycles left (`Ee::charged`).
+    fn charge(&mut self, i: u32) {
+        if i >> 26 == 0x12 && super::super::waits_for_vu0(i) {
+            self.code
+                .local_get(LEFT)
+                .local_get(EE)
+                .mem(op::I32_LOAD, 2, field(offset_of!(Ee, charged)))
+                .op(op::I32_SUB)
+                .local_set(LEFT);
         }
     }
 
@@ -2457,6 +2518,7 @@ pub fn compile(src: &Source, exec: u32, places: Places) -> Option<Compiled> {
         gprs: if vu0 { RES_F + 1 } else { PLAIN },
         kept: Vec::new(),
         held: 0,
+        vu0_done: false,
         dest: Dest::Local,
         depth: 0,
     };
@@ -2488,6 +2550,7 @@ pub fn compile(src: &Source, exec: u32, places: Places) -> Option<Compiled> {
                 ran = 0;
             }
             g.held = 0;
+            g.vu0_done = false;
         }
         while open.last().is_some_and(|s| s.end == k) {
             g.code.op(op::END);
@@ -2595,7 +2658,7 @@ pub fn compile(src: &Source, exec: u32, places: Places) -> Option<Compiled> {
             } => {
                 // Taken: the delay slot, then out. Not taken: the slot is
                 // skipped (and takes no time), and the block goes on.
-                let held = g.held;
+                let (held, vu0_done) = (g.held, g.vu0_done);
                 g.dest = Dest::Const(target);
                 g.code.local_get(COND).if_();
                 g.instruction(slot, pc + 4, to_slot, true);
@@ -2604,7 +2667,7 @@ pub fn compile(src: &Source, exec: u32, places: Places) -> Option<Compiled> {
                     None => g.land(target, after, both, g.depth + 1),
                 }
                 g.code.op(op::END);
-                g.held = held;
+                (g.held, g.vu0_done) = (held, vu0_done);
                 ran = to_slot;
             }
             Branch::If { target, .. } => {

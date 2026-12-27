@@ -263,7 +263,17 @@ pub struct Bus {
     /// there, or pointing there: (TADR, tag), the first 4096.
     #[serde(skip)]
     pub tag_watch: Option<TagWatch>,
+    /// With the GS elsewhere: draws what the GIF forwards so far, then
+    /// copies the GS memory (false: it could not), waiting for it.
+    #[serde(skip)]
+    pub fetch_vram: Option<FetchVram>,
+    /// The copy the last readback took (see `readback`).
+    #[serde(skip)]
+    vram_copy: Option<crate::gs::mem::Memory>,
 }
+
+/// See `Bus::fetch_vram`: the GIF, the GS (its display registers), the copy.
+pub type FetchVram = Box<dyn FnMut(&mut Gif, &Gs, &mut [u32]) -> bool>;
 
 impl Bus {
     /// After a save state was read into `self`: takes what states leave out
@@ -275,6 +285,7 @@ impl Bus {
         self.iop.transplant(&mut old.iop);
         self.gs.rendering = old.gs.rendering;
         self.gif.set_forward(old.gif.forwards());
+        self.fetch_vram = old.fetch_vram.take();
         // The disc stays, and with it how the VUs add.
         self.vu0.exact_adds = old.vu0.exact_adds;
         self.vu1.exact_adds = old.vu1.exact_adds;
@@ -333,6 +344,8 @@ impl Bus {
             ipu_sources: None,
             ipu_watch: Vec::new(),
             store_pc: 0,
+            fetch_vram: None,
+            vram_copy: None,
             value_watch: None,
             path3_seen: false,
             signal_late: 0,
@@ -711,6 +724,7 @@ impl Bus {
             // VIF1's FIFO towards the EE: a readback's data (`Gs::local_to_host`).
             0x1000_5000..0x1000_5010 if width == 16 => {
                 self.sync_vu1(Why::Gs);
+                self.readback();
                 self.gs.read_download().unwrap_or(0)
             }
             // The IPU's output FIFO.
@@ -1455,11 +1469,11 @@ impl Bus {
         }
         // VIF1 towards memory: a readback's data from the GS
         // (`Gs::local_to_host`), in normal mode. Past its end (or with none:
-        // the GPU's rendering has no readback, see DEFERRED.md) memory stays
-        // as it was, as before readbacks: the console's transfer would wait
-        // for data that never comes.
+        // the GPU's rendering without `fetch_vram`) memory stays as it was:
+        // the console's transfer would wait for data that never comes.
         if ch == 1 && self.reg(base) & 1 == 0 {
             self.sync_vu1(Why::Gs);
+            self.readback();
             let (mut madr, qwc) = (self.reg(base + MADR), self.qwc(base));
             let pc = std::mem::replace(&mut self.store_pc, 0xDA00_0001);
             for _ in 0..qwc {
@@ -1833,7 +1847,8 @@ impl Bus {
     /// be known already (`Vu1Queue::signal`), or their interrupts be masked
     /// (what reads them otherwise syncs first) and path 3 not write them too.
     fn path3(&mut self, q: u128) {
-        let hidden = self.vu1q.signal(&mut self.gs) || (self.signals_masked() && !self.gif.signals(2, q));
+        let hidden = self.vu1q.signal(&mut self.gs)
+            || (self.signals_masked() && !self.gif.signals(2, q) && !self.vu1q.transfer_queued());
         if !(hidden && self.vu1q.place(&mut self.gif)) {
             self.sync_vu1(Why::Gif);
         }
@@ -1857,6 +1872,27 @@ impl Bus {
     fn signals_masked(&self) -> bool {
         const MASKED: u64 = 1 << 8 | 1 << 9;
         self.gs.privileged.imr & MASKED == MASKED
+    }
+
+    /// The data of a local to host transfer, before it is read, when the GS
+    /// memory is the GPU's: from the copy the last readback took, or a new
+    /// one when something may have written GS memory since (a game reads
+    /// its picture back in strips, a transfer each).
+    fn readback(&mut self) {
+        if !self.gs.download_wanted() {
+            return;
+        }
+        if let Some(fetch) = self.fetch_vram.as_mut()
+            && !(self.gif.memory_unchanged && self.vram_copy.is_some())
+        {
+            let copy = self.vram_copy.get_or_insert_with(Default::default);
+            if fetch(&mut self.gif, &self.gs, &mut copy.words) {
+                self.gif.memory_unchanged = true;
+            } else {
+                self.vram_copy = None;
+            }
+        }
+        self.gs.serve_download(self.vram_copy.as_ref());
     }
 
     /// Runs VU1's queued work (see `vu1q`): before anything reads or
@@ -1957,6 +1993,76 @@ mod tests {
         assert_ne!(bus.read32(VIF1_STAT) & (1 << 11), 0);
         bus.write32(VIF1_FBRST, 1 << 3);
         assert_eq!(bus.read32(VIF1_STAT) & (1 << 11), 0);
+    }
+
+    /// A readback with the GS elsewhere (`fetch_vram`): the data comes from
+    /// a copy of its memory, taken again only once something else was sent
+    /// there (Going Commando's menu reads its picture back in 52 strips).
+    #[test]
+    fn readback_from_the_gs_elsewhere() {
+        use crate::gs::{mem::psm, reg};
+        use std::{cell::RefCell, rc::Rc};
+        let mut bus = Bus::new(&[]);
+        bus.gs.rendering = crate::gs::Rendering::Record;
+        bus.gif.set_forward(true);
+        let fetches = Rc::new(RefCell::new(0));
+        let count = fetches.clone();
+        let mut there = (Gif::default(), Gs::default());
+        bus.fetch_vram = Some(Box::new(move |gif, _, to| {
+            let mut stream = Vec::new();
+            gif.forward_to(&mut stream);
+            crate::vu1q::replay_forwarded(&stream, &mut there.0, &mut there.1, &mut |_, _| Err("no VU1".into()))
+                .expect("a stream");
+            to.copy_from_slice(&there.1.mem.words);
+            *count.borrow_mut() += 1;
+            true
+        }));
+        let registers = |bus: &mut Bus, regs: &[(u8, u64)]| {
+            // A PACKED tag, A+D each.
+            bus.gif
+                .write(2, 0xE << 64 | 1 << 60 | 1 << 15 | regs.len() as u128, &mut bus.gs);
+            for &(r, v) in regs {
+                bus.gif.write(2, u128::from(r) << 64 | u128::from(v), &mut bus.gs);
+            }
+        };
+        let data = 0x4444_4444_3333_3333_2222_2222_1111_1111u128;
+        let upload = |bus: &mut Bus, data: u128| {
+            registers(
+                bus,
+                &[
+                    (reg::BITBLTBUF, 1 << 48 | u64::from(psm::CT32) << 56),
+                    (reg::TRXPOS, 2 << 32 | 3 << 48),
+                    (reg::TRXREG, 4 | 1 << 32),
+                    (reg::TRXDIR, 0),
+                ],
+            );
+            // An IMAGE tag, one quadword.
+            bus.gif.write(2, 2 << 58 | 1 << 15 | 1, &mut bus.gs);
+            bus.gif.write(2, data, &mut bus.gs);
+        };
+        let back = |bus: &mut Bus, x: u64| {
+            registers(
+                bus,
+                &[
+                    (reg::BITBLTBUF, 1 << 16 | u64::from(psm::CT32) << 24),
+                    (reg::TRXPOS, x | 3 << 16),
+                    (reg::TRXREG, 4 | 1 << 32),
+                    (reg::TRXDIR, 1),
+                ],
+            );
+            // VIF1's channel, towards memory.
+            bus.write32(0x1000_9010, 0x1000);
+            bus.write32(0x1000_9020, 1);
+            bus.write32(0x1000_9000, 0x100);
+            bus.read128(0x1000)
+        };
+        upload(&mut bus, data);
+        assert_eq!(back(&mut bus, 2), data);
+        assert_eq!(back(&mut bus, 4), data >> 64);
+        assert_eq!(*fetches.borrow(), 1);
+        upload(&mut bus, !data);
+        assert_eq!(back(&mut bus, 2), !data);
+        assert_eq!(*fetches.borrow(), 2);
     }
 
     /// PAL timing once the game sets the CRTC's SYNCV for it (625

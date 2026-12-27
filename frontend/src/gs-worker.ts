@@ -22,6 +22,9 @@ export type ToGs =
   | { type: "present"; width: number; height: number; smooth: boolean }
   /** GS memory and the CLUT wanted (a save state). */
   | { type: "read"; id: number }
+  /** GS memory wanted at once (a game reads it back): into `shared`, whose
+   * first word then says so (1, or 2 when it failed). */
+  | { type: "fetch"; shared: SharedArrayBuffer }
   /** VU1's worker sends its GIF data here directly, through this pipe
    * (vu1-pipe.ts's `Vu1Data`). */
   | { type: "vu1"; data: SharedArrayBuffer }
@@ -102,6 +105,28 @@ function handle(msg: ToGs) {
           post({ type: "state", id, data }, [data]);
         })
         .catch((err: unknown) => post({ type: "state", id, data: null, message: String(err) }));
+      break;
+    }
+    case "fetch": {
+      const flag = new Int32Array(msg.shared, 0, 1);
+      const answer = (value: number) => {
+        Atomics.store(flag, 0, value);
+        Atomics.notify(flag, 0);
+      };
+      if (!gs) {
+        answer(2);
+        break;
+      }
+      const to = new Uint8Array(msg.shared, 8);
+      (gs.readMemory() as Promise<Uint8Array>)
+        .then((bytes) => {
+          to.set(bytes);
+          answer(1);
+        })
+        .catch((err: unknown) => {
+          answer(2);
+          post({ type: "error", message: `GS memory not read back: ${String(err)}` });
+        });
       break;
     }
     case "paint":

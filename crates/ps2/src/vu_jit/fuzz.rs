@@ -357,6 +357,7 @@ pub fn diff(a: &Vu, b: &Vu) -> Option<String> {
     field!(cycle);
     field!(steps);
     field!(runaways);
+    field!(paused);
     for k in 1..32 {
         if a.vf_ready[k] != b.vf_ready[k] || a.vf_mask[k] != b.vf_mask[k] {
             out.push(format!(

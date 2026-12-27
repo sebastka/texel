@@ -46,6 +46,10 @@ const UNFENCED: u32 = 3;
 /// lands (`Ee::run`): more than most blocks have.
 pub(super) const EXTRA: u64 = 80;
 
+/// Cycles a block needs left to go on after a stall for VU0, at least: more
+/// than a segment's take (`compile::SEGMENT`; it checks again after).
+const STALL_ROOM: u64 = 192;
+
 /// Runs a block before compiling it this many times.
 const HOT: u32 = 2;
 
@@ -405,7 +409,7 @@ impl Ee {
         // for want of time (each such place would get a block of its own,
         // the rest of one that is there already), nor a slice that landed
         // nowhere.
-        let mut natural = self.jumped();
+        let mut natural = self.jumped() | std::mem::take(&mut self.after_stall);
         while left > extra || (left > 0 && !self.landed()) {
             if self.idling() || std::mem::take(&mut self.polling) {
                 // No block goes on with the idle loop: time passes here.
@@ -457,12 +461,14 @@ impl Ee {
                 jit.stats.in_blocks += u64::from(n);
                 left -= u64::from(n);
                 natural = left > SEGMENT as u64;
+                self.take_stall(&mut left, &mut over, &mut natural);
                 continue;
             }
             if natural && let Some(n) = self.run_block(&mut jit, bus, left) {
                 jit.stats.in_blocks += u64::from(n);
                 left -= u64::from(n);
                 natural = left > SEGMENT as u64;
+                self.take_stall(&mut left, &mut over, &mut natural);
             } else {
                 left = self.step_within(bus, left, &mut over);
                 jit.stats.interpreted += 1;
@@ -472,6 +478,19 @@ impl Ee {
         self.jit = Some(jit);
         self.rest();
         extra - left + over
+    }
+
+    /// After a block that stopped where it stalled for VU0 (`stalled`): the
+    /// stall counts as `step_within` counts it, and another block may go on
+    /// from there.
+    fn take_stall(&mut self, left: &mut u64, over: &mut u64, natural: &mut bool) {
+        if self.stalled != 0 {
+            let took = std::mem::take(&mut self.stalled);
+            *over += took.saturating_sub(*left);
+            *left = left.saturating_sub(took);
+            *natural = true;
+            self.after_stall = *left == 0;
+        }
     }
 
     /// Runs an instruction with `left` cycles to go: those left after it.
@@ -643,7 +662,8 @@ impl Ee {
 }
 
 pub mod helpers {
-    use super::super::{Ee, NOWHERE};
+    use super::super::{Ee, NOWHERE, starts_vu0, waits_for_vu0};
+    use super::STALL_ROOM;
     use crate::bus::Bus;
 
     /// Runs one instruction of a compiled block through the interpreter:
@@ -659,9 +679,28 @@ pub mod helpers {
         ee.current_pc = pc;
         ee.in_delay = flags & 1 != 0;
         ee.delay_pending = false;
+        let (stalls, apart) = (ee.vu0_stall, bus.vu0.apart);
         ee.execute(instr, bus);
-        let stop =
+        let mut stop =
             ee.pc != p || ee.next_pc != n || ee.delay_pending || ee.polling || ee.pending_di || bus.code_written();
+        // VU0 at work where the block's code takes it to be done
+        // (`Gen::vu0_done`): one still paused after an instruction that
+        // waits for it, or started by a store (VIF0).
+        if bus.vu0.apart != 0 && !starts_vu0(instr) && (apart == 0 || instr >> 26 == 0x12 && waits_for_vu0(instr)) {
+            stop = true;
+        }
+        // Stalled for VU0: those cycles (counted already) are the slice's.
+        let stall = ee.vu0_stall - stalls;
+        ee.charged = 0;
+        if stall != 0 {
+            if !stop && stall + STALL_ROOM < u64::from(flags >> 1) {
+                ee.charged = stall as u32;
+                ee.counted += stall as u32;
+            } else {
+                ee.stalled = stall;
+                stop = true;
+            }
+        }
         if !stop {
             // As `call_block` left them.
             (ee.current_pc, ee.in_delay) = (NOWHERE, true);

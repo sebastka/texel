@@ -106,6 +106,18 @@ pub struct Ee {
     pub(crate) debt: u64,
     /// Instructions of the running compiled block already counted.
     counted: u32,
+    /// What the last instruction a block left to the interpreter stalled for
+    /// VU0 (`cop2_op`): `charged`, for the block to take off the cycles it
+    /// has left; or, when they would not do, `stalled`, for `run_slice`, the
+    /// block stopping there (`jit::helpers::exec`).
+    #[serde(skip)]
+    charged: u32,
+    #[serde(skip)]
+    stalled: u64,
+    /// The EE is where a block stopped for a stall: a block may start there,
+    /// in the next slice too (games stall at a few places, again and again).
+    #[serde(skip)]
+    after_stall: bool,
     /// The instructions left when compiled code was called (`jit`).
     #[serde(skip)]
     block_left: u32,
@@ -200,6 +212,18 @@ fn sext16(v: u16) -> u64 {
 /// See `Ee::arg_log`: (ra, a0, a1, a2, a3), and how many times.
 pub type ArgLog = std::collections::BTreeMap<[u32; 5], u64>;
 
+/// Whether an instruction starts a VU0 program: VCALLMS, VCALLMSR.
+pub(crate) fn starts_vu0(i: u32) -> bool {
+    i >> 26 == 0x12 && (i >> 25) & 1 != 0 && matches!(i & 0x3F, 0x38 | 0x39)
+}
+
+/// Whether a COP2 instruction waits for VU0's program to end: the macro
+/// instructions, and the moves with their interlock bit.
+pub(crate) fn waits_for_vu0(i: u32) -> bool {
+    let rs = (i >> 21) & 31;
+    rs & 0x10 != 0 || (matches!(rs, 0x01 | 0x02 | 0x05 | 0x06) && i & 1 != 0)
+}
+
 impl Ee {
     pub fn new() -> Self {
         Self {
@@ -227,6 +251,9 @@ impl Ee {
             jit: None,
             debt: 0,
             counted: 0,
+            charged: 0,
+            stalled: 0,
+            after_stall: false,
             block_left: 0,
             chain: 0,
             fence: 0,
@@ -1063,7 +1090,7 @@ impl Ee {
         // VU0 running (a paused program): macro instructions, and moves
         // with their interlock bit, wait for it to end; others let it go
         // on a little, so an EE polling a VI register sees it move.
-        let wait = rs & 0x10 != 0 || (matches!(rs, 0x01 | 0x02 | 0x05 | 0x06) && i & 1 != 0);
+        let wait = waits_for_vu0(i);
         if bus.vu0.busy() {
             let budget = if wait { crate::vu::MAX_STEPS } else { VU0_SLICE };
             bus.vu0.resume(budget, &mut bus.gif, &mut bus.gs);

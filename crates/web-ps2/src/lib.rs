@@ -36,6 +36,9 @@ pub struct Ps2Emulator {
     /// The GS on the GPU in another worker (`setGsWorker`).
     #[cfg(target_arch = "wasm32")]
     gs_worker: Option<GsLink>,
+    /// `setGsWorker`'s `send` and `fetch` (see `install_fetch`).
+    #[cfg(target_arch = "wasm32")]
+    fetch_vram: Option<(js_sys::Function, js_sys::Function)>,
     /// With the IOP in another worker (`splitIop`): what stayed here of
     /// its side (the disc, memory cards).
     iop_host: Option<texel_ps2::IopMachine>,
@@ -148,6 +151,8 @@ impl Ps2Emulator {
             gpu: None,
             #[cfg(target_arch = "wasm32")]
             gs_worker: None,
+            #[cfg(target_arch = "wasm32")]
+            fetch_vram: None,
             iop_host: None,
         })
     }
@@ -175,13 +180,17 @@ impl Ps2Emulator {
     /// Draws on the GPU in another worker from now on (see `GsWorker`):
     /// `send(bytes)` hands it a message (a Uint8Array viewing this module's
     /// memory: to copy at once), `read()` returns a promise of its GS memory
-    /// and CLUT (a Uint8Array) once it has drawn what was sent.
+    /// and CLUT (a Uint8Array) once it has drawn what was sent; `fetch()`
+    /// waits for its GS memory, for the game to read (a Uint8Array; null
+    /// when it cannot be had). Without `fetch`, games read nothing back.
     #[cfg(target_arch = "wasm32")]
     #[wasm_bindgen(js_name = setGsWorker)]
-    pub fn set_gs_worker(&mut self, send: js_sys::Function, read: js_sys::Function) {
+    pub fn set_gs_worker(&mut self, send: js_sys::Function, read: js_sys::Function, fetch: Option<js_sys::Function>) {
         self.ps2.bus.gs.rendering = texel_ps2::gs::Rendering::Record;
         self.ps2.bus.gs.clear_commands();
         self.ps2.bus.gif.set_forward(true);
+        self.fetch_vram = fetch.map(|f| (send.clone(), f));
+        self.install_fetch();
         let mut link = GsLink {
             send,
             read,
@@ -374,18 +383,24 @@ impl Ps2Emulator {
         Some(self.ps2.bus.iop.sio2.cards.get(slot)?.as_ref()?.data.clone())
     }
 
-    /// Diagnostics, VU1 here (no VU1 worker): each compiled VU1 run is run
+    /// Diagnostics, VU1 here (no VU1 worker): each compiled VU run is run
     /// again interpreted, on a copy (`Vu::shadow`).
     #[wasm_bindgen(js_name = setVuShadow)]
     pub fn set_vu_shadow(&mut self, on: bool) {
+        self.ps2.bus.vu0.shadow = on.then(Vec::new);
         self.ps2.bus.vu1.shadow = on.then(Vec::new);
     }
 
     /// What the shadow found: one line per run that ended apart.
     #[wasm_bindgen(js_name = vuShadowReport)]
     pub fn vu_shadow_report(&self) -> String {
-        let found = self.ps2.bus.vu1.shadow.as_deref().unwrap_or_default();
-        found.iter().map(|(d, _)| d.as_str()).collect::<Vec<_>>().join("\n")
+        let found = |vu: &texel_ps2::vu::Vu| {
+            let runs = vu.shadow.as_deref().unwrap_or_default();
+            runs.iter()
+                .map(|(d, _)| format!("VU{}: {d}\n", vu.index))
+                .collect::<String>()
+        };
+        found(&self.ps2.bus.vu0) + &found(&self.ps2.bus.vu1)
     }
 
     /// The VU as the shadow's `n`th finding started (`Vu::snapshot`), for
@@ -537,6 +552,8 @@ impl Ps2Emulator {
         self.ps2.bus.gs.rendering = rendering;
         #[cfg(target_arch = "wasm32")]
         self.ps2.bus.gif.set_forward(self.gs_worker.is_some());
+        #[cfg(target_arch = "wasm32")]
+        self.install_fetch();
         // Fresh blocks for the fresh memory.
         let _ = self.set_compiler(self.compiler);
         #[cfg(target_arch = "wasm32")]
@@ -1000,6 +1017,39 @@ fn firefox() -> bool {
     js_sys::Reflect::has(&js_sys::global(), &"InternalError".into()).unwrap_or(false)
 }
 
+#[cfg(target_arch = "wasm32")]
+impl Ps2Emulator {
+    /// The machine's way to the GS worker's memory (`Bus::fetch_vram`):
+    /// what the frame has forwarded so far goes first.
+    fn install_fetch(&mut self) {
+        self.ps2.bus.fetch_vram = self.fetch_vram.clone().map(|(send, fetch)| {
+            let mut link = GsLink {
+                send,
+                read: js_sys::Function::default(),
+                out: Vec::new(),
+            };
+            let f = move |gif: &mut texel_ps2::gif::Gif, gs: &texel_ps2::gs::Gs, to: &mut [u32]| {
+                link.frame(gif, gs);
+                let Ok(memory) = fetch.call0(&JsValue::NULL) else {
+                    return false;
+                };
+                let Ok(memory) = memory.dyn_into::<js_sys::Uint8Array>() else {
+                    return false;
+                };
+                if memory.length() as usize != 4 * to.len() {
+                    return false;
+                }
+                let bytes = memory.to_vec();
+                for (w, b) in to.iter_mut().zip(bytes.as_chunks::<4>().0) {
+                    *w = u32::from_le_bytes(*b);
+                }
+                true
+            };
+            Box::new(f) as texel_ps2::bus::FetchVram
+        });
+    }
+}
+
 /// The GS on the GPU, in a worker of its own (see `Ps2Emulator::setGsWorker`):
 /// draws each frame the emulation worker recorded, and shows the pictures on
 /// its canvas.
@@ -1123,6 +1173,20 @@ impl GsWorker {
             bytes.extend_from_slice(&state);
             for w in vram.iter().chain(&clut) {
                 bytes.extend_from_slice(&w.to_le_bytes());
+            }
+            Ok(js_sys::Uint8Array::from(&bytes[..]).into())
+        })
+    }
+
+    /// GS memory, for a game reading it back: a promise of its bytes.
+    #[wasm_bindgen(js_name = readMemory)]
+    pub fn read_memory(&self) -> js_sys::Promise {
+        let read = self.gpu.read_state();
+        wasm_bindgen_futures::future_to_promise(async move {
+            let (vram, _) = read.await;
+            let mut bytes = vec![0u8; 4 * vram.len()];
+            for (b, w) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(&vram) {
+                *b = w.to_le_bytes();
             }
             Ok(js_sys::Uint8Array::from(&bytes[..]).into())
         })
