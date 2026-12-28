@@ -101,6 +101,12 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/games/{id}", get(game_detail))
         .route("/games/{id}/files/{index}", get(game_file))
         .route("/games/{id}/files/{index}/blocks/{block}", get(game_block))
+        .route(
+            "/games/{id}/reads",
+            get(crate::reads::get_reads)
+                .post(crate::reads::add_reads)
+                .layer(DefaultBodyLimit::max(64 << 10)),
+        )
         .route("/games/{id}/sbi", get(game_sbi))
         .route("/games/{id}/codes", get(game_codes))
         .route("/games/{id}/images/{kind}", get(game_image))
@@ -756,20 +762,27 @@ async fn game_file(
 }
 
 /// The size of a file's blocks (`game_block`): 112 raw sectors, what the
-/// emulator reads at once (`CHUNK` in texel-web-disc, `BLOCK` in worker.ts).
-const BLOCK: u64 = 2352 * 112;
+/// emulator reads at once (`CHUNK` in texel-web-disc, `BLOCK` in
+/// disc-reader.ts).
+pub const BLOCK: u64 = 2352 * 112;
 
 #[derive(serde::Deserialize)]
 struct BlockQuery {
     /// The file's version, as the game's details gave it.
     v: String,
+    /// Several blocks from this one on, for a disc being downloaded: then
+    /// only of that version, and not for the browser's cache.
+    n: Option<u64>,
 }
 
-/// Where block `block` of a file of `size` bytes starts, and its length (the
-/// last one is shorter); none past the end.
-fn block_range(size: u64, block: u64) -> Option<(u64, usize)> {
+/// Blocks served at once, at most.
+const MAX_BLOCKS: u64 = 16;
+
+/// Where `n` blocks from block `block` on of a file of `size` bytes start,
+/// and their length (the file's end cuts it); none past the end.
+fn block_range(size: u64, block: u64, n: u64) -> Option<(u64, usize)> {
     let start = block.checked_mul(BLOCK).filter(|&s| s < size)?;
-    Some((start, BLOCK.min(size - start) as usize))
+    Some((start, (n * BLOCK).min(size - start) as usize))
 }
 
 /// A block of a game's file, which the browser keeps for good: games read
@@ -790,11 +803,18 @@ async fn game_block(
     let Some(f) = lib.game(&id).and_then(|g| g.files.get(index)).cloned() else {
         return not_found("file");
     };
-    let Some((start, len)) = block_range(f.size, block) else {
+    let several = q.n.unwrap_or(1);
+    if !(1..=MAX_BLOCKS).contains(&several) {
+        return (StatusCode::BAD_REQUEST, "too many blocks at once").into_response();
+    }
+    let Some((start, len)) = block_range(f.size, block, several) else {
         return not_found("block");
     };
+    if q.n.is_some() && q.v != f.version() {
+        return (StatusCode::CONFLICT, "the file changed").into_response();
+    }
     // Of another version of the file: not to be kept under this address.
-    let kept = if q.v == f.version() {
+    let kept = if q.n.is_none() && q.v == f.version() {
         "private, max-age=31536000, immutable"
     } else {
         "no-store"
@@ -1749,11 +1769,12 @@ mod tests {
     #[test]
     fn a_file_is_cut_in_blocks() {
         let size = 2 * BLOCK + 10;
-        assert_eq!(block_range(size, 0), Some((0, BLOCK as usize)));
-        assert_eq!(block_range(size, 2), Some((2 * BLOCK, 10)));
-        assert_eq!(block_range(size, 3), None);
-        assert_eq!(block_range(2 * BLOCK, 2), None);
-        assert_eq!(block_range(size, u64::MAX), None);
+        assert_eq!(block_range(size, 0, 1), Some((0, BLOCK as usize)));
+        assert_eq!(block_range(size, 2, 1), Some((2 * BLOCK, 10)));
+        assert_eq!(block_range(size, 1, 16), Some((BLOCK, BLOCK as usize + 10)));
+        assert_eq!(block_range(size, 3, 1), None);
+        assert_eq!(block_range(2 * BLOCK, 2, 1), None);
+        assert_eq!(block_range(size, u64::MAX, 1), None);
     }
 
     #[test]

@@ -1,5 +1,7 @@
 // Messages between the page and the emulator worker.
 
+import type { DiscKept } from "./disc-reader";
+
 /** A file of a disc image; `version`: of the server's file, for its blocks'
  * addresses (none: from the player's computer). */
 export interface DiscFile {
@@ -199,6 +201,9 @@ export type ToWorker =
   | { type: "load-state"; slot: number; data?: Uint8Array }
   /** Opens the lid, then closes it on another disc of the game. */
   | { type: "swap"; gameId: string; cue: string | null; files: DiscFile[]; sbi: boolean }
+  /** Keep the server's disc whole on this computer, or no more; answered
+   * by "disc-kept". */
+  | { type: "keep-disc"; on: boolean }
   /** The running game becomes the room's (the host's, as it is). */
   | { type: "net-attach"; room: RoomSnapshot }
   /** A message from the room. */
@@ -233,6 +238,8 @@ export type FromWorker =
   | { type: "auto-scale"; scale: number; chosen: number }
   | { type: "saved"; slot: number }
   | { type: "swapped"; gameId: string }
+  /** What is kept of the server's disc on this computer, as it changes. */
+  | ({ type: "disc-kept" } & DiscKept)
   | { type: "state-saved"; slot: number }
   /** A local disc's memory card, written by the game: for the page to keep. */
   | { type: "card-written"; slot: number; data: Uint8Array }

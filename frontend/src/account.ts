@@ -6,6 +6,8 @@ import { avatar } from "./account-menu";
 import { ApiError, api } from "./api";
 import { h } from "./dom";
 import type { Shell } from "./main";
+import { keptDiscs, removeDiscs } from "./disc-store";
+import { sizeText } from "./local-disc";
 import { setWebgpuAllowed, webgpuAllowed } from "./player";
 import { applyTheme, THEMES, themeOf } from "./theme";
 
@@ -337,6 +339,23 @@ function browserSettings(): Node {
   const about = has
     ? "Games start drawing on the graphics card: faster at higher resolutions. Off: drawn by the processor, for when the picture is wrong or the tab crashes. While playing, the WebGPU button changes it for that session only."
     : "This browser has no WebGPU: games are drawn by the processor.";
+  // The discs downloaded in the player, for their games.
+  const kept = h("span.muted.small", {}, "…");
+  const remove = h("button.ghost", { hidden: true }, "Remove all") as HTMLButtonElement;
+  const showKept = async () => {
+    const { games, bytes } = await keptDiscs();
+    remove.hidden = games === 0;
+    kept.textContent = games
+      ? `${games === 1 ? "One disc" : `${games} discs`} kept in this browser: ${sizeText(bytes)}.`
+      : "None. While playing, the Download disc button keeps a game's whole disc in this browser, so that it never waits for the server.";
+  };
+  remove.onclick = () => {
+    if (!confirm("Remove the downloaded discs from this browser? The games stay on the server.")) return;
+    void removeDiscs()
+      .then(showKept)
+      .catch(() => (kept.textContent = "They could not be removed: a game may be running in another tab."));
+  };
+  void showKept();
   return h(
     "section",
     {},
@@ -345,6 +364,7 @@ function browserSettings(): Node {
       "div.admin-features",
       {},
       h("label.admin-feature", {}, h("span.admin-feature-text", {}, h("strong", {}, "Draw with WebGPU"), h("span.muted.small", {}, about)), box),
+      h("div.admin-feature", {}, h("span.admin-feature-text", {}, h("strong", {}, "Downloaded discs"), kept), remove),
     ),
   );
 }

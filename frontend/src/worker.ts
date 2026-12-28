@@ -13,6 +13,7 @@ import type { ToVu1 } from "./vu1-worker";
 import { type Painter, painter as makePainter } from "./paint";
 import { SOUND_RATE, Session } from "./netplay";
 import { cardUrl } from "./api";
+import { ServerDisc, START } from "./disc-reader";
 import { type Axes, type CodeSet, type DiscFile, type FromWorker, HIDDEN_CODES, type RoomSnapshot, type Slots, type StartMessage, type ToWorker } from "./protocol";
 
 const scope = self as unknown as DedicatedWorkerGlobalScope;
@@ -179,23 +180,13 @@ function joinRoom(room: RoomSnapshot) {
   netQueue = [];
 }
 
-/** The disc's files on the server are read by blocks (the core's chunks:
- * `CHUNK` in texel-web-disc; `BLOCK` in the server's api.rs), which the
- * browser keeps. */
-const BLOCK = 2352 * 112;
-/** The disc's files, as the page gave them. */
-let discFiles: DiscFile[] = [];
+/** The running game's disc, on the server. */
+let disc: ServerDisc | null = null;
 
-/**
- * Reads bytes of a disc image file. Synchronous: the core reads sectors in
- * the middle of an instruction. Allowed in workers; the core caches chunks.
- * The blocks after each are read ahead, in the background: games stream
- * their discs, and a block read when needed stops the game as long as the
- * server takes to answer. The browser keeps them all (the server says so):
- * a place read before, in an earlier play too, is there at once.
- */
+/** Reads bytes of a disc image file. Synchronous: the core reads sectors in
+ * the middle of an instruction. */
 function readFile(file: number, offset: number, length: number): Uint8Array {
-  // From the player's computer: at once, nothing to read ahead.
+  // From the player's computer: at once.
   if (localArchive) return localArchive.read(file, offset, length);
   if (localFiles) {
     localReader ??= new FileReaderSync();
@@ -203,64 +194,13 @@ function readFile(file: number, offset: number, length: number): Uint8Array {
     if (!f) throw new Error(`no file ${file}`);
     return new Uint8Array(localReader.readAsArrayBuffer(f.slice(offset, offset + length)));
   }
-  const block = offset / BLOCK;
-  const url = blockUrl(file, block);
-  const data = readAhead.get(url) ?? readNow(url);
-  readAhead.delete(url);
-  if (data.length !== length) throw new Error(`reading file ${file}, block ${block}: ${data.length} bytes, not ${length}`);
-  // Further ahead the longer it reads on; little after a jump, which the
-  // next one may follow at once.
-  inARow = lastBlock?.file === file && lastBlock.block === block - 1 ? inARow + 1 : 0;
-  lastBlock = { file, block };
-  const ahead = Math.min(READ_AHEAD, 2 ** (inARow + 1));
-  const blocks = Math.ceil((discFiles[file]?.size ?? 0) / BLOCK);
-  for (let b = block + 1; b <= block + ahead && b < blocks; b++) readNext(blockUrl(file, b));
-  return data;
+  if (!disc) throw new Error("no disc");
+  return disc.read(file, offset, length);
 }
 
-function blockUrl(file: number, block: number): string {
-  const version = encodeURIComponent(discFiles[file]?.version ?? "");
-  return `/api/games/${encodeURIComponent(gameId ?? "")}/files/${file}/blocks/${block}?v=${version}`;
-}
-
-/** The last block read, and how many before it in a row. */
-let lastBlock: { file: number; block: number } | null = null;
-let inARow = 0;
-/** Blocks read ahead at most. */
-const READ_AHEAD = 6;
-/** Blocks read ahead (see `readFile`), by address, and those under way. */
-const readAhead = new Map<string, Uint8Array>();
-const readingAhead = new Set<string>();
-/** Blocks read ahead and not asked for are dropped past this many (the
- * browser still has them). */
-const READ_AHEAD_KEPT = 16;
-
-function readNext(url: string) {
-  if (readAhead.has(url) || readingAhead.has(url)) return;
-  readingAhead.add(url);
-  // Failed: the core reads it when it needs it.
-  fetch(url)
-    .then(async (resp) => {
-      const data = new Uint8Array(await resp.arrayBuffer());
-      if (resp.status !== 200) return;
-      readAhead.set(url, data);
-      // The oldest first (a Map keeps insertion order).
-      for (const old of readAhead.keys()) {
-        if (readAhead.size <= READ_AHEAD_KEPT) break;
-        readAhead.delete(old);
-      }
-    })
-    .catch(() => {})
-    .finally(() => readingAhead.delete(url));
-}
-
-function readNow(url: string): Uint8Array {
-  const xhr = new XMLHttpRequest();
-  xhr.open("GET", url, false);
-  xhr.responseType = "arraybuffer";
-  xhr.send();
-  if (xhr.status !== 200) throw new Error(`reading the disc (${url}): HTTP ${xhr.status}`);
-  return new Uint8Array(xhr.response as ArrayBuffer);
+/** A game's disc on the server, not opened yet. */
+function serverDisc(id: string, files: DiscFile[]): ServerDisc {
+  return new ServerDisc(id, files, (kept) => post({ type: "disc-kept", ...kept }));
 }
 
 async function fetchBytes(url: string): Promise<Uint8Array | null> {
@@ -362,7 +302,6 @@ function useGsClient(ps2emu: Ps2Emulator, client: GsClient) {
 async function start(msg: StartMessage) {
   biosId = msg.biosId;
   localFiles = msg.local?.files ?? null;
-  discFiles = msg.files;
   localKept = msg.local?.kept ?? [false, false];
   localArchive = null;
   const archive = msg.local?.archive;
@@ -378,9 +317,15 @@ async function start(msg: StartMessage) {
     for (const [track, bytes] of archive.indexes) opened.setIndex(track, bytes);
     localArchive = opened;
   }
+  // What is known and kept of the server's disc, while the BIOS comes.
+  disc = msg.gameId && !localFiles ? serverDisc(msg.gameId, msg.files) : null;
+  // A guest's game goes on from the host's: nothing leads to its first read.
+  if (msg.room !== null && msg.room.me !== msg.room.host) disc?.jumped(null);
+  const discOpen = disc?.open();
   // The player's own BIOS comes with the message; else the server's.
   const bios = msg.local?.bios ?? (await fetchBytes(`/api/bios/${encodeURIComponent(msg.biosId)}/data`));
   if (!bios) throw new Error("BIOS not found");
+  await discOpen;
   if (msg.console === "ps2") {
     // Its own module, with the PlayStation's interface where they overlap.
     const ps2 = await import("./wasm/texel_web_ps2.js");
@@ -1017,6 +962,7 @@ async function loadState(slot: number, data?: Uint8Array) {
   }
   const state = await compress(packed, "gzip", true);
   emu.loadState(state);
+  disc?.jumped(null);
   draw();
   post({ type: "state-loaded", slot });
 }
@@ -1136,10 +1082,11 @@ scope.onmessage = (e: MessageEvent<ToWorker>) => {
       // The player goes: once the memory cards are saved.
       paused = true;
       net?.close();
-      void saveMemoryCards().finally(() => post({ type: "stopped" }));
+      void Promise.allSettled([saveMemoryCards(), disc?.close()]).then(() => post({ type: "stopped" }));
       break;
     case "reset":
       emu?.reset();
+      disc?.jumped(START);
       break;
     case "save-state":
       saveState(msg.slot).catch((err: unknown) => post({ type: "error", message: String(err) }));
@@ -1151,14 +1098,16 @@ scope.onmessage = (e: MessageEvent<ToWorker>) => {
       if (!emu) break;
       void saveMemoryCards();
       emu.openLid();
+      void disc?.close();
+      disc = serverDisc(msg.gameId, msg.files);
       // Games poll the lid: leave it open a moment, like a person would.
       void Promise.all([
         msg.sbi ? fetchSbi(msg.gameId) : Promise.resolve(null),
+        disc.open(),
         new Promise((resolve) => setTimeout(resolve, 1500)),
       ]).then(([sbi]) => {
         if (!emu) return;
         gameId = msg.gameId;
-        discFiles = msg.files;
         emu.insertDisc(
           msg.cue ?? undefined,
           msg.files.map((f) => f.name),
@@ -1168,6 +1117,9 @@ scope.onmessage = (e: MessageEvent<ToWorker>) => {
         );
         post({ type: "swapped", gameId: msg.gameId });
       });
+      break;
+    case "keep-disc":
+      void disc?.keep(msg.on);
       break;
     case "viewport":
       viewport = { width: Math.max(1, msg.width), height: Math.max(1, msg.height) };

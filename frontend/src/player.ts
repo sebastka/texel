@@ -3,6 +3,7 @@
 import { api, type Console, type GameDetail } from "./api";
 import { createRing } from "./audio";
 import workletUrl from "./audio-worklet.ts?worker&url";
+import type { DiscKept } from "./disc-reader";
 import { Input } from "./input";
 import type { DiscFiles } from "./local-disc";
 import type { CodeSet, FromWorker, LocalStart, NetStatus, Ports, RoomSnapshot, Slots, SplitView, StartMessage, ToWorker } from "./protocol";
@@ -18,6 +19,8 @@ interface Callbacks {
   /** Running, or drawn otherwise since (`setWebgpu`): on the GPU or not;
    * `precise`: precise geometry can be shown. */
   onDrawing: (webgpu: boolean, precise: boolean) => void;
+  /** What is kept of the server's disc on this computer changed. */
+  onDiscKept?: (kept: DiscKept) => void;
   /** Codes the emulator refused, and why. */
   onCodesRefused?: (refused: [string, string][]) => void;
   /** The room's game, as this player runs it. */
@@ -356,6 +359,14 @@ export class Player {
     });
   }
 
+  /** Downloads the server's disc whole to this computer while playing, and
+   * plays from there; or removes it. Kept for the next plays. */
+  keepDisc(on: boolean) {
+    // Else the browser may clear it, short of space.
+    if (on) void navigator.storage?.persist?.().catch(() => false);
+    this.send({ type: "keep-disc", on });
+  }
+
   private onMessage(msg: FromWorker) {
     switch (msg.type) {
       case "codes-refused":
@@ -416,6 +427,9 @@ export class Player {
         break;
       case "state-loaded":
         this.cb.onStatus(`Loaded slot ${msg.slot}`);
+        break;
+      case "disc-kept":
+        this.cb.onDiscKept?.(msg);
         break;
       case "swapped":
         this.cb.onStatus("Disc changed");

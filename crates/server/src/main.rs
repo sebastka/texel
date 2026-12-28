@@ -17,6 +17,7 @@ mod netplay;
 mod openbios;
 mod overrides;
 mod pagecache;
+mod reads;
 mod settings;
 mod state;
 mod verify;

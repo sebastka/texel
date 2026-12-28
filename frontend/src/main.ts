@@ -1,5 +1,6 @@
 import "./style.css";
 // After style.css: its themes override it.
+import type { DiscKept } from "./disc-reader";
 import { applyTheme, cachedTheme, modeToggle, themeOf } from "./theme";
 import { renderAccount, renderRegister, renderSignIn } from "./account";
 import { accountMenu } from "./account-menu";
@@ -1837,6 +1838,67 @@ function webgpuToggle(platform: Console) {
   };
 }
 
+/** The disc toggle of a player's bar: the game's disc kept whole on this
+ * computer, for this game and in this browser until removed; `kept`: how
+ * far it is. */
+function discToggle() {
+  const title =
+    "Downloads the whole disc to this browser while you play, so that the game never waits for the server: for players far from it. " +
+    "Kept for the next times, until you remove it here or in your settings.";
+  let now: DiscKept | null = null;
+  // Removing asks again, on the button: a dialog would stop a room's game.
+  let asking: number | undefined;
+  const show = () => {
+    const on = now?.on ?? false;
+    button.setAttribute("aria-pressed", String(on));
+    button.title = title;
+    if (!now) return;
+    const { done, total, error } = now;
+    const whole = done >= total;
+    button.title = `${title} ${on ? `${sizeText(done)} of ${sizeText(total)} here.` : `It takes ${sizeText(total)}.`}`;
+    if (error) button.title += ` It stopped: ${error}.`;
+    if (asking !== undefined) button.textContent = "Remove the disc?";
+    else if (error) button.textContent = "Disc: not downloaded";
+    else if (!on) button.textContent = "Download disc";
+    else button.textContent = whole ? "Disc downloaded" : `Downloading disc: ${Math.floor((100 * done) / total)}%`;
+  };
+  const button = h(
+    "button.ghost.toggle",
+    {
+      title,
+      // Until the game runs.
+      disabled: true,
+      "aria-pressed": "false",
+      onclick: () => {
+        if (!now?.on) {
+          button.disabled = true;
+          player?.keepDisc(true);
+        } else if (asking === undefined) {
+          asking = window.setTimeout(() => {
+            asking = undefined;
+            show();
+          }, 4000);
+          show();
+        } else {
+          clearTimeout(asking);
+          asking = undefined;
+          button.disabled = true;
+          player?.keepDisc(false);
+        }
+      },
+    },
+    "Download disc",
+  ) as HTMLButtonElement;
+  return {
+    button,
+    kept: (kept: DiscKept) => {
+      now = kept;
+      button.disabled = false;
+      show();
+    },
+  };
+}
+
 /** The player's status line: one line (see .status), all of it in its
  * title; errors wrap, to be read whole. */
 function showStatus(status: HTMLElement, text: string, error = text.startsWith("Error")) {
@@ -1981,6 +2043,7 @@ function renderPlayer(id: string, biosId: string, roomGame = false, cards: Slots
   };
   const fast = fastToggle();
   const webgpu = webgpuToggle("ps1");
+  const disc = discToggle();
   fast.hidden = guest;
   // The disc in the drive, which changes with multi-disc games.
   let current = id;
@@ -2069,6 +2132,7 @@ function renderPlayer(id: string, biosId: string, roomGame = false, cards: Slots
               codesButton,
               analog,
               webgpu.button,
+              disc.button,
               resolution,
               precise,
               wide,
@@ -2110,6 +2174,7 @@ function renderPlayer(id: string, biosId: string, roomGame = false, cards: Slots
       precise.disabled = !shown;
       precise.title = shown ? preciseTitle : `${preciseTitle} Not available here: it needs WebGPU, or a spare processor core for drawing.`;
     },
+    onDiscKept: disc.kept,
     onCodesRefused: (refused) => codesUi?.refused(refused),
     onAnalog: (on) => {
       analog.textContent = on ? "Analog: on" : "Analog: off";
@@ -2183,6 +2248,7 @@ function renderConsole(biosId: string, game?: Game, cards: Slots | null = null, 
   const full = h("button.ghost", { onclick: () => void screen.requestFullscreen() }, "Fullscreen");
   const fast = fastToggle();
   const webgpu = webgpuToggle(platform);
+  const disc = game ? discToggle() : null;
   fast.hidden = guest;
   // Save states, for games (they are kept per disc).
   const states = game ? stateControls(() => game.id, () => biosId, ps2BiosList, guest) : null;
@@ -2238,6 +2304,7 @@ function renderConsole(biosId: string, game?: Game, cards: Slots | null = null, 
               ...(states ? [states.button] : []),
               ...(mics ? [mics.button] : []),
               webgpu.button,
+              ...(disc ? [disc.button] : []),
               full,
               ...(quit ? [quit] : []),
             ),
@@ -2282,6 +2349,7 @@ function renderConsole(biosId: string, game?: Game, cards: Slots | null = null, 
     },
     onAnalog: () => undefined,
     onDrawing: (onGpu) => webgpu.drawing(onGpu),
+    onDiscKept: (kept) => disc?.kept(kept),
     onNet: (s) => {
       roomNet = s;
       if (room && s.state !== "ended") {
