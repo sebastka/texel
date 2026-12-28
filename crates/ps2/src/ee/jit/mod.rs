@@ -46,9 +46,9 @@ const UNFENCED: u32 = 3;
 /// lands (`Ee::run`): more than most blocks have.
 pub(super) const EXTRA: u64 = 80;
 
-/// Cycles a block needs left to go on after a stall for VU0, at least: more
-/// than a segment's take (`compile::SEGMENT`; it checks again after).
-const STALL_ROOM: u64 = 192;
+/// Where the cycles left start in `helpers::exec`'s flags, above those the
+/// block's segment needs (nine instructions' at most: `compile::SEGMENT`).
+const LEFT_BIT: u32 = 9;
 
 /// Runs a block before compiling it this many times.
 const HOT: u32 = 2;
@@ -208,9 +208,10 @@ pub struct Jit {
     /// Blocks compiled in this frame (see `PER_FRAME`).
     this_frame: u32,
     /// How the blocks' VU0 macro-mode adds add (`Vu::exact_adds`) and how
-    /// their FPU multiplies and divides (`Ee::exact_fpu`): both set with the
-    /// disc, after the BIOS ran compiled.
-    exact: (bool, bool),
+    /// their FPU multiplies and divides (`Ee::exact_fpu`), then how VU0
+    /// divides (`Vu::exact_divider`): set with the disc, after the BIOS ran
+    /// compiled.
+    exact: (bool, bool, bool),
     pub stats: Stats,
 }
 
@@ -236,7 +237,7 @@ impl Jit {
             next_ticket: 0,
             resume: false,
             this_frame: 0,
-            exact: (false, false),
+            exact: (false, false, false),
             stats: Stats::default(),
         }
     }
@@ -305,7 +306,7 @@ impl Jit {
     /// Forgets every block, to compile them again computing as `exact` says.
     /// Those in the browser's hands arrive no longer current
     /// (`take_ready`).
-    fn forget_all(&mut self, exact: (bool, bool)) {
+    fn forget_all(&mut self, exact: (bool, bool, bool)) {
         for (_, entry) in self.blocks.drain() {
             if let Entry::Compiled { func, .. } = entry {
                 self.backend.release(func);
@@ -409,9 +410,13 @@ impl Ee {
         // for want of time (each such place would get a block of its own,
         // the rest of one that is there already), nor a slice that landed
         // nowhere.
-        let mut natural = self.jumped() | std::mem::take(&mut self.after_stall);
+        let mut natural = self.jumped() | std::mem::take(&mut self.resume);
         while left > extra || (left > 0 && !self.landed()) {
-            if self.idling() || std::mem::take(&mut self.polling) {
+            let polled = std::mem::take(&mut self.polling);
+            if self.idling() || polled {
+                // The next slice goes on from right after the poll: compiled
+                // too (Jak and Daxter polls thousands of times a frame).
+                self.resume = polled;
                 // No block goes on with the idle loop: time passes here.
                 if let Some((a, b)) = self.idle {
                     for va in (a..=b).step_by(4) {
@@ -437,8 +442,9 @@ impl Ee {
             if bus.code_written() {
                 jit.invalidate(&mut self.cop0, bus);
             }
-            if (bus.vu0.exact_adds, self.exact_fpu) != jit.exact {
-                jit.forget_all((bus.vu0.exact_adds, self.exact_fpu));
+            let exact = (bus.vu0.exact_adds, self.exact_fpu, bus.vu0.exact_divider);
+            if exact != jit.exact {
+                jit.forget_all(exact);
             }
             // Not the anchor of a wait looked for: no block goes on there.
             if let Some(a) = self.waits.anchor() {
@@ -489,7 +495,7 @@ impl Ee {
             *over += took.saturating_sub(*left);
             *left = left.saturating_sub(took);
             *natural = true;
-            self.after_stall = *left == 0;
+            self.resume = *left == 0;
         }
     }
 
@@ -594,6 +600,7 @@ impl Ee {
             slots: jit.backend.tail_calls().then_some(jit.slots.as_ptr() as u32),
             exact: jit.exact.0,
             exact_fpu: jit.exact.1,
+            divider: jit.exact.2,
         };
         jit.this_frame += 1;
         let compiled = compile(&Source { va, words, idle }, jit.backend.exec_index(), places)?;
@@ -634,7 +641,7 @@ impl Ee {
     /// Runs block `func`, and those it goes on with: the cycles they took.
     fn call_block(&mut self, jit: &mut Jit, bus: &mut Bus, func: u32, left: u64) -> u32 {
         // (`exec` gets it with a flag below.)
-        self.block_left = left.min(1 << 30) as u32;
+        self.block_left = left.min(1 << 20) as u32;
         // While looking for a wait, every jump comes back to `run` until
         // its anchor is known; then only those to the anchor, whose block
         // is kept out of the dispatch cache (`run_slice`).
@@ -663,23 +670,27 @@ impl Ee {
 
 pub mod helpers {
     use super::super::{Ee, NOWHERE, starts_vu0, waits_for_vu0};
-    use super::STALL_ROOM;
+    use super::LEFT_BIT;
     use crate::bus::Bus;
 
     /// Runs one instruction of a compiled block through the interpreter:
-    /// `instr`, at `pc`; `flags`: bit 0, it is a delay slot; above, how many
-    /// cycles are left from it on. The block has set pc and
-    /// next_pc as `step` would have. Returns 1 when the block must stop
-    /// there: an exception, a change of where the EE goes next, or a poll
-    /// of INTC_STAT found, or compiled code written (the rest of the slice then passes at once, from
-    /// right after it, as with the interpreter).
+    /// `instr`, at `pc`; `flags`: bit 0, it is a delay slot; bits 1 to 8, the
+    /// cycles the block takes from it on before it checks again that they
+    /// are left; above (`LEFT_BIT`), how many are left from it on. The block
+    /// has set pc and next_pc as `step` would have. Returns 1 when the block
+    /// must stop there: an exception, a change of where the EE goes next, a
+    /// poll of INTC_STAT found, or compiled code written (the rest of the
+    /// slice then passes at once, from right after it, as with the
+    /// interpreter).
     pub fn exec(ee: &mut Ee, bus: &mut Bus, instr: u32, pc: u32, flags: u32) -> u32 {
-        ee.catch_up(ee.block_left - (flags >> 1));
+        let left = flags >> LEFT_BIT;
+        ee.catch_up(ee.block_left - left);
         let (p, n) = (ee.pc, ee.next_pc);
         ee.current_pc = pc;
         ee.in_delay = flags & 1 != 0;
         ee.delay_pending = false;
-        let (stalls, apart) = (ee.vu0_stall, bus.vu0.apart);
+        let apart = bus.vu0.apart;
+        ee.vu0_stall = 0;
         ee.execute(instr, bus);
         let mut stop =
             ee.pc != p || ee.next_pc != n || ee.delay_pending || ee.polling || ee.pending_di || bus.code_written();
@@ -690,10 +701,10 @@ pub mod helpers {
             stop = true;
         }
         // Stalled for VU0: those cycles (counted already) are the slice's.
-        let stall = ee.vu0_stall - stalls;
+        let stall = ee.vu0_stall;
         ee.charged = 0;
         if stall != 0 {
-            if !stop && stall + STALL_ROOM < u64::from(flags >> 1) {
+            if !stop && stall + u64::from(flags >> 1 & 0xFF) <= u64::from(left) {
                 ee.charged = stall as u32;
                 ee.counted += stall as u32;
             } else {

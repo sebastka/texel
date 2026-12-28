@@ -151,7 +151,10 @@ pub struct Bus {
     pub vu0: Vu,
     pub vu1: Vu,
     /// The IPU (MPEG decoder), and DMA channels 3 and 4 to and from it.
-    pub ipu: crate::ipu::Ipu,
+    pub ipu: Box<crate::ipu::Ipu>,
+    /// The IPU that stands in for it while it runs (`take_ipu`).
+    #[serde(skip)]
+    ipu_spare: Option<Box<crate::ipu::Ipu>>,
     /// VU1's work, queued until something needs what it owns (`vu1q`).
     #[serde(skip)]
     pub vu1q: crate::vu1q::Vu1Queue,
@@ -315,6 +318,7 @@ impl Bus {
             vu0: Vu::new(0),
             vu1: Vu::new(1),
             ipu: Default::default(),
+            ipu_spare: None,
             vu1q: Default::default(),
             vif1_words: Vec::new(),
             cmsar0: 0,
@@ -862,9 +866,9 @@ impl Bus {
             IPU_CTRL => self.ipu.read_ctrl(),
             IPU_BP => self.ipu.read_bp(),
             IPU_TOP | IPU_TOP_HI => {
-                let mut ipu = std::mem::replace(&mut self.ipu, crate::ipu::Ipu::bare());
+                let mut ipu = self.take_ipu();
                 let (top, short) = ipu.read_top(&mut || self.ipu_pull());
-                self.ipu = ipu;
+                self.put_ipu(ipu);
                 if pa == IPU_TOP { top } else { u32::from(short) << 31 }
             }
             SBUS_F240 => {
@@ -1251,10 +1255,25 @@ impl Bus {
         moved
     }
 
+    /// The IPU, taken out to run with the bus at hand (`ipu_pull`), another
+    /// in its place: only the boxes move (tens of thousands of times a frame
+    /// where a game decodes a movie's codes with VDEC).
+    fn take_ipu(&mut self) -> Box<crate::ipu::Ipu> {
+        let other = self
+            .ipu_spare
+            .take()
+            .unwrap_or_else(|| Box::new(crate::ipu::Ipu::bare()));
+        std::mem::replace(&mut self.ipu, other)
+    }
+
+    fn put_ipu(&mut self, ipu: Box<crate::ipu::Ipu>) {
+        self.ipu_spare = Some(std::mem::replace(&mut self.ipu, ipu));
+    }
+
     /// Runs the IPU's command as far as its input goes, feeds its input FIFO
     /// from DMA channel 4, drains its output to channel 3; its interrupt.
     fn run_ipu(&mut self) {
-        let mut ipu = std::mem::replace(&mut self.ipu, crate::ipu::Ipu::bare());
+        let mut ipu = self.take_ipu();
         if let Some(t) = ipu.trace.as_mut() {
             t.frame = self.frames;
         }
@@ -1265,7 +1284,7 @@ impl Bus {
                 None => break,
             }
         }
-        self.ipu = ipu;
+        self.put_ipu(ipu);
         // Channel 3: the output into memory, in normal mode.
         while self.reg(IPU_FROM) & CHCR_STR != 0 {
             let qwc = self.qwc(IPU_FROM);

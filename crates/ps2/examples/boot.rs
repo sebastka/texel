@@ -522,6 +522,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             slots: Some(0x20_0000),
             exact_fpu: ps2.ee.exact_fpu,
             exact: ps2.bus.vu0.exact_adds,
+            divider: ps2.bus.vu0.exact_divider,
         };
         let mut blocks = Vec::new();
         let mut list = String::new();

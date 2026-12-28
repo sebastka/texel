@@ -114,10 +114,11 @@ pub struct Ee {
     charged: u32,
     #[serde(skip)]
     stalled: u64,
-    /// The EE is where a block stopped for a stall: a block may start there,
-    /// in the next slice too (games stall at a few places, again and again).
+    /// The EE is where a block stopped for a stall or a poll of INTC_STAT: a
+    /// block may start there, in the next slice too (games do either at a
+    /// few places, again and again).
     #[serde(skip)]
-    after_stall: bool,
+    resume: bool,
     /// The instructions left when compiled code was called (`jit`).
     #[serde(skip)]
     block_left: u32,
@@ -133,10 +134,13 @@ pub struct Ee {
     /// Cycles not yet counted in COP0's Count: it is ticked in bulk, before
     /// anything reads COP0 (its instructions, interrupts).
     unticked: u32,
-    /// Cycles stalled for VU0 in this slice (`cop2_op`), which VU0's lag
-    /// does not count as time passing (`Ps2`'s slice).
+    /// Cycles the last COP2 instruction that waits for VU0 stalled
+    /// (`cop2_op`), for the compiled block it is in (`jit::helpers::exec`).
     #[serde(skip)]
-    pub(crate) vu0_stall: u64,
+    vu0_stall: u64,
+    /// `cycles` when VU0's lag was last brought up to date (`beside_vu0`).
+    #[serde(skip)]
+    vu0_at: u64,
     /// Other waits, found and skipped (`wait`).
     #[serde(skip)]
     pub waits: Waits,
@@ -248,12 +252,13 @@ impl Ee {
             cycles: 0,
             unticked: 0,
             vu0_stall: 0,
+            vu0_at: 0,
             jit: None,
             debt: 0,
             counted: 0,
             charged: 0,
             stalled: 0,
-            after_stall: false,
+            resume: false,
             block_left: 0,
             chain: 0,
             fence: 0,
@@ -1086,11 +1091,29 @@ impl Ee {
 
     // --- COP2 (VU0 macro mode) -------------------------------------------------
 
+    /// The EE's time since this was last called passed for VU0 too, beside
+    /// it: its lag shrinks by as much. Called at each slice's end and where
+    /// the EE waits for VU0, so that it waits for what is left of a program
+    /// only (Jak and Daxter starts thousands of short ones a frame, and
+    /// works beside each).
+    pub(crate) fn beside_vu0(&mut self, bus: &mut Bus) {
+        bus.vu0.pass(self.cycles.saturating_sub(self.vu0_at));
+        self.vu0_at = self.cycles;
+    }
+
+    /// VU0's lag is right as of now (a state loaded).
+    pub(crate) fn abreast_of_vu0(&mut self) {
+        self.vu0_at = self.cycles;
+    }
+
     fn cop2_op(&mut self, i: u32, rs: u32, rt: u32, rd: u32, bus: &mut Bus) {
         // VU0 running (a paused program): macro instructions, and moves
         // with their interlock bit, wait for it to end; others let it go
         // on a little, so an EE polling a VI register sees it move.
         let wait = waits_for_vu0(i);
+        if wait || bus.vu0.busy() {
+            self.beside_vu0(bus);
+        }
         if bus.vu0.busy() {
             let budget = if wait { crate::vu::MAX_STEPS } else { VU0_SLICE };
             bus.vu0.resume(budget, &mut bus.gif, &mut bus.gs);
@@ -1104,7 +1127,8 @@ impl Ee {
             let lag = bus.vu0.take_lag();
             self.cycles += lag;
             self.unticked += lag as u32;
-            self.vu0_stall += lag;
+            self.vu0_stall = lag;
+            self.vu0_at = self.cycles;
         }
         if rs & 0x10 != 0 {
             return self.vu0_macro(i, bus);

@@ -14,10 +14,8 @@ pub mod fuzz;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
-
 pub use compile::{Compiled, compile};
-pub(crate) use compile::{MACRO_I32_LOCALS, MACRO_V128_LOCALS, V128_TYPE, macro_upper};
+pub(crate) use compile::{MACRO_I32_LOCALS, MACRO_V128_LOCALS, V128_TYPE, macro_lower, macro_upper};
 
 use crate::gif::Gif;
 use crate::gs::Gs;
@@ -121,7 +119,9 @@ pub struct Stats {
 
 pub struct VuJit {
     backend: Box<dyn VuBackend>,
-    starts: HashMap<u32, Start>,
+    /// By start PC (at most 2048: VU0's are called thousands of times a
+    /// frame).
+    starts: Vec<Start>,
     /// The `Vu::exact_adds` and `Vu::exact_divider` its programs were
     /// compiled for.
     exact: (bool, bool),
@@ -134,7 +134,7 @@ impl VuJit {
     pub fn new(backend: Box<dyn VuBackend>) -> Self {
         Self {
             backend,
-            starts: HashMap::new(),
+            starts: Vec::new(),
             exact: (false, false),
             lost: 0,
             stats: Stats::default(),
@@ -146,7 +146,7 @@ impl VuJit {
     fn find(&mut self, pc: u32, vu: &Vu) -> bool {
         if (vu.exact_adds, vu.exact_divider) != self.exact {
             // Another game: its programs compiled again.
-            for (_, start) in self.starts.drain() {
+            for start in self.starts.drain(..) {
                 for p in start.programs {
                     self.backend.release(p.func);
                 }
@@ -154,7 +154,7 @@ impl VuJit {
             self.exact = (vu.exact_adds, vu.exact_divider);
         }
         let generation = vu.micro_gen;
-        let Some(start) = self.starts.get_mut(&pc) else {
+        let Some(start) = self.starts.get_mut(pc as usize) else {
             return false;
         };
         let found = start.programs.iter_mut().position(|p| {
@@ -179,7 +179,8 @@ impl VuJit {
     /// Where VU0's paused program (`vu.start`'s) may go on compiled: the
     /// PCs of its blocks (None: it is not compiled).
     pub(crate) fn places(&mut self, start: u32, vu: &Vu) -> Option<Pcs> {
-        self.find(start, vu).then(|| self.starts[&start].programs[0].pcs)
+        self.find(start, vu)
+            .then(|| self.starts[start as usize].programs[0].pcs)
     }
 
     /// VU0's paused program went on without coming to a block (compiled,
@@ -198,7 +199,7 @@ impl VuJit {
     /// instruction `vu.run_n`, to `vu.run_limit` at most.
     pub(crate) fn call(&mut self, start: u32, vu: &mut Vu, gif: &mut Gif, gs: &mut Gs) -> Ran {
         self.lost = 0;
-        let programs = &mut self.starts.get_mut(&start).expect("a program found").programs;
+        let programs = &mut self.starts[start as usize].programs;
         let from = vu.run_n;
         let ran = self.backend.call(programs[0].func, vu, gif, gs);
         let n = u64::from(vu.run_n - from);
@@ -258,7 +259,7 @@ impl VuJit {
             return Some(self.call(pc, vu, gif, gs));
         }
         self.stats.interpreted += 1;
-        let start = self.starts.entry(pc).or_default();
+        let start = start_at(&mut self.starts, pc);
         start.runs += 1;
         if start.runs < HOT {
             return None;
@@ -289,7 +290,7 @@ impl VuJit {
             return false;
         };
         self.stats.compiled += 1;
-        let start = self.starts.entry(pc).or_default();
+        let start = start_at(&mut self.starts, pc);
         if start.programs.len() >= VERSIONS
             && let Some(old) = start.programs.pop()
         {
@@ -308,6 +309,14 @@ impl VuJit {
         );
         true
     }
+}
+
+fn start_at(starts: &mut Vec<Start>, pc: u32) -> &mut Start {
+    let at = pc as usize;
+    if at >= starts.len() {
+        starts.resize_with(at + 1, Start::default);
+    }
+    &mut starts[at]
 }
 
 fn pcs(starts: &[u32]) -> Pcs {

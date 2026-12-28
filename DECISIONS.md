@@ -2026,3 +2026,29 @@ Launching a PlayStation 2 game failed in browsers with "EvalError: call to Funct
 - **The policy stays.** `'unsafe-eval'` would have allowed any script to be made from text, for an empty function never called. The link's reader is now an `Option`.
 - **The build checks it** (`frontend/scripts/check-csp.sh`, at the end of `pnpm wasm`): it fails if the generated JavaScript can build a function from text.
 - **Checked** in headless Chromium under the server's policy: the error before, the core starting after.
+
+## D233. The EE waits for the rest of a VU0 program only, and more of VU0 is compiled in its blocks
+
+D227 made the EE stall for VU0, and Jak and Daxter lost 7 to 11%. Measuring where it went showed the stalls themselves were too long.
+
+- **VU0's lead shrinks as the EE works.** It was brought up to date at the end of a slice only, so an EE starting a program, working 30 cycles beside it and starting the next waited for the whole of the first. Now it is also brought up to date wherever the EE waits (`Ee::beside_vu0`). Jak and Daxter starts some 16,000 programs a frame: 11,900 of those starts stalled, now none does. The game's code is timed so.
+- **A stall seldom ends a block.** The block goes on if what is left of its segment fits, by its own count, rather than 192 cycles: 44% of the stalls ended one.
+- **A block may start right after a poll of INTC_STAT** (`Ee::resume`). Jak and Daxter polls it about 5,000 times a frame waiting for the vertical blank, and the instructions to the next jump were interpreted each time.
+- **Compiled in the EE's blocks now:** VU0's NOP, MOVE, MR32, MTIR, MFIR, WAITQ, DIV, SQRT, RSQRT, the random numbers, the integer instructions, and CFC2 and CTC2 of plain registers. Still the interpreter's: those that touch VU0's memory (LQI, SQI...), and the divisions of the games with the exact divider.
+- **VU programs are found by their start address in a table**, not a hash map.
+- **The IPU runs without being moved** (`Bus::take_ipu`): two boxes change places. R-Type Final decodes its movies' codes one VDEC at a time, thousands a frame.
+- **Tried, no gain:** COP2 instructions left to the interpreter going straight to `cop2_op`.
+- **Frames a second, before and after** (zeus, headless, the best of two runs):
+
+| | Firefox | Chromium |
+| --- | --- | --- |
+| Jak and Daxter | 45.5 → 49.7 | 55.9 → 61.7 |
+| Jak II | 40.2 → 41.0 | 48.6 → 51.3 |
+| R-Type Final (a movie) | 44.1 → 44.8 | 56.6 → 58.5 |
+| Nightfire | 56.3 → 56.8 | 70.0 → 71.2 |
+| Midnight Club 3 | 49.0 → 49.0 | 57.1 → 57.6 |
+| Kya | 44.3 → 43.6 | 54.3 → 54.3 |
+
+- **What limits the others in Firefox:** VU1's worker in Jak II and Midnight Club 3 (over 90% busy), the GS worker in Kya (98%), the EE's side of the movie in R-Type Final.
+- **Save states** keep their format.
+- **Checked.** Compiled and interpreted the same after 3 console seconds, for the EE and for the VUs: Jak and Daxter, Jak II (two states), Ratchet & Clank (two), Kya, Nightfire, R-Type Final, Midnight Club 3, Jak X. VU1 in its worker and inline the same, and three-member rooms without a difference: Jak and Daxter, Jak II, Ratchet & Clank. 27,000 random blocks with COP2 instructions, compiled and interpreted, the same (two bugs put in on purpose were found). 56 saved states, 5 console seconds, before and after: the same pictures in 54; Jak and Daxter and Jak II a little apart, as their timing changed. A test for the wait.

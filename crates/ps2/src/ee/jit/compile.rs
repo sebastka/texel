@@ -18,9 +18,9 @@ use std::mem::offset_of;
 
 use super::super::{Ee, cost};
 use super::wasm::{self, Code, FuncType, I32, op};
-use super::{BLOCK_TYPE, EXEC_TYPE, EXTRA, FENCED, SLOTS, Slot};
+use super::{BLOCK_TYPE, EXEC_TYPE, EXTRA, FENCED, LEFT_BIT, SLOTS, Slot};
 use crate::ee::fpu;
-use crate::vu_jit::{MACRO_I32_LOCALS, MACRO_V128_LOCALS, V128_TYPE, macro_upper};
+use crate::vu_jit::{MACRO_I32_LOCALS, MACRO_V128_LOCALS, V128_TYPE, macro_lower, macro_upper};
 
 /// Instructions in a block, at most (its delay slot not counted).
 pub const MAX_LEN: usize = 64;
@@ -281,6 +281,8 @@ pub struct Places {
     /// VU0's macro-mode adds as the console's adder does them
     /// (`Vu::exact_adds`).
     pub exact: bool,
+    /// VU0's divider as the console's does it (`Vu::exact_divider`).
+    pub divider: bool,
     /// The FPU's multiplies and divides as the console's units do them
     /// (`Ee::exact_fpu`).
     pub exact_fpu: bool,
@@ -430,6 +432,26 @@ fn fpr(f: u32) -> u32 {
 /// FCR31, in the `Ee`.
 const FCR31: u32 = (offset_of!(Ee, fpu) + offset_of!(fpu::Fpu, fcr31)) as u32;
 
+/// VU0's control register `r` as CFC2 (`rs` 2) reads it or CTC2 (6) writes
+/// it, when that is a field of its own: where it is in the `Bus`, and whether
+/// it is a VI register (16 bits). As `Vu::control` and `Vu::set_control`.
+fn control(rs: u32, r: u32) -> Option<(u32, bool)> {
+    use crate::vu::Vu;
+    let at = match r {
+        0..=15 => return Some((VU + (offset_of!(Vu, vi) + 2 * r as usize) as u32, true)),
+        16 if rs == 0x02 => offset_of!(Vu, status),
+        17 if rs == 0x02 => offset_of!(Vu, mac),
+        18 => offset_of!(Vu, clip),
+        21 => offset_of!(Vu, i),
+        22 => offset_of!(Vu, q),
+        _ => return None,
+    };
+    Some((VU + field(at), false))
+}
+
+/// VU0, in the `Bus`.
+const VU: u32 = offset_of!(crate::bus::Bus, vu0) as u32;
+
 /// VU0's VF register `v`, in the `Bus`.
 fn vf(v: u32) -> u32 {
     (offset_of!(crate::bus::Bus, vu0) + offset_of!(crate::vu::Vu, vf) + 16 * v as usize) as u32
@@ -465,6 +487,9 @@ struct Gen {
     /// label, none that starts a program after (`helpers::exec` stops the
     /// block otherwise).
     vu0_done: bool,
+    /// The cycles from the instruction being compiled on to where the block
+    /// next checks that what follows fits.
+    need: u32,
     /// Where the EE goes after the branch being compiled.
     dest: Dest,
     /// The scopes open for jumps within the block (`Scope`): how many
@@ -597,9 +622,9 @@ impl Gen {
             .local_get(LEFT)
             .i32_const(index as i32)
             .op(op::I32_SUB)
-            .i32_const(1)
+            .i32_const(LEFT_BIT as i32)
             .op(op::I32_SHL)
-            .i32_const(i32::from(slot))
+            .i32_const((self.need << 1) as i32 | i32::from(slot))
             .op(op::I32_OR)
             .i32_const(self.exec as i32)
             .call_indirect(EXEC_TYPE);
@@ -1482,11 +1507,12 @@ impl Gen {
         let rs = (i >> 21) & 31;
         if i >> 26 != 0x12
             || !(matches!(rs, 0x01 | 0x05)
-                || rs & 0x10 != 0 && macro_upper(&mut Code::default(), i, VU0, self.places.exact))
+                || matches!(rs, 0x02 | 0x06) && control(rs, (i >> 11) & 31).is_some()
+                || rs & 0x10 != 0 && self.macro_mode(&mut Code::default(), i))
         {
             return false;
         }
-        if rs == 0x05 {
+        if matches!(rs, 0x05 | 0x06) {
             // Read before the paths part, as both leave it.
             self.hold((i >> 16) & 31);
         }
@@ -1506,10 +1532,20 @@ impl Gen {
         self.exec(i, pc, index, slot);
         self.charge(i);
         self.code.op(op::END);
-        // (The interpreter writes no other register than `native` does.)
+        // (The interpreter writes no other register than `native` does:
+        // in memory only.)
         self.held = held;
+        if rs == 0x02 {
+            self.held &= !(1 << ((i >> 16) & 31));
+        }
         self.vu0_done = super::super::waits_for_vu0(i);
         true
+    }
+
+    /// Appends VU0's macro instruction `i` to `code`, on the `Vu` in the
+    /// VU0 local, if it is one compiled.
+    fn macro_mode(&self, code: &mut Code, i: u32) -> bool {
+        macro_upper(code, i, VU0, self.places.exact) || macro_lower(code, i, VU0, self.places.divider)
     }
 
     /// After `exec` of a COP2 instruction that waits for VU0: what it stalled
@@ -2247,10 +2283,39 @@ impl Gen {
                     self.held &= !(1 << rt);
                 }
             }
-            // VU0's upper instructions in macro mode.
+            // CFC2, CTC2: the registers that are plain fields.
+            0x12 if rs == 0x02 => {
+                let Some((at, vi)) = control(rs, rd) else { return false };
+                self.set(rt, |g| {
+                    g.code.local_get(BUS);
+                    if vi {
+                        g.code.mem(op::I64_LOAD16_U, 1, at);
+                    } else {
+                        g.code.mem(op::I64_LOAD32_S, 2, at);
+                    }
+                });
+            }
+            0x12 if rs == 0x06 => {
+                let Some((at, vi)) = control(rs, rd) else { return false };
+                // VI0 keeps its value.
+                if rd != 0 {
+                    self.code.local_get(BUS);
+                    self.get(rt);
+                    self.code.op(op::I32_WRAP_I64);
+                    if vi {
+                        self.code.mem(op::I32_STORE16, 1, at);
+                    } else {
+                        if rd == 18 {
+                            self.code.i32_const(0xFF_FFFF).op(op::I32_AND);
+                        }
+                        self.code.mem(op::I32_STORE, 2, at);
+                    }
+                }
+            }
+            // VU0's instructions in macro mode.
             0x12 if rs & 0x10 != 0 => {
                 let mut c = Code::default();
-                if !macro_upper(&mut c, i, VU0, self.places.exact) {
+                if !self.macro_mode(&mut c, i) {
                     return false;
                 }
                 self.code
@@ -2519,6 +2584,7 @@ pub fn compile(src: &Source, exec: u32, places: Places) -> Option<Compiled> {
         kept: Vec::new(),
         held: 0,
         vu0_done: false,
+        need: 0,
         dest: Dest::Local,
         depth: 0,
     };
@@ -2596,6 +2662,7 @@ pub fn compile(src: &Source, exec: u32, places: Places) -> Option<Compiled> {
         let b = match branch(i, pc, &src.idle) {
             Err(()) => break,
             Ok(None) => {
+                g.need = cycles(&src.words[k..checked.min(src.words.len())]).max(cost(i));
                 g.instruction(i, pc, ran, false);
                 ran += cost(i);
                 k += 1;
@@ -2615,6 +2682,7 @@ pub fn compile(src: &Source, exec: u32, places: Places) -> Option<Compiled> {
         // The cycles to the delay slot, and to after it.
         let (to_slot, both) = (ran + cost(i), ran + cost(i) + cost(slot));
         g.natives += 1;
+        g.need = cost(slot);
         // A jump to the block's own code: the scope it goes to, how many
         // labels up from here.
         let inner = jumps.iter().find(|&&(p, _)| p == k).map(|&(_, t)| {

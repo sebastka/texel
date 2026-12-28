@@ -308,3 +308,25 @@ fn instructions_take_pcsx2s_cycles() {
     }
     assert_eq!(cycles, [1, 3, 5, 19, 33, 35, 37, 39, 42, 64, 68, 74, 82, 83, 84]);
 }
+
+/// The EE waits for what is left of a VU0 program only: what it did since
+/// starting it, VU0 ran beside.
+#[test]
+fn waits_for_the_rest_of_a_vu0_program() {
+    // VCALLMS 0; n NOPs; QMFC2.I r1, vf1
+    for (nops, stall) in [(0, 20), (5, 15), (19, 1), (20, 0), (30, 0)] {
+        let mut program = vec![0x4A00_0038];
+        program.resize(1 + nops, 0);
+        program.push(0x4821_0801);
+        let (ee, bus) = run(&program, program.len(), |_, bus| {
+            // 21 instructions, the E bit on the 20th.
+            for k in 0..21 {
+                let e = if k == 19 { 1u32 << 30 } else { 0 };
+                bus.vu0.micro[8 * k + 4..8 * k + 8].copy_from_slice(&(e | 0x2FF).to_le_bytes());
+                bus.vu0.micro[8 * k..8 * k + 4].copy_from_slice(&0x8000_033Cu32.to_le_bytes());
+            }
+        });
+        assert_eq!(ee.cycles, 2 + nops as u64 + stall, "{nops} NOPs");
+        assert_eq!(bus.vu0.apart, 0);
+    }
+}

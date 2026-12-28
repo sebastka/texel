@@ -408,6 +408,7 @@ impl Ps2 {
         }
         // The disc stays, and with it how the FPU computes.
         new.ee.exact_fpu = self.ee.exact_fpu;
+        new.ee.abreast_of_vu0();
         new.iop_printf = self.iop_printf.take();
         *self = new;
         Ok(())
@@ -618,12 +619,8 @@ impl Ps2 {
             self.bus.intc.fresh = 0;
             self.ee.check_interrupts(&mut self.bus);
         }
-        let before = self.ee.cycles;
         self.run_ee(left);
-        // VU0 ran beside the EE's time in the slice (not its stalls for
-        // VU0, which caught up already).
-        let ran = (self.ee.cycles - before).saturating_sub(std::mem::take(&mut self.ee.vu0_stall));
-        self.bus.vu0.pass(ran);
+        self.ee.beside_vu0(&mut self.bus);
         // VU0 running (a paused program) goes on beside the EE.
         if self.bus.vu0.busy() {
             let bus = &mut self.bus;

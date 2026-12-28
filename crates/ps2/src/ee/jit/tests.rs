@@ -34,6 +34,7 @@ fn compiled_with(words: Vec<u32>, idle: Vec<u32>) -> super::Compiled {
             lines: 0x98_0000,
             slots: Some(0x90_0000),
             exact: false,
+            divider: false,
             exact_fpu: false,
         },
     )
@@ -145,12 +146,14 @@ fn fpu_and_vu0_moves() {
         cop(0x12, 0x01, 0, 3),
         cop(0x12, 0x05, 8, 0),
         i(0x36, 29, 0, 16),
-        // CFC2 and VCALLMS: the interpreter's.
+        // CFC2 and CTC2 of VI3; of FBRST, and VCALLMS: the interpreter's.
         cop(0x12, 0x02, 8, 3),
+        cop(0x12, 0x06, 8, 3),
+        cop(0x12, 0x06, 8, 28),
         cop(0x12, 0x10, 0, 0) | 0x38,
     ];
     let c = compiled(words);
-    assert_eq!((c.words, c.native), (13, 10));
+    assert_eq!((c.words, c.native), (15, 12));
 }
 
 #[test]
@@ -162,8 +165,16 @@ fn vu0_macro_instructions() {
     let mut words: Vec<u32> = (0..0x30).map(vop).collect();
     let uppers: Vec<u32> = (0..0x30).filter(|&op| op != 0x2B && op != 0x2F).collect();
     words.extend(uppers.iter().map(|&op| special(op)));
-    // Its NOP and the integer and lower ones: the interpreter's.
-    words.extend([special(0x2F), vop(0x30), special(0x30)]);
+    // Its NOP, the integer ones, moves, divisions, WAITQ, random numbers.
+    words.extend([0x30, 0x31, 0x32, 0x34, 0x35].map(vop));
+    words.extend(
+        [
+            0x2F, 0x30, 0x31, 0x38, 0x39, 0x3A, 0x3B, 0x3C, 0x3D, 0x40, 0x41, 0x42, 0x43,
+        ]
+        .map(special),
+    );
+    // LQI, SQI, ILWR: the interpreter's.
+    words.extend([0x34, 0x35, 0x3E].map(special));
     // In blocks of at most `MAX_LEN`.
     let (mut total, mut native) = (0, 0);
     for chunk in words.chunks(32) {
@@ -255,6 +266,7 @@ fn fpu_exact_units() {
             lines: 0x98_0000,
             slots: Some(0x90_0000),
             exact: false,
+            divider: false,
             exact_fpu,
         };
         let c = compile(
@@ -465,6 +477,7 @@ fn jumps_within_the_block() {
             lines: 0x98_0000,
             slots: Some(0x90_0000),
             exact: false,
+            divider: false,
             exact_fpu: false,
         },
     )

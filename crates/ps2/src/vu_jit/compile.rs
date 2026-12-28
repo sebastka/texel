@@ -898,33 +898,132 @@ pub(crate) fn macro_upper(code: &mut Code, instr: u32, vu: u32, exact: bool) -> 
     if !compiled {
         return false;
     }
-    let mut e = Emitter {
-        code: std::mem::take(code),
-        vu,
-        helper: 0,
-        quotient: 0,
-        exact,
-        divider: false,
-        wrap: 0,
-        qmask: 0,
-        cond_early: false,
-        pipe: Pipe::new(false),
-        at: 0,
-        history: HISTORY_ALL,
-        flags_pending: 0,
-        flags_before: false,
-        held: [false; 33],
-        held_clean: [false; 33],
-        held_vi: [false; 16],
-        clean: UNKNOWN,
-        up_clean: 0xF,
-        i_known: None,
-    };
+    let mut e = Emitter::for_macro(std::mem::take(code), vu, exact);
     if let Some((reg, mask, flags)) = e.upper(instr) {
         e.commit(reg, mask, flags);
     }
     *code = e.code;
     true
+}
+
+/// Compiles VU0's lower or integer instruction `instr` as `macro_upper` does
+/// the upper ones: as `Vu::special2` (with no GIF) and `Vu::integer` do it.
+/// Not those that touch VU0's data memory, nor, with `divider`
+/// (`Vu::exact_divider`), the divisions.
+pub(crate) fn macro_lower(code: &mut Code, instr: u32, vu: u32, divider: bool) -> bool {
+    let funct = instr & 0x3F;
+    let op_ = (funct & 3) | ((instr >> 4) & 0x7C);
+    let ft = ((instr >> 16) & 31) as usize;
+    let fs = ((instr >> 11) & 31) as usize;
+    let mask = (instr >> 21) & 0xF;
+    match funct {
+        0x30..=0x32 | 0x34 | 0x35 => {}
+        0x3C..=0x3F => match op_ {
+            // NOP, MOVE, MR32, WAITQ, MTIR, MFIR, RNEXT, RGET, RINIT, RXOR.
+            0x2F..=0x31 | 0x3B..=0x3D | 0x40..=0x43 => {}
+            0x38..=0x3A if !divider => {}
+            _ => return false,
+        },
+        _ => return false,
+    }
+    let mut e = Emitter::for_macro(std::mem::take(code), vu, false);
+    let r = field(offset_of!(Vu, r));
+    match op_ {
+        _ if funct < 0x3C => e.lower_special(instr, 0),
+        0x2F => {}
+        0x38..=0x3A => {
+            // Q is the result at once: the EE's COP2 instructions wait.
+            e.divide_nearest(op_, fs, ft, (instr >> 21) & 3, (instr >> 23) & 3);
+            let (value, left) = e.pending();
+            e.store_i32(field(offset_of!(Vu, q)), |c| {
+                c.local_get(vu).mem(op::I32_LOAD, 2, value);
+            });
+            for at in [value, left] {
+                e.store_i32(at, |c| {
+                    c.i32_const(0);
+                });
+            }
+        }
+        0x3B => {
+            let (value, left) = e.pending();
+            e.load_vu_i32(left);
+            e.code.if_();
+            e.store_i32(field(offset_of!(Vu, q)), |c| {
+                c.local_get(vu).mem(op::I32_LOAD, 2, value);
+            });
+            for at in [value, left] {
+                e.store_i32(at, |c| {
+                    c.i32_const(0);
+                });
+            }
+            e.code.op(op::END);
+        }
+        0x40..=0x43 => {
+            if op_ != 0x41 {
+                e.store_i32(r, |c| {
+                    if op_ == 0x42 {
+                        // RINIT: fs's alone.
+                        c.i32_const(0);
+                    } else {
+                        c.local_get(vu).mem(op::I32_LOAD, 2, r);
+                    }
+                    match op_ {
+                        0x40 => {
+                            // x << 1, bits 4 and 22 xored into bit 0.
+                            c.local_tee(T0).i32_const(1).op(op::I32_SHL);
+                            c.local_get(T0).i32_const(4).op(op::I32_SHR_U);
+                            c.local_get(T0).i32_const(22).op(op::I32_SHR_U);
+                            c.op(op::I32_XOR).i32_const(1).op(op::I32_AND).op(op::I32_OR);
+                        }
+                        _ => {
+                            c.local_get(vu)
+                                .mem(op::I32_LOAD, 2, vf(fs) + 4 * ((instr >> 21) & 3))
+                                .op(op::I32_XOR);
+                        }
+                    }
+                    c.i32_const(0x7F_FFFF).op(op::I32_AND);
+                    c.i32_const(0x3F80_0000).op(op::I32_OR);
+                });
+            }
+            if op_ < 0x42 {
+                e.store_reg(ft, mask, 0, |e| {
+                    e.load_vu_i32(r);
+                    e.simd(simd::I32X4_SPLAT);
+                });
+            }
+        }
+        _ => e.special2(op_, instr, 0),
+    }
+    *code = e.code;
+    true
+}
+
+impl Emitter {
+    /// One for a macro-mode instruction (`macro_upper`, `macro_lower`).
+    fn for_macro(code: Code, vu: u32, exact: bool) -> Self {
+        Self {
+            code,
+            vu,
+            helper: 0,
+            quotient: 0,
+            exact,
+            divider: false,
+            wrap: 0,
+            qmask: 0,
+            cond_early: false,
+            pipe: Pipe::new(false),
+            at: 0,
+            history: HISTORY_ALL,
+            flags_pending: 0,
+            flags_before: false,
+            held: [false; 33],
+            held_clean: [false; 33],
+            held_vi: [false; 16],
+            clean: UNKNOWN,
+            up_clean: 0xF,
+            i_known: None,
+        }
+    }
 }
 
 struct Emitter {
@@ -2986,7 +3085,10 @@ impl Emitter {
     /// wasm's f32 division and square root (to nearest), after its latency
     /// (7, 7, 13).
     fn divide_nearest(&mut self, op_: u32, fs: usize, ft: usize, fsf: u32, ftf: u32) {
-        self.wait_q();
+        // (In macro mode none is ever under way.)
+        if self.pipe.on {
+            self.wait_q();
+        }
         let s_at = vf(fs) + 4 * fsf;
         let t_at = vf(ft) + 4 * ftf;
         let (value, left) = self.pending();
