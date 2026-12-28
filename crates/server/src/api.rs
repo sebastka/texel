@@ -100,6 +100,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/games", get(list_games))
         .route("/games/{id}", get(game_detail))
         .route("/games/{id}/files/{index}", get(game_file))
+        .route("/games/{id}/files/{index}/blocks/{block}", get(game_block))
         .route("/games/{id}/sbi", get(game_sbi))
         .route("/games/{id}/codes", get(game_codes))
         .route("/games/{id}/images/{kind}", get(game_image))
@@ -754,6 +755,108 @@ async fn game_file(
     }
 }
 
+/// The size of a file's blocks (`game_block`): 112 raw sectors, what the
+/// emulator reads at once (`CHUNK` in texel-web-disc, `BLOCK` in worker.ts).
+const BLOCK: u64 = 2352 * 112;
+
+#[derive(serde::Deserialize)]
+struct BlockQuery {
+    /// The file's version, as the game's details gave it.
+    v: String,
+}
+
+/// Where block `block` of a file of `size` bytes starts, and its length (the
+/// last one is shorter); none past the end.
+fn block_range(size: u64, block: u64) -> Option<(u64, usize)> {
+    let start = block.checked_mul(BLOCK).filter(|&s| s < size)?;
+    Some((start, BLOCK.min(size - start) as usize))
+}
+
+/// A block of a game's file, which the browser keeps for good: games read
+/// the same places again and again, and a read not kept stops the game for
+/// a round trip. (A range of the whole file would do in some browsers only.)
+/// Kept whoever is signed in (no `Vary: Cookie`): joining a room or signing
+/// in again changes the cookies, and what was read would be read again.
+async fn game_block(
+    State(state): AppStateRef,
+    viewer: Viewer,
+    Path((id, index, block)): Path<(String, usize, u64)>,
+    Query(q): Query<BlockQuery>,
+) -> Response {
+    if !viewer.may_read(&state, Some(&id), None) {
+        return forbidden();
+    }
+    let lib = state.library.read().await.clone();
+    let Some(f) = lib.game(&id).and_then(|g| g.files.get(index)).cloned() else {
+        return not_found("file");
+    };
+    let Some((start, len)) = block_range(f.size, block) else {
+        return not_found("block");
+    };
+    // Of another version of the file: not to be kept under this address.
+    let kept = if q.v == f.version() {
+        "private, max-age=31536000, immutable"
+    } else {
+        "no-store"
+    };
+    match read_part(&state, f, start, len).await {
+        Ok(buf) => (
+            [
+                (header::CONTENT_TYPE, "application/octet-stream"),
+                (header::CACHE_CONTROL, kept),
+            ],
+            buf,
+        )
+            .into_response(),
+        Err(r) => *r,
+    }
+}
+
+/// Reads `len` bytes of a game's file, plain or in a container.
+async fn read_part(
+    state: &AppState,
+    f: crate::library::GameFile,
+    start: u64,
+    len: usize,
+) -> Result<Vec<u8>, Box<Response>> {
+    let failed = || Box::new((StatusCode::INTERNAL_SERVER_ERROR, "read error").into_response());
+    // A zipped image not indexed yet: built here, before taking the shared
+    // lock of the open images (other players' reads go on meanwhile).
+    if let Some(crate::images::Virtual::Zip(entry)) = &f.virt {
+        let (zip, entry) = (f.path.clone(), entry.clone());
+        if let Ok(Err(e)) = tokio::task::spawn_blocking(move || crate::zipimage::ensure_index(&zip, &entry)).await {
+            tracing::warn!(error = format!("{e:#}"), "indexing a zipped image failed");
+            return Err(failed());
+        }
+    }
+    let images = state.images.clone();
+    let read = tokio::task::spawn_blocking(move || {
+        let mut buf = vec![0u8; len];
+        if f.virt.is_none() {
+            // Not behind the images' lock.
+            use std::io::{Read, Seek, SeekFrom};
+            let mut file = std::fs::File::open(&f.path)?;
+            file.seek(SeekFrom::Start(start))?;
+            file.read_exact(&mut buf)?;
+            return Ok(buf);
+        }
+        let mut cache = images.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::library::read_file(&mut cache, &f, start, &mut buf).map(|()| buf)
+    })
+    .await;
+    match read {
+        Ok(Ok(buf)) => Ok(buf),
+        Ok(Err(e)) => {
+            tracing::warn!(error = %e, "reading a game's file failed");
+            Err(failed())
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "reading a game's file failed");
+            Err(failed())
+        }
+    }
+}
+
 /// Serves a range of a track inside a CHD/PBP container. Only single
 /// ranges are supported, which is what the emulator sends.
 async fn serve_virtual(state: &AppState, f: crate::library::GameFile, range: Option<String>) -> Response {
@@ -776,25 +879,9 @@ async fn serve_virtual(state: &AppState, f: crate::library::GameFile, range: Opt
         )
             .into_response();
     };
-    // A zipped image not indexed yet: built here, before taking the shared
-    // lock of the open images (other players' reads go on meanwhile).
-    if let Some(crate::images::Virtual::Zip(entry)) = &f.virt {
-        let (zip, entry) = (f.path.clone(), entry.clone());
-        if let Ok(Err(e)) = tokio::task::spawn_blocking(move || crate::zipimage::ensure_index(&zip, &entry)).await {
-            tracing::warn!(error = format!("{e:#}"), "indexing a zipped image failed");
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-        }
-    }
-    let images = state.images.clone();
-    let len = (end - start + 1) as usize;
-    let read = tokio::task::spawn_blocking(move || {
-        let mut buf = vec![0u8; len];
-        let mut cache = images.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        crate::library::read_file(&mut cache, &f, start, &mut buf).map(|()| (buf, f.size))
-    })
-    .await;
-    match read {
-        Ok(Ok((buf, size))) => (
+    let (len, size) = ((end - start + 1) as usize, f.size);
+    match read_part(state, f, start, len).await {
+        Ok(buf) => (
             StatusCode::PARTIAL_CONTENT,
             [
                 (header::CONTENT_TYPE, "application/octet-stream".to_owned()),
@@ -804,11 +891,7 @@ async fn serve_virtual(state: &AppState, f: crate::library::GameFile, range: Opt
             buf,
         )
             .into_response(),
-        Ok(Err(e)) => {
-            tracing::warn!(error = %e, "reading a compressed image failed");
-            (StatusCode::INTERNAL_SERVER_ERROR, "read error").into_response()
-        }
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err(r) => *r,
     }
 }
 
@@ -1662,6 +1745,16 @@ mod cache_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_is_cut_in_blocks() {
+        let size = 2 * BLOCK + 10;
+        assert_eq!(block_range(size, 0), Some((0, BLOCK as usize)));
+        assert_eq!(block_range(size, 2), Some((2 * BLOCK, 10)));
+        assert_eq!(block_range(size, 3), None);
+        assert_eq!(block_range(2 * BLOCK, 2), None);
+        assert_eq!(block_range(size, u64::MAX), None);
+    }
 
     #[test]
     fn local_keys() {

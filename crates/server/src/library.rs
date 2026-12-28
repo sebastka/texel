@@ -128,6 +128,14 @@ pub struct GameFile {
     pub virt: Option<Virtual>,
 }
 
+impl GameFile {
+    /// Changes with the file, whose address does not (ids come from paths):
+    /// browsers keep its blocks for good under it.
+    pub fn version(&self) -> String {
+        format!("{:x}-{:x}", self.mtime, self.size)
+    }
+}
+
 /// Reads bytes from a game file, plain or virtual. Blocking.
 pub fn read_file(cache: &mut Cache, f: &GameFile, offset: u64, buf: &mut [u8]) -> anyhow::Result<()> {
     match &f.virt {

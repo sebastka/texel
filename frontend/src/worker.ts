@@ -13,7 +13,7 @@ import type { ToVu1 } from "./vu1-worker";
 import { type Painter, painter as makePainter } from "./paint";
 import { SOUND_RATE, Session } from "./netplay";
 import { cardUrl } from "./api";
-import { type Axes, type CodeSet, type FromWorker, HIDDEN_CODES, type RoomSnapshot, type Slots, type StartMessage, type ToWorker } from "./protocol";
+import { type Axes, type CodeSet, type DiscFile, type FromWorker, HIDDEN_CODES, type RoomSnapshot, type Slots, type StartMessage, type ToWorker } from "./protocol";
 
 const scope = self as unknown as DedicatedWorkerGlobalScope;
 const post = (msg: FromWorker) => scope.postMessage(msg);
@@ -179,12 +179,20 @@ function joinRoom(room: RoomSnapshot) {
   netQueue = [];
 }
 
+/** The disc's files on the server are read by blocks (the core's chunks:
+ * `CHUNK` in texel-web-disc; `BLOCK` in the server's api.rs), which the
+ * browser keeps. */
+const BLOCK = 2352 * 112;
+/** The disc's files, as the page gave them. */
+let discFiles: DiscFile[] = [];
+
 /**
  * Reads bytes of a disc image file. Synchronous: the core reads sectors in
  * the middle of an instruction. Allowed in workers; the core caches chunks.
- * The chunk after each is read ahead, in the background: games stream their
- * discs, and a chunk read when needed stalls emulation as long as the
- * server takes (it may unzip the image).
+ * The blocks after each are read ahead, in the background: games stream
+ * their discs, and a block read when needed stops the game as long as the
+ * server takes to answer. The browser keeps them all (the server says so):
+ * a place read before, in an earlier play too, is there at once.
  */
 function readFile(file: number, offset: number, length: number): Uint8Array {
   // From the player's computer: at once, nothing to read ahead.
@@ -195,35 +203,47 @@ function readFile(file: number, offset: number, length: number): Uint8Array {
     if (!f) throw new Error(`no file ${file}`);
     return new Uint8Array(localReader.readAsArrayBuffer(f.slice(offset, offset + length)));
   }
-  const key = `${gameId ?? ""} ${file} ${offset} ${length}`;
-  const ready = readAhead.get(key);
-  readAhead.delete(key);
-  const data = ready ?? readNow(file, offset, length);
-  readNext(file, offset + length, length);
+  const block = offset / BLOCK;
+  const url = blockUrl(file, block);
+  const data = readAhead.get(url) ?? readNow(url);
+  readAhead.delete(url);
+  if (data.length !== length) throw new Error(`reading file ${file}, block ${block}: ${data.length} bytes, not ${length}`);
+  // Further ahead the longer it reads on; little after a jump, which the
+  // next one may follow at once.
+  inARow = lastBlock?.file === file && lastBlock.block === block - 1 ? inARow + 1 : 0;
+  lastBlock = { file, block };
+  const ahead = Math.min(READ_AHEAD, 2 ** (inARow + 1));
+  const blocks = Math.ceil((discFiles[file]?.size ?? 0) / BLOCK);
+  for (let b = block + 1; b <= block + ahead && b < blocks; b++) readNext(blockUrl(file, b));
   return data;
 }
 
-/** Chunks read ahead (see `readFile`), by game, file, offset and length;
- * and those under way. */
+function blockUrl(file: number, block: number): string {
+  const version = encodeURIComponent(discFiles[file]?.version ?? "");
+  return `/api/games/${encodeURIComponent(gameId ?? "")}/files/${file}/blocks/${block}?v=${version}`;
+}
+
+/** The last block read, and how many before it in a row. */
+let lastBlock: { file: number; block: number } | null = null;
+let inARow = 0;
+/** Blocks read ahead at most. */
+const READ_AHEAD = 6;
+/** Blocks read ahead (see `readFile`), by address, and those under way. */
 const readAhead = new Map<string, Uint8Array>();
 const readingAhead = new Set<string>();
-/** Chunks read ahead and not asked for are dropped past this many. */
-const READ_AHEAD_KEPT = 8;
+/** Blocks read ahead and not asked for are dropped past this many (the
+ * browser still has them). */
+const READ_AHEAD_KEPT = 16;
 
-function readNext(file: number, offset: number, length: number) {
-  const id = gameId ?? "";
-  const key = `${id} ${file} ${offset} ${length}`;
-  if (readAhead.has(key) || readingAhead.has(key)) return;
-  readingAhead.add(key);
-  // Past the file's end, or at its shorter last chunk: nothing kept (the
-  // core reads it when it needs it).
-  fetch(`/api/games/${encodeURIComponent(id)}/files/${file}`, {
-    headers: { Range: `bytes=${offset}-${offset + length - 1}` },
-  })
+function readNext(url: string) {
+  if (readAhead.has(url) || readingAhead.has(url)) return;
+  readingAhead.add(url);
+  // Failed: the core reads it when it needs it.
+  fetch(url)
     .then(async (resp) => {
       const data = new Uint8Array(await resp.arrayBuffer());
-      if (resp.status !== 206 || data.length !== length) return;
-      readAhead.set(key, data);
+      if (resp.status !== 200) return;
+      readAhead.set(url, data);
       // The oldest first (a Map keeps insertion order).
       for (const old of readAhead.keys()) {
         if (readAhead.size <= READ_AHEAD_KEPT) break;
@@ -231,21 +251,16 @@ function readNext(file: number, offset: number, length: number) {
       }
     })
     .catch(() => {})
-    .finally(() => readingAhead.delete(key));
+    .finally(() => readingAhead.delete(url));
 }
 
-function readNow(file: number, offset: number, length: number): Uint8Array {
+function readNow(url: string): Uint8Array {
   const xhr = new XMLHttpRequest();
-  xhr.open("GET", `/api/games/${encodeURIComponent(gameId ?? "")}/files/${file}`, false);
+  xhr.open("GET", url, false);
   xhr.responseType = "arraybuffer";
-  xhr.setRequestHeader("Range", `bytes=${offset}-${offset + length - 1}`);
   xhr.send();
-  if (xhr.status !== 206 && xhr.status !== 200) {
-    throw new Error(`reading file ${file} at ${offset}: HTTP ${xhr.status}`);
-  }
-  const data = new Uint8Array(xhr.response as ArrayBuffer);
-  // A server ignoring Range sends the whole file.
-  return xhr.status === 200 ? data.subarray(offset, offset + length) : data;
+  if (xhr.status !== 200) throw new Error(`reading the disc (${url}): HTTP ${xhr.status}`);
+  return new Uint8Array(xhr.response as ArrayBuffer);
 }
 
 async function fetchBytes(url: string): Promise<Uint8Array | null> {
@@ -347,6 +362,7 @@ function useGsClient(ps2emu: Ps2Emulator, client: GsClient) {
 async function start(msg: StartMessage) {
   biosId = msg.biosId;
   localFiles = msg.local?.files ?? null;
+  discFiles = msg.files;
   localKept = msg.local?.kept ?? [false, false];
   localArchive = null;
   const archive = msg.local?.archive;
@@ -1142,6 +1158,7 @@ scope.onmessage = (e: MessageEvent<ToWorker>) => {
       ]).then(([sbi]) => {
         if (!emu) return;
         gameId = msg.gameId;
+        discFiles = msg.files;
         emu.insertDisc(
           msg.cue ?? undefined,
           msg.files.map((f) => f.name),

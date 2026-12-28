@@ -593,6 +593,7 @@ impl AppState {
                 FileCheck {
                     name: f.name.clone(),
                     size: f.size,
+                    version: f.version(),
                     matches: match (&sha1, expected) {
                         (Some(h), Some(e)) => Some(*h == e.sha1 && f.size == e.size),
                         (None, Some(e)) if f.size != e.size => Some(false),
@@ -636,6 +637,8 @@ const EXTRA_BIOS: &[(&str, &str)] = &[(
 pub struct FileCheck {
     pub name: String,
     pub size: u64,
+    /// Changes with the file (see `GameFile::version`).
+    pub version: String,
     /// `None` until hashed.
     pub sha1: Option<String>,
     /// The Redump track at the same position.

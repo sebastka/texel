@@ -86,6 +86,8 @@ export interface GameListItem extends Game {
 export interface FileCheck {
   name: string;
   size: number;
+  /** Changes with the file (its blocks are kept under it). */
+  version: string;
   sha1: string | null;
   redumpName: string | null;
   redumpSha1: string | null;

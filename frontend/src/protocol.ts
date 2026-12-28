@@ -1,5 +1,13 @@
 // Messages between the page and the emulator worker.
 
+/** A file of a disc image; `version`: of the server's file, for its blocks'
+ * addresses (none: from the player's computer). */
+export interface DiscFile {
+  name: string;
+  size: number;
+  version?: string;
+}
+
 export interface StartMessage {
   type: "start";
   /** Which emulator: the PS2's is a module of its own, loaded on demand. */
@@ -10,7 +18,7 @@ export interface StartMessage {
    * card, not kept). */
   cards: Slots;
   cue: string | null;
-  files: { name: string; size: number }[];
+  files: DiscFile[];
   /** The disc has an SBI file (LibCrypt protection). */
   sbi: boolean;
   canvas: OffscreenCanvas;
@@ -190,7 +198,7 @@ export type ToWorker =
   /** `data`: a local disc's state (gzipped), from the browser's store. */
   | { type: "load-state"; slot: number; data?: Uint8Array }
   /** Opens the lid, then closes it on another disc of the game. */
-  | { type: "swap"; gameId: string; cue: string | null; files: { name: string; size: number }[]; sbi: boolean }
+  | { type: "swap"; gameId: string; cue: string | null; files: DiscFile[]; sbi: boolean }
   /** The running game becomes the room's (the host's, as it is). */
   | { type: "net-attach"; room: RoomSnapshot }
   /** A message from the room. */
