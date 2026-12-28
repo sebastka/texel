@@ -63,6 +63,8 @@ library/
 
 Texel needs a MariaDB (or MySQL) database for users, saves and verification hashes; the server creates its tables. It must be reached over HTTPS (or on localhost): the emulators need `SharedArrayBuffer`, which browsers only give to secure pages sent with the server's isolation headers (keep a reverse proxy from removing `Cross-Origin-Opener-Policy` and `Cross-Origin-Embedder-Policy`).
 
+A filter in front of the server that looks for crawlers (CrowdSec, a WAF) takes players for one: a disc is read in blocks, each with its own URL, and the library shows a picture per game. Exempt what is answered with success under `/api/games/<id>/files/<n>/blocks/<n>` and `/api/games/<id>/images/<kind>`. A game whose disc is refused waits, and says so.
+
 ### Container
 
 The image is built from the [Dockerfile](Dockerfile) (`docker build -t texel .`), and published as `ghcr.io/sebastka/texel`: `edge` and `sha-<commit>` once CI has passed on master, and a version's tags (`1.2.3`, `1.2`) when it is tagged. With a database (here a temporary one, gone when stopped):

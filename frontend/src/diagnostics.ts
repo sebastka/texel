@@ -72,6 +72,9 @@ class Recorder {
       });
       // Not recorded any more.
       if (r.status === 410) this.drop();
+      // Refused before it reached the server (a proxy), or it is in
+      // trouble: later. Else (400, 413) they would never pass.
+      else if (r.status === 401 || r.status === 403 || r.status === 429 || r.status >= 500) this.waiting.unshift(...events);
     } catch {
       // The server cannot be reached: later.
       this.waiting.unshift(...events);

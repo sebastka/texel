@@ -39,9 +39,28 @@ const AT_ONCE = 4;
 /** Blocks had ahead and not asked for are dropped past this many (the
  * browser's cache still has them). */
 const AHEAD_KEPT = 24;
+/** While the server does not answer: how long before a block is asked for
+ * again, the last one from then on. */
+const AGAIN_MS = [500, 1000, 2000, 4000, 8000];
 /** How often the server is told what was read, and with how many pairs. */
 const TELL_MS = 20_000;
 const TELL_PAIRS = 2000;
+
+const canSleep = typeof SharedArrayBuffer !== "undefined";
+
+/** What is at `url`, or the HTTP status (0: no answer, or one the page's
+ * policy keeps from it, as a redirection to another site). */
+function readOnce(url: string): Uint8Array | number {
+  const xhr = new XMLHttpRequest();
+  try {
+    xhr.open("GET", url, false);
+    xhr.responseType = "arraybuffer";
+    xhr.send();
+  } catch {
+    return 0;
+  }
+  return xhr.status === 200 ? new Uint8Array(xhr.response as ArrayBuffer) : xhr.status;
+}
 
 export class ServerDisc {
   /** Blocks that came after one, and how likely; what of. */
@@ -67,11 +86,16 @@ export class ServerDisc {
   private keeper: Worker | null = null;
   private held = false;
   private closed = false;
+  /** Time spent waiting for a server that did not answer, or refused: not
+   * the emulation's (the worker takes it, and sets it back). */
+  waitedMs = 0;
 
   constructor(
     private readonly gameId: string,
     private readonly files: DiscFile[],
     private readonly onKept: (kept: DiscKept) => void,
+    /** The game waits for the server (true), or goes on. */
+    private readonly onWait: (waiting: boolean) => void,
   ) {
     ({ first: this.first, blocks: this.blocks } = layout(files));
   }
@@ -189,15 +213,30 @@ export class ServerDisc {
     this.hold(this.underWay > 0);
   }
 
+  /** Asks for a block, and waits for it: for as long as the server cannot
+   * be reached, or refuses (a proxy before it, a login that ended), rather
+   * than have the game read an error, or zeros, which many do not survive.
+   * This worker does nothing else meanwhile; the page says so. */
   private readNow(b: Block): Uint8Array {
     this.hold(true);
     const url = this.blockUrl(b);
-    const xhr = new XMLHttpRequest();
-    xhr.open("GET", url, false);
-    xhr.responseType = "arraybuffer";
-    xhr.send();
-    if (xhr.status !== 200) throw new Error(`reading the disc (${url}): HTTP ${xhr.status}`);
-    return new Uint8Array(xhr.response as ArrayBuffer);
+    const started = performance.now();
+    for (let tries = 0; ; tries++) {
+      const got = readOnce(url);
+      if (typeof got !== "number") {
+        if (tries > 0) this.waitedMs += performance.now() - started;
+        if (tries > 1) this.onWait(false);
+        return got;
+      }
+      const passing = got === 0 || got === 401 || got === 403 || got === 408 || got === 429 || got >= 500;
+      if (!passing || !canSleep) {
+        if (tries > 1) this.onWait(false);
+        throw new Error(`reading the disc (${url}): ${got ? `HTTP ${got}` : "no answer"}`);
+      }
+      // Once may be a hiccup: not worth a word.
+      if (tries === 1) this.onWait(true);
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, AGAIN_MS[Math.min(tries, AGAIN_MS.length - 1)]);
+    }
   }
 
   /** Tells the server what came after what, since last told. */

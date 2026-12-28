@@ -802,6 +802,22 @@ table.tracks td {
   font-size: 1.6rem;
 }
 
+/* Above "Paused": the game goes on from neither before the server answers. */
+.waiting-over {
+  z-index: 1;
+  background: rgb(0 0 0 / 75%);
+  cursor: default;
+}
+
+.waiting-over span {
+  max-width: 34rem;
+}
+
+/* A button's own colour, not the overlay's links'. */
+.waiting-over .button {
+  color: var(--text);
+}
+
 /* Widescreen: the picture shown 16:9. */
 .screen.wide {
   width: min(100%, calc((100vh - 170px) * 16 / 9));

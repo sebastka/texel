@@ -240,6 +240,9 @@ export type FromWorker =
   | { type: "swapped"; gameId: string }
   /** What is kept of the server's disc on this computer, as it changes. */
   | ({ type: "disc-kept" } & DiscKept)
+  /** The game waits for the server to give its disc (the worker answers
+   * nothing until then), or goes on. */
+  | { type: "disc-wait"; waiting: boolean }
   | { type: "state-saved"; slot: number }
   /** A local disc's memory card, written by the game: for the page to keep. */
   | { type: "card-written"; slot: number; data: Uint8Array }

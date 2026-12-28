@@ -213,7 +213,7 @@ function readFile(file: number, offset: number, length: number): Uint8Array {
 
 /** A game's disc on the server, not opened yet. */
 function serverDisc(id: string, files: DiscFile[]): ServerDisc {
-  return new ServerDisc(id, files, (kept) => post({ type: "disc-kept", ...kept }));
+  return new ServerDisc(id, files, (kept) => post({ type: "disc-kept", ...kept }), (waiting) => post({ type: "disc-wait", waiting }));
 }
 
 async function fetchBytes(url: string): Promise<Uint8Array | null> {
@@ -713,7 +713,9 @@ function runFrame() {
   if (!emu) return;
   const started = performance.now();
   emu.runFrame();
-  const took = performance.now() - started + spentMs;
+  const waited = disc?.waitedMs ?? 0;
+  if (disc) disc.waitedMs = 0;
+  const took = Math.max(0, performance.now() - started - waited) + spentMs;
   spentMs = 0;
   emuMs = emuMs * 0.9 + took * 0.1;
   frameMsTotal += took;

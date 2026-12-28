@@ -2193,3 +2193,15 @@ The failure D246 left unexplained: Firefox, on a computer whose VPN leads to the
 - **Datagram sessions open again** (`room-link.ts`): one lost when the network changed stayed lost for as long as the room. Now after 3, 10, 30, 60, then every 180 s, at once when the browser says the network is back, while the room has datagrams on; a session that lasted 30 s starts the waits over. The console and Diagnostics get the first failure of a row, not each try. The server needed nothing: a member's token holds while they are in the room.
 - **Lost is what `closed` says**: Firefox leaves a pending read of the datagrams waiting for ever once the session is lost; Chromium ends it.
 - **Checks.** Chromium and Firefox in one room, their datagrams through a UDP relay that was cut: the loss noticed after 21 s and 45 s, tried again, open again once restored; none tried while the host had datagrams off, open again when back on.
+
+## D248. A game waits for a disc the server does not give
+
+A game in a room froze without a word: a filter before the server had taken the player for a crawler (each block of a disc has its own URL, each game in the library its picture) and sent every request to a captcha on another site. The room's WebSocket, open already, stayed. The core got a read error for each sector: the PlayStation's drive told the game so, the PS2's gave it zeros; the game asked again without end, hundreds of requests a minute.
+
+- **The read waits** (`disc-reader.ts`, `readNow`): no answer, 401, 403, 408, 429 or 5xx, and the block is asked for again after 0.5, 1, 2, 4, then every 8 s, the worker stopped in the middle of the instruction. The core never knows, so the game goes on where it was. Other statuses (the disc changed, or is gone) are errors as before.
+- **The page says so** over the picture, from the second failure on: refused, with a button to open the site in another tab, where a captcha or a login can be answered; or not answering. The worker cannot tell which (a redirection to another site is stopped by the page's policy, and looks like no answer): the page asks for `/api/me` without following redirections.
+- **Not the emulation's time**: the wait is left out of the frame times, which would lower the resolution.
+- **Diagnostics** keep events refused with 401, 403, 429 or 5xx, and send them later; "Waiting for the disc" and "The disc is back" are new.
+- **In a room** the others wait for this member meanwhile, as for a slow one.
+- **The filter's side**: whoever runs one should let `/api/games/<id>/files/<n>/blocks/<n>` and `/api/games/<id>/images/<kind>` through when they are answered with success (README).
+- **Checks.** A proxy that redirects elsewhere, or hangs up, then lets through: Tekken 3 in Chromium and Firefox, Jak and Daxter in Chromium from its first block; each goes on, frame times unchanged. Leaving the game while refused works.

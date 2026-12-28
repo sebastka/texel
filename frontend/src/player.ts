@@ -5,6 +5,7 @@ import { createRing } from "./audio";
 import workletUrl from "./audio-worklet.ts?worker&url";
 import { record, recordGame, recordGameEnd, recordLog, recordNet, recordStats } from "./diagnostics";
 import type { DiscKept } from "./disc-reader";
+import { h } from "./dom";
 import { Input } from "./input";
 import type { DiscFiles } from "./local-disc";
 import type { CodeSet, FromWorker, LocalStart, NetStatus, Ports, RoomSnapshot, Slots, SplitView, StartMessage, ToWorker } from "./protocol";
@@ -118,6 +119,10 @@ export class Player {
   private paused = false;
   /** Over the picture while paused: how to resume, and a click does. */
   private readonly pausedOver: HTMLButtonElement;
+  /** Over the picture while the game waits for the server to give its
+   * disc: why, and since when. */
+  private readonly waitingOver = h("div.paused-over.waiting-over", { role: "status", hidden: true });
+  private waitingSince = 0;
   /** Gamepad buttons held at the last look, while paused. */
   private padsHeld: number[] | null = null;
   /** Resumed by a gamepad button: the game gets the gamepads once they are
@@ -347,7 +352,7 @@ export class Player {
 
   /** The canvas the game is seen on, from now on. */
   private show(canvas: HTMLCanvasElement) {
-    this.screen.replaceChildren(canvas, this.pausedOver);
+    this.screen.replaceChildren(canvas, this.pausedOver, this.waitingOver);
     this.resize?.disconnect();
     this.resize?.observe(canvas);
   }
@@ -467,6 +472,9 @@ export class Player {
         this.cb.onDiscKept?.(msg);
         this.retryDisc();
         break;
+      case "disc-wait":
+        void this.discWait(msg.waiting);
+        break;
       case "swapped":
         this.cb.onStatus("Disc changed");
         break;
@@ -547,6 +555,36 @@ export class Player {
   /** The controller's Analog button. */
   pressAnalog(port = 0) {
     this.send({ type: "analog-button", port });
+  }
+
+  /** The server does not give the disc (or does again): says why. */
+  private async discWait(waiting: boolean) {
+    if (!waiting) {
+      record("disc-back", { seconds: Math.round((performance.now() - this.waitingSince) / 1000) });
+      this.waitingSince = 0;
+      this.waitingOver.hidden = true;
+      this.cb.onStatus(this.paused ? "Paused" : "Running");
+      return;
+    }
+    const since = (this.waitingSince = performance.now());
+    const refused = await refusedHere();
+    // It went on meanwhile.
+    if (this.waitingSince !== since) return;
+    record("disc-wait", { why: refused ? "refused" : "no answer" });
+    const title = refused ? "The server refuses this browser" : "The server does not answer";
+    this.waitingOver.replaceChildren(
+      h("strong", {}, title),
+      h(
+        "span",
+        {},
+        refused
+          ? "The game is kept as it is, and goes on once the server lets you in again. Open the site in another tab: it may ask you to sign in, or to show that you are human."
+          : "The game is kept as it is, and goes on once the server answers. Check this computer's connection.",
+      ),
+    );
+    if (refused) this.waitingOver.append(h("a.button", { href: "/", target: "_blank", rel: "noopener" }, "Open the site"));
+    this.waitingOver.hidden = false;
+    this.cb.onStatus(`Error: ${title.toLowerCase()}: the game waits for its disc`);
   }
 
   private onVisibility = () => {
@@ -739,6 +777,17 @@ export class Player {
       clearTimeout(timeout);
       end();
     };
+  }
+}
+
+/** Whether requests are refused here, rather than not answered: a proxy
+ * before the server that sends them elsewhere, or a login that ended. */
+async function refusedHere(): Promise<boolean> {
+  try {
+    const r = await fetch("/api/me", { cache: "no-store", redirect: "manual" });
+    return r.type === "opaqueredirect" || r.status === 401 || r.status === 403 || r.status === 429;
+  } catch {
+    return false;
   }
 }
 

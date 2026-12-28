@@ -8,7 +8,7 @@ import { shownTitle } from "./meta";
 
 const KIND = { room: "Room", game: "Game", test: "Connection test" } as const;
 /** Events that say something went wrong (as the server counts them). */
-const PROBLEMS = new Set(["error", "report", "direct-failed", "direct-lost", "datagrams-failed", "desync", "room-lost", "test-failed"]);
+const PROBLEMS = new Set(["error", "report", "direct-failed", "direct-lost", "datagrams-failed", "desync", "room-lost", "test-failed", "disc-wait"]);
 /** Told in the players' columns: left out of the list. */
 const IN_COLUMNS = new Set(["game", "connection", "browser"]);
 /** Fields left to the file: too long to read here. */
@@ -37,6 +37,8 @@ const NAMES: Record<string, string> = {
   "game-start": "Game chosen",
   "game-running": "Game running",
   "game-stop": "Game stopped",
+  "disc-wait": "Waiting for the disc",
+  "disc-back": "The disc is back",
   "game-state": "Game in the room",
   "direct-open": "Direct connection open",
   "direct-failed": "Direct connection failed",
