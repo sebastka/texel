@@ -1853,12 +1853,13 @@ function discToggle() {
     button.setAttribute("aria-pressed", String(on));
     button.title = title;
     if (!now) return;
-    const { done, total, error } = now;
+    const { done, total, error, full } = now;
     const whole = done >= total;
     button.title = `${title} ${on ? `${sizeText(done)} of ${sizeText(total)} here.` : `It takes ${sizeText(total)}.`}`;
     if (error) button.title += ` It stopped: ${error}.`;
+    if (full) button.title += " Removing other downloaded discs in your settings makes room, and so may letting this site store data, if the browser asks.";
     if (asking !== undefined) button.textContent = "Remove the disc?";
-    else if (error) button.textContent = "Disc: not downloaded";
+    else if (error) button.textContent = full ? "No space for the disc" : "Disc: not downloaded";
     else if (!on) button.textContent = "Download disc";
     else button.textContent = whole ? "Disc downloaded" : `Downloading disc: ${Math.floor((100 * done) / total)}%`;
   };
@@ -1870,7 +1871,8 @@ function discToggle() {
       disabled: true,
       "aria-pressed": "false",
       onclick: () => {
-        if (!now?.on) {
+        // Failed: tried again, unless what is there fills the space.
+        if (!now?.on || (now.error && !(now.full && now.done > 0))) {
           button.disabled = true;
           player?.keepDisc(true);
         } else if (asking === undefined) {

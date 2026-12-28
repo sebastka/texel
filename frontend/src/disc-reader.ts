@@ -16,8 +16,9 @@ export interface DiscKept {
   on: boolean;
   done: number;
   total: number;
-  /** The download ended, and why. */
+  /** The download ended, and why; `full`: the browser allows no more space. */
   error?: string;
+  full?: boolean;
 }
 
 /** A block: its file's index, and its number in it (as `reads.rs` has it). */
@@ -263,25 +264,30 @@ export class ServerDisc {
     this.startKeeper();
   }
 
-  private report(on: boolean, done: number, error?: string) {
-    this.onKept({ on, done, total: this.blocks * BLOCK, error });
+  private report(on: boolean, done: number, error?: string, full = false) {
+    this.onKept({ on, done, total: this.blocks * BLOCK, error, full });
   }
 
   private startKeeper() {
     const keeper = new Worker(new URL("./disc-keeper.ts", import.meta.url), { type: "module" });
     this.keeper = keeper;
     let done = 0;
-    const failed = (message: string) => {
+    const failed = async (message: string, full = false) => {
       if (this.keeper !== keeper) return;
       keeper.terminate();
       this.keeper = null;
-      this.report(true, done, message);
+      if (full && done === 0) {
+        // Nothing of it fits: not tried again at each play, unless asked.
+        this.segments = null;
+        await removeDiscs(this.gameId).catch(() => undefined);
+        this.report(false, 0, message, full);
+      } else this.report(true, done, message, full);
     };
-    keeper.onerror = (e) => failed(e.message);
+    keeper.onerror = (e) => void failed(e.message);
     keeper.onmessage = async (e: MessageEvent<FromKeeper>) => {
       const m = e.data;
       if (this.keeper !== keeper) return;
-      if (m.type === "error") return failed(m.message);
+      if (m.type === "error") return failed(m.message, m.full);
       if (m.type === "progress") {
         done = m.done;
         this.report(true, done);

@@ -2161,3 +2161,13 @@ Need for Speed Underground 2's demo, started from Burnout 3 (Driver Details, Ext
 - **A depth buffer neither tested nor written** (ALWAYS, masked) no longer counts as memory drawn into.
 - **Measured** in that race, in Chromium: 63,940 to 466 batches a frame, 3.5 to 39 frames a second.
 - **Checked.** GS memory after 1 and 2 seconds the same, before and after, in 57 save states; 15 other games take fewer batches (Kingdom Hearts II 2,000 to 300, Sitting Ducks 4,100 to 250). Against the software GS, the demo's differences are the same as before. In the app, from Burnout 3's menu to driving: 32 to 50 frames a second. Without WebGPU, 2 (.reports/DEFERRED.md).
+
+## D245. Whole DVDs downloaded, and what happens when the browser has no space
+
+D240's Download disc had only been tried with a CD. Tried with Midnight Club 3's double-layer DVD (8.5 GB) and Jak X's (4.7 GB), in Chromium and Firefox, on the server's own machine: it holds, but for lack of space.
+
+- **Whole DVDs.** Each browser killed at a tenth of the way, started again, then the line cut for 12 s: the download resumed and the game went on. All 254 segments have the same SHA-256 as the image; played from again with the browser's cache emptied, the game asks the server for no block.
+- **Firefox allows a site 10.7 GB**, one or two DVDs, until the player accepts its question about storing data; then half the drive (249 GB here). The download started while the question was on screen, failed its check, and accepting changed nothing before the next play. It now starts again once accepted (`Player.retryDisc`).
+- **The button says why**: "No space for the disc", not "not downloaded" with the reason in its tooltip only. A click tries again; it used to offer to remove a disc that was not there. Where part of the disc takes up the space, it still offers to remove that.
+- **Nothing kept is nothing asked for**: when no byte fitted, the wish is forgotten, rather than failing again at each play.
+- **Chromium** tells pages it has 10.7 GB more than used, whatever it allows (more than that): the check before the download passes, and a write that fails ends it, as tried with lower limits set before and during a download. The game keeps streaming from the server in every case.

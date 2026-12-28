@@ -359,12 +359,34 @@ export class Player {
     });
   }
 
+  /** The browser had no space for the disc; it has since agreed to keep the
+   * site's data, and may allow more. */
+  private discFull = false;
+  private moreSpace = false;
+
+  private retryDisc() {
+    if (!this.discFull || !this.moreSpace) return;
+    this.moreSpace = false;
+    this.send({ type: "keep-disc", on: true });
+  }
+
   /** Downloads the server's disc whole to this computer while playing, and
    * plays from there; or removes it. Kept for the next plays. */
   keepDisc(on: boolean) {
-    // Else the browser may clear it, short of space.
-    if (on) void navigator.storage?.persist?.().catch(() => false);
+    this.moreSpace = false;
+    this.discFull = false;
     this.send({ type: "keep-disc", on });
+    if (!on) return;
+    // Else the browser may clear it, short of space. Firefox asks the
+    // player, and allows much more then (half the drive, not 10 GB): what
+    // did not fit while it asked is tried again.
+    void navigator.storage
+      ?.persist?.()
+      .then((granted) => {
+        this.moreSpace = granted;
+        this.retryDisc();
+      })
+      .catch(() => undefined);
   }
 
   private onMessage(msg: FromWorker) {
@@ -429,7 +451,9 @@ export class Player {
         this.cb.onStatus(`Loaded slot ${msg.slot}`);
         break;
       case "disc-kept":
+        this.discFull = msg.full ?? false;
         this.cb.onDiscKept?.(msg);
+        this.retryDisc();
         break;
       case "swapped":
         this.cb.onStatus("Disc changed");

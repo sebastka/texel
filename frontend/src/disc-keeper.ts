@@ -15,7 +15,7 @@ export type FromKeeper =
   /** Bytes kept so far. */
   | { type: "progress"; done: number }
   /** The download ended there. */
-  | { type: "error"; message: string };
+  | { type: "error"; message: string; full: boolean };
 
 /** Requests under way at once. */
 const AT_ONCE = 2;
@@ -38,11 +38,19 @@ let several = 2;
 scope.onmessage = (e: MessageEvent<ToKeeper>) => {
   const m = e.data;
   if (m.type === "hold") held = m.on;
-  else keep(m.gameId, m.files).catch((err: unknown) => post({ type: "error", message: why(err) }));
+  else keep(m.gameId, m.files).catch((err: unknown) => post({ type: "error", message: why(err), full: err instanceof NoSpace || isQuota(err) }));
 };
 
+/** The browser allows less than the disc needs. */
+class NoSpace extends Error {}
+
+/** The browser refused a write for lack of space. */
+function isQuota(e: unknown): boolean {
+  return e instanceof DOMException && e.name === "QuotaExceededError";
+}
+
 function why(e: unknown): string {
-  if (e instanceof DOMException && e.name === "QuotaExceededError") return "no space left for it in this browser";
+  if (isQuota(e)) return "no space left for it in this browser";
   return e instanceof Error ? e.message : String(e);
 }
 
@@ -68,7 +76,7 @@ async function keep(gameId: string, files: DiscFile[]) {
   const missing = (blocks - done) * BLOCK;
   if (missing > quota - usage) {
     const gb = (n: number) => `${(n / 1e9).toFixed(1)} GB`;
-    throw new Error(`it needs ${gb(missing)}, and this browser allows ${gb(Math.max(0, quota - usage))} more`);
+    throw new NoSpace(`it needs ${gb(missing)}, and this browser allows ${gb(Math.max(0, quota - usage))} more`);
   }
   for (const n of todo) {
     let access: FileSystemSyncAccessHandle;
