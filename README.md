@@ -160,7 +160,7 @@ Users who are not administrators are guests: they play, keep saves, open and joi
 
 A game's page has its Play button, with the memory cards to use (the game's last ones preselected) and the BIOS. The BIOS page starts a console without a disc, to manage the cards' saves in its own menus.
 
-- **Keyboard**, split like the controller: WASD or the arrow keys for the D-pad, I △, J □, K ✕, L ○, Q/E L1/R1, 1/3 L2/R2, Enter Start, Backspace or Right Shift Select; F5 saves a state to slot 1, F9 loads it.
+- **Keyboard**, split like the controller: WASD or the arrow keys for the D-pad, I △, J □, K ✕, L ○, Q/E L1/R1, 1/3 L2/R2, Enter Start, Backspace or Right Shift Select; F5 saves a state to slot 1, F9 loads it. A paused game resumes on any key, gamepad button or click, in full screen too.
 - **Gamepads** use the browser's standard layout, with both sticks; their Home button is the DualShock's Analog button. A pad the browser does not know shows "Set up gamepad" in the player's toolbar, to record its layout one control at a time.
 - **The player's toolbar** has save states (4 slots per disc, with screenshots), disc changes, Analog, Resolution (1× to 4×), Precise geometry, Widescreen, Smooth, Fast-forward and Fullscreen; and Codes, for a PlayStation game with cheats or patches: each opt-in, off whenever a game starts or the disc changes (a room plays with its host's).
 

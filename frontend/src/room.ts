@@ -57,6 +57,8 @@ export interface RoomBar {
   element: HTMLElement;
   render: (s: BarState | null) => void;
   chat: (line: ChatLine) => void;
+  /** Forgets the chat: the room is over. */
+  clearChat: () => void;
   /** Shows the chat (and the split screen) in `place`, beside the game;
    * null: back in the bar, folded. */
   dock: (place: HTMLElement | null) => void;
@@ -101,7 +103,11 @@ export function roomBar(a: BarActions): RoomBar {
   const body = h("div.room-line");
   const members = h("ul.room-members");
   const log = h("div.chat-log", { role: "log", "aria-live": "polite" });
-  const message = h("input.chat-input", { placeholder: "Message", maxLength: 500, "aria-label": "Chat message" });
+  const message = h("input.chat-input", { placeholder: "Message", maxLength: 500, autocomplete: "off", "aria-label": "Chat message" });
+  // Back to the game: Escape, or Enter with nothing to send.
+  message.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") message.blur();
+  });
   let unread = 0;
   let current: BarState | null = null;
   const chatButton = h(
@@ -183,7 +189,7 @@ export function roomBar(a: BarActions): RoomBar {
         onsubmit: (e: Event) => {
           e.preventDefault();
           const text = message.value.trim();
-          if (!text) return;
+          if (!text) return message.blur();
           a.say(text);
           message.value = "";
         },
@@ -385,6 +391,13 @@ export function roomBar(a: BarActions): RoomBar {
         unread++;
         render(current);
       }
+    },
+    clearChat: () => {
+      log.replaceChildren();
+      message.value = "";
+      unread = 0;
+      more.hidden = true;
+      chatButton.setAttribute("aria-expanded", "false");
     },
     dock: (place) => {
       if (place) {

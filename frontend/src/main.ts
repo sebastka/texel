@@ -170,7 +170,9 @@ function enterRoom(url: string) {
   roomEnded = null;
   const r = new Room(url, {
     change: renderBar,
-    chat: (line) => bar.chat(line),
+    chat: (line) => {
+      if (room === r) bar.chat(line);
+    },
     welcome: () => {
       if (r.isHost) {
         // Opened while playing: that game is the room's (as it is).
@@ -213,6 +215,8 @@ function enterRoom(url: string) {
     },
     end: (why) => {
       if (room !== r) return;
+      // The next room starts with its own chat.
+      bar.clearChat();
       if (player && playerEpoch !== null) player.leaveNetplay();
       room = null;
       roomNet = null;

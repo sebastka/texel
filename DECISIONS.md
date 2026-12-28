@@ -2084,3 +2084,9 @@ With WebGPU, frames went to the graphics card faster than a slow or shared one d
 - **Measured** with a room of two in Jak and Daxter, both on one card in headless Chromium: before, the card finished a frame 9 s after it was given, half a minute into the game, and the guest's game ran out of memory; now 0.1 to 0.5 s, at the 20 to 45 fps the card manages for two.
 
 The GPU crates' `compare` examples are now `compare-ps1` and `compare-ps2`: Cargo warned that both wrote the same file.
+
+## D237. Resuming from full screen, keys held into the chat, and closed rooms' chat
+
+- **A paused game says how to resume**, over its picture and so in full screen too: any key that types or plays, a gamepad button, or a click. The press that resumes does not reach the game (Start would open its own menu), nor does a gamepad button held since before the pause resume it. Escape, Tab and the function keys do not, nor typing in a field; Enter and Space on a focused button press that button.
+- **A key released in a field counts as released.** One held while clicking into the chat stayed held for the game, on top of the gamepad's buttons, until pressed again. Gamepads otherwise play on while one types. Escape in the chat's field, or Enter with nothing to send, gives the keyboard back to the game.
+- **A room's chat goes with it**, the unsent message too: the page kept it for the next room (the server did not).

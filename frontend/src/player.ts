@@ -112,6 +112,13 @@ export class Player {
   ];
   private rumbleAt = 0;
   private paused = false;
+  /** Over the picture while paused: how to resume, and a click does. */
+  private readonly pausedOver: HTMLButtonElement;
+  /** Gamepad buttons held at the last look, while paused. */
+  private padsHeld: number[] | null = null;
+  /** Resumed by a gamepad button: the game gets the gamepads once they are
+   * released. */
+  private padsUntilReleased = false;
   /** Fast-forward is on. */
   fast = false;
   private pal = false;
@@ -140,6 +147,20 @@ export class Player {
     this.worker.onmessage = (e: MessageEvent<FromWorker>) => this.onMessage(e.data);
     this.worker.onerror = (e) => cb.onStatus(`Error: ${e.message}`);
     document.addEventListener("visibilitychange", this.onVisibility);
+    this.input.paused = () => this.paused && !this.inputSuspended;
+    this.input.onResume = () => this.togglePause();
+    const over = document.createElement("button");
+    over.className = "paused-over";
+    over.hidden = true;
+    const title = document.createElement("strong");
+    title.textContent = "Paused";
+    const how = document.createElement("span");
+    how.textContent = "Press a key or a controller button, or click, to resume";
+    over.append(title, how);
+    over.addEventListener("click", () => {
+      if (this.paused) this.togglePause();
+    });
+    this.pausedOver = over;
   }
 
   private send(msg: ToWorker, transfer: Transferable[] = []) {
@@ -315,7 +336,7 @@ export class Player {
 
   /** The canvas the game is seen on, from now on. */
   private show(canvas: HTMLCanvasElement) {
-    this.screen.replaceChildren(canvas);
+    this.screen.replaceChildren(canvas, this.pausedOver);
     this.resize?.disconnect();
     this.resize?.observe(canvas);
   }
@@ -414,8 +435,25 @@ export class Player {
     }
   }
 
+  /** A gamepad button pressed while paused resumes the game (not one held
+   * since before, nor with another window in front). */
+  private pollResume() {
+    if (!this.paused && !this.padsUntilReleased) return;
+    const held = this.input.held();
+    if (this.padsUntilReleased) this.padsUntilReleased = held.some((m) => m !== 0);
+    if (!this.paused) return;
+    const before = this.padsHeld;
+    this.padsHeld = held;
+    if (!before || this.inputSuspended || !document.hasFocus()) return;
+    if (held.some((m, i) => (m & ~(before[i] ?? 0)) !== 0)) {
+      this.padsUntilReleased = true;
+      this.togglePause();
+    }
+  }
+
   private pollInput = () => {
-    const polled = this.input.poll(this.analog);
+    this.pollResume();
+    const polled = this.input.poll(this.analog, !this.padsUntilReleased);
     const { buttons, axes, home } = this.inputSuspended
       ? {
           buttons: [0, 0] as [number, number],
@@ -490,6 +528,8 @@ export class Player {
     if (this.paused) void this.audio?.suspend();
     else void this.audio?.resume();
     keepScreenOn(!this.paused);
+    this.padsHeld = null;
+    this.pausedOver.hidden = !this.paused;
     this.cb.onPause(this.paused);
     this.cb.onStatus(this.paused ? "Paused" : "Running");
   }
