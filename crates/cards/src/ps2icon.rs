@@ -1,8 +1,9 @@
 //! The picture of a PS2 save: a 3D model in the save's directory, which its
 //! `icon.sys` names and lights, as the console's browser shows it. Drawn
-//! here in software, as a still: its first shape, from the front, on the
-//! background `icon.sys` gives. Icons come from cards, so from anywhere:
-//! nothing in them is trusted.
+//! here in software, as a still: as its animation starts, from the front,
+//! on the background `icon.sys` gives. The page then turns and animates it,
+//! from the model made ready for it (`model`). Icons come from cards, so
+//! from anywhere: nothing in them is trusted.
 
 use std::io::Write;
 
@@ -17,6 +18,9 @@ const TEXTURE: usize = 128;
 /// Bounds on what is drawn: far past real icons (a few thousand vertices,
 /// each pixel covered a few times).
 const MAX_VERTICES: usize = 30_000;
+const MAX_SHAPES: usize = 64;
+/// Key frames of an animation, in all.
+const MAX_KEYS: usize = 4096;
 const MAX_WORK: usize = 200 * DRAWN * DRAWN;
 
 /// Where `icon.sys` has things.
@@ -52,6 +56,7 @@ pub fn file_name(icon_sys: &[u8]) -> Option<String> {
 }
 
 struct Vertex {
+    /// Where it is as the animation starts.
     at: [f32; 3],
     normal: [f32; 3],
     uv: [f32; 2],
@@ -60,8 +65,39 @@ struct Vertex {
 
 struct Model {
     vertices: Vec<Vertex>,
-    /// RGB, 0 to 1; none: vertex colours alone.
-    texture: Option<Vec<[f32; 3]>>,
+    /// 15-bit pixels; none: vertex colours alone.
+    texture: Option<Vec<u16>>,
+    /// Each vertex's place in each shape, shape by shape.
+    places: Vec<[i16; 3]>,
+    animation: Animation,
+}
+
+/// How an icon moves: a blend of its shapes, each weighing what its keys
+/// say (a time, a weight; between two, in proportion).
+struct Animation {
+    /// In its own frames, `speed` of which pass per frame of the console.
+    length: f32,
+    speed: f32,
+    /// Each shape's.
+    keys: Vec<Vec<[f32; 2]>>,
+}
+
+impl Animation {
+    /// The shapes' weights at `time`.
+    fn weights(&self, time: f32) -> Vec<f32> {
+        self.keys
+            .iter()
+            .map(|keys| {
+                let next = keys.iter().position(|k| k[0] > time).unwrap_or(keys.len());
+                match (next.checked_sub(1).map(|n| keys[n]), keys.get(next)) {
+                    (Some(a), Some(b)) => a[1] + (b[1] - a[1]) * (time - a[0]) / (b[0] - a[0]),
+                    (Some(a), None) => a[1],
+                    (None, Some(b)) => b[1],
+                    (None, None) => 0.0,
+                }
+            })
+            .collect()
+    }
 }
 
 /// An icon file: a header, the vertices (three a triangle), each with its
@@ -73,18 +109,30 @@ fn parse(b: &[u8]) -> Option<Model> {
     let shapes = u32_at(b, 4)? as usize;
     let kind = u32_at(b, 8)?;
     let count = u32_at(b, 16)? as usize;
-    if !(1..=64).contains(&shapes) || !(3..=MAX_VERTICES).contains(&count) {
+    if !(1..=MAX_SHAPES).contains(&shapes) || !(3..=MAX_VERTICES).contains(&count) {
         return None;
     }
     let size = 8 * shapes + 16;
     let end = 20 + count * size;
     b.get(..end)?;
-    let vertices = (0..count - count % 3)
+    let (animation, after) = animation(b, end, shapes)?;
+    let count = count - count % 3;
+    let places: Vec<[i16; 3]> = (0..shapes)
+        .flat_map(|shape| (0..count).map(move |n| 20 + n * size + 8 * shape))
+        .map(|at| Some([i16_at(b, at)?, i16_at(b, at + 2)?, i16_at(b, at + 4)?]))
+        .collect::<Option<_>>()?;
+    let weights = animation.weights(0.0);
+    let vertices = (0..count)
         .map(|n| {
-            let v = 20 + n * size;
-            let rest = v + 8 * shapes;
+            let rest = 20 + n * size + 8 * shapes;
+            let mut at = [0.0; 3];
+            for (shape, weight) in weights.iter().enumerate() {
+                for (sum, c) in at.iter_mut().zip(places[shape * count + n]) {
+                    *sum += weight * f32::from(c) / 4096.0;
+                }
+            }
             Some(Vertex {
-                at: [fixed(b, v)?, fixed(b, v + 2)?, fixed(b, v + 4)?],
+                at,
                 normal: [fixed(b, rest)?, fixed(b, rest + 2)?, fixed(b, rest + 4)?],
                 uv: [fixed(b, rest + 8)?, fixed(b, rest + 10)?],
                 // 0x80 is full brightness, as everywhere on the GS.
@@ -93,22 +141,61 @@ fn parse(b: &[u8]) -> Option<Model> {
         })
         .collect::<Option<Vec<_>>>()?;
     let texture = if kind & 4 != 0 {
-        Some(texture(b, end, kind)?)
+        Some(texture(b, after, kind)?)
     } else {
         None
     };
-    Some(Model { vertices, texture })
+    Some(Model {
+        vertices,
+        texture,
+        places,
+        animation,
+    })
 }
 
-/// The texture, after the animation: 128×128 pixels of 16 bits, or their
-/// size and runs of them.
-fn texture(b: &[u8], animation: usize, kind: u32) -> Option<Vec<[f32; 3]>> {
-    let frames = u32_at(b, animation + 16)?;
-    let mut at = animation + 20;
-    for _ in 0..frames {
-        let keys = u32_at(b, at + 4)? as usize;
-        at = at.checked_add(keys.checked_mul(8)?.checked_add(8)?)?;
+/// The animation at `at`, and where it ends.
+fn animation(b: &[u8], mut at: usize, shapes: usize) -> Option<(Animation, usize)> {
+    let length = (u32_at(b, at + 4)?.min(1 << 20) as f32).max(1.0);
+    let speed = f32::from_bits(u32_at(b, at + 8)?);
+    let moving = u32_at(b, at + 16)?;
+    at += 20;
+    let mut keys = vec![Vec::new(); shapes];
+    let mut total = 0;
+    for _ in 0..moving {
+        let (shape, n) = (u32_at(b, at)? as usize, u32_at(b, at + 4)? as usize);
+        at += 8;
+        total += n.max(1);
+        if total > MAX_KEYS {
+            return None;
+        }
+        let mut of: Vec<[f32; 2]> = Vec::with_capacity(n);
+        for _ in 0..n {
+            let key = [f32::from_bits(u32_at(b, at)?), f32::from_bits(u32_at(b, at + 4)?)];
+            at += 8;
+            // In order, and numbers.
+            if key.iter().all(|k| k.is_finite()) && of.last().is_none_or(|last| last[0] < key[0]) {
+                of.push(key);
+            }
+        }
+        // Burnout 3's names a shape it does not have.
+        if let Some(keys) = keys.get_mut(shape) {
+            *keys = of;
+        }
     }
+    if keys.iter().all(Vec::is_empty) {
+        keys[0] = vec![[0.0, 1.0]];
+    }
+    let speed = if speed.is_finite() {
+        speed.clamp(0.0, 100.0)
+    } else {
+        1.0
+    };
+    Some((Animation { length, speed, keys }, at))
+}
+
+/// The texture at `at`: 128×128 pixels of 16 bits, or their size and runs
+/// of them.
+fn texture(b: &[u8], mut at: usize, kind: u32) -> Option<Vec<u16>> {
     let word = |at: usize| Some(u16::from_le_bytes(b.get(at..at + 2)?.try_into().ok()?));
     let wanted = TEXTURE * TEXTURE;
     let mut pixels: Vec<u16> = Vec::with_capacity(wanted);
@@ -135,22 +222,17 @@ fn texture(b: &[u8], animation: usize, kind: u32) -> Option<Vec<[f32; 3]>> {
         }
         pixels.truncate(wanted);
     }
-    let channel = |p: u16, shift: u16| f32::from(p >> shift & 0x1f) / 31.0;
-    Some(
-        pixels
-            .into_iter()
-            .map(|p| [channel(p, 0), channel(p, 5), channel(p, 10)])
-            .collect(),
-    )
+    Some(pixels)
 }
 
 /// The texture at `uv` (repeating), between its four nearest pixels.
-fn sample(texture: &[[f32; 3]], uv: [f32; 2]) -> [f32; 3] {
+fn sample(texture: &[u16], uv: [f32; 2]) -> [f32; 3] {
     let [x, y] = uv.map(|c| c * TEXTURE as f32 - 0.5);
     let (fx, fy) = (x - x.floor(), y - y.floor());
     let pixel = |dx: i32, dy: i32| {
         let wrap = |c: f32, d: i32| (c.floor() as i32 + d).rem_euclid(TEXTURE as i32) as usize;
-        texture[wrap(y, dy) * TEXTURE + wrap(x, dx)]
+        let p = texture[wrap(y, dy) * TEXTURE + wrap(x, dx)];
+        [0, 5, 10].map(|shift| f32::from(p >> shift & 0x1f) / 31.0)
     };
     let (a, b, c, d) = (pixel(0, 0), pixel(1, 0), pixel(0, 1), pixel(1, 1));
     std::array::from_fn(|k| (a[k] * (1.0 - fx) + b[k] * fx) * (1.0 - fy) + (c[k] * (1.0 - fx) + d[k] * fx) * fy)
@@ -214,20 +296,12 @@ pub fn picture(icon_sys: &[u8], icon: &[u8]) -> Option<String> {
 fn draw(icon_sys: &[u8], model: &Model) -> Option<Vec<u8>> {
     let lights = Lights::new(icon_sys)?;
     // Models have Y down, and face -Z.
-    let bounds = |k: usize| {
-        model
-            .vertices
-            .iter()
-            .fold((f32::MAX, f32::MIN), |(lo, hi), v| (lo.min(v.at[k]), hi.max(v.at[k])))
-    };
-    let ((x0, x1), (y0, y1)) = (bounds(0), bounds(1));
-    // Whole in the picture, with a margin.
-    let scale = DRAWN as f32 * 0.88 / (x1 - x0).max(y1 - y0).max(0.01);
+    let (centre, half) = framing(&model.places);
     let middle = DRAWN as f32 / 2.0;
     let screen = |v: &Vertex| {
         [
-            middle + (v.at[0] - (x0 + x1) / 2.0) * scale,
-            middle + (v.at[1] - (y0 + y1) / 2.0) * scale,
+            middle * (1.0 + v.at[0] / half),
+            middle * (1.0 + (v.at[1] - centre) / half),
             v.at[2],
         ]
     };
@@ -299,6 +373,55 @@ fn draw(icon_sys: &[u8], model: &Model) -> Option<Vec<u8>> {
         }
     }
     Some(rgb)
+}
+
+/// What the picture shows of a model: around its axis (it turns on it), the
+/// height at the middle, and how far from there it reaches each way. All of
+/// it, turned any way, in any shape, with a margin.
+fn framing(places: &[[i16; 3]]) -> (f32, f32) {
+    let (mut top, mut bottom, mut radius) = (f32::MAX, f32::MIN, 0f32);
+    for p in places {
+        let [x, y, z] = p.map(|c| f32::from(c) / 4096.0);
+        top = top.min(y);
+        bottom = bottom.max(y);
+        radius = radius.max(x.hypot(z));
+    }
+    let half = radius.max((bottom - top) / 2.0).max(0.01);
+    ((top + bottom) / 2.0, half / 0.9)
+}
+
+/// The model, for the page to turn and animate (`save-icon.ts` reads it):
+/// little-endian, every part starting at a multiple of 4.
+pub fn model(icon_sys: &[u8], icon: &[u8]) -> Option<Vec<u8>> {
+    let model = parse(icon)?;
+    let lights = Lights::new(icon_sys)?;
+    let mut out = Vec::new();
+    let a = &model.animation;
+    let counts = [model.vertices.len(), a.keys.len(), usize::from(model.texture.is_some())];
+    for n in counts.into_iter().chain(a.keys.iter().map(Vec::len)) {
+        out.extend((n as u32).to_le_bytes());
+    }
+    let (centre, half) = framing(&model.places);
+    let mut floats = vec![a.length, a.speed, centre, half];
+    for (x, y) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
+        floats.extend(background(icon_sys, x, y)?);
+    }
+    floats.extend(lights.from.as_flattened());
+    floats.extend(lights.colour.as_flattened());
+    floats.extend(lights.ambient);
+    floats.extend(a.keys.iter().flatten().flatten());
+    // What every shape shares, then the places in each.
+    floats.extend(model.vertices.iter().flat_map(|v| {
+        let [a, b, c] = v.normal;
+        let [d, e] = v.uv;
+        let [f, g, h] = v.colour;
+        [a, b, c, d, e, f, g, h]
+    }));
+    out.extend(floats.iter().flat_map(|f| f.to_le_bytes()));
+    out.extend(model.places.as_flattened().iter().flat_map(|c| c.to_le_bytes()));
+    out.resize(out.len().next_multiple_of(4), 0);
+    out.extend(model.texture.iter().flatten().flat_map(|p| p.to_le_bytes()));
+    Some(out)
 }
 
 /// A PNG of `SIDE` × `SIDE` RGB pixels.
@@ -387,10 +510,34 @@ pub mod tests {
     fn draws_a_textured_square_on_its_background() {
         let rgb = draw(&icon_sys(), &parse(&icon()).unwrap()).unwrap();
         assert_eq!(pixel(&rgb, 0, 0), [0, 0, 255]);
-        assert_eq!(pixel(&rgb, SIDE / 2, SIDE / 4), [255, 0, 0]);
-        assert_eq!(pixel(&rgb, SIDE / 2, 3 * SIDE / 4), [0, 255, 0]);
+        // From its axis (its left edge) on.
+        assert_eq!(pixel(&rgb, SIDE / 4, SIDE / 2), [0, 0, 255]);
+        assert_eq!(pixel(&rgb, 3 * SIDE / 4, 3 * SIDE / 8), [255, 0, 0]);
+        assert_eq!(pixel(&rgb, 3 * SIDE / 4, 5 * SIDE / 8), [0, 255, 0]);
         assert_eq!(file_name(&icon_sys()).as_deref(), Some("save.ico"));
         assert!(picture(&icon_sys(), &icon()).is_some());
+    }
+
+    /// Two shapes' weights, between keys, past the last and before the first.
+    #[test]
+    fn shapes_blend_between_their_keys() {
+        let a = Animation {
+            length: 13.0,
+            speed: 0.5,
+            keys: vec![vec![[0.0, 1.0], [4.0, 0.0]], vec![[2.0, 0.0], [4.0, 1.0]], vec![]],
+        };
+        assert_eq!(a.weights(0.0), [1.0, 0.0, 0.0]);
+        assert_eq!(a.weights(3.0), [0.25, 0.5, 0.0]);
+        assert_eq!(a.weights(12.0), [0.0, 1.0, 0.0]);
+    }
+
+    #[test]
+    fn a_model_for_the_page() {
+        let m = model(&icon_sys(), &icon()).unwrap();
+        // 6 vertices, 1 shape (1 key), a texture.
+        assert_eq!(m[..16], [6, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]);
+        let floats = 4 + 12 + 9 + 9 + 3 + 2 + 6 * 8;
+        assert_eq!(m.len(), 16 + 4 * floats + 6 * 6 + 2 * TEXTURE * TEXTURE);
     }
 
     /// Cut anywhere, or with any byte of its header, animation or texture
@@ -403,7 +550,10 @@ pub mod tests {
             for wrong in [0x00, 0x7f, 0xff] {
                 let mut b = whole.clone();
                 b[n] = wrong;
-                let _ = picture(&icon_sys(), &b);
+                let _ = model(&icon_sys(), &b);
+                if n % 16 == 0 {
+                    let _ = picture(&icon_sys(), &b);
+                }
             }
         }
         assert!(picture(&icon_sys()[..LIGHTS], &whole).is_none());

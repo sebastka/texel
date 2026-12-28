@@ -344,6 +344,13 @@ pub fn card_list(ps2: bool, image: &[u8]) -> Result<String, JsError> {
     serde_json::to_string(&info).map_err(js_error)
 }
 
+/// The icons of a PS2 card's saves, to turn and animate (as the server's
+/// `/api/cards/{id}/icons`).
+#[wasm_bindgen(js_name = cardIcons)]
+pub fn card_icons(image: &[u8]) -> Result<Vec<u8>, JsError> {
+    texel_cards::ps2::icons(image).map_err(js_error)
+}
+
 /// The image without save `id`.
 #[wasm_bindgen(js_name = cardDelete)]
 pub fn card_delete(ps2: bool, image: &[u8], id: &str) -> Result<Vec<u8>, JsError> {

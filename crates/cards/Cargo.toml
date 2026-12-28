@@ -14,6 +14,10 @@ serde = { version = "1.0.230", features = ["derive"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 js-sys = "0.3.107"
+wasm-bindgen = "=0.2.130"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+encoding_rs = "0.8.44"
 
 [lints]
 workspace = true

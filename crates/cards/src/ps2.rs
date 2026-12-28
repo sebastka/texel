@@ -332,15 +332,14 @@ fn title(icon_sys: &[u8]) -> Option<String> {
     Some(format!("{} {}", first.trim(), second.trim()).trim().to_owned())
 }
 
-/// The picture of a save of these files, its `icon.sys` read: none when its
-/// icon is missing or damaged (the save is listed all the same).
-fn picture(data: &[u8], l: &Layout, fat: &Fat, files: &[Entry], icon_sys: &[u8]) -> Option<String> {
+/// The icon file of a save of these files, its `icon.sys` read.
+fn icon(data: &[u8], l: &Layout, fat: &Fat, files: &[Entry], icon_sys: &[u8]) -> Option<Vec<u8>> {
     let name = ps2icon::file_name(icon_sys)?;
     let icon = files
         .iter()
         .skip(2)
         .find(|f| f.exists() && !f.is_dir() && f.name() == name)?;
-    ps2icon::picture(icon_sys, &read_file(data, l, fat, icon).ok()?)
+    read_file(data, l, fat, icon).ok()
 }
 
 fn clusters_for(bytes: u32) -> u32 {
@@ -379,7 +378,8 @@ pub fn list(data: &[u8]) -> Result<CardInfo, CardError> {
             title: icon_sys.as_deref().and_then(title).unwrap_or_default(),
             size: size * CLUSTER as u32,
             icon: Vec::new(),
-            picture: icon_sys.and_then(|s| picture(data, &l, &fat, &files, &s)),
+            // None when missing or damaged: the save is listed all the same.
+            picture: icon_sys.and_then(|s| ps2icon::picture(&s, &icon(data, &l, &fat, &files, &s)?)),
         });
     }
     let free = fat.free(l.alloc_end).count() as u32;
@@ -389,6 +389,39 @@ pub fn list(data: &[u8]) -> Result<CardInfo, CardError> {
         free: free * CLUSTER as u32,
         capacity: l.alloc_end * CLUSTER as u32,
     })
+}
+
+/// The saves' icons, for the page to turn and animate: each its save's name
+/// and its model (`ps2icon::model`), both after their length in bytes and
+/// filled up to a multiple of 4. Saves without one are left out.
+pub fn icons(data: &[u8]) -> Result<Vec<u8>, CardError> {
+    let l = match layout(data) {
+        Err(CardError::Unformatted) => return Ok(Vec::new()),
+        other => other?,
+    };
+    let fat = Fat::load(data, &l)?;
+    let (root, _) = read_dir(data, &l, &fat, l.root, None)?;
+    let mut out = Vec::new();
+    for e in root.iter().skip(2).filter(|e| e.exists() && e.is_dir()) {
+        let (files, _) = read_dir(data, &l, &fat, e.cluster(), Some(e))?;
+        let Some(sys) = files
+            .iter()
+            .skip(2)
+            .find(|f| f.exists() && !f.is_dir() && f.name() == "icon.sys")
+        else {
+            continue;
+        };
+        let sys = read_file(data, &l, &fat, sys)?;
+        let Some(model) = icon(data, &l, &fat, &files, &sys).and_then(|i| ps2icon::model(&sys, &i)) else {
+            continue;
+        };
+        for part in [e.name().as_bytes(), &model] {
+            out.extend((part.len() as u32).to_le_bytes());
+            out.extend(part);
+            out.resize(out.len().next_multiple_of(4), 0);
+        }
+    }
+    Ok(out)
 }
 
 pub fn delete(data: &mut [u8], id: &str) -> Result<(), CardError> {
@@ -668,6 +701,10 @@ mod tests {
         add_files(&mut card, "BESLES-3", &[icon]);
         let pictures: Vec<_> = list(&card).unwrap().saves.iter().map(|s| s.picture.is_some()).collect();
         assert_eq!(pictures, [true, false, false]);
+        let icons = icons(&card).unwrap();
+        assert_eq!(icons[..12], *b"\x08\0\0\0BESLES-1");
+        let len = u32_at(&icons, 12) as usize;
+        assert_eq!(icons.len(), 16 + len);
     }
 
     #[test]

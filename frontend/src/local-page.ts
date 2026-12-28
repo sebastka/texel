@@ -6,7 +6,7 @@
 // files never leave the computer (see local-store.ts).
 
 import { api, type Bios, type CardSave, type Console } from "./api";
-import { confirmButton, icon, size } from "./cards";
+import { confirmButton, savesList, size } from "./cards";
 import { h } from "./dom";
 import { assemble, chooseFiles, describe, type DiscFiles, openArchive } from "./local-disc";
 import * as store from "./local-store";
@@ -357,7 +357,7 @@ export function localCardsSection(
     const act = (what: () => Promise<void>) => {
             void what().then(refresh, fail);
     };
-    const saveRow = (k: LocalCard, save: CardSave) => {
+    const saveRow = (k: LocalCard, save: CardSave, icon: HTMLElement) => {
       const others = cards.filter((o) => o.id !== k.id);
       const target = h("select", { "aria-label": "Destination card" }, ...others.map((o) => h("option", { value: o.id }, o.name)));
       const copy = (move: boolean) => () =>
@@ -379,7 +379,7 @@ export function localCardsSection(
       return h(
         "li.save",
         {},
-        icon(save),
+        icon,
         h("div.save-name", {}, h("div", {}, save.title || save.id), h("div.muted.small.mono", {}, save.id)),
         h("span.muted.small.nowrap", {}, size(save.size)),
         h(
@@ -446,7 +446,7 @@ export function localCardsSection(
           ),
           ),
           summary ? h("div.muted.small", {}, summary) : null,
-          typeof what === "object" && what?.saves.length ? h("ul.saves", {}, ...what.saves.map((s) => saveRow(k, s))) : null,
+          typeof what === "object" && what?.saves.length ? savesList(what.saves, (s, i) => saveRow(k, s, i), async () => tools?.cardIcons(k.bytes!) ?? new Uint8Array()) : null,
         );
       }),
       ...(cards.length ? [] : [h("p.muted", {}, "No memory card in this browser yet: games save on a blank one, not kept, until you add one.")]),

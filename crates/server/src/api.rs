@@ -83,6 +83,7 @@ pub fn router(state: Arc<AppState>) -> Router {
                 .put(put_card_data)
                 .layer(DefaultBodyLimit::max(PS2_MEMCARD_SIZE + 1024)),
         )
+        .route("/cards/{id}/icons", get(get_card_icons))
         .route("/cards/{id}/saves/{save}", axum::routing::delete(delete_save))
         .route(
             "/cards/{id}/saves/{save}/copy",
@@ -1491,6 +1492,45 @@ async fn get_card_data(
         Ok(Some((_, data))) => blob(data, "application/octet-stream"),
         Ok(None) => not_found("memory card"),
         Err(e) => db_error("reading a memory card", &e),
+    }
+}
+
+/// The icons of a PS2 card's saves, for the page to turn and animate. Its
+/// address has the time the card was written: browsers may keep them.
+async fn get_card_icons(
+    State(state): AppStateRef,
+    CurrentUser(user, _): CurrentUser,
+    Path(id): Path<u64>,
+    Query(q): Query<OwnerQuery>,
+) -> Response {
+    let owner = match card_owner(&user, q.user) {
+        Ok(o) => o,
+        Err(r) => return *r,
+    };
+    let (console, card) = match card_of(&state, owner, id).await {
+        Ok(c) => c,
+        Err(r) => return *r,
+    };
+    if console != Console::Ps2 {
+        return not_found("icons");
+    }
+    let icons = match texel_cards::ps2::icons(&card) {
+        Ok(i) => i,
+        Err(e) => return card_error(&e),
+    };
+    // A card may have megabytes of them; they pack to half or less.
+    let mut z = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    match std::io::Write::write_all(&mut z, &icons).and_then(|()| z.finish()) {
+        Ok(packed) => (
+            [
+                (header::CONTENT_TYPE, "application/octet-stream"),
+                (header::CONTENT_ENCODING, "gzip"),
+                (header::CACHE_CONTROL, "private, max-age=86400"),
+            ],
+            packed,
+        )
+            .into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
 }
 

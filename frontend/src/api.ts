@@ -400,6 +400,13 @@ export const api = {
   uploadCard: (id: number, data: ArrayBuffer, user?: number) =>
     fetch(`/api/cards/${id}/data${owner(user, { upload: "true" })}`, { method: "PUT", body: data }).then(check),
   cardUrl,
+  /** The icons of a PS2 card's saves (see save-icon.ts); `written`: when
+   * the card was, as they change with it. */
+  cardIcons: async (id: number, written: number, user?: number): Promise<Uint8Array> => {
+    const r = await fetch(`/api/cards/${id}/icons${owner(user, { t: String(written) })}`);
+    if (!r.ok) throw new Error(`the icons: HTTP ${r.status}`);
+    return new Uint8Array(await r.arrayBuffer());
+  },
   /** A game started here (for the administrators' activity log). */
   played: (game: string) => send("POST", `/api/games/${encodeURIComponent(game)}/played`),
   /** The latest activity (of a user, or everyone's), before an entry. */

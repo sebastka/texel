@@ -2881,9 +2881,11 @@ name = "texel-cards"
 version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
+ "encoding_rs",
  "flate2",
  "js-sys",
  "serde",
+ "wasm-bindgen",
 ]
 
 [[package]]

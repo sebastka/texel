@@ -7,6 +7,7 @@
 import { ApiError, api, type Card, type CardSave, type Console } from "./api";
 import { h } from "./dom";
 import { localCardsSection } from "./local-page";
+import { animate } from "./save-icon";
 import * as store from "./local-store";
 import type { Shell } from "./main";
 
@@ -16,9 +17,26 @@ export function size(bytes: number): string {
   return bytes >= 1024 * 1024 ? `${(bytes / 1024 / 1024).toFixed(1)} MB` : `${Math.round(bytes / 1024)} KB`;
 }
 
+/** A card's list of saves, their rows made by `row` with their icon: the
+ * PS2's then move (`icons`: the card's, see save-icon.ts). */
+export function savesList(saves: CardSave[], row: (save: CardSave, icon: HTMLElement) => HTMLElement, icons: () => Promise<Uint8Array>): HTMLElement {
+  const stills = new Map<string, HTMLElement>();
+  const list = h(
+    "ul.saves",
+    {},
+    ...saves.map((s) => {
+      const i = icon(s);
+      if (s.picture) stills.set(s.id, i);
+      return row(s, i);
+    }),
+  );
+  animate(list, stills, icons);
+  return list;
+}
+
 /** A save's icon: the PlayStation's, animated through its frames; the
  * PS2's, a 3D model, as the server or the files module drew it. */
-export function icon(save: CardSave): HTMLElement {
+function icon(save: CardSave): HTMLElement {
   if (save.picture) return h("img.save-icon.drawn", { src: `data:image/png;base64,${save.picture}`, alt: "" });
   const canvas = h("canvas.save-icon", { width: 16, height: 16 });
   const frames = (save.icon ?? []).map((b64) => {
@@ -219,12 +237,12 @@ export async function renderCards(shell: Shell, platform: Console, owner?: numbe
     );
   };
 
-  const saveRow = (card: Card, save: CardSave) => {
+  const saveRow = (card: Card, save: CardSave, icon: HTMLElement) => {
     const form = copyForm(card, save);
     return h(
       "li.save",
       {},
-      icon(save),
+      icon,
       h("div.save-name", {}, h("div", {}, save.title || save.id), h("div.muted.small.mono", {}, save.id)),
       h("span.muted.small.nowrap", {}, size(save.size)),
       h(
@@ -310,7 +328,7 @@ export async function renderCards(shell: Shell, platform: Console, owner?: numbe
           upload,
         ),
       ),
-      saves.length ? h("ul.saves", {}, ...saves.map((s) => saveRow(card, s))) : null,
+      saves.length ? savesList(saves, (s, i) => saveRow(card, s, i), () => api.cardIcons(card.id, card.updatedAt, user)) : null,
     );
   };
 
