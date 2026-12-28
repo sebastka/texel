@@ -105,13 +105,16 @@ impl Dma {
     }
 
     /// The master flag (DICR bit 31): the DMA interrupt is raised when it
-    /// goes from 0 to 1.
+    /// goes from 0 to 1. Any channel's flag counts, its channel enabled or
+    /// not: the BIOS leaves the GPU's and the CD-ROM's behind, and a game
+    /// must be told of them when it turns the interrupts on, not when it
+    /// comes to enable those channels (Colin McRae Rally's movies took the
+    /// CD-ROM's for a sector's, and decoded a frame not read yet).
     pub fn irq_flag(&self) -> bool {
         let force = self.interrupt & (1 << 15) != 0;
         let master = self.interrupt & (1 << 23) != 0;
-        let enabled = (self.interrupt >> 16) & 0x7f;
         let flags = (self.interrupt >> 24) & 0x7f;
-        force || (master && enabled & flags != 0)
+        force || (master && flags != 0)
     }
 
     pub fn read(&self, off: u32) -> u32 {
@@ -168,7 +171,9 @@ impl Dma {
         let ch = &mut self.channels[port as usize];
         ch.control &= !((1 << 24) | (1 << 28));
         let before = self.irq_flag();
-        if self.interrupt & (1 << (16 + port as u32)) != 0 {
+        // Flagged when both its channel and the interrupts are enabled.
+        let enabled = 1 << (16 + port as u32) | 1 << 23;
+        if self.interrupt & enabled == enabled {
             self.interrupt |= 1 << (24 + port as u32);
         }
         !before && self.irq_flag()
@@ -179,11 +184,12 @@ impl Dma {
 mod tests {
     use super::*;
 
-    /// What Tarzan relies on: a flag left over from the BIOS is hidden while
-    /// its channel is disabled, and raises the master flag again when the
-    /// channel is enabled (the bus then raises the interrupt).
+    /// What Tarzan and Colin McRae Rally rely on: a flag left over from the
+    /// BIOS is hidden while the interrupts are off, and raises the master
+    /// flag as soon as they are on (the bus then raises the interrupt),
+    /// whichever channels are enabled.
     #[test]
-    fn master_flag_follows_enabled_flags() {
+    fn master_flag_follows_any_flag() {
         let mut dma = Dma::default();
         // Channels 2 and 3 enabled, master enable on; a GPU transfer ends.
         dma.write(0x74, 0x008c_0000);
@@ -196,11 +202,29 @@ mod tests {
         dma.write(0x74, 0);
         assert!(!dma.irq_flag());
         assert_eq!(dma.read(0x74) & 0x7f00_0000, 0x0c00_0000);
-        // Enabling channel 2 again brings its flag back.
-        dma.write(0x74, 0x0084_0000);
+        // The interrupts on again, for the SPU's channel alone: they show.
+        dma.write(0x74, 0x0090_0000);
         assert!(dma.irq_flag());
-        // Acknowledged, it goes.
-        dma.write(0x74, 0x0484_0000);
+        // Acknowledged, they go, and enabling their channels is quiet.
+        dma.write(0x74, 0x0490_0000);
+        assert!(dma.irq_flag(), "the CD-ROM's is left");
+        dma.write(0x74, 0x0890_0000);
         assert!(!dma.irq_flag());
+        dma.write(0x74, 0x009c_0000);
+        assert!(!dma.irq_flag());
+    }
+
+    /// A transfer leaves no flag when its channel, or the interrupts, are
+    /// off.
+    #[test]
+    fn transfers_flag_only_when_enabled() {
+        let mut dma = Dma::default();
+        for dicr in [0x0080_0000, 0x0008_0000] {
+            dma.write(0x74, dicr);
+            assert!(!dma.finish(Port::CdRom));
+            assert_eq!(dma.read(0x74) >> 24, 0, "DICR {dicr:08x}");
+        }
+        dma.write(0x74, 0x0088_0000);
+        assert!(dma.finish(Port::CdRom));
     }
 }

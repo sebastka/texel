@@ -72,6 +72,11 @@ pub struct Bus {
     /// (`settle`).
     #[serde(skip)]
     pub(crate) gpu_list: Option<u64>,
+    /// The serial port's mode, control and speed (the link cable's; nothing
+    /// is connected), kept as written: The Need for Speed divides by the
+    /// speed it reads back. Saved apart (`System::save_state`).
+    #[serde(skip)]
+    pub(crate) serial: [u16; 3],
     pub irq: Irq,
     pub dma: Dma,
     pub timers: Timers,
@@ -99,6 +104,7 @@ impl Bus {
             slice: SLICE,
             elapsed: 0,
             gpu_list: None,
+            serial: [0; 3],
             irq: Irq::default(),
             dma: Dma::default(),
             timers: Timers::default(),
@@ -321,6 +327,9 @@ impl Bus {
         let off = p - 0x1f80_1000;
         match off {
             0x000..=0x023 => self.mem_ctrl[(off / 4) as usize] >> ((off & 3) * 8),
+            0x058..=0x059 => u32::from(self.serial[0]),
+            0x05a..=0x05b => u32::from(self.serial[1]),
+            0x05e..=0x05f => u32::from(self.serial[2]),
             0x040..=0x05f => self.sio.read(off - 0x40, size),
             0x060..=0x063 => self.ram_size,
             0x070..=0x077 => self.irq.read(off - 0x70) >> ((off & 3) * 8),
@@ -361,6 +370,11 @@ impl Bus {
         let off = p - 0x1f80_1000;
         match off {
             0x000..=0x023 => self.mem_ctrl[(off / 4) as usize] = v,
+            0x058..=0x059 => self.serial[0] = v as u16,
+            // Bits 4 and 6 (acknowledge, reset) act, and read as zero.
+            0x05a..=0x05b if v & 0x40 != 0 => self.serial = [0; 3],
+            0x05a..=0x05b => self.serial[1] = v as u16 & !0x50,
+            0x05e..=0x05f => self.serial[2] = v as u16,
             0x040..=0x05f => self.sio.write(off - 0x40, v, size),
             0x060..=0x063 => self.ram_size = v,
             0x070..=0x077 => self.irq.write((off - 0x70) & !3, v),
@@ -368,10 +382,10 @@ impl Bus {
                 let v = v << ((off & 3) * 8);
                 let before = self.dma.irq_flag();
                 let start = self.dma.write((off - 0x80) & !3, v);
-                // The master flag also rises when DICR enables a channel
-                // whose flag is still set: that raises the interrupt too, so
-                // the game sees (and acknowledges) the flag. Otherwise the
-                // flag stays up and no DMA interrupt is raised again: the
+                // The master flag also rises when DICR turns the interrupts
+                // on with a flag still set: that raises the interrupt too,
+                // so the game sees (and acknowledges) the flag. Otherwise
+                // the flag stays up and no DMA interrupt is raised again: the
                 // BIOS leaves one behind when its CD handler takes a GPU
                 // transfer's interrupt during the boot animation, and the
                 // movies of games (Tarzan) then wait for their DMA forever.
@@ -632,6 +646,7 @@ pub(crate) struct Clock {
     slice: u32,
     overclock_frac: u32,
     elapsed: u64,
+    serial: [u16; 3],
 }
 
 impl Bus {
@@ -641,6 +656,7 @@ impl Bus {
             slice: self.slice,
             overclock_frac: self.overclock_frac,
             elapsed: self.elapsed,
+            serial: self.serial,
         }
     }
 
@@ -649,6 +665,7 @@ impl Bus {
         self.slice = c.slice;
         self.overclock_frac = c.overclock_frac;
         self.elapsed = c.elapsed;
+        self.serial = c.serial;
     }
 
     /// Rollback (see `crate::rewind`): this bus, from a light state, takes

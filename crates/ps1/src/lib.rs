@@ -52,7 +52,8 @@ const STATE_MAGIC: &[u8; 8] = b"TEXEL\0\0\0";
 /// went on differently, and a card's FLAG (written since inserted) read
 /// differently on a machine given the state (netplay members fell out of
 /// step).
-const STATE_VERSION: u32 = 5;
+/// 6: the serial port's registers (`Bus::serial`), last.
+const STATE_VERSION: u32 = 6;
 
 /// What the machine does next that the parts' own state leaves out, kept
 /// after it: the GPU's drawing under way and the command list waiting for
@@ -613,7 +614,8 @@ impl System {
         out.extend_from_slice(STATE_MAGIC);
         out.extend_from_slice(&STATE_VERSION.to_le_bytes());
         let out = postcard::to_extend(&self.snapshot_ref(), out).expect("serialising to memory cannot fail");
-        postcard::to_extend(&self.card_sessions(), out).expect("serialising to memory cannot fail")
+        let out = postcard::to_extend(&self.card_sessions(), out).expect("serialising to memory cannot fail");
+        postcard::to_extend(&self.bus.serial, out).expect("serialising to memory cannot fail")
     }
 
     fn card_sessions(&self) -> [Option<sio::CardSession>; 2] {
@@ -655,11 +657,16 @@ impl System {
             timing: Timing,
         }
         let mut sessions: [Option<sio::CardSession>; 2] = [None, None];
+        let mut serial = [0u16; 3];
         let snapshot: Snapshot = match version {
-            4 | STATE_VERSION => {
+            4..=STATE_VERSION => {
                 let (s, rest): (V4, _) = postcard::take_from_bytes(body).map_err(bad)?;
-                if version == STATE_VERSION {
-                    sessions = postcard::from_bytes(rest).map_err(bad)?;
+                if version >= 5 {
+                    let after: &[u8];
+                    (sessions, after) = postcard::take_from_bytes(rest).map_err(bad)?;
+                    if version >= 6 {
+                        serial = postcard::from_bytes(after).map_err(bad)?;
+                    }
                 }
                 Snapshot {
                     bios_hash: s.bios_hash,
@@ -714,6 +721,7 @@ impl System {
         for (pad, current) in bus.sio.pads.iter_mut().zip(&self.bus.sio.pads) {
             pad.connected = current.connected;
         }
+        bus.serial = serial;
         bus.gpu.set_scale(self.bus.gpu.scale());
         match snapshot.timing {
             Some(t) => {
@@ -875,6 +883,33 @@ mod tests {
         assert_eq!(other.bus.gpu_list, Some(678));
         assert_eq!(other.bus.spu.capture, 0x1ab);
         assert_eq!(other.save_state(), state);
+    }
+
+    /// The serial port keeps its speed, in states too (a format 5 state,
+    /// without it, still loads).
+    #[test]
+    fn save_states_keep_the_serial_port() {
+        let mut system = System::new(&fake_bios()).unwrap();
+        system.bus.store16(0x1f80_1058, 0x4e);
+        system.bus.store16(0x1f80_105a, 0x25);
+        system.bus.store16(0x1f80_105e, 0xd8);
+        assert_eq!(system.bus.load16(0x1f80_105e), 0xd8);
+        assert_eq!(system.bus.load16(0x1f80_104e), 0, "the controllers' port is another");
+        let mut state = system.save_state();
+        let mut other = System::new(&fake_bios()).unwrap();
+        other.load_state(&state).unwrap();
+        assert_eq!(other.bus.serial, [0x4e, 0x25, 0xd8]);
+        assert_eq!(other.save_state(), state);
+        // Format 5: the same without its last bytes (0x4e, 0x25: one each,
+        // 0xd8: two).
+        state.truncate(state.len() - 4);
+        let at = STATE_MAGIC.len();
+        state[at..at + 4].copy_from_slice(&5u32.to_le_bytes());
+        other.load_state(&state).unwrap();
+        assert_eq!(other.bus.serial, [0; 3]);
+        // A reset.
+        system.bus.store16(0x1f80_105a, 0x40);
+        assert_eq!(system.bus.serial, [0; 3]);
     }
 
     #[test]
