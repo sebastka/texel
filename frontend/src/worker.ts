@@ -118,8 +118,6 @@ let netQueue: (string | ArrayBuffer)[] = [];
 let paused = false;
 /** No frame runs: the GS is changing hands (see `switchPs2`). */
 let held = false;
-/** Called once at a room's next `onSettled`. */
-let onSettled: (() => void) | null = null;
 /** Fast-forward (not in netplay): frames back to back, no sound. */
 let fast = false;
 /** The page's audio plays (browsers wait for a click): frames follow it. */
@@ -163,10 +161,6 @@ function joinRoom(room: RoomSnapshot) {
       return Promise.resolve().then(() => (decompress ? z.gunzip(data) : z.gzip(data)));
     },
     onStarted: () => draw(),
-    onSettled: () => {
-      onSettled?.();
-      onSettled = null;
-    },
     takeSound: (frames) => {
       if (!microphones) return null;
       const sung = microphones.drain();
@@ -346,7 +340,8 @@ function useGsClient(ps2emu: Ps2Emulator, client: GsClient) {
   );
   client.onError = (message) => post({ type: "error", message: `drawing: ${message}` });
   gsClient = client;
-  gpu = { present: (w, h, s) => client.present(w, h, s), renderer: client.renderer };
+  // (Frames are shown through `gsClient`: see `draw`.)
+  gpu = { present: () => undefined, renderer: client.renderer };
 }
 
 async function start(msg: StartMessage) {
@@ -561,7 +556,7 @@ async function switchPs1(e: Emulator, on: boolean, next: OffscreenCanvas) {
  * and would take seconds behind frames drawn in software (a tenth of one
  * otherwise); and the GS must not move on while its memory is read back. */
 async function switchPs2(e: Ps2Emulator, on: boolean, next: OffscreenCanvas) {
-  await holdInStep();
+  held = true;
   let vu1Next: Vu1 | null = null;
   try {
     if (on) {
@@ -592,25 +587,6 @@ async function switchPs2(e: Ps2Emulator, on: boolean, next: OffscreenCanvas) {
   } finally {
     held = false;
   }
-}
-
-/** Holds emulation (`held`) from now on; in a room, from where that leaves
- * this machine as the other members' (see netplay's `onSettled`; a paused
- * or stalled game does not come to it: held after a while all the same). */
-async function holdInStep() {
-  if (net?.lockstep) {
-    await new Promise<void>((resolve) => {
-      const hold = () => {
-        clearTimeout(late);
-        onSettled = null;
-        held = true;
-        resolve();
-      };
-      const late = setTimeout(hold, SWITCH_MS);
-      onSettled = hold;
-    });
-  }
-  held = true;
 }
 
 /** `p`, or an error when it takes too long. */
@@ -799,14 +775,15 @@ function idleFrame() {
  * from a worker).
  */
 function draw() {
+  const hidden = net?.hiddenHalf ?? null;
   // The GS worker sizes its canvas itself.
   if (gsClient) {
-    gsClient.present(viewport.width, viewport.height, smooth);
+    gsClient.present(viewport.width, viewport.height, smooth, hidden);
     return;
   }
   if (gsPaint && emu) {
     const pixels = emu.frame() as Uint8ClampedArray<ArrayBuffer>;
-    const m: ToGs = { type: "paint", pixels: pixels.buffer, width: emu.frameWidth, height: emu.frameHeight, viewport, smooth };
+    const m: ToGs = { type: "paint", pixels: pixels.buffer, width: emu.frameWidth, height: emu.frameHeight, viewport, smooth, hidden };
     gsPaint.postMessage(m, [pixels.buffer]);
     return;
   }
@@ -815,12 +792,10 @@ function draw() {
       canvas.width = viewport.width;
       canvas.height = viewport.height;
     }
-    const hidden = net?.hiddenHalf;
     gpu.present(viewport.width, viewport.height, smooth, hidden ? HIDDEN_CODES[hidden] : 0);
     return;
   }
   if (!emu) return;
-  const hidden = net?.hiddenHalf;
   if (drawer) {
     drawings.push((emu as Emulator).takeDrawing().buffer as ArrayBuffer);
     sendDrawings();

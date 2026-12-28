@@ -343,15 +343,15 @@ pub struct Dma {
     pub sio2_out_waiting: bool,
     /// Auto-DMA under way to the SPU2's cores (channels 4 and 7).
     pub adma: [bool; 2],
-    /// Its bytes left to move (a block at a time). Not saved: a state
-    /// from before moved them all at the start.
+    /// Its bytes left to move (a block at a time). Saved since format 16
+    /// (`bus::Carried`): older states end the transfer.
     #[serde(skip)]
     pub adma_left: [u32; 2],
     /// Reads from sound memory under way (channels 4 and 7): IOP address,
     /// sound memory halfword, bytes. Their data moves when they finish, as
     /// PCSX2 has it (GTA: Vice City's sound driver reads the cores' output
-    /// over and over, waiting for its first two samples to change). Not
-    /// saved: a read under way then moves nothing.
+    /// over and over, waiting for its first two samples to change).
+    /// Saved since format 16: one under way in older states moves nothing.
     #[serde(skip)]
     pub spu2_reads: [Option<(usize, u32, usize)>; 2],
     /// The last CDVD transfers, for diagnostics: (MADR, bytes, BCR at the

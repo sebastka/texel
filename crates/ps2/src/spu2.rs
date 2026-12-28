@@ -168,7 +168,7 @@ struct Core {
     adma: VecDeque<(i16, i16)>,
     /// Auto-DMA: a block is due (the core asks for one each time its
     /// output position crosses a 256-sample boundary, and keeps asking
-    /// until it gets it). Not saved: due at the next boundary.
+    /// until it gets it). Saved since format 16 (`Spu2::carried`).
     #[serde(skip)]
     adma_due: bool,
     master_l: Sweep,
@@ -223,8 +223,8 @@ pub struct Spu2 {
     #[serde(skip)]
     output: std::collections::VecDeque<i16>,
     /// Where the cores write their outputs in sound memory (see
-    /// `write_outputs`). Not in save states (their format is positional):
-    /// it only shifts when the next lap comes.
+    /// `write_outputs`). Saved since format 16 (`carried`): it says when
+    /// auto-DMA's next block is due.
     #[serde(skip)]
     out_pos: u32,
 }
@@ -267,6 +267,19 @@ fn split(offset: u32) -> (usize, u32) {
 }
 
 impl Spu2 {
+    /// What a save state keeps after the machine (format 16): the outputs'
+    /// position, and each core's auto-DMA block due.
+    pub(crate) fn carried(&self) -> (u32, [bool; 2]) {
+        (self.out_pos, self.cores.each_ref().map(|c| c.adma_due))
+    }
+
+    pub(crate) fn set_carried(&mut self, (out_pos, due): (u32, [bool; 2])) {
+        self.out_pos = out_pos & 0x1FF;
+        for (c, due) in self.cores.iter_mut().zip(due) {
+            c.adma_due = due;
+        }
+    }
+
     /// Diagnostics: each core's ATTR, IRQA and ENDX, and its voices that
     /// play (envelope phase and level, address, loop address).
     pub fn describe(&self) -> String {

@@ -1,11 +1,13 @@
 // Shows the displayed picture (the display kernel's output: RGBA, a u32 a
-// pixel) on a surface, scaled to fill it: nearest or bilinear.
+// pixel) on a surface, scaled to fill it: nearest or bilinear; and in
+// netplay's split screen, the other player's half hidden.
 
 struct View {
     // The picture's size, and whether to filter it (bilinear).
     size: vec2<u32>,
     bilinear: u32,
-    unused: u32,
+    // The half hidden: 0 none, 1 top, 2 bottom, 3 left, 4 right.
+    hidden: u32,
 }
 
 @group(0) @binding(0) var<storage, read> screen: array<u32>;
@@ -35,6 +37,11 @@ fn pixel(x: i32, y: i32) -> vec4<f32> {
 
 @fragment
 fn fs(in: Out) -> @location(0) vec4<f32> {
+    let hidden = (view.hidden == 1u && in.uv.y < 0.5) || (view.hidden == 2u && in.uv.y >= 0.5)
+        || (view.hidden == 3u && in.uv.x < 0.5) || (view.hidden == 4u && in.uv.x >= 0.5);
+    if (hidden) {
+        return vec4<f32>(0x16, 0x18, 0x1d, 0xff) / 255.0;
+    }
     let p = in.uv * vec2<f32>(view.size);
     if (view.bilinear == 0u) {
         return pixel(i32(floor(p.x)), i32(floor(p.y)));

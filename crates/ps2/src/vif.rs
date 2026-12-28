@@ -181,14 +181,13 @@ pub struct Vif {
     /// An interrupt was asked for (a code with its IRQ bit).
     pub irq: bool,
     /// STAT's INT: a code with its IRQ bit was met, until FBRST's STC (or
-    /// RST) clears it. Games' interrupt handlers check it. Not in save
-    /// states (their format is positional): handlers clear it at once.
+    /// RST) clears it. Games' interrupt handlers check it. Saved apart, as
+    /// the five below (`carried`).
     #[serde(skip)]
     pub int: bool,
     /// Stalled by a code's IRQ bit (STAT's VIS) once it and its data were
     /// done, until FBRST's STC: the words given since wait in `held`.
-    /// ERR's MII (`mask_irq`) masks the stall and the interrupt. Not in
-    /// save states (a handler lifts a stall at once).
+    /// ERR's MII (`mask_irq`) masks the stall and the interrupt.
     #[serde(skip)]
     pub stalled: bool,
     #[serde(skip)]
@@ -197,13 +196,12 @@ pub struct Vif {
     stall_next: bool,
     #[serde(skip)]
     pub mask_irq: bool,
-    /// STAT's MRK: a MARK was met, until FBRST's RST. Not in save states.
+    /// STAT's MRK: a MARK was met, until FBRST's RST.
     #[serde(skip)]
     pub mrk: bool,
     /// Microprograms started, for diagnostics.
     pub calls: u64,
-    /// VIF1's MSKPATH3: path 3 masked (GIF_STAT's M3P). Not in save
-    /// states: games mask it around a transfer, never across frames.
+    /// VIF1's MSKPATH3: path 3 masked (GIF_STAT's M3P).
     #[serde(skip)]
     pub mask_path3: bool,
     /// An MSKPATH3 just lifted the mask: the VIF took no more words
@@ -225,7 +223,35 @@ pub struct Vif {
     pub dma_source: u32,
 }
 
+/// What a save state keeps of a VIF after the machine (state format 16):
+/// `int`, `stalled`, `stall_next`, `mask_irq`, `mrk`, `mask_path3`; `held`.
+pub(crate) type Carried = ([bool; 6], Vec<u32>);
+
 impl Vif {
+    pub(crate) fn carried(&self) -> Carried {
+        let flags = [
+            self.int,
+            self.stalled,
+            self.stall_next,
+            self.mask_irq,
+            self.mrk,
+            self.mask_path3,
+        ];
+        (flags, self.held.clone())
+    }
+
+    pub(crate) fn set_carried(&mut self, (flags, held): Carried) {
+        [
+            self.int,
+            self.stalled,
+            self.stall_next,
+            self.mask_irq,
+            self.mrk,
+            self.mask_path3,
+        ] = flags;
+        self.held = held;
+    }
+
     pub fn new(index: usize) -> Self {
         Self {
             index,

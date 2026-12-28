@@ -5,6 +5,7 @@
 // rather than piling its work up.
 
 import type { FromGs, ToGs } from "./gs-worker";
+import type { Half } from "./protocol";
 
 /** Frames sent and not shown yet past which emulation waits. */
 const MOST_AHEAD = 2;
@@ -106,10 +107,10 @@ export class GsClient {
     return null;
   }
 
-  /** Shows the last frame sent, sized so. */
-  present(width: number, height: number, smooth: boolean) {
+  /** Shows the last frame sent, sized so, with netplay's hidden half. */
+  present(width: number, height: number, smooth: boolean, hidden: Half | null = null) {
     this.ahead++;
-    this.worker.postMessage({ type: "present", width, height, smooth } satisfies ToGs);
+    this.worker.postMessage({ type: "present", width, height, smooth, hidden } satisfies ToGs);
   }
 
   /** Too many frames not shown yet: emulation should wait (`whenCaughtUp`). */

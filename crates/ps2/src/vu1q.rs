@@ -675,7 +675,51 @@ pub struct Stats {
     pub replay_ns: u64,
 }
 
+/// What work done early (`Why::Save`) did that the EE sees: kept from it
+/// until the sync that would have run that work (`Vu1Queue::held`). Kya
+/// waits for each frame's FINISH: told at a frame's end, not at the next
+/// vertical blank, its memory differs a frame later.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct Held {
+    /// The GS's CSR events set, its SIGLBLID when written, its interrupt.
+    csr: u64,
+    siglblid: Option<u64>,
+    irq: bool,
+    /// The records wrote them (`Vu1Queue::unforeseen`).
+    signals: bool,
+}
+
+impl Held {
+    /// Tells the GS's registers, once.
+    fn tell(&mut self, gs: &mut Gs) {
+        gs.privileged.csr |= std::mem::take(&mut self.csr);
+        if let Some(v) = self.siglblid.take() {
+            gs.privileged.siglblid = v;
+        }
+        gs.irq |= std::mem::take(&mut self.irq);
+    }
+}
+
+/// What a save state keeps of the queue, its work done (`Vu1Queue::told`).
+#[derive(Clone, Copy, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct Told {
+    held: Option<Held>,
+    t_stopped: bool,
+    signal_data: bool,
+    unforeseen: bool,
+    direct_signals: bool,
+    vu_signals: bool,
+    unseen: bool,
+}
+
 pub struct Vu1Queue {
+    /// Work was done early, and the EE is still to see it.
+    held: Option<Held>,
+    /// VIF1 or the EE gave VU1 something since the EE last saw what its
+    /// work did (a sync, or `signal`). Known alike wherever VU1 runs, when
+    /// `is_empty` is not: here, a program is queued once it sends the GIF
+    /// something.
+    unseen: bool,
     /// With a backend: path 2's packets, followed in DIRECT's data as the
     /// engine's GIF does, and the GS's SIGNAL, FINISH and LABEL written there
     /// since the last sync: those not written yet here, and how many were
@@ -696,6 +740,8 @@ pub struct Vu1Queue {
     /// Known alike with a backend or without (`signal_queued`).
     direct_signals: bool,
     pub vu_signals: bool,
+    /// DIRECT's data queued since the last sync writes any of the three.
+    path2_signals: bool,
     /// With a backend: the operations not sent yet, encoded.
     ops: Stream,
     backend: Option<Box<dyn Vu1Backend>>,
@@ -722,6 +768,8 @@ impl Default for Vu1Queue {
         let mut gif = Gif::default();
         gif.capture = Some(Stream::default());
         Self {
+            held: None,
+            unseen: false,
             ops: Stream::default(),
             backend: None,
             sent: false,
@@ -734,6 +782,7 @@ impl Default for Vu1Queue {
             signal_data: false,
             direct_signals: false,
             vu_signals: false,
+            path2_signals: false,
             unforeseen: false,
             gif,
             gs: Box::default(),
@@ -794,6 +843,36 @@ impl Vu1Queue {
         self.ops.is_empty() && !self.sent && !self.recorded()
     }
 
+    /// Whether the EE has something to see at the next sync: work queued, or
+    /// done early.
+    pub fn pending(&self) -> bool {
+        self.held.is_some() || !self.is_empty()
+    }
+
+    /// For a save state, after `Why::Save`'s run: what the EE is still to
+    /// see, and what is known of the game's signals.
+    pub fn told(&self) -> Told {
+        Told {
+            held: self.held,
+            t_stopped: self.t_stopped,
+            signal_data: self.signal_data,
+            unforeseen: self.unforeseen,
+            direct_signals: self.direct_signals,
+            vu_signals: self.vu_signals,
+            unseen: self.unseen,
+        }
+    }
+
+    pub fn set_told(&mut self, t: Told) {
+        self.held = t.held;
+        self.t_stopped = t.t_stopped;
+        self.signal_data = t.signal_data;
+        self.unforeseen = t.unforeseen;
+        self.direct_signals = t.direct_signals;
+        self.vu_signals = t.vu_signals;
+        self.unseen = t.unseen;
+    }
+
     pub fn remote(&self) -> bool {
         self.backend.is_some()
     }
@@ -816,6 +895,7 @@ impl Vu1Queue {
             vif.write(words, &mut self.feed(vu))
         };
         vif.held.extend_from_slice(&words[took..]);
+        self.unseen |= took > 0;
         if self.backend.is_some() && took > 0 {
             self.begin();
             self.ops.elements(op::VIF, 0, 0, 0, &[], took as u32);
@@ -927,13 +1007,65 @@ impl Vu1Queue {
     /// Runs what is queued, in order: with a backend, waits for it, and
     /// brings VU1's state back into `vu` when it is wanted (VU1's memory
     /// read or written, a save); then gives what VU1 sent the GIF to `gif`
-    /// and `gs`.
+    /// and `gs`. For a save (`Why::Save`), what the EE would see of it
+    /// waits for the next run (`Held`): saving changes nothing for the game.
     pub fn run(&mut self, vu: &mut Vu, gif: &mut Gif, gs: &mut Gs, why: Why) {
-        let report = self.backend.is_some() && self.behind && matches!(why, Why::VuMemory | Why::Save);
-        if self.is_empty() && !report {
+        if why == Why::Save {
+            if self.is_empty() {
+                self.run_queued(vu, gif, gs, why);
+                return;
+            }
+            let (csr, siglblid) = (gs.privileged.csr, gs.privileged.siglblid);
+            let irq = std::mem::take(&mut gs.irq);
+            let mut held = self.held.take().unwrap_or_default();
+            // (On what an earlier save's work left.)
+            held.tell(gs);
+            held.signals |= self.run_queued(vu, gif, gs, why);
+            let p = &mut gs.privileged;
+            held.csr = p.csr & !csr;
+            held.siglblid = (p.siglblid != siglblid).then_some(p.siglblid);
+            held.irq = std::mem::replace(&mut gs.irq, irq);
+            (p.csr, p.siglblid) = (csr, siglblid);
+            // (Nothing left to see: as after a sync.)
+            if self.unseen || held != Held::default() {
+                self.held = Some(held);
+            }
             return;
         }
+        self.unseen = false;
+        let held = self.held.take();
+        let early = held.is_some_and(|mut h| {
+            h.tell(gs);
+            h.signals
+        });
+        if held.is_none() && self.is_empty() {
+            self.run_queued(vu, gif, gs, why);
+            return;
+        }
+        let signals = self.run_queued(vu, gif, gs, why) | early;
+        self.path2_signals = false;
         self.blanks = 0;
+        self.unforeseen |= signals && !self.signal_data;
+        self.signal_data = false;
+        self.direct_signals = false;
+    }
+
+    /// `run`'s work; whether VU1's data wrote the GS's SIGNAL, FINISH or
+    /// LABEL. (Records of whole GIF data do not say which path's did: then
+    /// VU1's when path 2 had none, so that this is learnt wherever VU1
+    /// runs, and a state tells the machine it is given to.)
+    fn run_queued(&mut self, vu: &mut Vu, gif: &mut Gif, gs: &mut Gs, why: Why) -> bool {
+        const EVENTS: u64 = 3;
+        let csr = gs.privileged.csr;
+        let signals = self.run_records(vu, gif, gs, why);
+        signals || (!self.path2_signals && gs.privileged.csr & !csr & EVENTS != 0)
+    }
+
+    fn run_records(&mut self, vu: &mut Vu, gif: &mut Gif, gs: &mut Gs, why: Why) -> bool {
+        let report = self.backend.is_some() && self.behind && matches!(why, Why::VuMemory | Why::Save);
+        if self.is_empty() && !report {
+            return false;
+        }
         self.stats.syncs[why as usize] += 1;
         self.stats.window += self.now - self.since;
         #[cfg(not(target_arch = "wasm32"))]
@@ -963,9 +1095,6 @@ impl Vu1Queue {
         self.path2.memory_unchanged = true;
         self.t_stopped |= t_stop;
         self.signals.clear();
-        self.unforeseen |= signals && !self.signal_data;
-        self.signal_data = false;
-        self.direct_signals = false;
         // The buffer, for the next ones.
         if self.backend.is_none()
             && let Some(c) = self.gif.capture.as_mut()
@@ -977,6 +1106,7 @@ impl Vu1Queue {
             self.stats.replay_ns += replaying.elapsed().as_nanos() as u64;
             self.stats.sync_ns += started.elapsed().as_nanos() as u64;
         }
+        signals
     }
 
     /// Whether VU1's programs since the last sync may have the GIF write the
@@ -985,14 +1115,15 @@ impl Vu1Queue {
     /// through VIF1, so it is in what was queued; unless VU1 makes it, or
     /// keeps it from before: once seen, always expected.
     pub fn may_signal(&self) -> bool {
-        self.signal_data || self.unforeseen
+        self.signal_data || self.unforeseen || self.vu_signals
     }
 
     /// Whether the work queued may write the GS's SIGNAL: its DIRECT data
     /// does, or VU1's programs did before. The same with a backend or
-    /// without: what syncs on it (`Bus::advance`) does at the same points.
+    /// without, one that places (`signal`) or not: what syncs on it
+    /// (`Bus::advance`) does at the same points, whoever draws.
     pub fn signal_queued(&self) -> bool {
-        (self.direct_signals || self.vu_signals) && !self.is_empty()
+        (self.direct_signals || self.vu_signals) && self.unseen
     }
 
     /// What the EE could see of the work queued, without waiting for it: the
@@ -1003,6 +1134,11 @@ impl Vu1Queue {
         if self.may_signal() || !self.backend.as_ref().is_some_and(|b| b.places()) {
             return false;
         }
+        if let Some(mut h) = self.held.take() {
+            h.tell(gs);
+        }
+        self.direct_signals = false;
+        self.unseen = false;
         self.signaled += self.signals.len();
         for (r, v) in self.signals.drain(..) {
             gs.write_reg(r, v);
@@ -1070,6 +1206,7 @@ impl Feed<'_> {
     /// The EE starts a program (CMSAR1).
     pub fn start_at(&mut self, pc: u32) {
         self.q.stats.starts += 1;
+        self.q.unseen = true;
         self.q.path2.memory_unchanged = false;
         if self.q.backend.is_some() {
             self.q.enc_start(Some(pc), None, None);
@@ -1169,7 +1306,11 @@ impl VuSink for Feed<'_> {
         if self.q.backend.is_none() {
             let words = std::array::from_fn::<u32, 4, _>(|k| (q >> (32 * k)) as u32);
             let seen = &mut self.q.direct_signals;
-            self.q.path2.follow_words(1, &words, &mut |r, _| *seen |= r == 0x60);
+            let any = &mut self.q.path2_signals;
+            self.q.path2.follow_words(1, &words, &mut |r, _| {
+                *seen |= r == 0x60;
+                *any |= matches!(r, 0x60..=0x62);
+            });
             self.q.begin();
             self.q.here(self.vu).direct(q);
         } else {
@@ -1185,8 +1326,10 @@ impl VuSink for Feed<'_> {
         } else {
             let signals = &mut self.q.signals;
             let seen = &mut self.q.direct_signals;
+            let any = &mut self.q.path2_signals;
             self.q.path2.follow_words(1, words, &mut |r, v| {
                 *seen |= r == 0x60;
+                *any |= matches!(r, 0x60..=0x62);
                 signals.push((r, v));
             });
         }
@@ -1371,6 +1514,35 @@ mod tests {
         }
         fn places(&self) -> bool {
             true
+        }
+    }
+
+    /// Work done early for a save is seen at the next sync, not before.
+    #[test]
+    fn a_save_tells_the_ee_nothing() {
+        let (mut vu, mut gif, mut gs, mut vif) = (Vu::new(1), Gif::default(), Gs::default(), Vif::new(1));
+        let mut q = Vu1Queue::default();
+        gs.privileged.imr = 0;
+        // DIRECT: SIGNAL (its ID's bits as the mask has them), FINISH.
+        let direct = |id: u32, mask: u32| {
+            let tag = [0x8002, 0x1000_0000, 0xE, 0];
+            [&[code(0x50, 0, 3)][..], &tag, &[id, mask, 0x60, 0], &[0, 0, 0x61, 0]].concat()
+        };
+        // Two saves, work between them: both masks count.
+        for (id, mask) in [(5, 0x0F), (0x70, 0xF0)] {
+            q.vif1(&mut vif, &mut vu, &direct(id, mask));
+            q.run(&mut vu, &mut gif, &mut gs, Why::Save);
+            assert!(q.is_empty() && q.pending() && q.signal_queued());
+            assert_eq!((gs.read64(0x1000) & 3, gs.read64(0x1080), gs.irq), (0, 0, false));
+        }
+        // A machine given the state sees it as this one does.
+        let mut other = Vu1Queue::default();
+        other.set_told(q.told());
+        for q in [&mut q, &mut other] {
+            let mut gs = Gs::default();
+            q.run(&mut vu, &mut gif, &mut gs, Why::VBlank);
+            assert_eq!((gs.read64(0x1000) & 3, gs.read64(0x1080), gs.irq), (3, 0x75, true));
+            assert!(!q.pending() && !q.signal_queued());
         }
     }
 

@@ -10,6 +10,7 @@
 
 import init, { GsWorker } from "./wasm/texel_web_ps2.js";
 import { type Painter, painter as makePainter } from "./paint";
+import { type Half, HIDDEN_CODES } from "./protocol";
 import { Vu1Data } from "./vu1-pipe";
 
 export type ToGs =
@@ -18,8 +19,8 @@ export type ToGs =
    * drawing, GS memory restored, or cleared. The buffer goes back after
    * ("buffer"), to be used again. */
   | { type: "message"; data: ArrayBuffer; length: number }
-  /** Shows the last frame, the canvas sized so. */
-  | { type: "present"; width: number; height: number; smooth: boolean }
+  /** Shows the last frame, the canvas sized so, with netplay's hidden half. */
+  | { type: "present"; width: number; height: number; smooth: boolean; hidden: Half | null }
   /** GS memory and the CLUT wanted (a save state). */
   | { type: "read"; id: number }
   /** GS memory wanted at once (a game reads it back): into `shared`, whose
@@ -29,7 +30,15 @@ export type ToGs =
    * (vu1-pipe.ts's `Vu1Data`). */
   | { type: "vu1"; data: SharedArrayBuffer }
   /** WebGPU failed here: a picture drawn in software, to paint. */
-  | { type: "paint"; pixels: ArrayBuffer; width: number; height: number; viewport: { width: number; height: number }; smooth: boolean };
+  | {
+      type: "paint";
+      pixels: ArrayBuffer;
+      width: number;
+      height: number;
+      viewport: { width: number; height: number };
+      smooth: boolean;
+      hidden: Half | null;
+    };
 
 export type FromGs =
   | { type: "ready"; renderer: string }
@@ -89,7 +98,7 @@ function handle(msg: ToGs) {
           canvas.width = msg.width;
           canvas.height = msg.height;
         }
-        gs.present(msg.width, msg.height, msg.smooth);
+        gs.present(msg.width, msg.height, msg.smooth, msg.hidden ? HIDDEN_CODES[msg.hidden] : 0);
       }
       post({ type: "presented", stats: gs ? Array.from(gs.gpuStats) : null });
       break;
@@ -130,7 +139,7 @@ function handle(msg: ToGs) {
       break;
     }
     case "paint":
-      painter?.paint(new Uint8ClampedArray(msg.pixels), msg.width, msg.height, msg.viewport, msg.smooth, undefined);
+      painter?.paint(new Uint8ClampedArray(msg.pixels), msg.width, msg.height, msg.viewport, msg.smooth, msg.hidden);
       post({ type: "presented", stats: null });
       break;
     case "start":

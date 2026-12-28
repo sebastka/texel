@@ -691,13 +691,14 @@ impl Ps2Emulator {
     }
 
     /// With the GS on the GPU: shows the last frame on the canvas, sized
-    /// `width`×`height` (bilinear when `smooth`).
-    pub fn present(&mut self, width: u32, height: u32, smooth: bool) {
+    /// `width`×`height` (bilinear when `smooth`), with a half hidden
+    /// (netplay's split screen: 1 top, 2 bottom, 3 left, 4 right; 0 none).
+    pub fn present(&mut self, width: u32, height: u32, smooth: bool, hidden: u32) {
         #[cfg(target_arch = "wasm32")]
         if let Some(gpu) = &mut self.gpu {
-            gpu.present(&self.ps2.bus.gs.privileged, width, height, smooth);
+            gpu.present(&self.ps2.bus.gs.privileged, width, height, smooth, hidden);
         }
-        let _ = (width, height, smooth);
+        let _ = (width, height, smooth, hidden);
     }
 
     #[wasm_bindgen(getter, js_name = frameWidth)]
@@ -1262,9 +1263,9 @@ impl GsWorker {
     }
 
     /// Shows the last frame on the canvas, sized `width`×`height` (bilinear
-    /// when `smooth`).
-    pub fn present(&mut self, width: u32, height: u32, smooth: bool) {
-        self.gpu.present(&self.privileged, width, height, smooth);
+    /// when `smooth`), with a half hidden (as `Ps2Emulator::present`).
+    pub fn present(&mut self, width: u32, height: u32, smooth: bool, hidden: u32) {
+        self.gpu.present(&self.privileged, width, height, smooth, hidden);
     }
 
     /// The GIF's and GS's state, GS memory and the CLUT draws use

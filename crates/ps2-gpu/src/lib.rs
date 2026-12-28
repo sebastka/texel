@@ -652,9 +652,10 @@ impl GpuGs {
     }
 
     /// Shows the displayed picture on the surface, `width`×`height` pixels,
-    /// scaled to fill it (`smooth`: bilinear, else nearest). Without a
-    /// surface, or with the display off, it shows nothing.
-    pub fn present(&mut self, p: &Privileged, width: u32, height: u32, smooth: bool) {
+    /// scaled to fill it (`smooth`: bilinear, else nearest), with a half
+    /// hidden (netplay's split screen: 1 top, 2 bottom, 3 left, 4 right; 0
+    /// none). Without a surface, or with the display off, it shows nothing.
+    pub fn present(&mut self, p: &Privileged, width: u32, height: u32, smooth: bool, hidden: u32) {
         let Some((w, h)) = (if self.output.is_some() {
             self.render_display(p)
         } else {
@@ -665,7 +666,14 @@ impl GpuGs {
         let Some(output) = self.output.as_mut() else {
             return;
         };
-        output.show(&self.device, &self.queue, &self.screen, (w, h), (width, height), smooth);
+        output.show(
+            &self.device,
+            &self.queue,
+            &self.screen,
+            (w, h),
+            (width, height),
+            (smooth, hidden),
+        );
     }
 
     /// The GS memory and the CLUT draws use now, for a save state: copied
@@ -1033,7 +1041,7 @@ impl Output {
         screen: &wgpu::Buffer,
         picture: (u32, u32),
         size: (u32, u32),
-        smooth: bool,
+        (smooth, hidden): (bool, u32),
     ) {
         let size = (size.0.max(1), size.1.max(1));
         if (self.config.width, self.config.height) != size {
@@ -1051,7 +1059,7 @@ impl Output {
         };
         let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
         let mut uniform = [0u8; 16];
-        for (i, v) in [picture.0, picture.1, u32::from(smooth), 0].iter().enumerate() {
+        for (i, v) in [picture.0, picture.1, u32::from(smooth), hidden].iter().enumerate() {
             uniform[4 * i..4 * i + 4].copy_from_slice(&v.to_le_bytes());
         }
         let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {

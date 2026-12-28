@@ -121,8 +121,11 @@ const STATE_MAGIC: &[u8; 8] = b"TEXELPS2";
 /// rest (`MemoryCard::session`): a machine given the state went on
 /// differently from a card's last command (netplay members fell out of
 /// step). Format 15: VU0's pace after them (`vu::Pace`): how far it is
-/// ahead of the EE, which waits for it, was lost with a state.
-const STATE_VERSION: u32 = 15;
+/// ahead of the EE, which waits for it, was lost with a state. Format 16:
+/// what VU1's work, done for the save, has the EE still to see
+/// (`vu1q::Told`), and what may be under way between two frames
+/// (`bus::Carried`: sound DMA above all).
+const STATE_VERSION: u32 = 16;
 
 #[derive(serde::Serialize)]
 struct StateRef<'a> {
@@ -186,8 +189,9 @@ impl Ps2 {
     /// Saves the machine's state (not the BIOS, the disc or the memory
     /// cards), with its GS memory and CLUT.
     /// Runs VU1's queued work (`vu1q`): before saving a state, which does
-    /// not keep the queue. The machine that saves goes on from there, as a
-    /// machine loading the state does.
+    /// not keep the queue. The game sees nothing of it before the sync that
+    /// would have run that work (`vu1q::Told`, saved too): the machine that
+    /// saves goes on as if it had not, as a machine loading the state does.
     pub fn settle(&mut self) {
         self.bus.sync_vu1(crate::vu1q::Why::Save);
     }
@@ -229,6 +233,8 @@ impl Ps2 {
             .map(|c| c.as_ref().map(|c| c.session()));
         core = postcard::to_extend(&cards, core).expect("serialising to memory cannot fail");
         core = postcard::to_extend(&self.bus.vu0.pace(), core).expect("serialising to memory cannot fail");
+        core = postcard::to_extend(&(self.bus.vu1q.told(), self.bus.carried()), core)
+            .expect("serialising to memory cannot fail");
         core.extend_from_slice(&fnv1a(&self.bus.bios).to_le_bytes());
         core
     }
@@ -304,6 +310,7 @@ impl Ps2 {
         new.iop.prid = iop::IOP_PRID;
         let mut format8 = false;
         let mut cards: [Option<(u8, u64, u64)>; 2] = [None, None];
+        let mut told = vu1q::Told::default();
         // Format 3: the controllers' pressure masks.
         for (k, pad) in new.bus.iop.sio2.pads.iter_mut().enumerate() {
             let mask = rest.get(4 * k..4 * k + 4).map_or(dualshock2::ANALOG_MASK, |b| {
@@ -375,9 +382,18 @@ impl Ps2 {
                                                         .map_err(|e| e.to_string())?;
                                                     // Format 15: VU0's pace.
                                                     if version >= 15 {
-                                                        let pace =
-                                                            postcard::from_bytes(more).map_err(|e| e.to_string())?;
+                                                        let (pace, more) = postcard::take_from_bytes(more)
+                                                            .map_err(|e| e.to_string())?;
                                                         new.bus.vu0.set_pace(pace);
+                                                        // Format 16: what VU1's work has the
+                                                        // EE still to see, and what is under
+                                                        // way.
+                                                        if version >= 16 {
+                                                            let carried;
+                                                            (told, carried) = postcard::from_bytes(more)
+                                                                .map_err(|e| e.to_string())?;
+                                                            new.bus.set_carried(carried);
+                                                        }
                                                     }
                                                 }
                                             }
@@ -399,6 +415,7 @@ impl Ps2 {
             new.bus.iop.cdvd.after_old_state();
         }
         new.bus.transplant(&mut self.bus);
+        new.bus.vu1q.set_told(told);
         // The cards in the slots now (the same, or copies) pick up the
         // conversation where the state left it.
         for (card, session) in new.bus.iop.sio2.cards.iter_mut().zip(cards) {
@@ -1267,13 +1284,61 @@ mod tests {
         assert_eq!(other.bus.iop.dma.sif0_padding(), (0, [0; 4], [0; 4], 0));
     }
 
-    /// The machine as format 14 saved it: without VU0's pace (before the
-    /// BIOS's hash).
-    fn core_before_format_15(ps2: &Ps2) -> Vec<u8> {
+    /// The machine as format 15 saved it: without what the EE is still to
+    /// see of VU1's work (before the BIOS's hash).
+    fn core_before_format_16(ps2: &Ps2) -> Vec<u8> {
         let mut core = ps2.save_core();
+        let told = (ps2.bus.vu1q.told(), ps2.bus.carried());
+        let n = postcard::to_stdvec(&told).unwrap().len();
+        core.drain(core.len() - 8 - n..core.len() - 8);
+        core
+    }
+
+    /// The machine as format 14 saved it: without VU0's pace either.
+    fn core_before_format_15(ps2: &Ps2) -> Vec<u8> {
+        let mut core = core_before_format_16(ps2);
         let n = postcard::to_stdvec(&ps2.bus.vu0.pace()).unwrap().len();
         core.drain(core.len() - 8 - n..core.len() - 8);
         core
+    }
+
+    /// What the EE is still to see of VU1's work, and what is under way,
+    /// come back with the state (format 16); a state of format 15 loads
+    /// with neither.
+    #[test]
+    fn states_keep_what_vu1s_work_tells() {
+        let mut ps2 = Ps2::new(&counting_bios());
+        // DIRECT: a tag (A+D), then FINISH.
+        let words = [0x5000_0002, 0x8001, 0x1000_0000, 0xE, 0, 0, 0, 0x61, 0];
+        let bus = &mut ps2.bus;
+        bus.vu1q.vif1(&mut bus.vif1, &mut bus.vu1, &words);
+        bus.signal_late = 5;
+        bus.iop.dma.adma_left = [2048, 0];
+        bus.iop.dma.spu2_reads[1] = Some((4, 5, 6));
+        bus.vif0.held = vec![7];
+        bus.iop.spu2.set_carried((300, [false, true]));
+        bus.vif1.mask_path3 = true;
+        ps2.settle();
+        let mut other = Ps2::new(&counting_bios());
+        other.load_state(&ps2.save_state()).unwrap();
+        assert_eq!(other.bus.signal_late, 5);
+        assert_eq!(other.bus.iop.dma.adma_left, [2048, 0]);
+        assert_eq!(other.bus.iop.dma.spu2_reads, [None, Some((4, 5, 6))]);
+        assert_eq!(other.bus.iop.spu2.carried(), (300, [false, true]));
+        assert!(other.bus.vif0.held == [7] && other.bus.vif1.mask_path3);
+        for p in [&mut ps2, &mut other] {
+            assert_eq!(p.bus.gs.privileged.read64(0x1000) & 2, 0);
+            p.bus.sync_vu1(vu1q::Why::VBlank);
+            assert_eq!(p.bus.gs.privileged.read64(0x1000) & 2, 2);
+        }
+
+        ps2.bus.vu1q.vif1(&mut ps2.bus.vif1, &mut ps2.bus.vu1, &words);
+        ps2.settle();
+        let core = core_before_format_16(&ps2);
+        let mut v15 = Ps2::pack_state(&core, &ps2.bus.gs.mem.words, ps2.bus.gs.clut());
+        v15[8..12].copy_from_slice(&15u32.to_le_bytes());
+        other.load_state(&v15).unwrap();
+        assert!(!other.bus.vu1q.pending() && other.bus.iop.dma.adma_left == [0, 0]);
     }
 
     /// VU0's pace comes back with the state (format 15); a state of format

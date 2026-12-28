@@ -14,7 +14,9 @@
 // The EE's and VUs' code is compiled; the GS draws nothing. DEBUG=1 prints
 // the members' progress and every check; BREAK=1 has the second member run
 // a frame twice (exits with 0 if the room puts it right); SILENT=1 sings
-// nothing; NOPADS=1 presses nothing (two runs then compare).
+// nothing; THIRD=n has the third member join at frame n (halfway if not;
+// away from the checks' frames, where all members have finished VU1's queued
+// work, is the harder case); NOPADS=1 presses nothing (two runs then compare).
 import { closeSync, fstatSync, openSync, readFileSync, readSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { transformWithOxc } from "vite";
@@ -174,9 +176,10 @@ a = join(1, host, 440, 0);
 join(2, console2(), 660, 1);
 if (a.session.lockstep !== true) throw new Error("the host did not start");
 let third = false;
+const thirdAt = Number(process.env.THIRD ?? frames / 2);
 let turns = 0;
 while (a.ran < frames) {
-  if (!third && a.ran >= frames / 2) {
+  if (!third && a.ran >= thirdAt) {
     third = true;
     join(3, console2(), 880, 0);
     console.log(`frame ${a.ran}: the third member joins`);

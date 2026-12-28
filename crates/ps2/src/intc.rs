@@ -33,7 +33,7 @@ pub struct Intc {
     /// console, where a load of INTC_STAT under way when the source rises
     /// returns it, and the interrupt is taken right after (games wait for
     /// VBON so, interrupts on: the kernel's handler would clear it first).
-    /// Never outlives a slice: not saved.
+    /// (A run may end in between: in save states since format 16.)
     #[serde(skip)]
     pub fresh: u32,
 }

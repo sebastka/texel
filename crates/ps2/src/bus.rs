@@ -240,18 +240,17 @@ pub struct Bus {
     /// Path 3 moved data in this slice: GIF_STAT shows it under way (OPH,
     /// APATH 3) until the slice ends. Its DMA moves at once here, but
     /// takes time on a console, and games wait to see it under way. Not in
-    /// save states: it lasts a slice.
+    /// save states but by `carried`.
     #[serde(skip)]
     path3_seen: bool,
-    /// Slices VU1's work writing SIGNAL has waited (`advance`). Not in save
-    /// states: settling a state syncs VU1.
+    /// Slices VU1's work writing SIGNAL has waited (`advance`). In save
+    /// states since format 16 (see `Ps2::save_core`).
     #[serde(skip)]
-    signal_late: u32,
+    pub(crate) signal_late: u32,
     /// Path 3 let go by VIF1's MSKPATH3 (`vif1`): it moves a packet group
     /// (to EOP) at a time, there and at each slice (`advance`), as a
     /// masked path 3 stops at the end of its packet (VIF1 masks it again
-    /// soon after on the console). Not in save states (the next release
-    /// paces it again).
+    /// soon after on the console). In save states by `carried`.
     #[serde(skip)]
     path3_paced: bool,
     /// Diagnostics: an address range whose stores are counted by EE
@@ -278,7 +277,49 @@ pub struct Bus {
 /// See `Bus::fetch_vram`: the GIF, the GS (its display registers), the copy.
 pub type FetchVram = Box<dyn FnMut(&mut Gif, &Gs, &mut [u32]) -> bool>;
 
+/// What a save state keeps since format 16 of what may be under way
+/// between two frames, which earlier ones left out: a machine given the
+/// state went on differently (a room's newcomer in R-Type Final, whose
+/// sound driver had half its buffer still to move).
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Carried {
+    /// `Bus::signal_late`, `path3_seen`, `path3_paced`, `path3_mask_by_dma`,
+    /// and `Intc::fresh`.
+    signal_late: u32,
+    path3: (bool, bool, bool),
+    fresh: u32,
+    vifs: [crate::vif::Carried; 2],
+    /// The IOP's `Dma::adma_left` and `spu2_reads`.
+    adma_left: [u32; 2],
+    spu2_reads: [Option<(usize, u32, usize)>; 2],
+    spu2: (u32, [bool; 2]),
+}
+
 impl Bus {
+    pub(crate) fn carried(&self) -> Carried {
+        Carried {
+            signal_late: self.signal_late,
+            path3: (self.path3_seen, self.path3_paced, self.path3_mask_by_dma),
+            fresh: self.intc.fresh,
+            vifs: [self.vif0.carried(), self.vif1.carried()],
+            adma_left: self.iop.dma.adma_left,
+            spu2_reads: self.iop.dma.spu2_reads,
+            spu2: self.iop.spu2.carried(),
+        }
+    }
+
+    pub(crate) fn set_carried(&mut self, c: Carried) {
+        self.signal_late = c.signal_late;
+        (self.path3_seen, self.path3_paced, self.path3_mask_by_dma) = c.path3;
+        self.intc.fresh = c.fresh;
+        let [vif0, vif1] = c.vifs;
+        self.vif0.set_carried(vif0);
+        self.vif1.set_carried(vif1);
+        self.iop.dma.adma_left = c.adma_left;
+        self.iop.dma.spu2_reads = c.spu2_reads;
+        self.iop.spu2.set_carried(c.spu2);
+    }
+
     /// After a save state was read into `self`: takes what states leave out
     /// (the ROMs, the disc, memory cards, how the GS renders) from `old`,
     /// the bus it replaces, and starts with no compiled code.
@@ -393,10 +434,15 @@ impl Bus {
         // same number of slices whatever the worker's speed. Not FINISH:
         // games waiting on it each frame (Kya) would wait for VU1's worker
         // each frame, and a late FINISH broke none seen.
-        if self.gs.privileged.imr & 1 << 8 == 0 && self.vu1q.signal_queued() && !self.vu1q.signal(&mut self.gs) {
+        // The same number too where the signal is known without waiting
+        // (`Vu1Queue::signal`, drawing on the GPU): a room's members, or a
+        // game that changes renderer, see it at the same time.
+        if self.gs.privileged.imr & 1 << 8 == 0 && self.vu1q.signal_queued() {
             if self.signal_late >= SIGNAL_LATE {
                 self.signal_late = 0;
-                self.sync_vu1(Why::Signal);
+                if !self.vu1q.signal(&mut self.gs) {
+                    self.sync_vu1(Why::Signal);
+                }
             } else {
                 self.signal_late += 1;
                 self.vu1q.start();
@@ -1940,7 +1986,7 @@ impl Bus {
         if !foreseen && !csr & self.gs.privileged.csr & 1 != 0 {
             self.vu1q.vu_signals = true;
         }
-        if std::mem::take(&mut self.vu1q.t_stopped) {
+        if why != Why::Save && std::mem::take(&mut self.vu1q.t_stopped) {
             self.intc.raise(Interrupt::Vu1);
         }
     }
@@ -1961,7 +2007,7 @@ impl Bus {
         }
         // VU1's T bits interrupting: its work runs each slice, so that a
         // program the EE waits on ends (its interrupt raised by the sync).
-        if self.vu1.t_enabled && !self.vu1q.is_empty() {
+        if self.vu1.t_enabled && self.vu1q.pending() {
             self.sync_vu1(Why::TBit);
         }
     }
