@@ -17,6 +17,16 @@
 //! defers the native resolution's drawing to a native-only replay, which
 //! passes the GPU what it needs (`Replay::for_gpu`), as a browser's
 //! drawing worker does with WebGPU.
+//! `ROOM=1`: as a netplay room draws: no deferral, the recording passed
+//! through that native-only replay, which shows 24-bit pictures.
+//! `ROLLBACK=n` (with `ROOM`): every 12 frames, `n` frames run without
+//! their input, then again with it, as a room with rollback corrects them
+//! (`HELD=1`: only the last four drawn scaled); the wrong ones are not
+//! compared. `OPENED=n`: the room opened at frame `n`, the game deferred
+//! until then. `RELOAD=n`: the state saved and loaded every `n` frames, as
+//! a guest gets the host's. `MASH=1`:
+//! buttons pressed at random. `EVERY=n`: compared every `n` frames (60), from
+//! frame `FROM` on.
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -96,6 +106,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if soft && deferred {
         return Err("DEFERRED is for the GPU (not with SOFT)".into());
     }
+    let room = std::env::var("ROOM").is_ok();
+    let number = |name: &str| std::env::var(name).ok().and_then(|v| v.parse::<u32>().ok());
+    let late = number("ROLLBACK").unwrap_or(0);
+    let hold = std::env::var("HELD").is_ok();
+    let every = number("EVERY").unwrap_or(60).max(1);
+    let mash = std::env::var("MASH").is_ok();
+    let compared_from = number("FROM").unwrap_or(0);
+    let mut rewinds: Vec<texel_ps1::Rewind> = (0..=late).map(|_| Default::default()).collect();
     let native = std::rc::Rc::new(std::cell::RefCell::new(texel_ps1::gpu_record::Replay::for_gpu()));
     let mut gpu = if soft { None } else { Some(GpuRenderer::new_blocking()?) };
     let mut replay = texel_ps1::gpu_record::Replay::new();
@@ -111,7 +129,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     recorded.set_precise_geometry(std::env::var("PRECISE").is_ok());
     recorded.set_widescreen(std::env::var("WIDESCREEN").is_ok());
     let (mut precise, mut rounded) = (0u64, 0u64);
-    if deferred {
+    let opened = number("OPENED");
+    let reload = number("RELOAD");
+    if deferred || opened.is_some() {
         let r = native.clone();
         recorded.set_gpu_deferred(Some(Box::new(move |commands, vram: &mut [u16]| {
             let mut r = r.borrow_mut();
@@ -130,13 +150,51 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let started = std::time::Instant::now();
     let mut differing = 0;
     for n in 1..=frames {
-        let held = presses
-            .iter()
-            .filter(|(f, _)| (*f..*f + 6).contains(&n))
-            .fold(0, |a, (_, b)| a | b);
-        recorded.set_buttons(0, held);
-        recorded.run_frame();
-        let commands = if deferred {
+        let input = |n: u32| {
+            let pressed = presses
+                .iter()
+                .filter(|(f, _)| (*f..*f + 6).contains(&n))
+                .fold(0, |a, (_, b)| a | b);
+            if !mash {
+                return pressed;
+            }
+            // A button at a time, held 7 frames, some of them none.
+            use texel_ps1::button::*;
+            let any = [CROSS, UP, LEFT, RIGHT, DOWN, SQUARE, CROSS, CIRCLE, START, 0, 0, 0];
+            pressed | any[((n / 7).wrapping_mul(2_654_435_761) >> 16) as usize % any.len()]
+        };
+        let held = input(n);
+        if late == 0 {
+            recorded.set_buttons(0, held);
+            recorded.run_frame();
+        } else {
+            let ring = late + 1;
+            let wrong = |n: u32| n % 12 >= 12 - late;
+            if n % 12 == 0 {
+                let from = n - late;
+                recorded.load_rewind(&rewinds[(from % ring) as usize])?;
+                for f in from..n {
+                    if !hold || f + 4 >= n {
+                        recorded.redraw_gpu_held();
+                    }
+                    recorded.set_buttons(0, input(f));
+                    recorded.run_frame();
+                }
+                recorded.set_gpu_held(false);
+            }
+            recorded.save_rewind(&mut rewinds[(n % ring) as usize]);
+            recorded.set_buttons(0, if wrong(n) { 0 } else { held });
+            recorded.run_frame();
+        }
+        if opened == Some(n) {
+            recorded.set_gpu_deferred(None);
+        }
+        if reload.is_some_and(|k| n % k == 0) {
+            recorded.sync_vram();
+            let state = recorded.save_state();
+            recorded.load_state(&state)?;
+        }
+        let commands = if deferred || room {
             let mut r = native.borrow_mut();
             r.apply(&recorded.take_gpu_commands_for_replay());
             r.take_forwarded()
@@ -160,12 +218,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             s.set_buttons(0, held);
             s.run_frame();
         }
-        if n % 60 != 0 && n != frames {
+        if n % 1000 == 0 {
+            eprintln!("at frame {n}");
+        }
+        if n < compared_from || (n % every != 0 && n != frames) || (late > 0 && n % 12 >= 12 - late) {
             continue;
         }
         let picture = match gpu.as_ref() {
             // Deferred, the recorder's native VRAM falls behind.
-            Some(g) if deferred => g.display(recorded.gpu_display(), native.borrow().native()),
+            Some(g) if deferred || room => g.display(recorded.gpu_display(), native.borrow().native()),
             Some(g) => g.display(recorded.gpu_display(), recorded.vram()),
             None => {
                 let (w, h) = replay.render_display(recorded.gpu_display(), &mut replayed);
@@ -185,6 +246,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             continue;
         };
         let (rgba, w, h) = s.frame();
+        if std::env::var("SHOTS").is_ok() && n % 600 < every {
+            write_ppm(&out.join(format!("at-{n:05}.ppm")), rgba, w, h)?;
+        }
         match picture {
             Some((gw, gh, g)) if (gw, gh) == (w, h) => {
                 let diff = g
@@ -195,7 +259,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .filter(|(a, b)| a != b)
                     .count();
                 if diff == 0 {
-                    println!("frame {n}: {w}x{h}, same");
+                    if every == 60 {
+                        println!("frame {n}: {w}x{h}, same");
+                    }
                 } else {
                     differing += 1;
                     println!("frame {n}: {w}x{h}, {diff} pixels differ");

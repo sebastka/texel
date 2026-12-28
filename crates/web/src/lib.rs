@@ -225,8 +225,8 @@ impl Emulator {
     }
 
     /// Rollback: goes back to the machine kept in a slot. The frames run
-    /// since then were drawn: the scaled renderers draw those run again
-    /// over them (and get the native VRAM again where it went back).
+    /// since then were drawn: the scaled drawing is held from here (see
+    /// `holdScaled`).
     #[wasm_bindgen(js_name = rewindLoad)]
     pub fn rewind_load(&mut self, slot: usize) -> Result<(), JsError> {
         let r = self
@@ -238,12 +238,20 @@ impl Emulator {
     }
 
     /// Rollback: the frames run while `on` are not drawn scaled (nobody
-    /// sees them): only the native VRAM is, its area drawn then sent scaled
-    /// up when the hold ends. Spares the GPU (or the drawing worker) most
-    /// of a correction's frames.
+    /// sees them): only the native VRAM is, its pixels that came out
+    /// different then sent scaled up when the hold ends. Spares the GPU (or
+    /// the drawing worker) most of a correction's frames. `rewindLoad`
+    /// starts a hold: end it before the next frame shown.
     #[wasm_bindgen(js_name = holdScaled)]
     pub fn hold_scaled(&mut self, on: bool) {
         self.system.set_gpu_held(on);
+    }
+
+    /// Rollback, in a hold: the frames run from here may still be shown, so
+    /// they are drawn scaled if the picture changed when the hold ends.
+    #[wasm_bindgen(js_name = redrawScaled)]
+    pub fn redraw_scaled(&mut self) {
+        self.system.redraw_gpu_held();
     }
 
     /// A checksum of the machine kept in a slot, as every member of a

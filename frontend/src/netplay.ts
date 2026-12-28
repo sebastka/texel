@@ -80,8 +80,9 @@ const RING = MAX_ROLLBACK + 2;
 const ROLLBACK_DELAY = 4;
 /** Rollback: the frames run again last that are drawn scaled, the ones
  * before them drawn at native resolution only (nobody sees them): the
- * picture shown next was drawn in the frame before (double buffering). */
-const DRAWN_AGAIN = 2;
+ * picture shown next was drawn in the frame before (double buffering), or
+ * up to four before at 30 pictures a second. */
+const DRAWN_AGAIN = 4;
 /** Rollback: frames ahead of the others past which a frame is let go by,
  * and frames between two. */
 const LEAD = 1.5;
@@ -824,7 +825,7 @@ export class Session {
     try {
       for (let f = from; f < this.frame; f++) {
         if (f > from) emu.rewindSave(f % RING);
-        emu.holdScaled(f < this.frame - DRAWN_AGAIN);
+        if (f >= this.frame - DRAWN_AGAIN) emu.redrawScaled();
         this.runAt(emu, f, false);
       }
     } finally {

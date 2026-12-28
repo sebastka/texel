@@ -460,6 +460,12 @@ impl System {
         self.bus.gpu.set_held(on);
     }
 
+    /// Held, the frames run from here may be shown: drawn scaled if the
+    /// picture changed (see `Gpu::redraw_held`).
+    pub fn redraw_gpu_held(&mut self) {
+        self.bus.gpu.redraw_held();
+    }
+
     /// Deferred drawing: brings the native VRAM up to date from the
     /// renderer's (before reading the machine's state from outside: a
     /// save state, a checksum, a rollback's state).

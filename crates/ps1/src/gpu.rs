@@ -197,10 +197,77 @@ pub struct Gpu {
     /// scaled; see `Command::Target`).
     #[serde(skip)]
     target: (bool, bool),
-    /// Recording, the scaled drawing held back (`Some`, see `set_held`),
-    /// and the native area drawn meanwhile (inclusive).
+    /// Recording, the scaled drawing held back (see `set_held`).
     #[serde(skip)]
-    held: Option<Option<[i32; 4]>>,
+    held: Option<Held>,
+}
+
+/// Scaled drawing held back (see `Gpu::set_held`).
+struct Held {
+    /// The native VRAM as the scaled one shows it.
+    shown: Box<[u16]>,
+    /// Recorded again (see `Gpu::redraw_held`).
+    redrawn: Option<Redrawn>,
+}
+
+/// Drawing recorded at the end of a hold: the native VRAM when it started,
+/// the commands recorded before, and the area not sent yet for textures.
+struct Redrawn {
+    start: Box<[u16]>,
+    at: usize,
+    dirty: Option<[i32; 4]>,
+}
+
+/// The pixels that differ between two VRAMs.
+fn count_changed(a: &[u16], b: &[u16]) -> usize {
+    a.iter().zip(b).filter(|(a, b)| a != b).count()
+}
+
+/// The pixels of a native VRAM (`now`) that are no longer as in `was`, for
+/// the scaled one, each a block: a `Command::Write` for each band of rows
+/// with some.
+fn write_changed(now: &[u16], was: &[u16]) -> Vec<Command> {
+    const ROWS: usize = 32;
+    let mut commands = Vec::new();
+    let bands = now.chunks(ROWS * VRAM_WIDTH).zip(was.chunks(ROWS * VRAM_WIDTH));
+    for (band, (now, was)) in bands.enumerate() {
+        let Some([x0, y0, x1, y1]) = changed_area(now, was) else {
+            continue;
+        };
+        let (x0, y0, x1, y1) = (x0 as usize, y0 as usize, x1 as usize, y1 as usize);
+        let mut pixels = Vec::with_capacity((x1 - x0 + 1) * (y1 - y0 + 1));
+        for y in y0..=y1 {
+            let row = y * VRAM_WIDTH + x0..=y * VRAM_WIDTH + x1;
+            // Bit 16: left as it is.
+            let kept = |(&v, w): (&u16, &u16)| u32::from(v) | u32::from(v == *w) << 16;
+            pixels.extend(now[row.clone()].iter().zip(&was[row]).map(kept));
+        }
+        commands.push(Command::Write {
+            x: x0 as u32,
+            y: (band * ROWS + y0) as u32,
+            w: (x1 - x0 + 1) as u32,
+            h: (y1 - y0 + 1) as u32,
+            first: 0,
+            check_mask: false,
+            pixels,
+        });
+    }
+    commands
+}
+
+/// The smallest rectangle (inclusive) of the pixels that differ between two
+/// VRAMs, or the same rows of both.
+fn changed_area(a: &[u16], b: &[u16]) -> Option<[i32; 4]> {
+    let mut changed = None;
+    for (y, (a, b)) in a.chunks(VRAM_WIDTH).zip(b.chunks(VRAM_WIDTH)).enumerate() {
+        let differs = |(a, b): (&u16, &u16)| a != b;
+        if a != b
+            && let (Some(x0), Some(x1)) = (a.iter().zip(b).position(differs), a.iter().zip(b).rposition(differs))
+        {
+            changed = Some(union(changed, [x0 as i32, y as i32, x1 as i32, y as i32]));
+        }
+    }
+    changed
 }
 
 /// The smallest rectangle (inclusive) holding both.
@@ -314,7 +381,7 @@ impl Gpu {
         self.stale = old.stale;
         self.fetch = old.fetch.take();
         self.target = old.target;
-        self.held = old.held;
+        self.held = old.held.take();
     }
 
     pub fn new() -> Self {
@@ -781,6 +848,9 @@ impl Gpu {
 
     /// The commands recorded since the last call.
     pub fn take_commands(&mut self) -> Vec<Command> {
+        if !self.holding() {
+            self.set_held(false);
+        }
         std::mem::take(&mut self.commands)
     }
 
@@ -791,7 +861,9 @@ impl Gpu {
         if !self.defer {
             self.commands.clear();
             // All of it is sent: nothing more to send when the hold ends.
-            self.held = self.held.map(|_| None);
+            if self.held.take().is_some_and(|h| h.redrawn.is_none()) {
+                self.set_held(true);
+            }
             self.dirty = Some([0, 0, VRAM_WIDTH as i32 - 1, VRAM_HEIGHT as i32 - 1]);
             self.send_dirty();
         }
@@ -809,81 +881,78 @@ impl Gpu {
             return;
         }
         self.dirty = Some(union(self.dirty, r));
-        if let Some(held) = &mut self.held {
-            *held = Some(union(*held, r));
-        }
     }
 
     /// Recording (not deferred), the scaled drawing held back while `on`:
     /// for frames run again by rollback, which nobody sees. The native VRAM
-    /// is drawn here as ever; when the hold ends, the area drawn meanwhile
-    /// goes to the scaled VRAM as it is natively (each pixel a block), and
-    /// the frames drawn next draw over it at scale.
+    /// is drawn here as ever; when the hold ends, the pixels that differ
+    /// from what the scaled VRAM shows go there as they are natively (each
+    /// a block). The others keep their detail: frames run again mostly draw
+    /// the same picture. The last frames can be drawn scaled too (see
+    /// `redraw_held`).
     pub fn set_held(&mut self, on: bool) {
         if on {
             if self.record && !self.defer && self.held.is_none() {
-                self.held = Some(None);
+                self.held = Some(Held {
+                    shown: self.vram.clone(),
+                    redrawn: None,
+                });
             }
-        } else if let Some(Some(area)) = self.held.take() {
-            self.write_native(area);
+            return;
+        }
+        let Some(Held { shown, redrawn }) = self.held.take() else {
+            return;
+        };
+        let Some(Redrawn { start, at, dirty }) = redrawn else {
+            self.commands.extend(write_changed(&self.vram, &shown));
+            return;
+        };
+        // What is shown is (nearly) right as it is: kept, rather than made
+        // native then drawn over (a fade darkens what is there, whose
+        // detail would be lost).
+        if count_changed(&self.vram, &shown) <= count_changed(&start, &shown) / 8 {
+            self.commands.truncate(at);
+            // What was sent for textures meanwhile is to send again.
+            for area in [dirty, changed_area(&self.vram, &start)].into_iter().flatten() {
+                self.mark_dirty(area);
+            }
+            self.commands.extend(write_changed(&self.vram, &shown));
+        } else {
+            self.commands.splice(at..at, write_changed(&start, &shown));
         }
     }
 
-    /// Recording: a native area (inclusive) written to the scaled VRAM as
-    /// it is here, each pixel a block.
-    fn write_native(&mut self, [x0, y0, x1, y1]: [i32; 4]) {
-        let (x0, y0) = (x0.max(0) as usize, y0.max(0) as usize);
-        let (x1, y1) = (x1.min(VRAM_WIDTH as i32 - 1), y1.min(VRAM_HEIGHT as i32 - 1));
-        let (Ok(x1), Ok(y1)) = (usize::try_from(x1), usize::try_from(y1)) else {
-            return;
-        };
-        if x0 > x1 || y0 > y1 {
-            return;
+    /// Held (see `set_held`): from here, drawing is recorded for the scaled
+    /// VRAM again, to use when the hold ends if the picture changed.
+    pub fn redraw_held(&mut self) {
+        if let Some(held) = &mut self.held
+            && held.redrawn.is_none()
+        {
+            held.redrawn = Some(Redrawn {
+                start: self.vram.clone(),
+                at: self.commands.len(),
+                dirty: self.dirty,
+            });
         }
-        let mut pixels = Vec::with_capacity((x1 - x0 + 1) * (y1 - y0 + 1));
-        for y in y0..=y1 {
-            pixels.extend(
-                self.vram[y * VRAM_WIDTH + x0..=y * VRAM_WIDTH + x1]
-                    .iter()
-                    .map(|&v| u32::from(v)),
-            );
-        }
-        self.commands.push(Command::Write {
-            x: x0 as u32,
-            y: y0 as u32,
-            w: (x1 - x0 + 1) as u32,
-            h: (y1 - y0 + 1) as u32,
-            first: 0,
-            check_mask: false,
-            pixels,
-        });
+    }
+
+    /// Nothing is recorded for the scaled VRAM (see `set_held`).
+    fn holding(&self) -> bool {
+        self.held.as_ref().is_some_and(|h| h.redrawn.is_none())
     }
 
     /// Rollback: the native VRAM as it was kept. Recording (not deferred),
-    /// the area that changed goes to the renderer again (it drew the frames
-    /// dropped there): now, or when the scaled drawing is no longer held.
+    /// the renderer drew the frames dropped: the scaled drawing is held from
+    /// here (see `set_held`, to call with `false` before the next frame
+    /// shown), and the area that changed is sent again for textures.
     pub(crate) fn restore_vram(&mut self, kept: &[u16]) {
-        if !self.record || self.defer {
-            self.vram.copy_from_slice(kept);
-            return;
-        }
-        let mut changed = None;
-        for (y, (now, was)) in self.vram.chunks(VRAM_WIDTH).zip(kept.chunks(VRAM_WIDTH)).enumerate() {
-            let differs = |(a, b): (&u16, &u16)| a != b;
-            if let (Some(x0), Some(x1)) = (
-                now.iter().zip(was).position(differs),
-                now.iter().zip(was).rposition(differs),
-            ) {
-                changed = Some(union(changed, [x0 as i32, y as i32, x1 as i32, y as i32]));
+        if self.record && !self.defer {
+            self.set_held(true);
+            if let Some(area) = changed_area(&self.vram, kept) {
+                self.mark_dirty(area);
             }
         }
         self.vram.copy_from_slice(kept);
-        if let Some(area) = changed {
-            self.mark_dirty(area);
-            if self.held.is_none() {
-                self.write_native(area);
-            }
-        }
     }
 
     /// Marks a native rectangle, which may wrap around VRAM, as drawn.
@@ -935,7 +1004,7 @@ impl Gpu {
     fn load_words(&mut self, words: &[u32]) -> usize {
         let Some(mut t) = self.load.take() else { return 0 };
         let first = t.i;
-        let recording = self.record && self.held.is_none();
+        let recording = self.record && !self.holding();
         let mut recorded = Vec::new();
         let mut drawn = None;
         let mut taken = 0;
@@ -1021,7 +1090,7 @@ impl Gpu {
         if self.record && width > 0 && height > 0 {
             self.mark_dirty_wrapping(x0, y0, width, height);
         }
-        if self.record && width > 0 && height > 0 && self.held.is_none() {
+        if self.record && width > 0 && height > 0 && !self.holding() {
             self.commands.push(Command::Fill {
                 x: x0,
                 y: y0,
@@ -1083,7 +1152,7 @@ impl Gpu {
             let (_, _, dx, dy, w, h) = recorded;
             self.mark_dirty_wrapping(dx, dy, w, h);
         }
-        if self.record && self.held.is_none() {
+        if self.record && !self.holding() {
             let (sx, sy, dx, dy, w, h) = recorded;
             self.commands.push(Command::Copy {
                 sx,
@@ -1129,7 +1198,7 @@ impl Gpu {
             if let Some(b) = native.bounds {
                 self.mark_dirty(b);
             }
-            if self.held.is_some() {
+            if self.holding() {
                 return pixels;
             }
             // What the primitive reads, as the native VRAM is now (as the
@@ -2912,7 +2981,7 @@ mod tests {
 
     /// Held scaled drawing (see `Gpu::set_held`): the native VRAM drawn as
     /// ever, nothing recorded for the scaled one until the hold ends, then
-    /// the area drawn, as it is natively, each pixel a block.
+    /// the pixels changed, as they are natively, each a block.
     #[test]
     fn held_drawing_sends_the_native_area_drawn() {
         let mut here = Gpu::new();
@@ -2932,7 +3001,12 @@ mod tests {
         assert!(here.vram == held.vram, "the native VRAMs differ");
         held.set_held(false);
         let commands = held.take_commands();
-        assert!(matches!(commands[..], [Command::Write { check_mask: false, .. }]));
+        assert!(!commands.is_empty());
+        assert!(
+            commands
+                .iter()
+                .all(|c| matches!(c, Command::Write { check_mask: false, .. }))
+        );
         replay.apply(&commands);
         // The whole VRAM scaled up from the native one.
         let mut expected = replay::Replay::new();
@@ -2966,34 +3040,72 @@ mod tests {
         assert!(matches!(here.take_commands()[..], [Command::Fill { .. }]));
     }
 
-    /// Rollback going back (`Gpu::restore_vram`): the native area that
-    /// changed goes to the renderer again, now, or once the hold ends.
+    /// Rollback going back (`Gpu::restore_vram`): once the hold ends, the
+    /// pixels that changed go to the renderer again; none when the frames
+    /// run again drew the same, which leaves the scaled picture its detail.
     #[test]
     fn restored_vram_is_sent_again() {
         let mut gpu = Gpu::new();
+        gpu.set_scale(2);
         gpu.set_recording(true);
+        draw_area(&mut gpu);
         let kept = gpu.vram.to_vec();
-        gpu.gp0(0x0200_ff00);
-        gpu.gp0(xy(32, 10));
-        gpu.gp0(xy(16, 4));
+        let draw = |gpu: &mut Gpu| {
+            gpu.gp0(0x0200_ff00);
+            gpu.gp0(xy(32, 10));
+            gpu.gp0(xy(16, 4));
+        };
+        draw(&mut gpu);
         gpu.take_commands();
         gpu.restore_vram(&kept);
         assert!(gpu.vram[..] == kept[..]);
-        let written = |c: &[Command]| match c {
-            [Command::Write { x, y, w, h, pixels, .. }] => Some((*x, *y, *w, *h, pixels.iter().all(|&p| p == 0))),
-            _ => None,
-        };
-        assert_eq!(written(&gpu.take_commands()), Some((32, 10, 16, 4, true)));
-        // Held: sent when the hold ends.
-        gpu.gp0(0x0200_ff00);
-        gpu.gp0(xy(32, 10));
-        gpu.gp0(xy(16, 4));
-        gpu.take_commands();
-        gpu.set_held(true);
-        gpu.restore_vram(&kept);
         assert!(gpu.take_commands().is_empty());
         gpu.set_held(false);
-        assert_eq!(written(&gpu.take_commands()), Some((32, 10, 16, 4, true)));
+        match &gpu.take_commands()[..] {
+            [Command::Write { x, y, w, h, pixels, .. }] => {
+                assert_eq!((*x, *y, *w, *h), (32, 10, 16, 4));
+                assert!(pixels.iter().all(|&p| p == 0));
+            }
+            c => panic!("{} commands", c.len()),
+        }
+        // The same drawn again while held: nothing to send.
+        draw(&mut gpu);
+        gpu.take_commands();
+        gpu.restore_vram(&kept);
+        draw(&mut gpu);
+        gpu.set_held(false);
+        assert!(gpu.take_commands().is_empty());
+        // Drawn scaled at the end of the hold: dropped, nothing changed; and
+        // used, after what it draws over, when something did.
+        gpu.restore_vram(&kept);
+        gpu.redraw_held();
+        draw(&mut gpu);
+        gpu.set_held(false);
+        assert!(gpu.take_commands().is_empty());
+        gpu.restore_vram(&kept);
+        gpu.redraw_held();
+        gpu.gp0(0x0200_00ff);
+        gpu.gp0(xy(32, 10));
+        gpu.gp0(xy(16, 4));
+        gpu.set_held(false);
+        assert!(matches!(
+            gpu.take_commands()[..],
+            [Command::Write { .. }, Command::Fill { .. }]
+        ));
+        // A pixel of them changed: that one only.
+        gpu.set_held(true);
+        gpu.gp0(0x68ff_0000);
+        gpu.gp0(xy(40, 12));
+        gpu.set_held(false);
+        let sent: usize = gpu
+            .take_commands()
+            .iter()
+            .map(|c| match c {
+                Command::Write { pixels, .. } => pixels.iter().filter(|&&p| p & 0x1_0000 == 0).count(),
+                _ => panic!("drawing recorded while held"),
+            })
+            .sum();
+        assert_eq!(sent, 1);
     }
 
     #[test]
