@@ -22,6 +22,7 @@ export class GsClient {
   private ahead = 0;
   private reads = new Map<number, { resolve: (b: Uint8Array) => void; reject: (e: Error) => void }>();
   private nextRead = 0;
+  private retired = false;
   private caughtUp: (() => void) | null = null;
   /** Buffers back from the GS worker, for the next messages (a new one of
    * several megabytes each frame would be allocated and zeroed each time). */
@@ -127,6 +128,13 @@ export class GsClient {
     return new Promise((r) => (this.caughtUp = r));
   }
 
+  /** No longer used: the worker ends, once it has answered the reads asked
+   * for (a save state being made). */
+  retire() {
+    this.retired = true;
+    if (!this.reads.size) this.worker.terminate();
+  }
+
   private receive(m: FromGs) {
     switch (m.type) {
       case "presented":
@@ -143,6 +151,7 @@ export class GsClient {
         this.reads.delete(m.id);
         if (m.data) read?.resolve(new Uint8Array(m.data));
         else read?.reject(new Error(m.message ?? "GS memory not read"));
+        if (this.retired) this.retire();
         break;
       }
       case "buffer":

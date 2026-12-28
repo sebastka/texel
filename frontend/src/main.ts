@@ -1787,6 +1787,52 @@ function fastToggle() {
   return button;
 }
 
+/** The WebGPU toggle of a player's bar: for this session, from the
+ * setting of the account's page; `drawing`: what the game is drawn with. */
+function webgpuToggle(platform: Console) {
+  const has = "gpu" in navigator;
+  const title = has
+    ? "WebGPU: draws the game on the graphics card, faster at higher resolutions. Off: drawn by the processor, for when the " +
+      "picture is wrong. For this session, on this device only (in a room, each player chooses their own); your settings say how games start." +
+      (platform === "ps2" ? " PlayStation 2 games are much slower without it, and a room goes at its slowest player's pace." : "")
+    : "This browser has no WebGPU: the game is drawn by the processor.";
+  let on = false;
+  const show = (text: string) => {
+    button.textContent = `WebGPU: ${text}`;
+    button.setAttribute("aria-pressed", String(on));
+  };
+  const button = h(
+    "button.ghost.toggle",
+    {
+      title,
+      // Until the game runs.
+      disabled: true,
+      "aria-pressed": "false",
+      onclick: () => {
+        const p = player;
+        if (!p) return;
+        button.disabled = true;
+        show("…");
+        void p.setWebgpu(!on).then((error) => {
+          button.title = error ? `${title} It could not be changed: ${error}.` : title;
+          if (!error) return;
+          show("failed");
+          setTimeout(() => show(on ? "on" : "off"), 4000);
+        });
+      },
+    },
+    "WebGPU: …",
+  ) as HTMLButtonElement;
+  return {
+    button,
+    drawing: (webgpu: boolean) => {
+      on = webgpu;
+      button.disabled = !has;
+      show(on ? "on" : "off");
+    },
+  };
+}
+
 /** The player's status line: one line (see .status), all of it in its
  * title; errors wrap, to be read whole. */
 function showStatus(status: HTMLElement, text: string, error = text.startsWith("Error")) {
@@ -1853,12 +1899,13 @@ function renderPlayer(id: string, biosId: string, roomGame = false, cards: Slots
     b.textContent = `${label}: ${on ? "on" : "off"}`;
     b.setAttribute("aria-pressed", String(on));
   };
+  const preciseTitle =
+    "Precise geometry: draws 3D from the exact positions the console computed, before it rounded them: no wobbling " +
+    "polygons, textures in perspective.";
   const precise = h(
     "button.ghost.toggle",
     {
-      title:
-        "Precise geometry: draws 3D from the exact positions the console computed, before it rounded them: no wobbling " +
-        "polygons, textures in perspective.",
+      title: preciseTitle,
       onclick: () => {
         if (player) showToggle(precise, "Precise", player.togglePrecise());
       },
@@ -1929,6 +1976,7 @@ function renderPlayer(id: string, biosId: string, roomGame = false, cards: Slots
     else setWide(player?.widescreen ?? false);
   };
   const fast = fastToggle();
+  const webgpu = webgpuToggle("ps1");
   fast.hidden = guest;
   // The disc in the drive, which changes with multi-disc games.
   let current = id;
@@ -2016,6 +2064,7 @@ function renderPlayer(id: string, biosId: string, roomGame = false, cards: Slots
               statesButton,
               codesButton,
               analog,
+              webgpu.button,
               resolution,
               precise,
               wide,
@@ -2052,9 +2101,10 @@ function renderPlayer(id: string, biosId: string, roomGame = false, cards: Slots
     onStateSaved: () => {
       if (!statesPanel.hidden) void renderStates();
     },
-    onStarted: (_renderer, shown) => {
+    onDrawing: (onGpu, shown) => {
+      webgpu.drawing(onGpu);
       precise.disabled = !shown;
-      if (!shown) precise.title += " Not available here: it needs WebGPU, or a spare processor core for drawing.";
+      precise.title = shown ? preciseTitle : `${preciseTitle} Not available here: it needs WebGPU, or a spare processor core for drawing.`;
     },
     onCodesRefused: (refused) => codesUi?.refused(refused),
     onAnalog: (on) => {
@@ -2128,6 +2178,7 @@ function renderConsole(biosId: string, game?: Game, cards: Slots | null = null, 
   const pause = h("button.ghost", { onclick: () => player?.togglePause() }, "Pause");
   const full = h("button.ghost", { onclick: () => void screen.requestFullscreen() }, "Fullscreen");
   const fast = fastToggle();
+  const webgpu = webgpuToggle(platform);
   fast.hidden = guest;
   // Save states, for games (they are kept per disc).
   const states = game ? stateControls(() => game.id, () => biosId, ps2BiosList, guest) : null;
@@ -2182,6 +2233,7 @@ function renderConsole(biosId: string, game?: Game, cards: Slots | null = null, 
               fast,
               ...(states ? [states.button] : []),
               ...(mics ? [mics.button] : []),
+              webgpu.button,
               full,
               ...(quit ? [quit] : []),
             ),
@@ -2225,6 +2277,7 @@ function renderConsole(biosId: string, game?: Game, cards: Slots | null = null, 
       if (states && !states.panel.hidden) void states.render();
     },
     onAnalog: () => undefined,
+    onDrawing: (onGpu) => webgpu.drawing(onGpu),
     onNet: (s) => {
       roomNet = s;
       if (room && s.state !== "ended") {
@@ -2456,6 +2509,7 @@ async function renderLocalPlayer(disc: LocalDisc, files: DiscFiles, roomGame: bo
   const pause = h("button.ghost", { onclick: () => player?.togglePause() }, "Pause");
   const full = h("button.ghost", { onclick: () => void screen.requestFullscreen() }, "Fullscreen");
   const fast = fastToggle();
+  const webgpu = webgpuToggle(platform);
   fast.hidden = guest;
   const states = saveId
     ? stateControls(() => saveId, () => serverBios(choice), libraryBiosOf(platform), guest)
@@ -2536,6 +2590,7 @@ async function renderLocalPlayer(disc: LocalDisc, files: DiscFiles, roomGame: bo
               states.button,
               codesButton,
               ...(mics ? [mics.button] : []),
+              webgpu.button,
               full,
               quit,
             ),
@@ -2579,6 +2634,7 @@ async function renderLocalPlayer(disc: LocalDisc, files: DiscFiles, roomGame: bo
       if (!states.panel.hidden) void states.render();
     },
     onAnalog: () => undefined,
+    onDrawing: (onGpu) => webgpu.drawing(onGpu),
     onCodesRefused: (refused) => codesUi?.refused(refused),
     onLocalState: (slot, state, shot) =>
       local.put("states", { key: `${disc.hash}/${slot}`, disc: disc.hash, slot, state, shot, bios: choice, savedAt: Date.now() }),

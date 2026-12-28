@@ -335,7 +335,7 @@ function browserSettings(): Node {
   }) as HTMLInputElement;
   box.onchange = () => setWebgpuAllowed(box.checked);
   const about = has
-    ? "Games draw on the graphics card: faster at higher resolutions. Off: drawn by the processor, for when the picture is wrong or the tab crashes. From the next game started."
+    ? "Games start drawing on the graphics card: faster at higher resolutions. Off: drawn by the processor, for when the picture is wrong or the tab crashes. While playing, the WebGPU button changes it for that session only."
     : "This browser has no WebGPU: games are drawn by the processor.";
   return h(
     "section",

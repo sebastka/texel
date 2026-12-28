@@ -63,7 +63,7 @@ let ps1Memory: WebAssembly.Memory | null = null;
  * sent yet, a screenshot awaited. */
 let drawer: Worker | null = null;
 let drawerReady = false;
-/** The drawing worker starting (see `startDrawer`). */
+/** The drawing worker starting (see `openDrawer`). */
 let drawerStarted: Promise<void> | null = null;
 /** The drawing worker on the GPU: the adapter's name (empty when the
  * browser does not tell); null: in software. */
@@ -116,6 +116,10 @@ let ownCards = false;
 let pendingRoom: RoomSnapshot | null = null;
 let netQueue: (string | ArrayBuffer)[] = [];
 let paused = false;
+/** No frame runs: the GS is changing hands (see `switchPs2`). */
+let held = false;
+/** Called once at a room's next `onSettled`. */
+let onSettled: (() => void) | null = null;
 /** Fast-forward (not in netplay): frames back to back, no sound. */
 let fast = false;
 /** The page's audio plays (browsers wait for a click): frames follow it. */
@@ -159,6 +163,10 @@ function joinRoom(room: RoomSnapshot) {
       return Promise.resolve().then(() => (decompress ? z.gunzip(data) : z.gzip(data)));
     },
     onStarted: () => draw(),
+    onSettled: () => {
+      onSettled?.();
+      onSettled = null;
+    },
     takeSound: (frames) => {
       if (!microphones) return null;
       const sung = microphones.drain();
@@ -290,24 +298,55 @@ function gpuFailed(e: unknown): null {
  * cross-origin isolated). Handed over once that worker has loaded: this one
  * then blocks on the pipe at syncs, and a nested worker's loading goes
  * through its parent (blocked, it would never finish). */
-async function startVu1Worker(ps2emu: Ps2Emulator) {
-  if (!globalThis.crossOriginIsolated || navigator.hardwareConcurrency < 4) return;
+async function loadVu1Worker(gs: GsClient | null): Promise<Vu1 | null> {
+  if (!globalThis.crossOriginIsolated || navigator.hardwareConcurrency < 4) return null;
   const ops = Pipe.create(OPS_BYTES);
   const records = Pipe.create(RECORDS_BYTES);
-  // With the GS in a worker, VU1's GIF data goes there directly.
-  const gsData = gsClient ? Pipe.create(GS_DATA_BYTES) : undefined;
+  // With the GS in a worker (`gs`), VU1's GIF data goes there directly.
+  const gsData = gs ? Pipe.create(GS_DATA_BYTES) : undefined;
   const worker = new Worker(new URL("./vu1-worker.ts", import.meta.url), { type: "module" });
   const loaded = new Promise<void>((resolve) => (worker.onmessage = () => resolve()));
   worker.postMessage({ ops, records, compiler: compiled !== null, gsData } satisfies ToVu1);
   await loaded;
   worker.onmessage = null;
-  if (gsData) gsClient?.attachVu1(gsData);
-  const link = new Vu1Link(ops, records);
-  ps2emu.setVu1Worker(
-    (batch: Uint8Array) => link.send(batch),
-    (upto?: number) => link.wait(upto),
-    gsData !== undefined,
+  if (gsData) gs?.attachVu1(gsData);
+  return { worker, link: new Vu1Link(ops, records), direct: gsData !== undefined };
+}
+
+interface Vu1 {
+  worker: Worker;
+  link: Vu1Link;
+  /** Its GIF data goes to the GS worker directly. */
+  direct: boolean;
+}
+
+/** VU1's worker, running it; null: VU1 runs here. */
+let vu1: Vu1 | null = null;
+
+/** VU1 runs in `next` from now on (null: here), no longer in the one before. */
+function useVu1Worker(ps2emu: Ps2Emulator, next: Vu1 | null) {
+  if (next) {
+    const { link, direct } = next;
+    ps2emu.setVu1Worker(
+      (batch: Uint8Array) => link.send(batch),
+      (upto?: number) => link.wait(upto),
+      direct,
+    );
+  }
+  vu1?.worker.terminate();
+  vu1 = next;
+}
+
+/** The PS2's GS draws in `client`'s worker from now on. */
+function useGsClient(ps2emu: Ps2Emulator, client: GsClient) {
+  ps2emu.setGsWorker(
+    (bytes: Uint8Array) => client.send(bytes),
+    () => client.read(),
+    typeof SharedArrayBuffer !== "undefined" && scope.crossOriginIsolated ? () => client.fetch() : undefined,
   );
+  client.onError = (message) => post({ type: "error", message: `drawing: ${message}` });
+  gsClient = client;
+  gpu = { present: (w, h, s) => client.present(w, h, s), renderer: client.renderer };
 }
 
 async function start(msg: StartMessage) {
@@ -350,17 +389,9 @@ async function start(msg: StartMessage) {
         }
       } else onGpu = await ps2.Ps2Emulator.withGpu(bios, msg.canvas).catch(gpuFailed);
     }
-    const client = gsClient;
-    gpu = onGpu ?? (client ? { present: (w: number, h: number, s: boolean) => client.present(w, h, s), renderer: client.renderer } : null);
+    gpu = onGpu;
     const ps2emu = onGpu ?? new ps2.Ps2Emulator(bios);
-    if (client) {
-      ps2emu.setGsWorker(
-        (bytes: Uint8Array) => client.send(bytes),
-        () => client.read(),
-        typeof SharedArrayBuffer !== "undefined" && scope.crossOriginIsolated ? () => client.fetch() : undefined,
-      );
-      client.onError = (message) => post({ type: "error", message: `drawing: ${message}` });
-    }
+    if (gsClient) useGsClient(ps2emu, gsClient);
     // The EE's code compiled to WebAssembly as it runs; interpreted if this
     // browser will not make modules.
     try {
@@ -370,7 +401,7 @@ async function start(msg: StartMessage) {
     } catch (e) {
       console.warn("The EE's and VUs' compilers are not available, interpreting:", e);
     }
-    await startVu1Worker(ps2emu);
+    useVu1Worker(ps2emu, await loadVu1Worker(gsClient));
     emu = ps2emu as unknown as Emulator;
     gameId = null;
     if (msg.gameId || localFiles) {
@@ -400,7 +431,7 @@ async function start(msg: StartMessage) {
     // the cards load.
     const onGpu = msg.webgpu && (await webgpu());
     if (onGpu || navigator.hardwareConcurrency >= 3) {
-      drawerStarted = startDrawer(msg.canvas, onGpu);
+      drawerStarted = openDrawer(msg.canvas, onGpu).then(useDrawer);
       // Awaited below, once the disc and cards are in (it fails there).
       drawerStarted.catch(() => {});
     }
@@ -456,13 +487,136 @@ async function start(msg: StartMessage) {
   ring = msg.audio ? new Ring(msg.audio) : null;
   chosenScale = autoScale = msg.scale;
   emu.setResolutionScale(msg.scale);
-  post({ type: "started", pal: emu.isPal, bios: emu.biosInfo(), renderer: renderer(), precise: preciseShown() });
+  post({ type: "started", pal: emu.isPal, bios: emu.biosInfo(), ...drawing() });
   if (msg.room) pendingRoom = msg.room;
   if (pendingRoom) joinRoom(pendingRoom);
   pendingRoom = null;
   nextFrameAt = performance.now();
   statsAt = nextFrameAt;
   schedule(0);
+}
+
+/** What draws now, for the page. */
+const drawing = () => ({ renderer: renderer(), precise: preciseShown(), webgpu: gpu !== null || drawerGpu !== null });
+
+/** How long each step of a change of the PS2's renderer may take (ms):
+ * emulation waits meanwhile. */
+const SWITCH_MS = 5_000;
+
+/**
+ * Draws on the GPU (`on`) or in software from now on, on `next` (a new
+ * canvas: one has a single kind of context for good), while the game runs:
+ * what the console computes does not change, so each member of a room
+ * chooses for itself. What will draw starts first, then takes over between
+ * two frames. Throws, nothing changed, when it cannot start.
+ */
+async function switchRenderer(on: boolean, next: OffscreenCanvas) {
+  if (!emu) throw new Error("the game has not started yet");
+  if (on && !(await webgpu())) throw new Error("this browser gives no graphics card to WebGPU");
+  if (ps2Running) await switchPs2(emu as unknown as Ps2Emulator, on, next);
+  else await switchPs1(emu, on, next);
+  canvas = next;
+  // At the resolution chosen: it was lowered for what drew before.
+  behindFor = roomFor = holdUntil = 0;
+  setAutoScale(chosenScale);
+  // Now: when paused, no frame would follow.
+  draw();
+}
+
+async function switchPs1(e: Emulator, on: boolean, next: OffscreenCanvas) {
+  let opened: Drawer | null = null;
+  if (on || navigator.hardwareConcurrency >= 3) {
+    opened = await openDrawer(next, on);
+    if (on && opened.gpu === null) {
+      opened.worker.terminate();
+      throw new Error("drawing with WebGPU failed to start");
+    }
+  }
+  // The native VRAM back here, if the drawing worker has it: the next one
+  // starts from it.
+  if (deferred) e.setDrawingDeferred(undefined);
+  deferred = false;
+  if (vramLost) {
+    opened?.worker.terminate();
+    throw new Error("the game's VRAM was lost");
+  }
+  if (drawer) {
+    drawer.onmessage = null;
+    drawer.terminate();
+  }
+  // A save state waiting for its screenshot goes without.
+  screenshotWanted?.(null);
+  screenshotWanted = null;
+  drawings = [];
+  drawer = null;
+  drawerGpu = null;
+  painter = null;
+  if (opened) useDrawer(opened);
+  else painter = makePainter(next);
+  e.setDrawingElsewhere(opened !== null);
+  updateDeferral();
+}
+
+/** No frame runs until it is done: what starts loads through this worker,
+ * and would take seconds behind frames drawn in software (a tenth of one
+ * otherwise); and the GS must not move on while its memory is read back. */
+async function switchPs2(e: Ps2Emulator, on: boolean, next: OffscreenCanvas) {
+  await holdInStep();
+  let vu1Next: Vu1 | null = null;
+  try {
+    if (on) {
+      const client = await inTime(
+        GsClient.start(next).catch((err: unknown) => {
+          (err as { worker?: Worker }).worker?.terminate();
+          throw err;
+        }),
+      );
+      vu1Next = await inTime(loadVu1Worker(client));
+      useGsClient(e, client);
+      painter = null;
+      gsPaint?.terminate();
+      gsPaint = null;
+    } else {
+      vu1Next = await inTime(loadVu1Worker(null));
+      // Again if a room's state came in meanwhile.
+      while (!e.drawHere(await inTime(e.readGs() as Promise<Uint8Array>)));
+      gsClient?.retire();
+      gsClient = null;
+      gpu = null;
+      painter = makePainter(next);
+    }
+    useVu1Worker(e, vu1Next);
+  } catch (err) {
+    vu1Next?.worker.terminate();
+    throw err;
+  } finally {
+    held = false;
+  }
+}
+
+/** Holds emulation (`held`) from now on; in a room, from where that leaves
+ * this machine as the other members' (see netplay's `onSettled`; a paused
+ * or stalled game does not come to it: held after a while all the same). */
+async function holdInStep() {
+  if (net?.lockstep) {
+    await new Promise<void>((resolve) => {
+      const hold = () => {
+        clearTimeout(late);
+        onSettled = null;
+        held = true;
+        resolve();
+      };
+      const late = setTimeout(hold, SWITCH_MS);
+      onSettled = hold;
+    });
+  }
+  held = true;
+}
+
+/** `p`, or an error when it takes too long. */
+function inTime<T>(p: Promise<T>): Promise<T> {
+  const late = new Promise<never>((_, reject) => setTimeout(() => reject(new Error("the graphics card did not answer")), SWITCH_MS));
+  return Promise.race([p, late]);
 }
 
 function schedule(ms: number) {
@@ -569,6 +723,7 @@ function tick() {
 
 /** Runs the next frame, unless netplay waits for the other side's input. */
 function advance(): boolean {
+  if (held) return false;
   if (net?.lockstep) {
     if (net.step()) return true;
     if (!net.idled) return false;
@@ -700,15 +855,29 @@ function sendDrawings(screenshot = false) {
   drawer.postMessage(msg, sent);
 }
 
-/** The drawing worker, given the canvas (on the GPU: `gpu`, if it can):
- * once it is ready. */
-async function startDrawer(canvas: OffscreenCanvas, gpu: boolean) {
+/** A drawing worker, ready; `gpu`: on the GPU, the adapter's name. */
+interface Drawer {
+  worker: Worker;
+  gpu: string | null;
+}
+
+/** Starts a drawing worker, given the canvas (on the GPU: `gpu`, if it
+ * can). */
+async function openDrawer(canvas: OffscreenCanvas, gpu: boolean): Promise<Drawer> {
   const worker = new Worker(new URL("./draw-worker.ts", import.meta.url), { type: "module" });
   const first = new Promise<FromDrawer>((resolve) => (worker.onmessage = (e: MessageEvent<FromDrawer>) => resolve(e.data)));
   worker.postMessage({ type: "start", canvas, gpu } satisfies ToDrawer, [canvas]);
   const ready = await first;
-  if (ready.type === "error") throw new Error(`the drawing worker did not start: ${ready.message}`);
-  if (ready.type === "ready") drawerGpu = ready.gpu;
+  if (ready.type === "error") {
+    worker.terminate();
+    throw new Error(`the drawing worker did not start: ${ready.message}`);
+  }
+  return { worker, gpu: ready.type === "ready" ? ready.gpu : null };
+}
+
+/** The scaled picture is drawn in `next` from now on. */
+function useDrawer({ worker, gpu }: Drawer) {
+  drawerGpu = gpu;
   worker.onmessage = (e: MessageEvent<FromDrawer>) => fromDrawer(e.data);
   drawer = worker;
   drawerReady = true;
@@ -1016,6 +1185,15 @@ scope.onmessage = (e: MessageEvent<ToWorker>) => {
       holdUntil = 0;
       emu?.setResolutionScale(msg.scale);
       post({ type: "auto-scale", scale: msg.scale, chosen: msg.scale });
+      break;
+    case "webgpu":
+      switchRenderer(msg.on, msg.canvas).then(
+        () => post({ type: "renderer", ...drawing() }),
+        (err: unknown) => {
+          console.warn("The renderer stays as it was:", err);
+          post({ type: "renderer", ...drawing(), error: err instanceof Error ? err.message : String(err) });
+        },
+      );
       break;
     case "smooth":
       smooth = msg.smooth;

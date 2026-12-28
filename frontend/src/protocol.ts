@@ -25,8 +25,9 @@ export interface StartMessage {
   microphoneRate: number;
   smooth: boolean;
   scale: number;
-  /** Drawing on the GPU allowed, where the browser has WebGPU (the user's
-   * choice for this browser, see `webgpuAllowed`). */
+  /** Drawing on the GPU allowed, where the browser has WebGPU (at first
+   * the user's choice for this browser, see `webgpuAllowed`; then
+   * `ToWorker`'s "webgpu" while the game runs). */
   webgpu: boolean;
   /** Netplay: the room whose game this is, to run in step with it. */
   room: RoomSnapshot | null;
@@ -176,6 +177,10 @@ export type ToWorker =
   | { type: "audio"; running: boolean }
   /** Size of the canvas on screen, in device pixels: the worker scales frames to it. */
   | { type: "viewport"; width: number; height: number }
+  /** Draw on the GPU (WebGPU) from now on, or in software, on this new
+   * canvas (one has a single kind of context for good); answered by
+   * "renderer". */
+  | { type: "webgpu"; on: boolean; canvas: OffscreenCanvas }
   /** Smooth (bilinear) or sharp (nearest-neighbour) scaling. */
   | { type: "smooth"; smooth: boolean }
   /** Internal resolution multiplier, 1 to 4. */
@@ -205,8 +210,11 @@ export type FromWorker =
   /** renderer: what the PS2 runs on beyond software (the GS on WebGPU, the
    * EE's code compiled), or null. */
   /** precise: precise geometry can be shown (the PlayStation's, drawn on
-   * the GPU or in the drawing worker). */
-  | { type: "started"; pal: boolean; bios: string; renderer: string | null; precise: boolean }
+   * the GPU or in the drawing worker). webgpu: drawing on the GPU. */
+  | { type: "started"; pal: boolean; bios: string; renderer: string | null; precise: boolean; webgpu: boolean }
+  /** After a "webgpu": what draws now, as in `started`. `error`: it stayed
+   * as it was, on the canvas it had, and why. */
+  | { type: "renderer"; renderer: string | null; precise: boolean; webgpu: boolean; error?: string }
   /** Codes the core refused, and why. */
   | { type: "codes-refused"; refused: [string, string][] }
   /** `frameMs`, `frameMsMax`: the second's emulation time per frame, on

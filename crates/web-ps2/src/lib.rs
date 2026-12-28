@@ -39,6 +39,10 @@ pub struct Ps2Emulator {
     /// `setGsWorker`'s `send` and `fetch` (see `install_fetch`).
     #[cfg(target_arch = "wasm32")]
     fetch_vram: Option<(js_sys::Function, js_sys::Function)>,
+    /// How many times the GS moved on (frames, states loaded, resets), and
+    /// that count when `readGs` last read it (see `drawHere`).
+    #[cfg(target_arch = "wasm32")]
+    gs_moves: (u32, Option<u32>),
     /// With the IOP in another worker (`splitIop`): what stayed here of
     /// its side (the disc, memory cards).
     iop_host: Option<texel_ps2::IopMachine>,
@@ -77,6 +81,24 @@ fn gs_state_message(gif: &texel_ps2::gif::Gif, gs: &texel_ps2::gs::Gs, out: &mut
     for w in gs.mem.words.iter().chain(gs.clut()) {
         out.extend_from_slice(&w.to_le_bytes());
     }
+}
+
+/// `gs_state_message`'s bytes with GS memory and the CLUT read back from
+/// `gpu`: a promise of them.
+#[cfg(target_arch = "wasm32")]
+fn gs_state_read(gif: &texel_ps2::gif::Gif, gs: &texel_ps2::gs::Gs, gpu: &texel_ps2_gpu::GpuGs) -> js_sys::Promise {
+    let read = gpu.read_state();
+    let state = Ps2::gs_state(gif, gs);
+    wasm_bindgen_futures::future_to_promise(async move {
+        let (vram, clut) = read.await;
+        let mut bytes = Vec::with_capacity(4 + state.len() + 4 * (vram.len() + clut.len()));
+        bytes.extend_from_slice(&(state.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&state);
+        for w in vram.iter().chain(&clut) {
+            bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        Ok(js_sys::Uint8Array::from(&bytes[..]).into())
+    })
 }
 
 /// `gs_state_message`'s parts: the state's bytes, GS memory, the CLUT.
@@ -154,6 +176,8 @@ impl Ps2Emulator {
             gs_worker: None,
             #[cfg(target_arch = "wasm32")]
             fetch_vram: None,
+            #[cfg(target_arch = "wasm32")]
+            gs_moves: (0, None),
             iop_host: None,
         })
     }
@@ -184,9 +208,12 @@ impl Ps2Emulator {
     /// and CLUT (a Uint8Array) once it has drawn what was sent; `fetch()`
     /// waits for its GS memory, for the game to read (a Uint8Array; null
     /// when it cannot be had). Without `fetch`, games read nothing back.
+    /// Also while a game runs, drawing in software until then: from the
+    /// machine as it is. VU1 then runs here until `setVu1Worker`.
     #[cfg(target_arch = "wasm32")]
     #[wasm_bindgen(js_name = setGsWorker)]
     pub fn set_gs_worker(&mut self, send: js_sys::Function, read: js_sys::Function, fetch: Option<js_sys::Function>) {
+        self.vu1_here();
         self.ps2.bus.gs.rendering = texel_ps2::gs::Rendering::Record;
         self.ps2.bus.gs.clear_commands();
         self.ps2.bus.gif.set_forward(true);
@@ -199,7 +226,63 @@ impl Ps2Emulator {
         };
         // From the machine as it is.
         link.restore(&self.ps2.bus.gif, &self.ps2.bus.gs);
+        // The display's registers, to show the picture before the next frame.
+        link.frame(&mut self.ps2.bus.gif, &self.ps2.bus.gs);
         self.gs_worker = Some(link);
+    }
+
+    /// The GS on the GPU (here or in its worker): a promise of its GIF's and
+    /// GS's state, for `drawHere`.
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen(js_name = readGs)]
+    pub fn read_gs(&mut self) -> Result<js_sys::Promise, JsValue> {
+        // VU1's queued work first (its drawing too).
+        self.ps2.settle();
+        self.gs_moves.1 = Some(self.gs_moves.0);
+        if let Some(link) = &mut self.gs_worker {
+            link.frame(&mut self.ps2.bus.gif, &self.ps2.bus.gs);
+            let read = link.read.as_ref().ok_or("no way to read the GS worker's state")?;
+            return Ok(js_sys::Promise::from(read.call0(&JsValue::NULL)?));
+        }
+        let gpu = self.gpu.as_mut().ok_or("the GS is not on the GPU")?;
+        gpu.submit(self.ps2.bus.gs.commands(), self.ps2.bus.gs.draw_sets());
+        self.ps2.bus.gs.clear_commands();
+        Ok(gs_state_read(&self.ps2.bus.gif, &self.ps2.bus.gs, gpu))
+    }
+
+    /// The GS on the GPU: draws in software here from now on, from `state`
+    /// (`readGs`'s), a game running or not. Returns false, changing nothing,
+    /// when the GS moved on since that was read (a frame, a state loaded):
+    /// to read again. VU1 then runs here until `setVu1Worker`.
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen(js_name = drawHere)]
+    pub fn draw_here(&mut self, state: &[u8]) -> Result<bool, JsError> {
+        if self.gs_moves.1.take() != Some(self.gs_moves.0) {
+            return Ok(false);
+        }
+        let (state, vram, clut) = split_gs_state(state).ok_or_else(|| JsError::new("a bad state from the GS"))?;
+        let (gif, mut gs) = Ps2::read_gs_state(state).map_err(|e| JsError::new(&e))?;
+        if gs.mem.words.len() != vram.len() {
+            return Err(JsError::new("the GS memory has the wrong size"));
+        }
+        self.vu1_here();
+        self.gpu = None;
+        self.gs_worker = None;
+        self.fetch_vram = None;
+        self.ps2.bus.fetch_vram = None;
+        // The display's registers and the interrupt are this side's.
+        let b = &mut self.ps2.bus;
+        gs.privileged = std::mem::take(&mut b.gs.privileged);
+        gs.irq = b.gs.irq;
+        gs.mem.words.copy_from_slice(&vram);
+        gs.set_clut(&clut);
+        gs.rendering = Rendering::Software;
+        b.gif = gif;
+        b.gs = gs;
+        b.vu1q.set_backend(None, &b.vu1, &b.gif, &b.vif1);
+        // The picture, to show before the next frame.
+        self.size = b.gs.display(&mut self.frame);
+        Ok(true)
     }
 
     /// With the GS on the GPU, showing pictures on `canvas` (which must have
@@ -493,6 +576,8 @@ impl Ps2Emulator {
     pub fn load_state(&mut self, data: &[u8]) -> Result<(), JsError> {
         self.ps2.load_state(data).map_err(|e| JsError::new(&e))?;
         self.audio.clear();
+        #[cfg(target_arch = "wasm32")]
+        self.gs_moved();
         // Fresh blocks for the restored memory, and programs.
         self.set_compiler(self.compiler)?;
         self.set_vu_compiler(self.vu_compiler)?;
@@ -541,6 +626,8 @@ impl Ps2Emulator {
     }
 
     pub fn reset(&mut self) {
+        #[cfg(target_arch = "wasm32")]
+        self.gs_moved();
         let rendering = self.ps2.bus.gs.rendering;
         let disc = self.ps2.bus.iop.cdvd.disc.take();
         let cards = std::mem::take(&mut self.ps2.bus.iop.sio2.cards);
@@ -575,6 +662,8 @@ impl Ps2Emulator {
     /// frame's drawing to the GPU.
     #[wasm_bindgen(js_name = runFrame)]
     pub fn run_frame(&mut self) {
+        #[cfg(target_arch = "wasm32")]
+        self.gs_moved();
         self.ps2.run(self.ps2.bus.frame_cycles());
         // The blocks compiled in the frame go to the browser.
         if let Some(jit) = &mut self.ps2.ee.jit {
@@ -1023,6 +1112,20 @@ fn firefox() -> bool {
 
 #[cfg(target_arch = "wasm32")]
 impl Ps2Emulator {
+    /// The GS goes on from where `readGs` read it.
+    fn gs_moved(&mut self) {
+        self.gs_moves.0 = self.gs_moves.0.wrapping_add(1);
+    }
+
+    /// VU1's queued work done, and VU1 run here from now on: its worker
+    /// sends its GIF data where the GS was.
+    fn vu1_here(&mut self) {
+        self.ps2.settle();
+        let b = &mut self.ps2.bus;
+        b.vu1q.take_backend();
+        b.vu1q.set_backend(None, &b.vu1, &b.gif, &b.vif1);
+    }
+
     /// The machine's way to the GS worker's memory (`Bus::fetch_vram`):
     /// what the frame has forwarded so far goes first.
     fn install_fetch(&mut self) {
@@ -1168,18 +1271,7 @@ impl GsWorker {
     /// (`gs_state_message`): a promise, for a save state.
     #[wasm_bindgen(js_name = readState)]
     pub fn read_state(&self) -> js_sys::Promise {
-        let read = self.gpu.read_state();
-        let state = Ps2::gs_state(&self.gif, &self.gs);
-        wasm_bindgen_futures::future_to_promise(async move {
-            let (vram, clut) = read.await;
-            let mut bytes = Vec::with_capacity(4 + state.len() + 4 * (vram.len() + clut.len()));
-            bytes.extend_from_slice(&(state.len() as u32).to_le_bytes());
-            bytes.extend_from_slice(&state);
-            for w in vram.iter().chain(&clut) {
-                bytes.extend_from_slice(&w.to_le_bytes());
-            }
-            Ok(js_sys::Uint8Array::from(&bytes[..]).into())
-        })
+        gs_state_read(&self.gif, &self.gs, &self.gpu)
     }
 
     /// GS memory, for a game reading it back: a promise of its bytes.

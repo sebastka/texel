@@ -238,6 +238,11 @@ export interface SessionHooks {
   gzip: (data: Uint8Array, decompress?: boolean) => Promise<Uint8Array>;
   /** This member got the game's state and runs it. */
   onStarted?: () => void;
+  /** Lockstep: every member has just computed the machine's checksum, at
+   * this frame: VU1's queued work is done for all of them. What finishes it
+   * (a change of renderer) changes nothing here; elsewhere, the EE may see
+   * it earlier than the other members' does (Kya's timing changes). */
+  onSettled?: () => void;
   /** This member's microphones (SingStar), `frames` frames of them at
    * SOUND_RATE, interleaved left and right; null without any. */
   takeSound?: (frames: number) => Int16Array | null;
@@ -1000,6 +1005,7 @@ export class Session {
       const sum = emu.stateChecksum();
       this.sendBinary(EVERYONE, new Writer().u8(CHECK).u8(this.epoch & 0xff).u32(f).u32(sum).done());
       this.check(f, this.me, sum);
+      this.hooks.onSettled?.();
     }
     return true;
   }

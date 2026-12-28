@@ -15,9 +15,9 @@ interface Callbacks {
   onPause: (paused: boolean) => void;
   /** The first controller's analog mode changed (by the user or the game). */
   onAnalog: (analog: boolean) => void;
-  /** Running: with what renderer (WebGPU, or null for software). */
-  /** precise: precise geometry can be shown. */
-  onStarted?: (renderer: string | null, precise: boolean) => void;
+  /** Running, or drawn otherwise since (`setWebgpu`): on the GPU or not;
+   * `precise`: precise geometry can be shown. */
+  onDrawing: (webgpu: boolean, precise: boolean) => void;
   /** Codes the emulator refused, and why. */
   onCodesRefused?: (refused: [string, string][]) => void;
   /** The room's game, as this player runs it. */
@@ -54,9 +54,10 @@ function saveFlag(key: string, on: boolean) {
     // Private mode: not remembered.
   }
 }
-/** Whether games may draw on the GPU, where this browser has WebGPU (on
- * by default): in this browser, a property of the device (its driver may
- * draw wrongly). From the next game started. */
+/** Whether games start drawing on the GPU, where this browser has WebGPU
+ * (on by default): in this browser, a property of the device (its driver
+ * may draw wrongly). A game's own button changes it for that session
+ * (`Player.setWebgpu`). */
 export function webgpuAllowed(): boolean {
   return loadFlag(WEBGPU_KEY, true);
 }
@@ -116,6 +117,9 @@ export class Player {
   private pal = false;
   /** The GPU drawing the PS2's GS, or null in software. */
   private renderer: string | null = null;
+  /** A change of renderer under way: the canvas for the new one, and what
+   * to call once it is done. */
+  private switching: { canvas: HTMLCanvasElement; done: (error: string | null) => void } | null = null;
   /** Shown in the status while the resolution is lowered automatically. */
   private autoNote = "";
   private resize: ResizeObserver | null = null;
@@ -229,10 +233,7 @@ export class Player {
   ) {
     // For the administrators' activity log: never in the game's way.
     if (what.gameId && !what.local) void api.played(what.gameId).catch(() => undefined);
-    const canvas = document.createElement("canvas");
-    canvas.width = 640;
-    canvas.height = 480;
-    this.screen.replaceChildren(canvas);
+    const canvas = newCanvas();
     const offscreen = canvas.transferControlToOffscreen();
     // Keep the canvas at its on-screen size in device pixels.
     this.resize = new ResizeObserver((entries) => {
@@ -245,7 +246,7 @@ export class Player {
       const height = Math.min(MAX_CANVAS, Math.round(device?.blockSize ?? (box?.blockSize ?? 480) * devicePixelRatio));
       this.send({ type: "viewport", width, height });
     });
-    this.resize.observe(canvas);
+    this.show(canvas);
     // The screen stays on while the game runs.
     keepScreenOn(!this.paused);
     let ring: SharedArrayBuffer | null = null;
@@ -312,6 +313,28 @@ export class Player {
     this.pollInput();
   }
 
+  /** The canvas the game is seen on, from now on. */
+  private show(canvas: HTMLCanvasElement) {
+    this.screen.replaceChildren(canvas);
+    this.resize?.disconnect();
+    this.resize?.observe(canvas);
+  }
+
+  /** Draws on the GPU (WebGPU) or in software from now on, for this session:
+   * the setting (`webgpuAllowed`) stays. The game runs on. Resolves once
+   * done, with why when it could not (it is then drawn as before). */
+  setWebgpu(on: boolean): Promise<string | null> {
+    if (this.switching) return Promise.resolve("a change is under way");
+    // A canvas has one kind of context for good: a new one, shown once it
+    // has a picture.
+    const canvas = newCanvas();
+    const offscreen = canvas.transferControlToOffscreen();
+    return new Promise((done) => {
+      this.switching = { canvas, done };
+      this.send({ type: "webgpu", on, canvas: offscreen }, [offscreen]);
+    });
+  }
+
   private onMessage(msg: FromWorker) {
     switch (msg.type) {
       case "codes-refused":
@@ -322,9 +345,20 @@ export class Player {
         this.renderer = msg.renderer;
         this.send({ type: "precise", on: this.precise });
         this.send({ type: "widescreen", on: this.widescreen });
-        this.cb.onStarted?.(msg.renderer, msg.precise);
+        this.cb.onDrawing(msg.webgpu, msg.precise);
         this.cb.onStatus("Running");
         break;
+      case "renderer": {
+        const s = this.switching;
+        this.switching = null;
+        this.renderer = msg.renderer;
+        if (s && !msg.error) this.show(s.canvas);
+        // What draws now may show it, or not.
+        this.send({ type: "precise", on: this.precise });
+        this.cb.onDrawing(msg.webgpu, msg.precise);
+        s?.done(msg.error ?? null);
+        break;
+      }
       case "stats":
         // A PS2 game sets PAL timing itself, after the BIOS.
         this.pal = msg.pal;
@@ -609,6 +643,13 @@ export class Player {
       end();
     };
   }
+}
+
+function newCanvas(): HTMLCanvasElement {
+  const canvas = document.createElement("canvas");
+  canvas.width = 640;
+  canvas.height = 480;
+  return canvas;
 }
 
 /** A SingStar disc (its USB adapter and microphones). */
