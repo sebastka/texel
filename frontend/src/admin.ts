@@ -1,10 +1,12 @@
-// Administration, in three tabs: users (invitations, tokens handed over
+// Administration, in four tabs: users (invitations, tokens handed over
 // to friends, who type them when registering; users' reset tokens,
-// deletion, memory cards), settings (the server's, for everyone), and
-// activity (the log, the games played).
+// deletion, memory cards), settings (the server's, for everyone),
+// activity (the log, the games played), and diagnostics (how well games and
+// rooms ran, see admin-diagnostics.ts).
 
 import { avatar } from "./account-menu";
 import { ApiError, api, type ActivityEntry, type InviteRow, type PlayedGame, type Settings, type UserRow } from "./api";
+import { diagnosticsSection } from "./admin-diagnostics";
 import { h } from "./dom";
 import { shownTitle } from "./meta";
 import type { Shell } from "./main";
@@ -85,6 +87,7 @@ const TABS = [
   { id: "users", name: "Users" },
   { id: "settings", name: "Settings" },
   { id: "activity", name: "Activity" },
+  { id: "diagnostics", name: "Diagnostics" },
 ] as const;
 export type AdminTab = (typeof TABS)[number]["id"];
 
@@ -149,6 +152,14 @@ export async function renderAdmin(shell: Shell, tab: AdminTab) {
           "get logins for the TURN relay, whose bandwidth is yours. Off: visitors in users' rooms still connect " +
           "directly where a path exists (STUN), never through the relay. Needs TEXEL_STUN_URLS or TEXEL_TURN_URLS; " +
           "rooms opened from now on, members joining from now on.",
+      ),
+      toggle(
+        "diagnostics",
+        "Diagnostics: record how games run",
+        "To find out what went wrong on players' computers and networks: speed, stalls, how direct connections were " +
+          "tried and why they failed, browsers, errors, and what players report. In the Diagnostics tab for 14 days, " +
+          "and in the server's log. Players are told while they play. Never the chat nor any login; addresses are " +
+          "shortened. Games started and rooms opened from now on.",
       ),
     );
   };
@@ -234,7 +245,8 @@ export async function renderAdmin(shell: Shell, tab: AdminTab) {
         invitesBody.replaceChildren(...invites.map(inviteRow));
         usersBody.replaceChildren(...users.map(userRow));
       } else if (tab === "settings") renderFeatures(await api.settings());
-      else activity.users(await api.users());
+      else if (tab === "activity") activity.users(await api.users());
+      else diagnostics.recording((await api.settings()).diagnostics);
     } catch (e) {
       fail(e);
     }
@@ -244,6 +256,7 @@ export async function renderAdmin(shell: Shell, tab: AdminTab) {
     h("div.table-wrap", {}, h("table.admin-table", {}, h("thead", {}, h("tr", {}, ...heads.map((t) => h("th", {}, t)))), body));
 
   const activity = activitySection(table, fail);
+  const diagnostics = diagnosticsSection(table, fail);
 
   const sections: Record<AdminTab, (HTMLElement | null)[]> = {
     users: [
@@ -298,6 +311,15 @@ export async function renderAdmin(shell: Shell, tab: AdminTab) {
       ),
       activity.element,
     ],
+    diagnostics: [
+      h(
+        "p.muted",
+        {},
+        "How well games and rooms ran: speed, connections, browsers, errors, and what players reported. Kept 14 days. " +
+          "The same is in the server's log, for as long as that is kept.",
+      ),
+      diagnostics.element,
+    ],
   };
   const tabs = h(
     "nav.subtabs",
@@ -312,6 +334,7 @@ export async function renderAdmin(shell: Shell, tab: AdminTab) {
   );
   await refresh();
   if (tab === "activity") await activity.load();
+  if (tab === "diagnostics") await diagnostics.load();
 }
 
 /** The activity log and the games played, of everyone or of a user. */

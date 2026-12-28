@@ -3,7 +3,8 @@
 // the chat: folded away, or beside the screen in the room's game.
 
 import { h, type Child } from "./dom";
-import type { PeerState } from "./peers";
+import { askReport, recording, TOLD } from "./diagnostics";
+import type { PeerState, PeerStatus } from "./peers";
 import type { Room } from "./room-link";
 import type { ChatLine, Half, NetStatus, Ports, SplitView } from "./protocol";
 
@@ -78,13 +79,23 @@ const DIRECT_TITLE =
   "quicker when players are nearer each other than the server. The server carries everything anyway.";
 
 /** A member's direct connection, after its round trip. */
-const PEER_TEXT: Record<PeerState | "none", string> = {
-  none: "",
+const PEER_TEXT: Record<PeerState, string> = {
   connecting: " · connecting directly…",
   direct: " · direct",
   relayed: " · direct, relayed",
   failed: " · no direct path",
 };
+
+/** A member's direct connection, and why there is none. */
+function peerText(p: PeerStatus | null): Child {
+  if (!p) return null;
+  if (!p.why) return PEER_TEXT[p.state];
+  return h(
+    "span",
+    { title: "Inputs go through the server meanwhile. The direct connection is tried again now and then." },
+    `${PEER_TEXT.failed}: ${p.why}`,
+  );
+}
 
 /** The direct connections, in the status line. */
 function directText(room: Room): Child {
@@ -320,6 +331,7 @@ export function roomBar(a: BarActions): RoomBar {
       h(
         "span.room-actions",
         {},
+        recording() ? h("button.ghost.small-button", { title: TOLD, onclick: () => askReport() }, "Report a problem") : null,
         chatButton,
         h(
           "button.ghost.small-button",
@@ -347,7 +359,7 @@ export function roomBar(a: BarActions): RoomBar {
             "span.muted.small.member-state",
             {},
             status && !status.playing ? "not in the game" : m.rtt !== null ? `${Math.round(m.rtt)} ms` : "",
-            PEER_TEXT[room.peerState(m.id) ?? "none"],
+            peerText(room.peerStatus(m.id)),
           ),
           chips(room, m.id, ports, inGame),
         );

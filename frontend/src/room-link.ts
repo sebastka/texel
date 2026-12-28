@@ -8,7 +8,8 @@
 // as datagrams, over a WebTransport session next to the WebSocket: they
 // come sooner when packets are lost (see the server's webtransport.rs).
 
-import { type PeerState, Peers } from "./peers";
+import { record, recordRoom, TOLD } from "./diagnostics";
+import { type PeerStatus, Peers } from "./peers";
 import { type ChatLine, type CodeSet, type Ports, type RoomSnapshot, type SplitView, sharedNow } from "./protocol";
 
 export interface RoomMember {
@@ -76,6 +77,12 @@ export interface RoomEvents {
  * open, or failed (UDP blocked, maybe: the WebSocket carries everything). */
 export type Datagrams = "off" | "opening" | "on" | "failed";
 
+/** The ways the others' inputs come. */
+type Way = "server" | "datagram" | "direct";
+/** netplay.ts's messages with inputs: one, and the last few. */
+const INPUT = 1;
+const INPUTS = 4;
+
 const median = (xs: number[]) => (xs.length ? [...xs].sort((a, b) => a - b)[xs.length >> 1]! : null);
 
 export function wsUrl(path: string): string {
@@ -118,6 +125,11 @@ export class Room {
   private transport: WebTransport | null = null;
   private datagramWriter: WritableStreamDefaultWriter<Uint8Array> | null = null;
   private rtts: number[] = [];
+  /** Recorded (diagnostics.ts): the newest input frame seen of each member
+   * (and the epoch it is of), and by which way each came first. */
+  private recorded = false;
+  private newest = new Map<number, { epoch: number; frame: number }>();
+  private firsts: Record<Way, number> = { server: 0, datagram: 0, direct: 0 };
   private readonly timers: ReturnType<typeof setInterval>[] = [];
   private leaving = false;
   /** Where the game's messages go: the running game's player. */
@@ -145,9 +157,15 @@ export class Room {
     };
     this.ws.onmessage = (e: MessageEvent<string | ArrayBuffer>) => {
       if (typeof e.data === "string") this.onText(e.data);
-      else this.relay?.(e.data);
+      else {
+        this.came("server", e.data);
+        this.relay?.(e.data);
+      }
     };
-    this.ws.onclose = () => this.end(this.leaving ? "" : "The connection to the room was lost.");
+    this.ws.onclose = (e) => {
+      if (!this.leaving && this.state === "open") record("room-lost", { code: e.code, reason: e.reason, online: navigator.onLine });
+      this.end(this.leaving ? "" : "The connection to the room was lost.");
+    };
     window.addEventListener("pagehide", this.onPageHide);
   }
 
@@ -222,6 +240,10 @@ export class Room {
 
   /** A message from the running game. */
   send(data: string | Uint8Array) {
+    if (this.recorded && typeof data === "string" && data.startsWith('{"type":"resync"')) {
+      const { to, reason } = JSON.parse(data) as { to: number; reason: string };
+      record(reason === "drift" ? "desync" : "behind", { asked: to });
+    }
     if (this.ws.readyState === WebSocket.OPEN) this.ws.send(data as string | Uint8Array<ArrayBuffer>);
   }
 
@@ -232,8 +254,8 @@ export class Room {
   }
 
   /** A member's direct connection (null: none, or this member). */
-  peerState(id: number): PeerState | null {
-    return this.peers?.state(id) ?? null;
+  peerStatus(id: number): PeerStatus | null {
+    return this.peers?.status(id) ?? null;
   }
 
   /** Direct connections open, of how many (null: off). */
@@ -253,10 +275,45 @@ export class Room {
       this.me!,
       this.ice,
       (s) => this.sendText(s),
-      (data) => this.relay?.(data),
+      (data) => {
+        this.came("direct", data);
+        this.relay?.(data);
+      },
       () => this.on.change(),
+      () => this.sendText({ type: "ice" }),
     );
     this.peers.sync(this.members.keys());
+  }
+
+  /** Recorded: which way brings the others' inputs first. */
+  private came(way: Way, data: ArrayBuffer) {
+    if (!this.recorded || data.byteLength < 13) return;
+    const v = new DataView(data);
+    const [from, kind, epoch] = [v.getUint8(1), v.getUint8(2), v.getUint8(3)];
+    // The last few inputs follow each other: the first one's frame is
+    // after the sender's own and their count.
+    const frame = kind === INPUT ? v.getUint32(4) : kind === INPUTS ? v.getUint32(9) + v.getUint8(8) - 1 : null;
+    if (frame === null) return;
+    const last = this.newest.get(from);
+    const next = last?.epoch === epoch ? frame - last.frame : 1;
+    if (next <= 0) return;
+    this.firsts[way] += next;
+    this.newest.set(from, { epoch, frame });
+  }
+
+  /** Recorded: the connection as it is, every 15 s. */
+  private async sumUp() {
+    const { firsts } = this;
+    this.firsts = { server: 0, datagram: 0, direct: 0 };
+    const direct = (await this.peers?.summary()) ?? null;
+    const rtts = this.rtts;
+    record("connection", {
+      rtt: rtts.length ? Math.round(median(rtts)!) : null,
+      rttWorst: rtts.length ? Math.round(Math.max(...rtts)) : null,
+      datagrams: this.datagrams,
+      direct,
+      ...(firsts.server + firsts.datagram + firsts.direct ? { inputsFirstBy: firsts } : {}),
+    });
   }
 
   /** Opens the datagram session the server offers, if this browser can. */
@@ -277,12 +334,15 @@ export class Room {
       }
       this.datagramWriter = transport.datagrams.writable.getWriter();
       this.datagrams = "on";
+      record("datagrams-open");
       this.on.change();
       const reader = transport.datagrams.readable.getReader();
       for (;;) {
         const { value, done } = await reader.read();
         if (done || !current()) break;
-        this.relay?.((value as Uint8Array).slice().buffer);
+        const data = (value as Uint8Array).slice().buffer;
+        this.came("datagram", data);
+        this.relay?.(data);
       }
     } catch (e) {
       // Refused (the page's policy, the server), or UDP blocked: the
@@ -294,6 +354,7 @@ export class Room {
     this.datagramWriter = null;
     this.transport = null;
     if (this.state !== "ended") {
+      record("datagrams-failed", { opened: this.datagrams === "on" });
       this.datagrams = "failed";
       this.on.change();
     }
@@ -340,6 +401,7 @@ export class Room {
     this.peers?.close();
     this.peers = null;
     this.relay = null;
+    if (this.recorded) recordRoom(null);
     this.on.end(why);
   }
 
@@ -368,6 +430,12 @@ export class Room {
           this.members.set(m.id, { ...m, rtt: null });
         }
         for (const line of msg.chat as ChatLine[]) this.on.chat(line);
+        if (typeof msg.diagnostics === "string") {
+          this.recorded = true;
+          recordRoom(msg.diagnostics);
+          this.notice(TOLD);
+          this.timers.push(setInterval(() => void this.sumUp(), 15_000));
+        }
         this.syncPeers();
         this.on.welcome();
         this.on.change();
@@ -416,6 +484,10 @@ export class Room {
       // Setting up a direct connection: not the game's.
       case "rtc":
         if (from !== null) this.peers?.handle(from, msg as never);
+        return;
+      // A new TURN login, for the next attempts.
+      case "ice":
+        if (Array.isArray(msg.ice)) this.peers?.refreshed((this.ice = msg.ice as RTCIceServer[]));
         return;
       case "datagrams": {
         const session = msg.session as { port: number; path: string } | null;

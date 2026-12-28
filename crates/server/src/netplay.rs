@@ -143,6 +143,8 @@ struct Room {
     address: Option<std::net::IpAddr>,
     /// The host who loaded the game has an account (see `Playing::grants`).
     bios_granted: bool,
+    /// Its session, when it is recorded (see `diagnostics`).
+    recorded: Option<String>,
 }
 
 struct Member {
@@ -153,6 +155,8 @@ struct Member {
     /// Opens this member's datagram session (see `webtransport`).
     token: String,
     datagrams: Option<wtransport::Connection>,
+    /// May use the TURN relay: gets logins for it.
+    relay: bool,
 }
 
 impl Member {
@@ -165,6 +169,7 @@ impl Member {
             tx,
             token: hex::encode(bytes),
             datagrams: None,
+            relay: false,
         }
     }
 }
@@ -255,6 +260,7 @@ impl Rooms {
             by_visitor: false,
             address: None,
             bios_granted: false,
+            recorded: None,
         };
         self.lock().insert(code.to_owned(), room);
         tokens
@@ -575,7 +581,19 @@ pub async fn host(
                 .find(|c| !rooms.contains_key(c))
                 .expect("an endless iterator");
             let mut members = BTreeMap::new();
-            members.insert(OPENER, Member::new(name, registered, tx));
+            let recorded = state.diagnostics.session("room", Some(&code));
+            let who = crate::diagnostics::Who {
+                member: OPENER,
+                user: viewer.user.as_ref().map(|u| u.id),
+                name: &name,
+                address: client,
+            };
+            let key = recorded
+                .as_deref()
+                .and_then(|s| state.diagnostics.join(s, Some(&code), &who));
+            let mut opener = Member::new(name, registered, tx);
+            opener.relay = registered || visitors_direct;
+            members.insert(OPENER, opener);
             let room = Room {
                 playing: None,
                 host: OPENER,
@@ -591,9 +609,13 @@ pub async fn host(
                 by_visitor: !registered,
                 address: if registered { None } else { client },
                 bios_granted: false,
+                recorded,
             };
-            let ice = ice_servers(&state, &code, OPENER, &room, registered || visitors_direct);
-            let _ = room.send(OPENER, text(&welcome(&code, OPENER, &room, datagrams, ice)));
+            let ice = ice_servers(&state, &code, OPENER, &room);
+            let _ = room.send(
+                OPENER,
+                text(&welcome(&code, OPENER, &room, datagrams, ice, key.as_deref())),
+            );
             rooms.insert(code.clone(), room);
             code
         };
@@ -612,8 +634,9 @@ pub async fn host(
 
 /// The room as it is, for a member arriving; with where to open its
 /// datagram session (`datagrams`: the port, when the server listens for
-/// them; offered when the room has them on).
-fn welcome(code: &str, you: u8, room: &Room, datagrams: Option<u16>, ice: Value) -> Value {
+/// them; offered when the room has them on), and the key its browser sends
+/// what it records with (`diagnostics`), when the room is recorded.
+fn welcome(code: &str, you: u8, room: &Room, datagrams: Option<u16>, ice: Value, diagnostics: Option<&str>) -> Value {
     let available = datagrams.is_some();
     let datagrams = datagrams
         .filter(|_| room.datagrams)
@@ -639,16 +662,37 @@ fn welcome(code: &str, you: u8, room: &Room, datagrams: Option<u16>, ice: Value)
         "directOn": room.direct,
         "directAvailable": room.direct_offered,
         "ice": ice,
+        "diagnostics": diagnostics,
     })
 }
 
 /// The ICE servers for member `id` of room `code`, when the room offers
-/// direct connections: its TURN login with `relay` (else STUN only).
-fn ice_servers(state: &AppState, code: &str, id: u8, room: &Room, relay: bool) -> Value {
+/// direct connections: with a TURN login if it may use the relay.
+fn ice_servers(state: &AppState, code: &str, id: u8, room: &Room) -> Value {
     if !room.direct_offered {
         return Value::Null;
     }
+    let relay = room.members.get(&id).is_some_and(|m| m.relay);
     state.ice.servers(&format!("texel-{code}-{id}"), relay)
+}
+
+/// How long the connection test's TURN login lasts.
+const TEST_LOGIN: Duration = Duration::from_secs(600);
+
+/// The ICE servers, for a user's connection test (their settings page):
+/// none when the server offers no direct connections.
+pub async fn ice(
+    State(state): State<Arc<AppState>>,
+    crate::auth::CurrentUser(user, _): crate::auth::CurrentUser,
+) -> Response {
+    let servers = state
+        .ice
+        .servers_for(&format!("texel-test-{}", user.id), true, TEST_LOGIN);
+    (
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(json!({ "ice": servers })),
+    )
+        .into_response()
 }
 
 #[derive(Serialize)]
@@ -696,6 +740,7 @@ pub struct JoinQuery {
 pub async fn join(
     State(state): State<Arc<AppState>>,
     viewer: Viewer,
+    crate::limits::Client(client): crate::limits::Client,
     Path(code): Path<String>,
     Query(q): Query<JoinQuery>,
     ws: WebSocketUpgrade,
@@ -722,9 +767,21 @@ pub async fn join(
             }
             let id = room.next_id;
             room.next_id += 1;
-            room.members.insert(id, Member::new(name.clone(), registered, tx));
-            let ice = ice_servers(&state, &code, id, room, registered || visitors_direct);
-            let _ = room.send(id, text(&welcome(&code, id, room, datagrams, ice)));
+            let mut arriving = Member::new(name.clone(), registered, tx);
+            arriving.relay = registered || visitors_direct;
+            room.members.insert(id, arriving);
+            let who = crate::diagnostics::Who {
+                member: id,
+                user: viewer.user.as_ref().map(|u| u.id),
+                name: &name,
+                address: client,
+            };
+            let key = room
+                .recorded
+                .as_deref()
+                .and_then(|s| state.diagnostics.join(s, Some(&code), &who));
+            let ice = ice_servers(&state, &code, id, room);
+            let _ = room.send(id, text(&welcome(&code, id, room, datagrams, ice, key.as_deref())));
             let joined = json!({ "type": "joined", "id": id, "name": name, "registered": registered });
             room.broadcast(Some(id), &text(&joined));
             id
@@ -745,16 +802,20 @@ pub async fn join(
 /// Runs a member's connection, then removes it from the room (handing it
 /// over, or closing it, when it is the host).
 async fn member(socket: WebSocket, rx: mpsc::Receiver<Message>, state: &AppState, code: &str, id: u8) {
-    relay(socket, rx, state, code, id).await;
-    leave(state, code, id);
+    let why = relay(socket, rx, state, code, id).await;
+    leave(state, code, id, why);
 }
 
-fn leave(state: &AppState, code: &str, id: u8) {
+fn leave(state: &AppState, code: &str, id: u8, why: &str) {
     let mut rooms = state.rooms.lock();
     let Some(room) = rooms.get_mut(code) else { return };
-    if room.members.remove(&id).is_none() {
-        return;
-    }
+    let Some(gone) = room.members.remove(&id) else { return };
+    let record = |kind: &str, member: (u8, &str), data: Value| {
+        state
+            .diagnostics
+            .room_event(room.recorded.as_deref(), code, Some(member), kind, data);
+    };
+    record("left", (id, &gone.name), json!({ "why": why, "host": id == room.host }));
     if id != room.host {
         room.broadcast(None, &text(&json!({ "type": "left", "id": id })));
         tracing::info!(%code, id, "netplay member left");
@@ -766,6 +827,14 @@ fn leave(state: &AppState, code: &str, id: u8) {
             room.epoch += 1;
             room.broadcast(None, &text(&json!({ "type": "left", "id": id })));
             room.broadcast(None, &text(&json!({ "type": "host", "id": host, "epoch": room.epoch })));
+            let name = room.members.get(&host).map_or("", |m| &m.name);
+            state.diagnostics.room_event(
+                room.recorded.as_deref(),
+                code,
+                Some((host, name)),
+                "host",
+                json!({ "epoch": room.epoch }),
+            );
             tracing::info!(%code, id, host, "netplay host left: handed over");
         }
         None => {
@@ -833,6 +902,14 @@ async fn load(state: &AppState, code: &str, from: u8, msg: &serde_json::Map<Stri
     room.epoch += 1;
     let game = room.playing.as_ref().map(|p| p.game.as_str());
     tracing::info!(%code, game = game.unwrap_or("none"), "netplay game changed");
+    let host = room.members.get(&from).map_or("", |m| &m.name);
+    state.diagnostics.room_event(
+        room.recorded.as_deref(),
+        code,
+        Some((from, host)),
+        "game-changed",
+        json!({ "game": game, "epoch": room.epoch }),
+    );
     let bios = room.playing.as_ref().map(|p| p.bios.as_str());
     let codes = room.playing.as_ref().map(|p| &p.codes);
     let local = room.playing.as_ref().and_then(|p| p.local.as_ref());
@@ -872,7 +949,25 @@ fn route(state: &AppState, code: &str, from: u8, msg: Message) -> Vec<u8> {
                         .map(|()| vec![from])
                         .unwrap_or_default()
                 }
-                Some("settings") => settings(room, from, &obj, datagram_port(state)),
+                Some("settings") => {
+                    let slow = settings(room, from, &obj, datagram_port(state));
+                    let now = json!({
+                        "rollback": room.rollback, "datagrams": room.datagrams, "direct": room.direct, "epoch": room.epoch,
+                    });
+                    let name = room.members.get(&from).map_or("", |m| &m.name);
+                    state
+                        .diagnostics
+                        .room_event(room.recorded.as_deref(), code, Some((from, name)), "settings", now);
+                    slow
+                }
+                // A TURN login lasts some hours: a new one, to connect again.
+                Some("ice") => {
+                    let servers = ice_servers(state, code, from, room);
+                    room.send(from, text(&json!({ "type": "ice", "ice": servers })))
+                        .err()
+                        .map(|()| vec![from])
+                        .unwrap_or_default()
+                }
                 Some("chat") => {
                     let said: String = obj
                         .get("text")
@@ -962,8 +1057,14 @@ fn load_request(msg: &Message) -> Option<serde_json::Map<String, Value>> {
 }
 
 /// Forwards the socket's messages to the room, and the room's to the
-/// socket, until the member goes away.
-async fn relay(mut socket: WebSocket, mut rx: mpsc::Receiver<Message>, state: &AppState, code: &str, id: u8) {
+/// socket, until the member goes away: why it did.
+async fn relay(
+    mut socket: WebSocket,
+    mut rx: mpsc::Receiver<Message>,
+    state: &AppState,
+    code: &str,
+    id: u8,
+) -> &'static str {
     let mut ping = tokio::time::interval(PING_EVERY);
     ping.tick().await;
     let mut heard = Instant::now();
@@ -979,30 +1080,31 @@ async fn relay(mut socket: WebSocket, mut rx: mpsc::Receiver<Message>, state: &A
                     for slow in slow {
                         tracing::warn!(%code, id = slow, "netplay member too slow: dropping");
                         if slow == id {
-                            return;
+                            return "too slow";
                         }
-                        leave(state, code, slow);
+                        leave(state, code, slow, "too slow");
                     }
                 }
                 Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
-                Some(Ok(Message::Close(_)) | Err(_)) | None => break,
+                Some(Ok(Message::Close(_))) => return "closed by the page",
+                Some(Err(_)) | None => return "connection lost",
             },
             outgoing = rx.recv() => match outgoing {
                 Some(msg) => {
                     if socket.send(msg).await.is_err() {
-                        break;
+                        return "connection lost";
                     }
                 }
                 // Removed from the room (closed, or too slow).
-                None => break,
+                None => return "removed",
             },
             _ = ping.tick() => {
                 if heard.elapsed() > SILENT {
                     tracing::info!(%code, id, "netplay member silent: closing");
-                    break;
+                    return "silent";
                 }
                 if socket.send(Message::Ping(Bytes::new())).await.is_err() {
-                    break;
+                    return "connection lost";
                 }
             }
         }
@@ -1087,6 +1189,7 @@ mod tests {
             by_visitor: false,
             address: None,
             bios_granted: false,
+            recorded: None,
         }
     }
 

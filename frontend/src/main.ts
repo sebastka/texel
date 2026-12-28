@@ -41,6 +41,7 @@ import { gamepadChip } from "./gamepad-ui";
 import { Player, chosenMicrophones, isSingStar, microphoneDevices, type MicrophoneChoice } from "./player";
 import type { NetStatus, Slots } from "./protocol";
 import { cardSlots, parseSlots, slotsParam } from "./card-slots";
+import { reportChip } from "./diagnostics";
 import { roomBar, saveName, savedName } from "./room";
 import { Room, wsUrl, type LocalIdentity, type RoomGame } from "./room-link";
 import {
@@ -2140,6 +2141,7 @@ function renderPlayer(id: string, biosId: string, roomGame = false, cards: Slots
               wide,
               smooth,
               full,
+              reportChip,
               ...(quit ? [quit] : []),
             ),
           ),
@@ -2308,6 +2310,7 @@ function renderConsole(biosId: string, game?: Game, cards: Slots | null = null, 
               webgpu.button,
               ...(disc ? [disc.button] : []),
               full,
+              reportChip,
               ...(quit ? [quit] : []),
             ),
           ),
@@ -2666,6 +2669,7 @@ async function renderLocalPlayer(disc: LocalDisc, files: DiscFiles, roomGame: bo
               ...(mics ? [mics.button] : []),
               webgpu.button,
               full,
+              reportChip,
               quit,
             ),
           ),

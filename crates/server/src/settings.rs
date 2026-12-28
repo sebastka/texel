@@ -28,6 +28,9 @@ pub struct Settings {
     /// owner's). Off: visitors in users' rooms connect directly through
     /// STUN only.
     pub visitors_direct: bool,
+    /// How games and rooms run is recorded, in the database and the log
+    /// (see `diagnostics`); players are told.
+    pub diagnostics: bool,
 }
 
 impl Settings {
@@ -80,6 +83,7 @@ pub async fn put(State(state): State<Arc<AppState>>, Admin(admin): Admin, Json(n
     if *current != new {
         tracing::info!(by = admin.id, settings = ?new, "settings changed");
     }
+    state.diagnostics.set(new.diagnostics);
     *current = new.clone();
     drop(current);
     Json(new).into_response()

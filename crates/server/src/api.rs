@@ -67,6 +67,16 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/admin/settings", get(crate::settings::get).put(crate::settings::put))
         .route("/admin/activity", get(crate::activity::list))
         .route("/admin/played", get(crate::activity::played))
+        .route("/admin/diagnostics", get(crate::diagnostics::list))
+        .route("/admin/diagnostics/{id}", get(crate::diagnostics::get))
+        .route(
+            "/diagnostics",
+            post(crate::diagnostics::start).layer(DefaultBodyLimit::max(1024)),
+        )
+        .route(
+            "/diagnostics/events",
+            post(crate::diagnostics::events).layer(DefaultBodyLimit::max(256 << 10)),
+        )
         .route(
             "/cards",
             get(list_cards).post(create_card).layer(DefaultBodyLimit::max(4096)),
@@ -135,6 +145,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/library/rescan", post(rescan))
         .route("/netplay/host", get(crate::netplay::host))
         .route("/netplay/host/check", get(crate::netplay::may_host))
+        .route("/netplay/ice", get(crate::netplay::ice))
         .route("/netplay/rooms/{code}", get(crate::netplay::room))
         .route("/netplay/join/{code}", get(crate::netplay::join));
     // The page connects to its own origin, and to netplay's datagram

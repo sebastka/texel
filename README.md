@@ -172,6 +172,23 @@ A game's page has its Play button, with the memory cards to use (the game's last
 
 Each room's host chooses three netplay settings in the room bar, all on at first: **rollback**, which hides the input delay in PlayStation games (each player runs ahead on the others' last inputs and goes back a few frames when one differs; changed during a game, its session starts again, the others taking the host's state), **inputs as datagrams** (WebTransport over UDP, where the server is set up with `TEXEL_WEBTRANSPORT_*`), so that a lost packet no longer holds the game back, and **direct connections** (WebRTC data channels between players, where the server has STUN or TURN servers, `TEXEL_STUN_URLS` and `TEXEL_TURN_*`), so that inputs go straight to the other players, through a TURN relay when no direct path reaches them. Rooms opened by visitors offer direct connections, and visitors get TURN logins, only while an administrator allows it (Admin, Settings tab).
 
+**When a direct connection does not open**, the room says why beside the player's name (the relay refused the login, this network blocks it...), and it is tried again for as long as both are in the room. The account page's **Playing together** section tests each way from one's own browser and network, without a room.
+
+## Diagnostics
+
+An administrator may have Texel record how games run (Admin, Settings tab, "Diagnostics"; off by default), to find out what went wrong on someone else's computer or network. Players are told while they play, and get a "Report a problem" button. The Diagnostics tab lists each room, game and connection test for 14 days, with the players side by side, and gives it as a JSON file. Recorded: speed, waits and members drifting apart; how direct connections were tried, what the STUN and TURN servers answered, the way taken; the browser, its graphics card, errors and warnings; what players report. Never recorded: the chat, passwords, logins; addresses are shortened (`203.0.113.x`).
+
+Every entry is also a line of the server's log, with the target `texel::diagnostics`: `session` (as in the tab), `room`, `member`, `player`, `at` (Unix milliseconds, when it happened; the line's own time is when the server heard of it, up to some seconds later), `kind`, and `data`, JSON in a string. With `TEXEL_LOG_FORMAT=json`, from wherever the logs are (`kubectl logs`, `podman logs`, `journalctl -o cat`):
+
+```sh
+# The sessions with problems, and how many.
+… | jq -rR 'fromjson? | select(.target == "texel::diagnostics") | .fields | select(.kind | test("^(error|report|desync|room-lost|test-failed)$|-failed$|-lost$")) | [.session, .room, .player, .kind] | @tsv' | sort | uniq -c
+# One session, in order.
+… | jq -cR 'fromjson? | select(.target == "texel::diagnostics" and .fields.session == "7ab60c8fe6dab6f3") | .fields | {at, player, kind, data: (.data | fromjson)}' | jq -cs 'sort_by(.at)[]'
+```
+
+A `RUST_LOG` that names targets must let `texel::diagnostics=info` through.
+
 ## Documentation
 
 - [ARCHITECTURE.md](ARCHITECTURE.md): how the server, the web app and the emulators are built, what the emulators do and lack, and the tools to work on them.

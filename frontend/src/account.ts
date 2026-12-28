@@ -6,6 +6,8 @@ import { avatar } from "./account-menu";
 import { ApiError, api } from "./api";
 import { h } from "./dom";
 import type { Shell } from "./main";
+import { routeNames, type RouteResult, testConnections, verdict } from "./connection-test";
+import { recordTest } from "./diagnostics";
 import { keptDiscs, removeDiscs } from "./disc-store";
 import { sizeText } from "./local-disc";
 import { setWebgpuAllowed, webgpuAllowed } from "./player";
@@ -232,7 +234,7 @@ export function renderAccount(shell: Shell) {
       h("dd", {}, me.oidc ? "the sign-in provider" : (me.email ?? "an e-mail address")),
     ),
   ];
-  parts.push(appearance(shell, error), browserSettings());
+  parts.push(appearance(shell, error), browserSettings(), connectionTest());
   if (me.oidc) {
     parts.push(h("p.muted", {}, "Your name and password are your sign-in provider's: change them there."));
   } else {
@@ -366,5 +368,74 @@ function browserSettings(): Node {
       h("label.admin-feature", {}, h("span.admin-feature-text", {}, h("strong", {}, "Draw with WebGPU"), h("span.muted.small", {}, about)), box),
       h("div.admin-feature", {}, h("span.admin-feature-text", {}, h("strong", {}, "Downloaded discs"), kept), remove),
     ),
+  );
+}
+
+/** Tries the ways rooms connect players directly, from this network. */
+function connectionTest(): Node {
+  const results = h("ul.connection-test", { "aria-live": "polite" });
+  const outcome = h("p.small", { hidden: true, role: "status" });
+  const say = (text: string) => {
+    outcome.textContent = text;
+    outcome.hidden = false;
+  };
+  const line = (name: string, r: RouteResult | null) =>
+    h(
+      `li${r ? (r.ok ? ".works" : ".fails") : ""}`,
+      {},
+      h("strong", {}, name),
+      h("span.muted.small", {}, r ? `${r.ok ? "Works" : "Fails"}: ${r.text}` : "Trying…"),
+      h("span.muted.small.mono", {}, r?.url ?? ""),
+    );
+  const run = async () => {
+    outcome.hidden = true;
+    results.replaceChildren();
+    if (typeof RTCPeerConnection === "undefined") return say("This browser has no WebRTC (or it is turned off): inputs go through the server.");
+    const ice = await api.iceServers();
+    if (!ice.length) return say("This server offers no direct connections: inputs go through it.");
+    const lines = routeNames(ice).map((name) => line(name, null));
+    results.replaceChildren(...lines);
+    const all = await testConnections(ice, (i, r) => lines[i]!.replaceWith(line(r.name, r)));
+    const said = verdict(all);
+    say(said);
+    // When the server records how games run, its administrator sees this too.
+    if (await recordTest(
+      all.every((r) => r.ok),
+      { routes: all, verdict: said },
+    )) say(`${said} The server's administrator can see this result.`);
+  };
+  const button = h("button.ghost", { type: "button" }, "Test") as HTMLButtonElement;
+  button.onclick = () => {
+    button.disabled = true;
+    void run()
+      .catch((e: unknown) => say(`The test could not run: ${message(e)}`))
+      .finally(() => (button.disabled = false));
+  };
+  return h(
+    "section",
+    {},
+    h("h2", {}, "Playing together"),
+    h(
+      "div.admin-features",
+      {},
+      h(
+        "div.admin-feature",
+        {},
+        h(
+          "span.admin-feature-text",
+          {},
+          h("strong", {}, "Direct connections"),
+          h(
+            "span.muted.small",
+            {},
+            "In a room, inputs also go straight to the other players, which is quicker when they are nearer than the server. " +
+              "Tries each way from this browser and network: up to 15 seconds, no other player needed.",
+          ),
+        ),
+        button,
+      ),
+    ),
+    results,
+    outcome,
   );
 }

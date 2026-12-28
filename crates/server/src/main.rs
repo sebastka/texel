@@ -7,6 +7,7 @@ mod auth;
 mod codes;
 mod dat;
 mod db;
+mod diagnostics;
 mod ice;
 mod images;
 mod infobox;
@@ -360,6 +361,7 @@ async fn main() -> anyhow::Result<()> {
     // says so until it is done), and zipped images' seek indexes after it.
     tokio::spawn(background(state.clone()));
     tokio::spawn(state::index_zips(state.clone()));
+    tokio::spawn(diagnostics::run(state.clone()));
     if let (Some(listen), Some(cert), Some(key)) = (
         config.webtransport_listen,
         config.webtransport_cert.clone(),
@@ -414,6 +416,9 @@ async fn background(state: Arc<state::AppState>) {
         }
         if let Err(e) = state.db.prune_activity().await {
             tracing::warn!(error = %e, "pruning activity failed");
+        }
+        if let Err(e) = state.db.prune_diagnostics().await {
+            tracing::warn!(error = %e, "pruning diagnostics failed");
         }
         metadata::prefetch(&state).await;
         if state.config.verify {

@@ -2257,3 +2257,133 @@ main.page .error,
 .local-card .saves {
   margin: 4px 0 0;
 }
+
+/* --- Diagnostics ---------------------------------------------------------------------- */
+
+.report-text {
+  width: 100%;
+  margin-top: 12px;
+  padding: 8px 10px;
+  font: inherit;
+  color: inherit;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  resize: vertical;
+}
+
+.connection-test {
+  display: grid;
+  gap: 8px;
+  margin: 8px 0;
+  padding: 0;
+  list-style: none;
+}
+
+.connection-test li {
+  display: grid;
+  gap: 2px;
+  padding: 8px 12px;
+  border-left: 3px solid var(--border);
+  overflow-wrap: anywhere;
+}
+
+.connection-test li.works {
+  border-left-color: var(--good);
+}
+
+.connection-test li.fails {
+  border-left-color: var(--bad);
+}
+
+.link-button {
+  padding: 0;
+  font: inherit;
+  color: var(--accent);
+  background: none;
+  border: 0;
+  cursor: pointer;
+}
+
+.link-button:hover {
+  text-decoration: underline;
+}
+
+.diag-open[hidden] {
+  display: none;
+}
+
+.diag-problems {
+  font-weight: 600;
+  color: var(--bad);
+}
+
+.diag-sides {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr));
+  gap: 12px;
+}
+
+.diag-side {
+  padding: 10px 14px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+.diag-side h4 {
+  margin: 0 0 6px;
+}
+
+.diag-side dl {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 2px 12px;
+  margin: 0;
+  font-size: 13px;
+}
+
+.diag-side dt {
+  color: var(--muted);
+}
+
+.diag-side dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.diag-events {
+  display: grid;
+  gap: 4px;
+  max-height: 480px;
+  margin: 12px 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+}
+
+.diag-events li {
+  display: grid;
+  grid-template-columns: 6.5em 8em 1fr;
+  gap: 10px;
+  align-items: baseline;
+}
+
+.diag-events li.problem strong {
+  color: var(--bad);
+}
+
+.diag-data {
+  overflow-wrap: anywhere;
+  color: var(--muted);
+}
+
+@media (max-width: 640px) {
+  .diag-events li {
+    grid-template-columns: auto 1fr;
+  }
+
+  .diag-events li > :last-child {
+    grid-column: 1 / -1;
+  }
+}

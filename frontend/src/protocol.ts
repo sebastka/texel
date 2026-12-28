@@ -250,6 +250,8 @@ export type FromWorker =
   | { type: "net"; status: NetStatus }
   /** A message for the room. */
   | { type: "net-out"; data: string | Uint8Array; datagram?: boolean }
+  /** A warning or an error the worker told the console (diagnostics.ts). */
+  | { type: "log"; level: "error" | "warning"; text: string }
   | { type: "stopped" }
   | { type: "error"; message: string };
 

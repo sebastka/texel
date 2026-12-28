@@ -49,12 +49,17 @@ impl Ice {
     /// The servers for a page (`RTCIceServer`s), its TURN login under
     /// `who` when `relay` (STUN only otherwise).
     pub fn servers(&self, who: &str, relay: bool) -> Value {
+        self.servers_for(who, relay, self.ttl)
+    }
+
+    /// The same, the login lasting `ttl`.
+    pub fn servers_for(&self, who: &str, relay: bool, ttl: Duration) -> Value {
         let mut out = Vec::new();
         if !self.stun.is_empty() {
             out.push(json!({ "urls": self.stun }));
         }
         if relay && let (true, Some(secret)) = (self.turn_set_up(), &self.secret) {
-            let expiry = (SystemTime::now() + self.ttl)
+            let expiry = (SystemTime::now() + ttl)
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs();

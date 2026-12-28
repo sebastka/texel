@@ -3,6 +3,7 @@
 import { api, type Console, type GameDetail } from "./api";
 import { createRing } from "./audio";
 import workletUrl from "./audio-worklet.ts?worker&url";
+import { record, recordGame, recordGameEnd, recordLog, recordNet, recordStats } from "./diagnostics";
 import type { DiscKept } from "./disc-reader";
 import { Input } from "./input";
 import type { DiscFiles } from "./local-disc";
@@ -148,7 +149,10 @@ export class Player {
   ) {
     this.worker = new Worker(new URL("./worker.ts", import.meta.url), { type: "module" });
     this.worker.onmessage = (e: MessageEvent<FromWorker>) => this.onMessage(e.data);
-    this.worker.onerror = (e) => cb.onStatus(`Error: ${e.message}`);
+    this.worker.onerror = (e) => {
+      cb.onStatus(`Error: ${e.message}`);
+      recordLog("error", "worker", e.message);
+    };
     document.addEventListener("visibilitychange", this.onVisibility);
     this.input.paused = () => this.paused && !this.inputSuspended;
     this.input.onResume = () => this.togglePause();
@@ -183,7 +187,7 @@ export class Player {
       sbi: game.sbi,
       room,
       codes,
-    });
+    }, false, game.title);
   }
 
   /** The cheat and patch codes enabled from now on. */
@@ -208,6 +212,7 @@ export class Player {
         codes: null,
       },
       platform === "ps2" && !!game && isSingStar(game),
+      game?.title ?? null,
     );
   }
 
@@ -246,6 +251,7 @@ export class Player {
         },
       },
       platform === "ps2" && isSingStar({ title }),
+      title,
     );
   }
 
@@ -254,7 +260,9 @@ export class Player {
       local?: LocalStart;
     },
     singing = false,
+    title: string | null = null,
   ) {
+    recordGame({ title, console: what.console, bios: what.biosId, disc: what.local ? "from the computer" : what.gameId ? "from the server" : "none" });
     // For the administrators' activity log: never in the game's way.
     if (what.gameId && !what.local) void api.played(what.gameId).catch(() => undefined);
     const canvas = newCanvas();
@@ -401,6 +409,7 @@ export class Player {
         this.send({ type: "widescreen", on: this.widescreen });
         this.cb.onDrawing(msg.webgpu, msg.precise);
         this.cb.onStatus("Running");
+        record("game-running", { webgpu: msg.webgpu, renderer: msg.renderer, pal: msg.pal, scale: this.scale, sound: this.audio?.state ?? "none" });
         break;
       case "renderer": {
         const s = this.switching;
@@ -410,6 +419,7 @@ export class Player {
         // What draws now may show it, or not.
         this.send({ type: "precise", on: this.precise });
         this.cb.onDrawing(msg.webgpu, msg.precise);
+        record("renderer", { webgpu: msg.webgpu, renderer: msg.renderer, error: msg.error ?? null });
         s?.done(msg.error ?? null);
         break;
       }
@@ -417,6 +427,7 @@ export class Player {
         // A PS2 game sets PAL timing itself, after the BIOS.
         this.pal = msg.pal;
         if (!this.paused) {
+          recordStats(msg);
           const gpu = this.renderer ? ` · ${this.renderer}` : "";
           // Emulation's time per frame against what a frame allows: past
           // it, the game slows down.
@@ -426,6 +437,7 @@ export class Player {
         }
         break;
       case "auto-scale":
+        record("resolution", { scale: msg.scale, chosen: msg.chosen });
         this.autoNote = msg.scale < msg.chosen ? ` (${msg.scale}× while catching up)` : "";
         break;
       case "pad":
@@ -461,13 +473,18 @@ export class Player {
       case "saved":
         this.cb.onStatus(`Memory card ${msg.slot + 1} saved`);
         break;
+      case "log":
+        recordLog(msg.level, "worker", msg.text);
+        break;
       case "net":
+        recordNet(msg.status);
         this.cb.onNet?.(msg.status);
         break;
       case "net-out":
         this.cb.onNetOut?.(msg.data, msg.datagram === true);
         break;
       case "error":
+        recordLog("error", "game", msg.message);
         this.cb.onStatus(`Error: ${msg.message}`);
         break;
     }
@@ -568,6 +585,7 @@ export class Player {
     keepScreenOn(!this.paused);
     this.padsHeld = null;
     this.pausedOver.hidden = !this.paused;
+    record("pause", { paused: this.paused });
     this.cb.onPause(this.paused);
     this.cb.onStatus(this.paused ? "Paused" : "Running");
   }
@@ -704,6 +722,7 @@ export class Player {
   stop() {
     // The worker stops, saves the memory cards the game wrote, and says
     // so: it ends then (or after a while, should the server not answer).
+    recordGameEnd();
     this.send({ type: "stop" });
     cancelAnimationFrame(this.raf);
     this.rumble.forEach((_, port) => this.input.rumble(port, 0, 0));

@@ -19,6 +19,19 @@ import { type Axes, type CodeSet, type DiscFile, type FromWorker, HIDDEN_CODES, 
 const scope = self as unknown as DedicatedWorkerGlobalScope;
 const post = (msg: FromWorker) => scope.postMessage(msg);
 
+// The console's warnings and errors go to the page too, which may be asked
+// to record them (diagnostics.ts).
+for (const [name, level] of [
+  ["error", "error"],
+  ["warn", "warning"],
+] as const) {
+  const said = console[name].bind(console);
+  console[name] = (...args: unknown[]) => {
+    said(...args);
+    post({ type: "log", level, text: args.map(String).join(" ") });
+  };
+}
+
 /** Audio kept queued: enough to ride out a slow frame, little latency. */
 const AUDIO_TARGET = 3 * 1024;
 const MEMCARD_SLOTS = [0, 1];

@@ -242,6 +242,42 @@ export interface Settings {
   /** Visitors' rooms offer direct connections (WebRTC), and visitors get
    * TURN logins: the relay's bandwidth is the server's owner's. */
   visitorsDirect: boolean;
+  /** How games and rooms run is recorded (the server's diagnostics.rs). */
+  diagnostics: boolean;
+}
+
+/** A recorded room, game or connection test, for administrators. */
+export interface DiagSession {
+  id: string;
+  /** Unix milliseconds: its start, its last event. */
+  started: number;
+  ended: number | null;
+  kind: "room" | "game" | "test";
+  room: string | null;
+  /** The game's title. */
+  subject: string | null;
+  players: string[];
+  /** Failures, errors and reports; the reports among them. */
+  problems: number;
+  reports: number;
+}
+
+export interface DiagEvent {
+  at: number;
+  member: number | null;
+  kind: string;
+  data: Record<string, unknown> | null;
+}
+
+/** All that was recorded of one. */
+export interface DiagDetail {
+  id: string;
+  started: number;
+  kind: DiagSession["kind"];
+  room: string | null;
+  subject: string | null;
+  sides: { member: number; name: string; account: boolean; address: string | null; joined: number }[];
+  events: DiagEvent[];
 }
 
 export interface InviteRow {
@@ -415,6 +451,11 @@ export const api = {
     for (const [k, v] of Object.entries(q)) if (v !== undefined) p.set(k, String(v));
     return json<ActivityEntry[]>(`/api/admin/activity${p.size ? `?${p}` : ""}`);
   },
+  /** The recorded sessions, before a time. */
+  diagnostics: (before?: number) => json<DiagSession[]>(`/api/admin/diagnostics${before ? `?before=${before}` : ""}`),
+  diagnosticsOf: (id: string) => json<DiagDetail>(`/api/admin/diagnostics/${encodeURIComponent(id)}`),
+  /** The servers direct connections use, for the connection test. */
+  iceServers: async () => (await json<{ ice: RTCIceServer[] }>("/api/netplay/ice")).ice,
   /** The games played (by a user, or by each). */
   playedGames: (user?: number) => json<PlayedGame[]>(`/api/admin/played${owner(user)}`),
   /** Records the cards a game is played with, chosen again next time. */

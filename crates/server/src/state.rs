@@ -43,6 +43,8 @@ pub struct AppState {
     /// The UDP port browsers open netplay's datagram sessions at, once the
     /// endpoint listens (see `webtransport`).
     pub datagram_port: std::sync::OnceLock<u16>,
+    /// How games and rooms run, when recorded (see `diagnostics`).
+    pub diagnostics: crate::diagnostics::Diagnostics,
     /// Sign-in and sessions.
     pub auth: crate::auth::Auth,
     scan_lock: Mutex<()>,
@@ -235,6 +237,7 @@ impl AppState {
             rooms: crate::netplay::Rooms::default(),
             visitor_limits,
             ice,
+            diagnostics: crate::diagnostics::Diagnostics::new(settings.diagnostics),
             settings: RwLock::new(settings),
             datagram_port: std::sync::OnceLock::new(),
             auth,
