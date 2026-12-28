@@ -23,7 +23,8 @@ export type PeerState = "connecting" | "direct" | "relayed" | "failed";
  * - `login`: the relay refused the login the server gave;
  * - `full`: the relay gives no more connections;
  * - `blocked`: neither STUN nor the relay answered: the network lets
- *   nothing out to them;
+ *   nothing out to them, or a VPN does not (Firefox asks from the address
+ *   it reaches this site with: a VPN's, when it only leads to the site);
  * - `relay`: the relay gave no way through (no answer, or in browsers that
  *   do not say, a login refused);
  * - `no-answer`: the other side's browser did not reply;
@@ -35,7 +36,7 @@ export type Why = "login" | "full" | "blocked" | "relay" | "no-answer" | "no-pat
 const MINE: Record<Why, string> = {
   login: "the relay refused the login",
   full: "the relay is full",
-  blocked: "this network blocks it",
+  blocked: "this network, or a VPN on this computer, blocks it",
   relay: "the relay cannot be reached from here",
   "no-answer": "their browser did not answer",
   "no-path": "no way between the two networks",
@@ -44,7 +45,7 @@ const MINE: Record<Why, string> = {
 };
 const THEIRS: Partial<Record<Why, string>> = {
   login: "the relay refused their login",
-  blocked: "their network blocks it",
+  blocked: "their network, or a VPN on their computer, blocks it",
   relay: "the relay cannot be reached from their side",
   error: "their browser refused",
 };

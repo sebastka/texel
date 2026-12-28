@@ -2183,3 +2183,13 @@ Two players far from the server got no direct connection, and nothing told why: 
 - **Told apart from the player's side**: the server dates events by how long ago the page says they happened, computers' clocks being minutes apart. Pages keep what they could not send, and send it once the server answers again: a lost connection is what one wants to read about.
 - **What is left out** is left out by the server too, whatever a page sends: fields named like logins, `token=` and the like in texts, the end of every address. The chat never reaches it.
 - **Checks.** Chromium and Firefox, with a coturn in a container: the right secret, another secret, addresses nothing answers at. A room of the two playing Tekken 3 over the relay: the relay killed, both told "it broke" after 16 s, connected again 3 s after that, the game going on at full speed. Neither the chat, nor a token in a warning, nor an address in a report reached the log.
+
+## D247. A VPN in the way of Firefox's direct connections; datagram sessions opened again
+
+The failure D246 left unexplained: Firefox, on a computer whose VPN leads to the server but not to the relay. The connection test told it apart: every way failed there, and none did in Chromium, nor in Firefox with the VPN off.
+
+- **Why Firefox only.** It sends STUN and TURN from the local address it reaches the page's server with: the VPN's, to which the relay's public address never answers. Chromium asks from the ordinary route's address. A page cannot choose. The cure is outside Texel: the VPN's clients get the server's public address, not the private one.
+- **Said so**: "this network, or a VPN on this computer, blocks it" in rooms, and in the connection test, whose summary suggests turning the VPN off, or another browser.
+- **Datagram sessions open again** (`room-link.ts`): one lost when the network changed stayed lost for as long as the room. Now after 3, 10, 30, 60, then every 180 s, at once when the browser says the network is back, while the room has datagrams on; a session that lasted 30 s starts the waits over. The console and Diagnostics get the first failure of a row, not each try. The server needed nothing: a member's token holds while they are in the room.
+- **Lost is what `closed` says**: Firefox leaves a pending read of the datagrams waiting for ever once the session is lost; Chromium ends it.
+- **Checks.** Chromium and Firefox in one room, their datagrams through a UDP relay that was cut: the loss noticed after 21 s and 45 s, tried again, open again once restored; none tried while the host had datagrams off, open again when back on.

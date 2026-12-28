@@ -80,7 +80,7 @@ async function stun(url: string, server: RTCIceServer): Promise<RouteResult> {
       name: nameOf(url),
       url,
       ok,
-      text: ok ? "answers" : "no answer: this network blocks it, or the server is down",
+      text: ok ? "answers" : "no answer: this network or a VPN blocks it, or the server is down",
       ms: ok ? Math.round(ms) : null,
       errors,
     };
@@ -153,7 +153,7 @@ async function relay(url: string, server: RTCIceServer): Promise<RouteResult> {
               ? "refuses the login: the server's secret for it is wrong"
               : full
                 ? "gives no more connections for now"
-                : "no way through: this network blocks it, or the relay is down or refuses the login",
+                : "no way through: this network or a VPN blocks it, or the relay is down or refuses the login",
         ms: accepted === null ? null : Math.round(accepted),
       };
     }
@@ -207,5 +207,8 @@ export function verdict(results: RouteResult[]): string {
       ? "Only straight connections can work from this network: with some other players' networks, inputs will go through the server."
       : "Straight connections may work from this network. The server has no relay for when they do not.";
   }
-  return "Direct connections cannot work from this network: inputs will go through the server.";
+  return (
+    "Nothing answers: direct connections cannot work from here, and inputs will go through the server. " +
+    "If a VPN is on, turn it off, or let this site go around it, and test again. Another browser may do too."
+  );
 }

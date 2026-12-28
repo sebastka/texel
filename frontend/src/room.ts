@@ -302,7 +302,7 @@ export function roomBar(a: BarActions): RoomBar {
         room.datagrams === "on"
           ? h("span.muted.small", { title: "Inputs also go as datagrams: a lost packet no longer holds the game back" }, " · datagrams")
           : room.datagrams === "failed"
-            ? h("span.muted.small", { title: "The datagram session could not open (UDP blocked?): inputs go over the WebSocket only" }, " · no datagrams")
+            ? h("span.muted.small", { title: "No datagram session for now (UDP blocked, or the network changed?): inputs go over the WebSocket only. It is tried again now and then" }, " · no datagrams")
             : null,
         directText(room),
         net.rollback

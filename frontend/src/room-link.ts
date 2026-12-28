@@ -74,8 +74,18 @@ export interface RoomEvents {
 }
 
 /** Netplay's datagrams: not offered (or no WebTransport here), opening,
- * open, or failed (UDP blocked, maybe: the WebSocket carries everything). */
+ * open, or failed (UDP blocked, maybe: the WebSocket carries everything,
+ * and the session is tried again now and then). */
 export type Datagrams = "off" | "opening" | "on" | "failed";
+
+/** After each datagram session that did not open, or was lost, in a row:
+ * how long before the next one (then the last of these, as long as the
+ * room offers it). */
+const DATAGRAMS_AFTER_MS = [3_000, 10_000, 30_000, 60_000, 180_000];
+/** A session not open after this did not open. */
+const DATAGRAMS_WITHIN_MS = 25_000;
+/** One that lasted this long worked: the waits start over. */
+const DATAGRAMS_LASTED_MS = 30_000;
 
 /** The ways the others' inputs come. */
 type Way = "server" | "datagram" | "direct";
@@ -123,6 +133,11 @@ export class Room {
   visitors = false;
   datagrams: Datagrams = "off";
   private transport: WebTransport | null = null;
+  /** Where the server takes this member's session, while the room has
+   * datagrams on; the sessions that failed in a row, and the next one. */
+  private datagramOffer: { port: number; path: string } | null = null;
+  private datagramFailures = 0;
+  private datagramTimer: ReturnType<typeof setTimeout> | undefined;
   private datagramWriter: WritableStreamDefaultWriter<Uint8Array> | null = null;
   private rtts: number[] = [];
   /** Recorded (diagnostics.ts): the newest input frame seen of each member
@@ -167,11 +182,17 @@ export class Room {
       this.end(this.leaving ? "" : "The connection to the room was lost.");
     };
     window.addEventListener("pagehide", this.onPageHide);
+    window.addEventListener("online", this.onOnline);
   }
 
   /** Leaving the page (it may stay frozen in the back/forward cache):
    * leave the room, so that the others know. */
   private onPageHide = () => this.leave();
+
+  /** The network is back: no wait for the next datagram session. */
+  private onOnline = () => {
+    if (this.datagrams === "failed") void this.openDatagrams();
+  };
 
   get isHost(): boolean {
     return this.me !== null && this.me === this.host;
@@ -316,53 +337,95 @@ export class Room {
     });
   }
 
-  /** Opens the datagram session the server offers, if this browser can. */
-  private async openDatagrams(port: number, path: string) {
-    if (typeof WebTransport === "undefined") return;
-    this.datagrams = "opening";
-    this.on.change();
+  /** The server offers a datagram session (the host turned them on). */
+  private offerDatagrams(offer: { port: number; path: string }) {
+    this.datagramOffer = offer;
+    this.datagramFailures = 0;
+    void this.openDatagrams();
+  }
+
+  /** Opens the datagram session the server offers, if this browser can;
+   * again when it fails or is lost (another network, a VPN turned on). */
+  private async openDatagrams() {
+    const offer = this.datagramOffer;
+    if (!offer || this.transport || this.state === "ended" || typeof WebTransport === "undefined") return;
+    clearTimeout(this.datagramTimer);
+    // Tried again: still shown as failed until it opens.
+    if (this.datagrams === "off") {
+      this.datagrams = "opening";
+      this.on.change();
+    }
     let transport: WebTransport | null = null;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let openedAt: number | null = null;
+    let error: unknown = null;
     // This session is still the room's: not closed on purpose, nor replaced.
-    const current = () => transport !== null && this.transport === transport;
+    const current = () => this.transport === transport && this.datagramOffer === offer && this.state !== "ended";
     try {
-      transport = new WebTransport(`https://${location.hostname}:${port}${path}`);
+      transport = new WebTransport(`https://${location.hostname}:${offer.port}${offer.path}`);
       this.transport = transport;
+      timer = setTimeout(() => transport?.close(), DATAGRAMS_WITHIN_MS);
       await transport.ready;
-      if (this.state === "ended" || !current()) {
+      clearTimeout(timer);
+      if (!current()) {
         transport.close();
         return;
       }
+      openedAt = performance.now();
       this.datagramWriter = transport.datagrams.writable.getWriter();
       this.datagrams = "on";
-      record("datagrams-open");
+      record("datagrams-open", this.datagramFailures ? { failures: this.datagramFailures } : {});
       this.on.change();
-      const reader = transport.datagrams.readable.getReader();
-      for (;;) {
-        const { value, done } = await reader.read();
-        if (done || !current()) break;
-        const data = (value as Uint8Array).slice().buffer;
-        this.came("datagram", data);
-        this.relay?.(data);
-      }
+      void this.readDatagrams(transport);
+      // Not the end of the reading: once the session is lost, Firefox
+      // leaves a read waiting for ever.
+      await transport.closed;
     } catch (e) {
-      // Refused (the page's policy, the server), or UDP blocked: the
+      // Refused (the page's policy, the server), UDP blocked, or lost: the
       // WebSocket carries everything anyway; the console says why.
-      if (this.state !== "ended" && (current() || !transport)) console.warn("Netplay's datagram session did not open (inputs go over the WebSocket only):", e);
+      error = e;
     }
+    clearTimeout(timer);
     // Closed on purpose, or replaced: the room's state is not this one's.
     if (!current()) return;
     this.datagramWriter = null;
     this.transport = null;
-    if (this.state !== "ended") {
-      record("datagrams-failed", { opened: this.datagrams === "on" });
-      this.datagrams = "failed";
-      this.on.change();
+    this.datagrams = "failed";
+    if (openedAt !== null && performance.now() - openedAt >= DATAGRAMS_LASTED_MS) this.datagramFailures = 0;
+    // The first of a row is told, not each try after it.
+    if (this.datagramFailures === 0) {
+      const what = openedAt === null ? "did not open" : "was lost";
+      console.warn(`Netplay's datagram session ${what} (inputs go over the WebSocket; it is tried again):`, error ?? "closed");
+      record("datagrams-failed", { opened: openedAt !== null });
+    }
+    const wait = DATAGRAMS_AFTER_MS[Math.min(this.datagramFailures, DATAGRAMS_AFTER_MS.length - 1)]!;
+    this.datagramFailures += 1;
+    this.datagramTimer = setTimeout(() => void this.openDatagrams(), wait);
+    this.on.change();
+  }
+
+  /** The others' datagrams, for as long as this session is the room's. */
+  private async readDatagrams(transport: WebTransport) {
+    try {
+      const reader = transport.datagrams.readable.getReader();
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done || this.transport !== transport) return;
+        const data = (value as Uint8Array).slice().buffer;
+        this.came("datagram", data);
+        this.relay?.(data);
+      }
+    } catch {
+      // Lost: `closed` says so too.
     }
   }
 
-  /** Closes the datagram session (the host turned datagrams off). */
+  /** Closes the datagram session (the host turned datagrams off, or the
+   * room ended). */
   private closeDatagrams() {
     const transport = this.transport;
+    clearTimeout(this.datagramTimer);
+    this.datagramOffer = null;
     this.transport = null;
     this.datagramWriter = null;
     this.datagrams = "off";
@@ -396,8 +459,9 @@ export class Room {
     this.state = "ended";
     this.timers.forEach(clearInterval);
     window.removeEventListener("pagehide", this.onPageHide);
+    window.removeEventListener("online", this.onOnline);
     this.ws.close();
-    this.transport?.close();
+    this.closeDatagrams();
     this.peers?.close();
     this.peers = null;
     this.relay = null;
@@ -423,7 +487,7 @@ export class Room {
         this.ice = Array.isArray(msg.ice) ? (msg.ice as RTCIceServer[]) : [];
         this.visitors = msg.visitors === true;
         const dg = msg.datagrams as { port: number; path: string } | null;
-        if (dg && this.datagrams === "off") void this.openDatagrams(dg.port, dg.path);
+        if (dg && this.datagrams === "off") this.offerDatagrams(dg);
         this.game = gameOf(msg);
         this.ports = [[this.host], []];
         for (const m of msg.members as { id: number; name: string; registered: boolean }[]) {
@@ -491,7 +555,7 @@ export class Room {
         return;
       case "datagrams": {
         const session = msg.session as { port: number; path: string } | null;
-        if (session && this.datagrams !== "on" && this.datagrams !== "opening") void this.openDatagrams(session.port, session.path);
+        if (session && !this.datagramOffer) this.offerDatagrams(session);
         return;
       }
     }
