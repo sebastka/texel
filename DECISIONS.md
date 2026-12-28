@@ -2122,3 +2122,12 @@ After D239, the first time a game jumped somewhere on its disc still stopped it 
 - **In the browser's private storage (OPFS), in segments of 34 MB** (`disc-store.ts`), not in its cache, which is too small and forgets. A worker of its own writes them (`disc-keeper.ts`), so the game loses no time to it. A segment counts once its last byte is there, written after the rest is on the disk; an interrupted one starts over. The emulator reads them as files, which any number of tabs can. Another version of the game's files replaces the old one.
 - **The game goes first**: the download starts no request while the game waits for one, and sizes its own to take about 0.4 s.
 - **Measured** in headless Chromium, 90 ms each way, first plays. Tekken 3 alone, 45 s: 2.7 s stopped before learning, 0.25 s after three other plays. In a room with rollback, 20 s: none, for the host and for a guest without an account (1.9 s with D239). Jak and Daxter, 30 s: none (3.7 s), after one other play. Tekken 3's disc downloaded, interrupted, resumed and played from, in Chromium: blocks compared with the server's are the same, and the game asks the server for none. In Firefox: the same without the delay and the interruption.
+
+## D241. PS2 saves show their picture on the memory card pages
+
+A PS2 save's icon is a 3D model, in the file its `icon.sys` names, with lights and a background; the pages had only the PlayStation's 16×16 icons, and showed an empty box.
+
+- **Drawn where cards are read** (`crates/cards/src/ps2icon.rs`), so by the server, and by the WebAssembly module for cards kept in a browser: in software, 96×96, a PNG in the list (2 to 9 KB, about 1 ms each). No 3D in the page, whose list may be long.
+- **A still**: the first shape, from the front, whole in the picture, with the save's own lights and background. The console turns and animates them.
+- **Nothing in a card is trusted**: bounds are checked, and drawing gives up past a fixed amount of work. A save whose icon is missing or damaged is listed without one.
+- **Checked** with seven icons of four games' discs (with and without compression, one shape or several), put on a card and opened in the console's own browser, running here: the same pictures, the same way up, on the same background.

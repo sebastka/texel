@@ -6,7 +6,7 @@
 //! is a Hamming code over each 128-byte quarter of a page, as MCMAN checks
 //! it on reading.
 
-use super::{CardError, CardInfo, Save, sjis};
+use super::{CardError, CardInfo, Save, ps2icon, sjis};
 
 const PAGE_DATA: usize = 512;
 const PAGE: usize = PAGE_DATA + 16;
@@ -332,6 +332,17 @@ fn title(icon_sys: &[u8]) -> Option<String> {
     Some(format!("{} {}", first.trim(), second.trim()).trim().to_owned())
 }
 
+/// The picture of a save of these files, its `icon.sys` read: none when its
+/// icon is missing or damaged (the save is listed all the same).
+fn picture(data: &[u8], l: &Layout, fat: &Fat, files: &[Entry], icon_sys: &[u8]) -> Option<String> {
+    let name = ps2icon::file_name(icon_sys)?;
+    let icon = files
+        .iter()
+        .skip(2)
+        .find(|f| f.exists() && !f.is_dir() && f.name() == name)?;
+    ps2icon::picture(icon_sys, &read_file(data, l, fat, icon).ok()?)
+}
+
 fn clusters_for(bytes: u32) -> u32 {
     bytes.div_ceil(CLUSTER as u32)
 }
@@ -356,18 +367,19 @@ pub fn list(data: &[u8]) -> Result<CardInfo, CardError> {
     for e in root.iter().skip(2).filter(|e| e.exists() && e.is_dir()) {
         let (files, dir_clusters) = read_dir(data, &l, &fat, e.cluster(), Some(e))?;
         let mut size = dir_clusters.len() as u32;
-        let mut save_title = None;
+        let mut icon_sys = None;
         for f in files.iter().skip(2).filter(|f| f.exists()) {
             size += clusters_for(f.length());
             if f.name() == "icon.sys" && !f.is_dir() {
-                save_title = title(&read_file(data, &l, &fat, f)?);
+                icon_sys = Some(read_file(data, &l, &fat, f)?);
             }
         }
         saves.push(Save {
             id: e.name(),
-            title: save_title.unwrap_or_default(),
+            title: icon_sys.as_deref().and_then(title).unwrap_or_default(),
             size: size * CLUSTER as u32,
             icon: Vec::new(),
+            picture: icon_sys.and_then(|s| picture(data, &l, &fat, &files, &s)),
         });
     }
     let free = fat.free(l.alloc_end).count() as u32;
@@ -586,12 +598,6 @@ mod tests {
     /// Adds save `id` with files of these sizes (an icon.sys titled "ＡＢ"
     /// first), by hand, as a console would write it.
     fn add_save(data: &mut [u8], id: &str, sizes: &[usize]) {
-        let l = layout(data).unwrap();
-        let mut fat = Fat::load(data, &l).unwrap();
-        let (mut root, mut root_clusters) = read_dir(data, &l, &fat, l.root, None).unwrap();
-        let slot = root_slot(&mut fat, &l, &mut root, &mut root_clusters).unwrap();
-        let time = now();
-        let mut entries = vec![dir_entry(0x8427, 0, ".", time), dir_entry(0xa426, 0, "..", time)];
         let mut icon = vec![0u8; 964];
         icon[..4].copy_from_slice(b"PS2D");
         icon[6] = 2;
@@ -600,7 +606,18 @@ mod tests {
         for (k, &n) in sizes.iter().enumerate() {
             contents.push((format!("file{k}"), (0..n).map(|i| (i * 7 + k) as u8).collect()));
         }
-        for (name, bytes) in &contents {
+        add_files(data, id, &contents);
+    }
+
+    /// Adds save `id` with these files.
+    fn add_files(data: &mut [u8], id: &str, contents: &[(String, Vec<u8>)]) {
+        let l = layout(data).unwrap();
+        let mut fat = Fat::load(data, &l).unwrap();
+        let (mut root, mut root_clusters) = read_dir(data, &l, &fat, l.root, None).unwrap();
+        let slot = root_slot(&mut fat, &l, &mut root, &mut root_clusters).unwrap();
+        let time = now();
+        let mut entries = vec![dir_entry(0x8427, 0, ".", time), dir_entry(0xa426, 0, "..", time)];
+        for (name, bytes) in contents {
             let mut e = dir_entry(0x8417, bytes.len() as u32, name, time);
             let n = clusters_for(bytes.len() as u32) as usize;
             if n == 0 {
@@ -639,6 +656,18 @@ mod tests {
         let (entries, _) = read_dir(data, &l, &fat, dir.cluster(), Some(&dir)).unwrap();
         let e = entries.iter().find(|e| e.name() == name).unwrap();
         read_file(data, &l, &fat, e).unwrap()
+    }
+
+    #[test]
+    fn a_save_has_its_picture_when_its_icon_is_there() {
+        let mut card = formatted();
+        let icon_sys = ("icon.sys".to_owned(), ps2icon::tests::icon_sys());
+        let icon = ("save.ico".to_owned(), ps2icon::tests::icon());
+        add_files(&mut card, "BESLES-1", &[icon_sys.clone(), icon.clone()]);
+        add_files(&mut card, "BESLES-2", &[icon_sys]);
+        add_files(&mut card, "BESLES-3", &[icon]);
+        let pictures: Vec<_> = list(&card).unwrap().saves.iter().map(|s| s.picture.is_some()).collect();
+        assert_eq!(pictures, [true, false, false]);
     }
 
     #[test]

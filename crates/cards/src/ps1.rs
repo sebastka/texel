@@ -130,6 +130,7 @@ pub fn list(data: &[u8]) -> Result<CardInfo, CardError> {
             title,
             size: (blocks.len() * BLOCK) as u32,
             icon,
+            picture: None,
         });
     }
     let free = (1..=BLOCKS).filter(|&b| is_free(state(data, b))).count();

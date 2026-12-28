@@ -6,6 +6,7 @@
 
 pub mod ps1;
 pub mod ps2;
+mod ps2icon;
 mod sjis;
 
 use serde::Serialize;
@@ -43,6 +44,9 @@ pub struct Save {
     /// PlayStation saves: the icon's frames, 16×16 RGBA, base64.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub icon: Vec<String>,
+    /// PS2 saves: the icon, a 3D model, drawn: a PNG, base64.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub picture: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]

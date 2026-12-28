@@ -16,8 +16,10 @@ export function size(bytes: number): string {
   return bytes >= 1024 * 1024 ? `${(bytes / 1024 / 1024).toFixed(1)} MB` : `${Math.round(bytes / 1024)} KB`;
 }
 
-/** A PlayStation save's icon, animated through its frames. */
+/** A save's icon: the PlayStation's, animated through its frames; the
+ * PS2's, a 3D model, as the server or the files module drew it. */
 export function icon(save: CardSave): HTMLElement {
+  if (save.picture) return h("img.save-icon.drawn", { src: `data:image/png;base64,${save.picture}`, alt: "" });
   const canvas = h("canvas.save-icon", { width: 16, height: 16 });
   const frames = (save.icon ?? []).map((b64) => {
     const bytes = Uint8ClampedArray.from(atob(b64), (c) => c.charCodeAt(0));

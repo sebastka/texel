@@ -337,7 +337,7 @@ fn console(ps2: bool) -> Console {
 
 /// What is on a memory card image, as JSON (the server's card page's:
 /// `formatted`, `saves` with `id`, `title`, `size` and the PlayStation's
-/// `icon` frames, `free`, `capacity`).
+/// `icon` frames or the PS2's `picture`, `free`, `capacity`).
 #[wasm_bindgen(js_name = cardList)]
 pub fn card_list(ps2: bool, image: &[u8]) -> Result<String, JsError> {
     let info = texel_cards::list(console(ps2), image).map_err(js_error)?;

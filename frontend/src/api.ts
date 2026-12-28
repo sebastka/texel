@@ -263,6 +263,8 @@ export interface CardSave {
   size: number;
   /** PlayStation saves: the icon's frames, 16×16 RGBA, base64. */
   icon?: string[];
+  /** PS2 saves: the icon, a 3D model, drawn (PNG, base64). */
+  picture?: string;
 }
 
 /** One of the user's memory cards: named, of one console, inserted in
