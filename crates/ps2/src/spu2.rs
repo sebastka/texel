@@ -57,7 +57,7 @@ mod reg {
 }
 
 /// Master volumes, from 0x760 + core * 0x28: MVOL, EVOL (effects), AVOL
-/// (sound data input), BVOL (external input), then MVOLX (current).
+/// (external input), BVOL (sound data input), then MVOLX (current).
 const MASTER: u32 = 0x760;
 const MASTER_STRIDE: u32 = 0x28;
 /// Interrupt status: bit 2 + core.
@@ -294,11 +294,30 @@ impl Spu2 {
                 self.core_reg(core, reg::ADMAS),
                 self.cores[core].adma.len()
             );
+            let peak = self.cores[core]
+                .adma
+                .iter()
+                .map(|s| s.0.unsigned_abs().max(s.1.unsigned_abs()))
+                .max();
+            let bits = [reg::VMIXL, reg::VMIXR, reg::VMIXEL, reg::VMIXER].map(|r| self.core_bits(core, r));
+            let vols = [0, 2, 4, 6, 8, 0xA, 0xC, 0xE].map(|r| self.master(core, r));
+            out += &format!(
+                "  MMIX {:03x} VMIX L, R, EL, ER {bits:06x?}; MVOL, EVOL, AVOL, BVOL {vols:04x?}; queued peak {peak:?}, output {:?}\n",
+                self.core_reg(core, reg::MMIX),
+                self.cores[core].out
+            );
             for (i, v) in self.cores[core].voices.iter().enumerate() {
                 if v.phase != Phase::Off {
                     out += &format!(
-                        "  voice {i}: {:?} env {:04x} at {:05x} loop {:05x}\n",
-                        v.phase, v.env, v.addr, v.loop_addr
+                        "  voice {i}: {:?} env {:04x} at {:05x} loop {:05x} vol {:04x} {:04x} pitch {:04x} out {}\n",
+                        v.phase,
+                        v.env,
+                        v.addr,
+                        v.loop_addr,
+                        self.voice_reg(core, i, 0),
+                        self.voice_reg(core, i, 2),
+                        self.voice_reg(core, i, 4),
+                        v.last
                     );
                 }
             }
@@ -828,11 +847,11 @@ impl Spu2 {
         if on(mmix::MSNDER) {
             er += wet_r;
         }
-        // Sound data input (auto-DMA), at AVOL.
+        // Sound data input (auto-DMA), at BVOL.
         let (in_l, in_r) = self.cores[core].adma.pop_front().unwrap_or((0, 0));
         let (in_l, in_r) = (
-            vol(i32::from(in_l), self.master(core, 0x8)),
-            vol(i32::from(in_r), self.master(core, 0xA)),
+            vol(i32::from(in_l), self.master(core, 0xC)),
+            vol(i32::from(in_r), self.master(core, 0xE)),
         );
         if on(mmix::MINL) {
             l += in_l;
@@ -846,10 +865,10 @@ impl Spu2 {
         if on(mmix::MINER) {
             er += in_r;
         }
-        // External input (core 0's output, for core 1), at BVOL.
+        // External input (core 0's output, for core 1), at AVOL.
         if core == 1 {
             let (ext_l, ext_r) = self.cores[0].out;
-            let (ext_l, ext_r) = (vol(ext_l, self.master(core, 0xC)), vol(ext_r, self.master(core, 0xE)));
+            let (ext_l, ext_r) = (vol(ext_l, self.master(core, 0x8)), vol(ext_r, self.master(core, 0xA)));
             if on(mmix::SINL) {
                 l += ext_l;
             }
@@ -955,6 +974,32 @@ mod tests {
         let half = |at: usize| i16::from_le_bytes([s.ram[2 * at], s.ram[2 * at + 1]]);
         assert!(half(0x1800 + 150) > 0x2000 && half(0x1A00 + 150) > 0x2000);
         assert_eq!((half(0x1C00 + 150), half(0x1E00 + 150)), (0, 0));
+    }
+
+    /// Streamed sound on core 0, as 007 Nightfire sets it: at core 0's
+    /// BVOL (its AVOL at zero), then at core 1's AVOL (its BVOL at zero).
+    #[test]
+    fn each_input_has_its_own_volume() {
+        let heard = |bvol0: u16, avol1: u16| {
+            let mut s = Spu2::default();
+            for (core, mix) in [(0, mmix::MINL | mmix::MINR), (1, mmix::SINL | mmix::SINR)] {
+                s.write16(0x400 * core + reg::ATTR, ATTR_ENABLE);
+                s.write16(0x400 * core + reg::MMIX, mix);
+                s.write16(MASTER + MASTER_STRIDE * core, 0x3FFF);
+                s.write16(MASTER + MASTER_STRIDE * core + 2, 0x3FFF);
+            }
+            for side in [0, 2] {
+                s.write16(MASTER + 0xC + side, bvol0);
+                s.write16(MASTER + MASTER_STRIDE + 0x8 + side, avol1);
+            }
+            s.adma_write(0, &[0x20; ADMA_BYTES]);
+            s.tick(CYCLES_PER_SAMPLE * 100);
+            let mut out = Vec::new();
+            s.drain_output(&mut out);
+            out[150..].iter().all(|&v| v > 0x1000)
+        };
+        assert!(heard(0x7FFF, 0x7FFF));
+        assert!(!heard(0, 0x7FFF) && !heard(0x7FFF, 0));
     }
 
     #[test]

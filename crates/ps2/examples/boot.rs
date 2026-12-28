@@ -296,44 +296,47 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut frame = Vec::new();
     // PRESS="16:cross,20.5:down,30:lup/4": hold a button (or the left
     // stick, lup/ldown/lleft/lright) for 0.2 s from a time (in seconds of
-    // console time), or for the seconds after a slash.
+    // console time), or for the seconds after a slash; PRESS2: the second
+    // controller's.
     // Each press: its time, how long, its buttons, and the stick's axis
     // (0 x, 1 y) and value.
     type Press = (f64, f64, u16, Option<(usize, u8)>);
-    let presses: Vec<Press> = std::env::var("PRESS")
-        .unwrap_or_default()
-        .split(',')
-        .filter_map(|p| {
-            let (at, name) = p.split_once(':')?;
-            let (name, hold) = match name.split_once('/') {
-                Some((n, d)) => (n, d.parse().ok()?),
-                None => (name, 0.2),
-            };
-            use texel_ps1::button as b;
-            let (button, stick) = match name {
-                "cross" => (b::CROSS, None),
-                "circle" => (b::CIRCLE, None),
-                "square" => (b::SQUARE, None),
-                "triangle" => (b::TRIANGLE, None),
-                "start" => (b::START, None),
-                "select" => (b::SELECT, None),
-                "up" => (b::UP, None),
-                "down" => (b::DOWN, None),
-                "left" => (b::LEFT, None),
-                "right" => (b::RIGHT, None),
-                "l1" => (b::L1, None),
-                "r1" => (b::R1, None),
-                "l2" => (b::L2, None),
-                "r2" => (b::R2, None),
-                "lup" => (0, Some((1, 0x00))),
-                "ldown" => (0, Some((1, 0xFF))),
-                "lleft" => (0, Some((0, 0x00))),
-                "lright" => (0, Some((0, 0xFF))),
-                _ => return None,
-            };
-            Some((at.parse().ok()?, hold, button, stick))
-        })
-        .collect();
+    let presses = ["PRESS", "PRESS2"].map(|var| -> Vec<Press> {
+        std::env::var(var)
+            .unwrap_or_default()
+            .split(',')
+            .filter_map(|p| {
+                let (at, name) = p.split_once(':')?;
+                let (name, hold) = match name.split_once('/') {
+                    Some((n, d)) => (n, d.parse().ok()?),
+                    None => (name, 0.2),
+                };
+                use texel_ps1::button as b;
+                let (button, stick) = match name {
+                    "cross" => (b::CROSS, None),
+                    "circle" => (b::CIRCLE, None),
+                    "square" => (b::SQUARE, None),
+                    "triangle" => (b::TRIANGLE, None),
+                    "start" => (b::START, None),
+                    "select" => (b::SELECT, None),
+                    "up" => (b::UP, None),
+                    "down" => (b::DOWN, None),
+                    "left" => (b::LEFT, None),
+                    "right" => (b::RIGHT, None),
+                    "l1" => (b::L1, None),
+                    "r1" => (b::R1, None),
+                    "l2" => (b::L2, None),
+                    "r2" => (b::R2, None),
+                    "lup" => (0, Some((1, 0x00))),
+                    "ldown" => (0, Some((1, 0xFF))),
+                    "lleft" => (0, Some((0, 0x00))),
+                    "lright" => (0, Some((0, 0xFF))),
+                    _ => return None,
+                };
+                Some((at.parse().ok()?, hold, button, stick))
+            })
+            .collect()
+    });
     let mut break_saved = false;
     // ELF=path: an EE program (a test's, say) run in place of the one the
     // BIOS starts (see `Ee::exec_elf`).
@@ -372,17 +375,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     while done < total {
         let now = done as f64 / EE_CLOCK as f64;
-        let mut axes = [0x80; 4];
-        let held = presses
-            .iter()
-            .filter(|(at, hold, ..)| now >= *at && now < at + hold)
-            .fold(0, |acc, &(_, _, b, stick)| {
-                if let Some((axis, value)) = stick {
-                    axes[axis] = value;
-                }
-                acc | b
-            });
-        ps2.set_pad(0, held, axes);
+        for (pad, presses) in presses.iter().enumerate() {
+            let mut axes = [0x80; 4];
+            let held = presses
+                .iter()
+                .filter(|(at, hold, ..)| now >= *at && now < at + hold)
+                .fold(0, |acc, &(_, _, b, stick)| {
+                    if let Some((axis, value)) = stick {
+                        axes[axis] = value;
+                    }
+                    acc | b
+                });
+            // The second is plugged in when it is used.
+            if pad == 0 || !presses.is_empty() {
+                ps2.set_pad(pad, held, axes);
+            }
+        }
         ps2.run(slice.min(total - done));
         // BREAKRAM=path: the EE's memory when BREAK's instruction ran,
         // saved there once (as near as a slice).
