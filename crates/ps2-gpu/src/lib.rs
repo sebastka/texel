@@ -19,7 +19,7 @@ use wgpu::util::DeviceExt;
 
 use std::sync::{Arc, Mutex};
 
-use prims::{PAGE_WORDS, PRIM_WORDS, Pages, Prim, REG_WORDS, Written};
+use prims::{PAGE_WORDS, PRIM_WORDS, Pages, Prim, REG_WORDS, Read, Written};
 
 /// GS local memory, in 32-bit words.
 const VRAM_WORDS: u64 = 1024 * 1024;
@@ -331,7 +331,8 @@ impl GpuGs {
                     if matches!(why, Some(0 | 1)) {
                         // Its texture's memory is in the way: what it
                         // samples may not be.
-                        prim.reads = prims::sampled(c, vertices);
+                        let words = (&prims[at..]).try_into().expect("PRIM_WORDS words");
+                        prim.reads = prim.reads.and_then(|whole| prims::sampled(c, vertices, words, &whole));
                         why = batch.conflicts(&prim);
                     }
                     if let Some(why) = why {
@@ -844,7 +845,7 @@ struct Batch {
     area: Option<[i32; 4]>,
     /// The memory it draws into, by layout, and reads.
     writes: Vec<Written>,
-    reads: Pages,
+    reads: Vec<Read>,
     /// CLUT loads before its draw: slot, the slot it starts from, TEX0.
     cluts: Vec<[u32; 4]>,
     /// What its primitives read of the snapshot: GS memory copied before
@@ -856,10 +857,13 @@ impl Batch {
     /// Whether `p` must wait for the batch: a thread per pixel runs the
     /// batch's primitives in order, but threads run in no order, so `p` may
     /// not read what the batch writes, write what it reads, or write what it
-    /// writes through another layout (another thread's pixel).
+    /// writes through another layout (another thread's pixel). Reading other
+    /// bytes of a word than those written is fine, or a pixel's own; writing
+    /// them is not (a thread stores a 32-bit pixel's whole word, its masked
+    /// bytes as they were).
     fn conflicts(&self, p: &Prim) -> Option<usize> {
-        let raw = p.reads.as_ref().is_some_and(|r| self.writes(r));
-        let war = p.writes.iter().flatten().any(|w| self.reads.overlaps(&w.pages));
+        let raw = p.reads.as_ref().is_some_and(|r| self.writes.iter().any(|w| w.meets(r)));
+        let war = p.writes.iter().flatten().any(|w| self.reads.iter().any(|r| w.meets(r)));
         let waw = p.writes.iter().flatten().any(|w| {
             self.writes
                 .iter()
@@ -883,7 +887,7 @@ impl Batch {
     fn add(&mut self, p: &Prim) {
         self.count += 1;
         if let (true, Some(r)) = (p.prim & prims::PRIM_SNAPSHOT != 0, &p.reads) {
-            self.snapshot.join(r);
+            self.snapshot.join(&r.pages);
         }
         self.area = Some(match self.area {
             None => p.bbox,
@@ -895,13 +899,20 @@ impl Batch {
             ],
         });
         for w in p.writes.iter().flatten() {
-            match self.writes.iter_mut().find(|o| o.layout == w.layout) {
+            match self
+                .writes
+                .iter_mut()
+                .find(|o| (o.layout, o.lanes) == (w.layout, w.lanes))
+            {
                 Some(o) => o.pages.join(&w.pages),
                 None => self.writes.push(*w),
             }
         }
         if let Some(r) = &p.reads {
-            self.reads.join(r);
+            match self.reads.iter_mut().find(|o| (o.lanes, o.own) == (r.lanes, r.own)) {
+                Some(o) => o.pages.join(&r.pages),
+                None => self.reads.push(*r),
+            }
         }
     }
 

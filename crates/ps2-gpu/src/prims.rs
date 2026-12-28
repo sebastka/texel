@@ -28,8 +28,22 @@ pub struct Prim {
     pub bbox: [i32; 4],
     /// Memory it writes (frame and depth buffers) and reads (its texture).
     pub writes: [Option<Written>; 2],
-    pub reads: Option<Pages>,
+    pub reads: Option<Read>,
 }
+
+/// Memory a primitive's texture is read from: pages, and the bytes of their
+/// words (a bit each, byte 0 first).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Read {
+    pub pages: Pages,
+    pub lanes: u8,
+    /// The layout (as `Written::layout`) through which each pixel reads its
+    /// own word only: no other thread's.
+    pub own: Option<u32>,
+}
+
+/// All of a word's bytes.
+pub const ALL_LANES: u8 = 0b1111;
 
 /// Words in a page of GS memory.
 pub const PAGE_WORDS: u32 = 2048;
@@ -129,6 +143,26 @@ fn last_block(psm: u32, x: u32, y: u32) -> u32 {
 pub struct Written {
     pub pages: Pages,
     pub layout: u32,
+    /// The bytes of the words it changes (as `Read::lanes`): fewer with a
+    /// frame buffer's mask, or 24-bit formats.
+    pub lanes: u8,
+}
+
+impl Written {
+    /// Whether it changes memory that `read` reads in another thread.
+    pub fn meets(&self, read: &Read) -> bool {
+        self.lanes & read.lanes != 0 && read.own != Some(self.layout) && self.pages.overlaps(&read.pages)
+    }
+}
+
+/// A frame or depth buffer: its first block, format, layout and the bytes
+/// drawn (see `Written`).
+#[derive(Clone, Copy)]
+struct Buffer {
+    block: u32,
+    psm: u32,
+    layout: u32,
+    lanes: u8,
 }
 
 /// The eleven attributes of a vertex: z, r, g, b, a, s, t, q, u, v, fog.
@@ -179,10 +213,9 @@ fn env(r: &DrawRegs) -> Env {
 pub struct Context {
     e: Env,
     regs: [u32; REG_WORDS],
-    /// The frame and depth buffers' first block, format and layout, their
-    /// width in pages.
-    frame: Option<(u32, u32, u32)>,
-    depth: Option<(u32, u32, u32)>,
+    /// The frame and depth buffers, their width in pages.
+    frame: Option<Buffer>,
+    depth: Option<Buffer>,
     fbw: u32,
     /// The texture, for primitives that read what they draw (`feedback`).
     tex: Option<Texture>,
@@ -199,6 +232,9 @@ struct Texture {
     width: u32,
     area: [u32; 4],
     modes: [u32; 2],
+    /// CLAMP's MINU and MAXU, MINV and MAXV; the size along each axis.
+    regions: [[i32; 2]; 2],
+    size: [i32; 2],
     levels: bool,
     /// The frame buffer's own layout (base, width, format): its texels are
     /// the frame's pixels.
@@ -212,6 +248,135 @@ struct Texture {
 }
 
 impl Texture {
+    /// The bytes of GS memory's words a primitive samples (its record in
+    /// `words`). An 8-bit texel's byte is chosen by bit 3 of its u and bit 1
+    /// of its v, so games copy a channel of a 32-bit frame buffer to another
+    /// reading it as 8-bit, in sprites 8 or 16 pixels by 2, thousands a
+    /// frame: they read one byte of words they write another of.
+    fn lanes(&self, prim: u32, words: &[u32; PRIM_WORDS]) -> u8 {
+        match self.psm {
+            0x01 | 0x31 => return 0b0111,
+            0x1B | 0x24 | 0x2C => return 0b1000,
+            0x13 => {}
+            _ => return ALL_LANES,
+        }
+        let exact = self.is_exact(prim, words);
+        let texels = |axis: usize| {
+            exact.then(|| {
+                let pixels = words[3 + axis] as i32 - words[1 + axis] as i32;
+                let (first, last) = (texel_at(words, axis, 0), texel_at(words, axis, pixels - 1));
+                (first.0.min(last.0), first.1.max(last.1))
+            })
+        };
+        let [u, v] = [(0, 3), (1, 1)].map(|(axis, bit)| self.bit(axis, bit, texels(axis)));
+        (0..4)
+            .filter(|lane| u >> (lane >> 1) & 1 != 0 && v >> (lane & 1) & 1 != 0)
+            .fold(0, |lanes, lane| lanes | 1 << lane)
+    }
+
+    /// The values bit `bit` of the coordinates sampled along an axis can
+    /// have (a bit each: 1 for 0, 2 for 1), wrapped or clamped, for texels
+    /// from the first to the last of `texels` (any, when not known).
+    fn bit(&self, axis: usize, bit: u32, texels: Option<(i32, i32)>) -> u8 {
+        let [min, max] = self.regions[axis];
+        let size = self.size[axis];
+        match self.modes[axis] {
+            // REGION_REPEAT: (v & MIN) | MAX.
+            3 if max >> bit & 1 != 0 => return 2,
+            3 if min >> bit & 1 == 0 => return 1,
+            0 if size <= 1 << bit => return 1,
+            _ => {}
+        }
+        let Some((first, last)) = texels else { return 3 };
+        // (A repeat keeps the bit, from here on.)
+        let clamp = |v: i32| if self.modes[axis] == 0 { v } else { self.wrap(axis, v) };
+        let (first, last) = if self.modes[axis] == 3 {
+            (first >> bit, last >> bit)
+        } else {
+            (clamp(first) >> bit, clamp(last) >> bit)
+        };
+        if first == last { 1 << (first & 1) } else { 3 }
+    }
+
+    /// A coordinate wrapped or clamped along an axis (the shader's `wrap`).
+    fn wrap(&self, axis: usize, v: i32) -> i32 {
+        let [min, max] = self.regions[axis];
+        let size = self.size[axis];
+        match self.modes[axis] {
+            0 => v & (size - 1),
+            1 => v.max(0).min(size - 1),
+            2 => v.max(min).min(max),
+            _ => (v & min) | max,
+        }
+    }
+
+    /// Whether `texel_at` tells all the texels a primitive samples: a
+    /// rectangle's, unfiltered, by UV.
+    fn is_exact(&self, prim: u32, words: &[u32; PRIM_WORDS]) -> bool {
+        words[0] & 3 == KIND_RECT && prim & 0x100 != 0 && !self.linear && !self.levels
+    }
+
+    /// Whether each pixel samples only the pixel it draws, of the frame
+    /// buffer: a rectangle by UV, one to one. Filtered too, when it samples
+    /// at the texels' centres: the others around then weigh nothing.
+    fn is_own_pixel(&self, prim: u32, words: &[u32; PRIM_WORDS]) -> bool {
+        if !self.is_frame || self.levels || words[0] & 3 != KIND_RECT || prim & 0x100 == 0 {
+            return false;
+        }
+        // (Within a sixteenth of a texel, less what the GPU's rounding may
+        // add: see the shader's `sample_level`.)
+        let within = if self.linear { 0.5..0.55 } else { 0.0625..0.9375 };
+        (0..2).all(|axis| {
+            let at = 14 + 3 * (8 + axis);
+            let (first, step) = (f32::from_bits(words[at]), f32::from_bits(words[at + 1 + axis]));
+            let (from, end) = (words[1 + axis] as i32, words[3 + axis] as i32);
+            step == 16.0
+                && within.contains(&(first / 16.0 - from as f32))
+                && self.modes[axis] != 3
+                && self.wrap(axis, from) == from
+                && self.wrap(axis, end - 1) == end - 1
+        })
+    }
+
+    /// Whether each pixel samples only the 32-bit word it draws, of a frame
+    /// buffer read as 8-bit: a channel changed in place through a CLUT.
+    fn is_own_word(&self, frame: &Buffer, fbw: u32, prim: u32, words: &[u32; PRIM_WORDS]) -> bool {
+        if self.psm != 0x13
+            || !matches!(frame.psm, 0x00 | 0x01)
+            || self.block != frame.block
+            || !self.is_exact(prim, words)
+        {
+            return false;
+        }
+        let [x0, y0, x1, y1] = std::array::from_fn(|k| words[1 + k] as i32);
+        // Rows of pages: as many pages in each, or the first only.
+        if (self.width >> 1).max(1) != fbw && y1 > 32 {
+            return false;
+        }
+        // The texel at the corner, a texel a pixel from there.
+        let corner = |axis: usize| {
+            let at = 14 + 3 * (8 + axis);
+            let (low, high) = texel_at(words, axis, 0);
+            (low == high && f32::from_bits(words[at + 1 + axis]) == 16.0).then_some(low)
+        };
+        let (Some(u0), Some(v0)) = (corner(0), corner(1)) else {
+            return false;
+        };
+        // Texel (u, v) is in the word of pixel (u's bits 0, 1, 4 and up,
+        // with u2 ^ v1 ^ v2 as bit 2; v's bits 0, 2 and up). The rows, all
+        // with the same v1 ^ v2 (as in a sprite of one channel); then the
+        // columns.
+        let flip = |v: i32| (v >> 1 ^ v >> 2) & 1;
+        let first = flip(self.wrap(1, v0));
+        (y0..y1).all(|y| {
+            let v = self.wrap(1, v0 + y - y0);
+            (v & 1) | (v >> 2) << 1 == y && flip(v) == first
+        }) && (x0..x1).all(|x| {
+            let u = self.wrap(0, u0 + x - x0);
+            (u & 3) | ((u >> 2 ^ first) & 1) << 2 | (u >> 4) << 3 == x
+        })
+    }
+
     /// The texels at the vertices (the extremes of those sampled are there,
     /// perspective or not), and the area sampled (u0, v0, u1, v1), before
     /// wrapping or clamping; `None` when they have none.
@@ -275,10 +440,24 @@ impl Texture {
     }
 }
 
-/// The memory a primitive samples exactly (see `Texture::sampled`), where
-/// its whole texture (`Prim::reads`) is in the way.
-pub fn sampled(c: &Context, v: &[Vertex]) -> Option<Pages> {
-    c.tex.as_ref().map(|t| t.sampled(c.regs[0], v))
+/// The texel (before wrapping) a rectangle drawn by UV samples along an axis,
+/// `n` pixels from its corner: the first and last it can be, a sixteenth of
+/// a texel around (far more than the GPU's rounding).
+fn texel_at(words: &[u32; PRIM_WORDS], axis: usize, n: i32) -> (i32, i32) {
+    let at = 14 + 3 * (8 + axis);
+    let texel = (f32::from_bits(words[at]) + f32::from_bits(words[at + 1 + axis]) * n as f32) / 16.0;
+    ((texel - 0.0625).floor() as i32, (texel + 0.0625).floor() as i32)
+}
+
+/// The memory a primitive samples exactly (see `Texture::sampled` and
+/// `Texture::lanes`; its record in `words`), where its whole texture
+/// (`Prim::reads`) is in the way.
+pub fn sampled(c: &Context, v: &[Vertex], words: &[u32; PRIM_WORDS], whole: &Read) -> Option<Read> {
+    c.tex.as_ref().map(|t| Read {
+        pages: t.sampled(c.regs[0], v),
+        lanes: t.lanes(c.regs[0], words),
+        own: whole.own,
+    })
 }
 
 /// PRIM's bit the GPU reads as "textures from the snapshot of GS memory
@@ -327,18 +506,31 @@ impl Context {
             }
         }
         let fbw = field(r.frame, 16, 6).max(1);
-        let frame = (field(r.frame, 32, 32) != u32::MAX).then_some((
-            field(r.frame, 0, 9) * 32,
-            field(r.frame, 24, 6),
-            field(r.frame, 0, 30),
-        ));
-        // The depth buffer counts when tested (read) or written.
-        let zte = field(r.test, 16, 1) != 0;
-        let depth = zte.then_some((
-            field(r.zbuf, 0, 9) * 32,
-            field(r.zbuf, 24, 4) | 0x30,
-            (field(r.zbuf, 0, 9) | field(r.zbuf, 24, 4) << 24) | fbw << 16 | 1 << 31,
-        ));
+        let mask = field(r.frame, 32, 32);
+        let fpsm = field(r.frame, 24, 6);
+        let frame = (mask != u32::MAX).then_some(Buffer {
+            block: field(r.frame, 0, 9) * 32,
+            psm: fpsm,
+            layout: field(r.frame, 0, 30),
+            lanes: match fpsm {
+                0x00 | 0x01 | 0x30 | 0x31 => {
+                    let drawn = (0..4)
+                        .filter(|k| mask >> (8 * k) & 0xFF != 0xFF)
+                        .fold(0, |lanes, k| lanes | 1 << k);
+                    if fpsm & 1 != 0 { drawn & 0b0111 } else { drawn }
+                }
+                _ => ALL_LANES,
+            },
+        });
+        // The depth buffer counts when read (a test of GEQUAL or GREATER)
+        // or written.
+        let used = field(r.test, 16, 1) != 0 && (field(r.test, 17, 2) >= 2 || field(r.zbuf, 32, 1) == 0);
+        let depth = used.then_some(Buffer {
+            block: field(r.zbuf, 0, 9) * 32,
+            psm: field(r.zbuf, 24, 4) | 0x30,
+            layout: (field(r.zbuf, 0, 9) | field(r.zbuf, 24, 4) << 24) | fbw << 16 | 1 << 31,
+            lanes: if field(r.zbuf, 24, 4) == 1 { 0b0111 } else { ALL_LANES },
+        });
         let tex = (field(prim, 4, 1) != 0).then(|| {
             let psm = field(r.tex0, 20, 6);
             let (w, h) = (
@@ -379,6 +571,8 @@ impl Context {
                 width: field(r.tex0, 14, 6),
                 area: [x0, y0, x1, y1],
                 modes: [field(r.clamp, 0, 2), field(r.clamp, 2, 2)],
+                regions: [[4, 14], [24, 34]].map(|at| at.map(|lo| field(r.clamp, lo, 10) as i32)),
+                size: [w as i32, h as i32],
                 levels,
                 is_frame,
                 w: w as f32,
@@ -462,23 +656,43 @@ pub fn setup(kind: u32, c: &Context, v: &[Vertex], words: &mut [u32; PRIM_WORDS]
     }
     // PRIM as the kind leaves it (no Gouraud shading for points and
     // sprites, nor for some lines).
-    let drawn = |buffer: Option<(u32, u32, u32)>| {
-        buffer.map(|(block, psm, layout)| {
+    let drawn = |buffer: Option<Buffer>| {
+        buffer.map(|b| {
             let mut pages = Pages::default();
-            pages.add_area(psm, block, c.fbw, bbox.map(|v| v as u32));
-            Written { pages, layout }
+            pages.add_area(b.psm, b.block, c.fbw, bbox.map(|v| v as u32));
+            Written {
+                pages,
+                layout: b.layout,
+                lanes: b.lanes,
+            }
         })
     };
     let writes = [drawn(c.frame), drawn(c.depth)];
     let mut prim = prim as u32;
-    if feedback(c, kind, v, bbox, &writes) {
-        prim |= PRIM_SNAPSHOT;
+    // Its whole texture; with one it draws into itself, also the bytes it
+    // samples, and whether each pixel's own.
+    let mut reads = c.tex.as_ref().map(|t| Read {
+        pages: t.pages,
+        lanes: ALL_LANES,
+        own: None,
+    });
+    if let (Some(t), Some(r)) = (&c.tex, &mut reads)
+        && writes.iter().flatten().any(|w| w.pages.overlaps(&r.pages))
+    {
+        r.lanes = t.lanes(prim, words);
+        r.own = c
+            .frame
+            .filter(|f| t.is_own_pixel(prim, words) || (f.lanes & r.lanes != 0 && t.is_own_word(f, c.fbw, prim, words)))
+            .map(|f| f.layout);
+        if feedback(c, t, r, kind, v, bbox, &writes) {
+            prim |= PRIM_SNAPSHOT;
+        }
     }
     Some(Prim {
         prim,
         bbox,
         writes,
-        reads: c.tex.as_ref().map(|t| t.pages),
+        reads,
     })
 }
 
@@ -487,24 +701,33 @@ pub fn setup(kind: u32, c: &Context, v: &[Vertex], words: &mut [u32; PRIM_WORDS]
 /// the GS draws them one after the other, so a pixel would read its
 /// neighbours' old or new values by chance. Such a primitive reads a
 /// snapshot of GS memory taken before its batch (as PCSX2's hardware
-/// renderer draws from a copy of its render target then). Not when its
-/// texture is its own frame buffer and it samples outside the area it
+/// renderer draws from a copy of its render target then). Not when it reads
+/// other bytes of the words than it writes, or each pixel its own word
+/// (`Texture::lanes`, `is_own_word`, `is_own_pixel`), nor when its texture is its own frame buffer and it samples outside the area it
 /// draws, or only the pixel it draws (a sprite copying the frame 1:1,
 /// unfiltered: each pixel is one thread, reading before writing).
-fn feedback(c: &Context, kind: u32, v: &[Vertex], bbox: [i32; 4], writes: &[Option<Written>; 2]) -> bool {
-    let Some(t) = &c.tex else {
-        return false;
-    };
-    let meets = |pages: &Pages| writes.iter().flatten().any(|w| w.pages.overlaps(pages));
-    if !meets(&t.pages) {
+fn feedback(
+    c: &Context,
+    t: &Texture,
+    whole: &Read,
+    kind: u32,
+    v: &[Vertex],
+    bbox: [i32; 4],
+    writes: &[Option<Written>; 2],
+) -> bool {
+    let meets = |read: &Read| writes.iter().flatten().any(|w| w.meets(read));
+    if !meets(whole) {
         return false;
     }
-    let pages = t.sampled(c.regs[0], v);
-    if !meets(&pages) {
+    let read = Read {
+        pages: t.sampled(c.regs[0], v),
+        ..*whole
+    };
+    if !meets(&read) {
         return false;
     }
     // Through another layout (or the depth buffer): no cheaper test.
-    let depth = writes[1].is_some_and(|w| w.pages.overlaps(&pages));
+    let depth = writes[1].is_some_and(|w| w.meets(&read));
     if !t.is_frame || depth {
         return true;
     }
@@ -730,5 +953,107 @@ mod tests {
         // 8 bits, 32×16: blocks 0 and 1; the last page wraps.
         assert_eq!(pages(0x13, 16382, 32, 16), [511]);
         assert_eq!(pages(0x13, 16383, 32, 16), [0, 511]);
+    }
+
+    /// A frame buffer's red copied to its alpha, read as 8 bits (Need for
+    /// Speed Underground 2's demo, in Burnout 3): no snapshot, and sprite
+    /// after sprite in a batch.
+    #[test]
+    fn channels_of_a_frame_buffer() {
+        let sprite = |mask: u64, u: u16, v: u16| {
+            let regs = DrawRegs {
+                prim: 0x156,
+                frame: 8 << 16 | mask << 32,
+                zbuf: 0x0A00_0000 | 1 << 32,
+                test: 0x30000,
+                tex0: 2 << 14 | 0x13 << 20 | 10 << 26 | 10 << 30,
+                tex1: 1,
+                clamp: 0xF73,
+                scissor: 511 << 16 | 511 << 48,
+                ..Default::default()
+            };
+            let at = |x: u16, y: u16, u: u16, v: u16| Vertex {
+                x: (x * 16).into(),
+                y: (y * 16).into(),
+                u: (u * 16 + 8).into(),
+                v: (v * 16 + 8).into(),
+                q: 1.0,
+                ..Default::default()
+            };
+            let c = Context::new(&regs, 0);
+            let mut words = [0; PRIM_WORDS];
+            let v = [at(24, 10, u, v), at(32, 12, u + 8, v + 2)];
+            setup(6, &c, &v, &mut words).expect("drawn")
+        };
+        let lanes = |p: &Prim| (p.reads.expect("textured").lanes, p.prim & PRIM_SNAPSHOT != 0);
+        // Red (bit 3 of u always 0) and green, into alpha.
+        let red = sprite(0x00FF_FFFF, 52, 20);
+        assert_eq!(lanes(&red), (0b0001, false));
+        assert_eq!(red.writes[0].map(|w| w.lanes), Some(0b1000));
+        assert!(red.writes[1].is_none());
+        assert_eq!(lanes(&sprite(0x00FF_FFFF, 52, 22)), (0b0010, false));
+        // Rows of both; into red itself.
+        assert_eq!(lanes(&sprite(0x00FF_FFFF, 52, 21)), (0b0011, false));
+        let own = |p: &Prim| p.reads.and_then(|r| r.own);
+        assert_eq!(own(&red), None);
+        // Red into red: each pixel its own, through the frame's layout.
+        let same = sprite(0xFFFF_FF00, 52, 20);
+        assert_eq!(lanes(&same), (0b0001, false));
+        assert_eq!(own(&same), same.writes[0].map(|w| w.layout));
+        // Another pixel's, four to the right or two rows down.
+        for other in [sprite(0xFFFF_FF00, 48, 20), sprite(0xFFFF_FF00, 52, 24)] {
+            assert_eq!((lanes(&other), own(&other)), ((0b0001, true), None));
+        }
+    }
+
+    /// The frame buffer drawn onto itself one to one, filtered (the same
+    /// demo, by tiles of 32 pixels): each pixel its own at texels' centres
+    /// only.
+    #[test]
+    fn a_frame_buffer_onto_itself() {
+        let own = |offset: u32| {
+            let regs = DrawRegs {
+                prim: 0x15E,
+                frame: 8 << 16,
+                test: 0x30000,
+                zbuf: 1 << 32,
+                tex0: 8 << 14 | 9 << 26 | 9 << 30,
+                tex1: 0xA0,
+                clamp: 5,
+                scissor: 511 << 16 | 511 << 48,
+                ..Default::default()
+            };
+            let at = |x: u32, y: u32| Vertex {
+                x: x * 16,
+                y: y * 16,
+                u: x * 16 + offset,
+                v: y * 16 + 8,
+                q: 1.0,
+                ..Default::default()
+            };
+            let mut words = [0; PRIM_WORDS];
+            let c = Context::new(&regs, 0);
+            let p = setup(6, &c, &[at(480, 32), at(512, 64)], &mut words).expect("drawn");
+            (p.reads.expect("textured").own.is_some(), p.prim & PRIM_SNAPSHOT != 0)
+        };
+        assert_eq!(own(8), (true, false));
+        assert_eq!(own(9), (false, true));
+        assert_eq!(own(7), (false, true));
+        assert_eq!(own(24), (false, true));
+    }
+
+    /// `is_own_word`'s bits against the layouts themselves.
+    #[test]
+    fn the_word_of_an_8_bit_texel() {
+        use texel_ps2::gs::mem;
+        for v in 0..64u32 {
+            for u in 0..128u32 {
+                let bit = (u >> 2 ^ v >> 1 ^ v >> 2) & 1;
+                let (x, y) = ((u & 3) | bit << 2 | (u >> 4) << 3, (v & 1) | (v >> 2) << 1);
+                let byte = mem::addr8(0, 2, u, v);
+                assert_eq!(byte >> 2, mem::addr32(0, 1, x, y, false));
+                assert_eq!(byte & 3, (v >> 1 & 1) | (u >> 3 & 1) << 1);
+            }
+        }
     }
 }
