@@ -2,7 +2,7 @@
 //! software GS:
 //!
 //! ```sh
-//! cargo run --release -p texel-ps2-gpu --example compare -- BIOS [SECONDS] [OUT_DIR]
+//! cargo run --release -p texel-ps2-gpu --example compare-ps2 -- BIOS [SECONDS] [OUT_DIR]
 //! ```
 //!
 //! Every second, the number of GS memory words that differ, and both

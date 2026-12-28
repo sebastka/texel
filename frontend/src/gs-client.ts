@@ -7,8 +7,13 @@
 import type { FromGs, ToGs } from "./gs-worker";
 import type { Half } from "./protocol";
 
-/** Frames sent and not shown yet past which emulation waits. */
+/** Frames sent and not handed to the graphics card yet past which emulation
+ * waits. */
 const MOST_AHEAD = 2;
+/** Frames sent and not drawn by the card yet past which it waits too: fewer
+ * leave the card idle at times (at 2, Kya lost a quarter of its speed); a
+ * card that keeps up has one or two. */
+const MOST_UNDRAWN = 5;
 
 const GS_MEMORY_BYTES = 4 << 20;
 /** How long a game's readback waits for the GS worker (ms). */
@@ -21,6 +26,7 @@ export class GsClient {
   /** Called with the GS worker's errors. */
   onError: (message: string) => void = (m) => console.error("The GS worker failed:", m);
   private ahead = 0;
+  private undrawn = 0;
   private reads = new Map<number, { resolve: (b: Uint8Array) => void; reject: (e: Error) => void }>();
   private nextRead = 0;
   private retired = false;
@@ -110,20 +116,21 @@ export class GsClient {
   /** Shows the last frame sent, sized so, with netplay's hidden half. */
   present(width: number, height: number, smooth: boolean, hidden: Half | null = null) {
     this.ahead++;
+    this.undrawn++;
     this.worker.postMessage({ type: "present", width, height, smooth, hidden } satisfies ToGs);
   }
 
   /** Too many frames not shown yet: emulation should wait (`whenCaughtUp`). */
   get behind(): boolean {
-    return this.ahead > MOST_AHEAD;
+    return this.ahead > MOST_AHEAD || this.undrawn > MOST_UNDRAWN;
   }
 
-  /** Frames sent and not shown yet. */
+  /** Frames sent and not drawn yet. */
   get unshown(): number {
-    return this.ahead;
+    return this.undrawn;
   }
 
-  /** Resolves once the GS worker is no longer `behind`. */
+  /** Resolves once the GS worker and the card are no longer `behind`. */
   whenCaughtUp(): Promise<void> {
     if (!this.behind) return Promise.resolve();
     return new Promise((r) => (this.caughtUp = r));
@@ -136,16 +143,23 @@ export class GsClient {
     if (!this.reads.size) this.worker.terminate();
   }
 
+  private tellCaughtUp() {
+    if (!this.caughtUp || this.behind) return;
+    const r = this.caughtUp;
+    this.caughtUp = null;
+    r();
+  }
+
   private receive(m: FromGs) {
     switch (m.type) {
       case "presented":
         this.ahead = Math.max(0, this.ahead - 1);
         if (m.stats) this.stats = m.stats;
-        if (this.caughtUp && !this.behind) {
-          const r = this.caughtUp;
-          this.caughtUp = null;
-          r();
-        }
+        this.tellCaughtUp();
+        break;
+      case "drawn":
+        this.undrawn = Math.max(0, this.undrawn - 1);
+        this.tellCaughtUp();
         break;
       case "state": {
         const read = this.reads.get(m.id);

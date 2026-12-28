@@ -46,6 +46,8 @@ export type FromGs =
   /** A "present" done (the emulation worker counts them, to wait when this
    * worker falls behind); the GPU's counts so far. */
   | { type: "presented"; stats: number[] | null }
+  /** And drawn by the graphics card (counted too: it may fall behind). */
+  | { type: "drawn" }
   | { type: "state"; id: number; data: ArrayBuffer | null; message?: string }
   /** A message's buffer, back for the next. */
   | { type: "buffer"; data: ArrayBuffer }
@@ -57,6 +59,46 @@ let gs: GsWorker | null = null;
 let canvas: OffscreenCanvas | null = null;
 let painter: Painter | null = null;
 let vu1Data: Vu1Data | null = null;
+/** The browser tells soon when the card is done (`tellsSoon`). */
+let told = false;
+
+/** How late a browser may tell that an idle card is done (ms), for frames
+ * to wait for it: one that looks only now and then would slow the game. */
+const TOLD_WITHIN = 8;
+/** A frame counts as drawn after this long all the same (ms): a card lost
+ * must not stop the game. */
+const DRAWN_WITHIN = 1_000;
+
+/** Whether the browser tells soon when the card is done: the best of a few
+ * tries, nothing else drawing yet here. */
+async function tellsSoon(g: GsWorker): Promise<boolean> {
+  for (let i = 0; i < 4; i++) {
+    const asked = performance.now();
+    const answered = await Promise.race([(g.workDone() as Promise<void>).then(() => true), new Promise<boolean>((r) => setTimeout(() => r(false), 100))]);
+    if (!answered) return false;
+    if (performance.now() - asked <= TOLD_WITHIN) return true;
+  }
+  return false;
+}
+
+/** Says that the last "present" is drawn, once the card is done with it:
+ * counted when handed over only, frames would queue up on a card slower
+ * than the game, and the picture lag behind the controllers. */
+function sayDrawn() {
+  if (!gs || !told) {
+    post({ type: "drawn" });
+    return;
+  }
+  let said = false;
+  const say = () => {
+    if (said) return;
+    said = true;
+    clearTimeout(late);
+    post({ type: "drawn" });
+  };
+  const late = setTimeout(say, DRAWN_WITHIN);
+  (gs.workDone() as Promise<void>).then(say, say);
+}
 /** Messages that came while starting, taken once started. */
 let waiting: ToGs[] | null = [];
 
@@ -65,6 +107,7 @@ async function start(msg: Extract<ToGs, { type: "start" }>) {
   await init();
   try {
     gs = await GsWorker.create(canvas);
+    told = await tellsSoon(gs);
     post({ type: "ready", renderer: gs.renderer });
   } catch (err) {
     painter = makePainter(canvas);
@@ -101,6 +144,7 @@ function handle(msg: ToGs) {
         gs.present(msg.width, msg.height, msg.smooth, msg.hidden ? HIDDEN_CODES[msg.hidden] : 0);
       }
       post({ type: "presented", stats: gs ? Array.from(gs.gpuStats) : null });
+      sayDrawn();
       break;
     case "read": {
       const id = msg.id;
@@ -141,6 +185,7 @@ function handle(msg: ToGs) {
     case "paint":
       painter?.paint(new Uint8ClampedArray(msg.pixels), msg.width, msg.height, msg.viewport, msg.smooth, msg.hidden);
       post({ type: "presented", stats: null });
+      post({ type: "drawn" });
       break;
     case "start":
       break;

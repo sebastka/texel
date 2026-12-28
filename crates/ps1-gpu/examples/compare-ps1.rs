@@ -3,7 +3,7 @@
 //! every second (they must be the same), and writes both when they differ.
 //!
 //! ```sh
-//! cargo run --release -p texel-ps1-gpu --example compare -- BIOS DISC.cue [FRAMES] [SCALE] [OUT_DIR]
+//! cargo run --release -p texel-ps1-gpu --example compare-ps1 -- BIOS DISC.cue [FRAMES] [SCALE] [OUT_DIR]
 //! ```
 //!
 //! `GPU_ONLY=1` runs only the recording console, to measure it; `PRESS`

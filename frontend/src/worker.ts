@@ -700,6 +700,10 @@ function tick() {
 /** Runs the next frame, unless netplay waits for the other side's input. */
 function advance(): boolean {
   if (held) return false;
+  // The GS worker, or the graphics card, behind: its frames shown first (it
+  // would pile up work, and the picture lag behind the controllers). In a
+  // room too: the others wait for this member as for one slow to emulate.
+  if (gsClient?.behind) return false;
   if (net?.lockstep) {
     if (net.step()) return true;
     if (!net.idled) return false;
@@ -707,8 +711,6 @@ function advance(): boolean {
     return true;
   }
   if (net?.waiting) return false;
-  // The GS worker behind: its frames shown first (it would pile up work).
-  if (gsClient?.behind) return false;
   for (const port of [0, 1]) {
     const a = local.axes[port]!;
     emu?.setButtons(port, local.buttons[port]!);

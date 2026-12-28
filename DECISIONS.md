@@ -2073,3 +2073,14 @@ Follows D234, which waited in a room for the frame of the members' checksum befo
 - **SIGNAL at the same time for everyone.** With WebGPU, VU1's data goes to the GS worker itself, and the EE learnt of a SIGNAL in DIRECT's data at once; in software, 64 slices later (`SIGNAL_LATE`). And that VU1's own programs write SIGNAL (Tony Hawk's Pro Skater 4) was known in one case and not used in the other. Members drawing differently would have drifted apart. The delay, and what is learnt, are now the same wherever VU1 runs, and saved. The first time a game's VU1 programs signal, two members drawing differently may still see it at different times, once.
 - **Split screen.** The other player's half is hidden on the PS2 with WebGPU too (`present.wgsl`, as the PlayStation's).
 - **Checked.** `cargo run --release -p texel-ps2 --example settle` compares, every frame, a console that settles, one given its state, and one left alone: 16 states of 10 games, at two frames each, and with VU1 on a thread as with WebGPU: the same. `check-ps2-netplay.mjs` with the third member joining away from a checksum (`THIRD=190`): Kya, R-Type Final, Nightfire and Tony Hawk's Pro Skater 4 stay in step. In headless Chromium, a console changing renderer every 9 frames against one that never does: the same in Kya, Nightfire, R-Type Final and Midnight Club 3; in Tony Hawk's Pro Skater 4, but for the pixels the two renderers draw differently. The split screen in a room of two, one member then the other in software. Speed unchanged.
+
+## D236. The PS2's picture does not lag behind an overloaded graphics card
+
+With WebGPU, frames went to the graphics card faster than a slow or shared one drew them, and queued up. Two causes:
+
+- **In a room, nothing waited.** Alone, emulation waits when the GS worker is more than 2 frames behind; the lockstep path did not look. It does now (`advance`): the other members wait for this one, as for one slow to emulate.
+- **Handed over is not drawn.** The GS worker counted a frame as shown once given to the card. It now also says when the card is done with it (`GsWorker.workDone`, WebGPU's `onSubmittedWorkDone`), and emulation waits past 5 frames not drawn. At 2, the card was idle at times: Kya lost 24% of its full speed, Jak and Daxter 12%; at 5, none (five games, within 1.1%).
+- **A browser that tells late** would slow the game for nothing: the GS worker tries it at the start, on the idle card, and does without when the best of 4 tries takes over 8 ms. A frame counts as drawn after 1 s in any case (a card lost).
+- **Measured** with a room of two in Jak and Daxter, both on one card in headless Chromium: before, the card finished a frame 9 s after it was given, half a minute into the game, and the guest's game ran out of memory; now 0.1 to 0.5 s, at the 20 to 45 fps the card manages for two.
+
+The GPU crates' `compare` examples are now `compare-ps1` and `compare-ps2`: Cargo warned that both wrote the same file.

@@ -1275,6 +1275,17 @@ impl GsWorker {
         gs_state_read(&self.gif, &self.gs, &self.gpu)
     }
 
+    /// A promise, kept once the GPU has done everything given so far (the
+    /// last frame shown among it).
+    #[wasm_bindgen(js_name = workDone)]
+    pub fn work_done(&self) -> js_sys::Promise {
+        let done = self.gpu.work_done();
+        wasm_bindgen_futures::future_to_promise(async move {
+            done.await;
+            Ok(JsValue::UNDEFINED)
+        })
+    }
+
     /// GS memory, for a game reading it back: a promise of its bytes.
     #[wasm_bindgen(js_name = readMemory)]
     pub fn read_memory(&self) -> js_sys::Promise {

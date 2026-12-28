@@ -720,6 +720,23 @@ impl GpuGs {
         }
     }
 
+    /// Everything submitted so far, done by the GPU: a future to await (in
+    /// browsers; natively, something else must poll the device).
+    pub fn work_done(&self) -> impl std::future::Future<Output = ()> + 'static {
+        let done = Mapped::default();
+        let signal = done.0.clone();
+        self.queue.on_submitted_work_done(move || {
+            let mut s = signal.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            s.0 = Some(true);
+            if let Some(w) = s.1.take() {
+                w.wake();
+            }
+        });
+        async move {
+            done.await;
+        }
+    }
+
     /// Restores the GS memory and the CLUT draws use (from a save state).
     pub fn restore(&mut self, vram: &[u32], clut: &[u32]) {
         let bytes = |w: &[u32]| w.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();

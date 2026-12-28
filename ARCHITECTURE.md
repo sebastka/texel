@@ -153,7 +153,7 @@ PRESS="1900:cross,2300:start" cargo run --release -p texel-ps1 --example headles
 
 It writes a PPM screenshot every 60 frames and prints the machine state. More environment variables: `SCALE=2` (internal resolution), `SWAP=1900:1960` (open the lid at a frame, close it again at another), `STATE=3000:3300` (save a state at a frame, load it at another: checks that states are exact), `CDLOG=1` (the CD-ROM's commands and the XA sectors played, with the SPU's volumes).
 
-The scaled drawing on the GPU is checked against the software, which it must match pixel for pixel: `cargo run --release -p texel-ps1-gpu --example compare -- BIOS DISC.cue [FRAMES] [SCALE] [OUT_DIR]` runs a game twice in step and compares the displayed pictures every second (`GPU_ONLY=1`: the GPU alone, to measure it; `PRESS` as above). The CPU's compiler is checked in WebAssembly: `node scripts/check-ps1-compiler.mjs BIOS DISC.cue [SECONDS]` (in `frontend`, after `pnpm run wasm`) runs a game compiled and interpreted, and fails unless both machines are in the same state every second.
+The scaled drawing on the GPU is checked against the software, which it must match pixel for pixel: `cargo run --release -p texel-ps1-gpu --example compare-ps1 -- BIOS DISC.cue [FRAMES] [SCALE] [OUT_DIR]` runs a game twice in step and compares the displayed pictures every second (`GPU_ONLY=1`: the GPU alone, to measure it; `PRESS` as above). The CPU's compiler is checked in WebAssembly: `node scripts/check-ps1-compiler.mjs BIOS DISC.cue [SECONDS]` (in `frontend`, after `pnpm run wasm`) runs a game compiled and interpreted, and fails unless both machines are in the same state every second.
 
 ### The PlayStation 2 without a browser
 
@@ -214,7 +214,7 @@ It prints what the BIOS kernel writes to its debug port (its start-up log) and w
 | `FIND=imm` (hex) | Loads, stores, LUI, ADDIU and ORI with that immediate, in all of EE RAM |
 | `TEXDUMP=TEX0` (hex) | That texture as it is in GS memory, at the end (`texture.pgm`: indices; `texture.ppm`: colours), and its first texels' raw values |
 
-The GS on the GPU (`crates/ps2-gpu`, with wgpu: Vulkan, Metal or DirectX 12 natively, WebGPU in browsers) is checked against the software GS: `cargo run --release -p texel-ps2-gpu --example compare -- PS2-BIOS [SECONDS] [OUT_DIR]` boots a BIOS with both and prints, every second, how many GS memory words differ (`PAGES=1`: by page), writing both displayed frames (`GPU_ONLY=1`: the GPU alone, to measure it; it takes `DISC`, `MC1` and `PRESS` too). Its tests (`cargo test -p texel-ps2-gpu`) draw with both and compare the whole GS memory; without a GPU, they pass and say so.
+The GS on the GPU (`crates/ps2-gpu`, with wgpu: Vulkan, Metal or DirectX 12 natively, WebGPU in browsers) is checked against the software GS: `cargo run --release -p texel-ps2-gpu --example compare-ps2 -- PS2-BIOS [SECONDS] [OUT_DIR]` boots a BIOS with both and prints, every second, how many GS memory words differ (`PAGES=1`: by page), writing both displayed frames (`GPU_ONLY=1`: the GPU alone, to measure it; it takes `DISC`, `MC1` and `PRESS` too). Its tests (`cargo test -p texel-ps2-gpu`) draw with both and compare the whole GS memory; without a GPU, they pass and say so.
 
 The compilers and VU1's worker are checked in WebAssembly with Node.js (in `frontend`, after `pnpm run wasm`), each failing unless both machines reach the same state every second:
 
