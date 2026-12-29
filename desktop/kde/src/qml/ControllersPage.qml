@@ -13,6 +13,8 @@ FormCard.FormCardPage {
     /// The controller, and its button, waiting for a press.
     property string waitingKind
     property int waitingButton: -1
+    /// What chose it was let go of: the next press is the answer.
+    property bool released: false
 
     title: i18nc("@title", "Controllers")
 
@@ -32,6 +34,11 @@ FormCard.FormCardPage {
         Backend.call("change", {settings: {mappings: mappings}});
         refresh();
     }
+    onWaitingButtonChanged: {
+        released = false;
+        Pad.enabled = waitingButton < 0;
+    }
+    Component.onDestruction: Pad.enabled = true
     Component.onCompleted: refresh()
 
     // Controllers come and go.
@@ -47,7 +54,8 @@ FormCard.FormCardPage {
         running: page.waitingButton >= 0
         onTriggered: {
             const pressed = Backend.call("pressed", {kind: page.waitingKind});
-            if (!pressed) {
+            if (!pressed || !page.released) {
+                page.released = page.released || !pressed;
                 return;
             }
             const c = page.controllers.find(c => c.kind === page.waitingKind);
@@ -108,6 +116,24 @@ FormCard.FormCardPage {
                     onClicked: page.map(controller.modelData.kind, null)
                 }
             }
+        }
+    }
+
+    FormCard.FormHeader {
+        title: i18nc("@title:group", "Controllers in Menus")
+    }
+    FormCard.FormCard {
+        FormCard.FormTextDelegate {
+            text: i18n("The game's menu")
+            description: i18n("The Guide button (PS, Xbox, Home), or Select and Start held for a second")
+        }
+        FormCard.FormTextDelegate {
+            text: i18n("Move, choose, go back")
+            description: i18n("Directions or the left stick, the bottom button, the right one")
+        }
+        FormCard.FormTextDelegate {
+            text: i18n("Another page or tab")
+            description: "L1, R1"
         }
     }
 

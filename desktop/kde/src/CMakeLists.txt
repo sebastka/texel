@@ -2,7 +2,8 @@ add_executable(texel-desktop
     main.cpp
     backend.cpp backend.h
     gamemodel.cpp gamemodel.h
-    gameview.cpp gameview.h)
+    gameview.cpp gameview.h
+    padnavigator.cpp padnavigator.h)
 
 ecm_add_qml_module(texel-desktop
     URI io.github.sebastka.texel
@@ -22,6 +23,8 @@ ecm_add_qml_module(texel-desktop
         qml/BiosPage.qml
         qml/SettingsPage.qml
         qml/ControllersPage.qml
+        qml/TogetherPage.qml
+        qml/RoomPanel.qml
     RESOURCES
         ../io.github.sebastka.texel.svg)
 

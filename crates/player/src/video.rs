@@ -73,6 +73,9 @@ pub struct GsState {
 pub struct Look {
     pub smooth: bool,
     pub ratio: Option<f32>,
+    /// The half of the screen not shown, in a room (0: none; 1 to 4: top,
+    /// bottom, left, right).
+    pub hidden: u32,
 }
 
 pub enum Draw {
@@ -315,12 +318,12 @@ impl Renderer {
             Self::Ps1 { gpu, replay, display } => {
                 if let Some(d) = *display {
                     gpu.ratio = look.ratio;
-                    gpu.present(d, replay.native(), size.0, size.1, look.smooth, 0);
+                    gpu.present(d, replay.native(), size.0, size.1, look.smooth, look.hidden);
                 }
             }
             Self::Ps2 { gpu, privileged, .. } => {
                 gpu.ratio = look.ratio;
-                gpu.present(privileged, size.0, size.1, look.smooth, 0);
+                gpu.present(privileged, size.0, size.1, look.smooth, look.hidden);
             }
         }
     }
@@ -371,6 +374,7 @@ fn run(mut renderer: Renderer, from: &Receiver<Draw>, handle: &Handle) {
     let mut look = Look {
         smooth: true,
         ratio: Some(4.0 / 3.0),
+        hidden: 0,
     };
     let mut size = (0, 0);
     let mut shown = false;

@@ -90,6 +90,11 @@ pub(crate) struct RemoteFiles {
 }
 
 #[derive(Deserialize)]
+pub(crate) struct RemoteConsole {
+    pub console: Console,
+}
+
+#[derive(Deserialize)]
 pub(crate) struct RemoteFile {
     pub name: String,
     pub size: u64,
@@ -162,6 +167,14 @@ impl std::fmt::Display for Refused {
 impl std::error::Error for Refused {}
 
 impl Link {
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+
     async fn send(
         &self,
         method: Method,
@@ -413,6 +426,7 @@ impl App {
 
     /// Signs out: the server forgets this application.
     pub fn disconnect(self: &Arc<Self>) {
+        self.leave_room();
         let link = {
             let mut s = lock(&self.server);
             s.status = ServerStatus::default();

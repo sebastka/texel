@@ -4,8 +4,10 @@
 #include <KLocalizedString>
 
 #include <QBuffer>
+#include <QClipboard>
 #include <QCoreApplication>
 #include <QDir>
+#include <QGuiApplication>
 #include <QImage>
 #include <QJSEngine>
 #include <QJsonDocument>
@@ -25,6 +27,31 @@ Q_LOGGING_CATEGORY(BACKEND, "texel.backend", QtInfoMsg)
 namespace
 {
 QPointer<Backend> s_self;
+
+/// Values as JSON knows them: what a QML function was given arrives as a
+/// script's own value inside the map, which JSON would write as null.
+/// (In the script's thread only.)
+QVariant plain(const QVariant &value)
+{
+    if (value.metaType() == QMetaType::fromType<QJSValue>()) {
+        return plain(value.value<QJSValue>().toVariant());
+    }
+    if (value.metaType() == QMetaType::fromType<QVariantMap>()) {
+        QVariantMap map = value.toMap();
+        for (QVariant &v : map) {
+            v = plain(v);
+        }
+        return map;
+    }
+    if (value.metaType() == QMetaType::fromType<QVariantList>()) {
+        QVariantList list = value.toList();
+        for (QVariant &v : list) {
+            v = plain(v);
+        }
+        return list;
+    }
+    return value;
+}
 }
 
 Backend::Backend()
@@ -74,7 +101,7 @@ QVariantMap Backend::answer(const QString &name, const QVariantMap &arguments) c
 
 QVariant Backend::call(const QString &name, const QVariantMap &arguments)
 {
-    const QVariantMap a = answer(name, arguments);
+    const QVariantMap a = answer(name, plain(arguments).toMap());
     if (a.contains(u"error"_s)) {
         Q_EMIT problem(a[u"error"_s].toString());
         return {};
@@ -84,8 +111,8 @@ QVariant Backend::call(const QString &name, const QVariantMap &arguments)
 
 void Backend::ask(const QString &name, const QVariantMap &arguments, const QJSValue &done)
 {
-    m_asking.start([this, name, arguments, done] {
-        const QVariantMap a = answer(name, arguments);
+    m_asking.start([this, name, given = plain(arguments).toMap(), done] {
+        const QVariantMap a = answer(name, given);
         // Back to this thread, where JavaScript runs.
         QMetaObject::invokeMethod(this, [this, a, done] {
             if (done.isCallable()) {
@@ -115,6 +142,9 @@ void Backend::handle(const QVariantMap &data)
     } else if (name == "scanning"_L1) {
         m_scanning = data[u"on"_s].toBool();
         Q_EMIT scanningChanged();
+    } else if (name == "room"_L1 || name == "roomEnded"_L1) {
+        m_room = answer(u"room"_s, {})[u"ok"_s].toMap();
+        Q_EMIT roomChanged();
     } else if (name == "cover"_L1) {
         m_games.setCover(data[u"id"_s].toString(), data[u"path"_s].toString());
     } else if (name == "problem"_L1) {
@@ -152,6 +182,11 @@ QString Backend::slot(int slot) const
 {
     // The server's come after those here.
     return slot > 100 ? i18nc("a save state's", "Server slot %1", slot - 100) : i18nc("a save state's", "Slot %1", slot);
+}
+
+void Backend::copy(const QString &text) const
+{
+    QGuiApplication::clipboard()->setText(text);
 }
 
 QString Backend::date(double seconds) const

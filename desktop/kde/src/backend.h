@@ -21,6 +21,8 @@ class Backend : public QObject
     Q_PROPERTY(GameModel *games READ games CONSTANT)
     /// The library's directories are being looked through.
     Q_PROPERTY(bool scanning READ scanning NOTIFY scanningChanged)
+    /// The room this is in; empty when in none.
+    Q_PROPERTY(QVariantMap room READ room NOTIFY roomChanged)
     /// Why the application cannot work at all; empty when it does.
     Q_PROPERTY(QString failure READ failure CONSTANT)
 
@@ -32,6 +34,7 @@ public:
 
     GameModel *games() { return &m_games; }
     bool scanning() const { return m_scanning; }
+    QVariantMap room() const { return m_room; }
     QString failure() const { return m_failure; }
     texel_app *app() const { return m_app; }
 
@@ -51,6 +54,8 @@ public:
     Q_INVOKABLE QString temporary(const QString &name) const;
     /// A slot for a save state, in words.
     Q_INVOKABLE QString slot(int slot) const;
+    /// To the clipboard.
+    Q_INVOKABLE void copy(const QString &text) const;
     Q_INVOKABLE QString date(double seconds) const;
     Q_INVOKABLE QString size(double bytes) const;
 
@@ -58,6 +63,7 @@ Q_SIGNALS:
     void event(const QString &name, const QVariantMap &data);
     void problem(const QString &text);
     void scanningChanged();
+    void roomChanged();
 
 private:
     static void heard(void *self, const char *json);
@@ -68,6 +74,7 @@ private:
     QString m_failure;
     GameModel m_games;
     bool m_scanning = false;
+    QVariantMap m_room;
     /// One at a time, in order.
     QThreadPool m_asking;
 };

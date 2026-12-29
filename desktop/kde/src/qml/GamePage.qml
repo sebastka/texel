@@ -149,6 +149,7 @@ FormCard.FormCardPage {
                     id: state
                     required property var modelData
                     Layout.fillWidth: true
+                    focusPolicy: Qt.StrongFocus
                     Accessible.name: i18n("Continue from %1", Backend.slot(modelData.slot))
                     onClicked: gamePage.play(modelData.slot)
                     contentItem: ColumnLayout {

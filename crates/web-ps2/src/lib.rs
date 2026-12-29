@@ -433,32 +433,7 @@ impl Ps2Emulator {
     /// milliseconds: words, not bytes.
     #[wasm_bindgen(js_name = stateChecksum)]
     pub fn state_checksum(&mut self) -> u32 {
-        // VU1's work done, wherever it runs.
-        self.ps2.settle();
-        let mut h: u64 = 0x9E37_79B9_7F4A_7C15;
-        let mut eat = |w: u64| h = (h.rotate_left(5) ^ w).wrapping_mul(0x5851_F42D_4C95_7F2D);
-        let ee = &self.ps2.ee;
-        for r in ee.gpr {
-            eat(r as u64);
-            eat((r >> 64) as u64);
-        }
-        eat(u64::from(ee.pc));
-        eat(ee.cycles);
-        for w in self.ps2.bus.ram.as_chunks::<8>().0 {
-            eat(u64::from_le_bytes(*w));
-        }
-        for vu in [&self.ps2.bus.vu0, &self.ps2.bus.vu1] {
-            for r in vu.vf.iter().flatten() {
-                eat(u64::from(*r));
-            }
-            for r in vu.vi {
-                eat(u64::from(r));
-            }
-            for w in vu.data.as_chunks::<8>().0 {
-                eat(u64::from_le_bytes(*w));
-            }
-        }
-        (h ^ (h >> 32)) as u32
+        self.ps2.checksum()
     }
 
     /// The memory card's image in slot `slot` (0 or 1), if one is in.

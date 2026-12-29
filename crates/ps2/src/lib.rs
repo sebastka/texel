@@ -504,6 +504,39 @@ impl Ps2 {
         }
     }
 
+    /// A checksum of the machine, for netplay's members to compare: the
+    /// EE's registers and memory, the vector units' state; not the GS's
+    /// memory (drawn elsewhere on some members, and only output). A few
+    /// milliseconds: words, not bytes.
+    pub fn checksum(&mut self) -> u32 {
+        // VU1's work done, wherever it runs.
+        self.settle();
+        let mut h: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut eat = |w: u64| h = (h.rotate_left(5) ^ w).wrapping_mul(0x5851_F42D_4C95_7F2D);
+        let ee = &self.ee;
+        for r in ee.gpr {
+            eat(r as u64);
+            eat((r >> 64) as u64);
+        }
+        eat(u64::from(ee.pc));
+        eat(ee.cycles);
+        for w in self.bus.ram.as_chunks::<8>().0 {
+            eat(u64::from_le_bytes(*w));
+        }
+        for vu in [&self.bus.vu0, &self.bus.vu1] {
+            for r in vu.vf.iter().flatten() {
+                eat(u64::from(*r));
+            }
+            for r in vu.vi {
+                eat(u64::from(r));
+            }
+            for w in vu.data.as_chunks::<8>().0 {
+                eat(u64::from_le_bytes(*w));
+            }
+        }
+        (h ^ (h >> 32)) as u32
+    }
+
     /// SingStar's microphones plugged into the first USB port, or out.
     pub fn plug_microphones(&mut self, on: bool) {
         self.input(sif::Input::Microphones(on));

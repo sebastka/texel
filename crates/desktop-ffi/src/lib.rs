@@ -15,6 +15,7 @@ use raw_window_handle::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
+use texel_desktop::player::netplay::Half;
 use texel_desktop::player::{self, Heap, Window, pads};
 use texel_desktop::{App, Console, GameSettings, Options, Places, Playing, Settings};
 
@@ -89,6 +90,37 @@ enum Request {
     Prepare {
         id: String,
     },
+    /// The room this is in (none: null).
+    Room,
+    OpenRoom,
+    JoinRoom {
+        code: String,
+    },
+    LeaveRoom,
+    /// Follows the room's host into the game it started.
+    PlayRoom,
+    Say {
+        text: String,
+    },
+    /// Host: who holds the controllers.
+    Ports {
+        ports: [Vec<u8>; 2],
+    },
+    /// Host: the screen is split, controller 1's half; or not.
+    View {
+        view: Option<Half>,
+    },
+    RoomSettings {
+        rollback: Option<bool>,
+        datagrams: Option<bool>,
+    },
+
+    /// The game has the controllers from now on, or the menus have
+    /// ("pad" tells what is done with them).
+    InGame {
+        on: bool,
+    },
+
     /// The server's states of a game.
     ServerStates {
         id: String,
@@ -192,6 +224,11 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 type Answer = Result<Value, String>;
+type Events = Box<dyn Fn(player::Event) + Send + Sync>;
+
+fn to_json_opt(v: Option<impl serde::Serialize>) -> Answer {
+    serde_json::to_value(v).map_err(|e| e.to_string())
+}
 
 fn done(r: Result<(), impl std::fmt::Display>) -> Answer {
     // (With what caused it, when that is known.)
@@ -247,6 +284,35 @@ impl Texel {
             Request::Codes { id } => serde_json::to_value(app.codes(&id)).map_err(|e| e.to_string()),
             Request::DeleteState { id, slot } => done(app.delete_state(&id, slot)),
             Request::Prepare { id } => app.prepare(&id).map(Value::Bool).map_err(|e| format!("{e:#}")),
+            Request::Room => to_json_opt(app.room_status()),
+            Request::OpenRoom => done(app.open_room()),
+            Request::JoinRoom { code } => done(app.join_room(&code)),
+            Request::LeaveRoom => {
+                app.leave_room();
+                Ok(Value::Null)
+            }
+            Request::PlayRoom => self.run(|app, events| app.play_room(events)),
+            Request::Say { text } => {
+                app.say(&text);
+                Ok(Value::Null)
+            }
+            Request::Ports { ports } => {
+                app.set_ports(ports);
+                Ok(Value::Null)
+            }
+            Request::View { view } => {
+                app.set_view(view);
+                Ok(Value::Null)
+            }
+            Request::RoomSettings { rollback, datagrams } => {
+                app.set_room_settings(rollback, datagrams);
+                Ok(Value::Null)
+            }
+            Request::InGame { on } => {
+                pads::in_game(on);
+                Ok(Value::Null)
+            }
+
             Request::ServerStates { id } => app
                 .server_states(&id)
                 .map_err(|e| format!("{e:#}"))
@@ -319,7 +385,7 @@ impl Texel {
                 None => Value::Null,
             }),
 
-            Request::Play { id, state } => self.play(&id, state),
+            Request::Play { id, state } => self.run(|app, events| app.play(&id, Options { state }, events)),
             Request::Stop => {
                 let playing = lock(&self.playing).take();
                 drop(playing);
@@ -399,32 +465,33 @@ impl Texel {
         }
     }
 
-    fn play(&self, id: &str, state: Option<u8>) -> Answer {
+    fn run(&self, start: impl FnOnce(&Arc<App>, Events) -> anyhow::Result<Playing>) -> Answer {
         let mut playing = lock(&self.playing);
         // The one before stops first, its cards saved.
         *playing = None;
         lock(&self.keys).clear();
         let tell = self.tell.clone();
-        let p = self
-            .app
-            .play(id, Options { state }, move |e| {
-                tell.tell(&match e {
-                    player::Event::Started { renderer } => json!({"event": "started", "renderer": renderer}),
-                    player::Event::Speed { fps, full, size } => {
-                        json!({"event": "speed", "fps": fps, "full": full, "width": size.0, "height": size.1})
-                    }
-                    player::Event::CodesRefused(list) => json!({"event": "codesRefused", "codes": list}),
-                    player::Event::Failed(why) => json!({"event": "failed", "error": why}),
-                    // (Saved by the application.)
-                    player::Event::Card { .. } => return,
-                });
-            })
-            .map_err(|e| format!("{e:#}"))?;
+        let events: Events = Box::new(move |e| {
+            tell.tell(&match e {
+                player::Event::Started { renderer } => json!({"event": "started", "renderer": renderer}),
+                player::Event::Speed { fps, full, size } => {
+                    json!({"event": "speed", "fps": fps, "full": full, "width": size.0, "height": size.1})
+                }
+                player::Event::CodesRefused(list) => json!({"event": "codesRefused", "codes": list}),
+                player::Event::Failed(why) => json!({"event": "failed", "error": why}),
+                // (The application's.)
+                player::Event::Card { .. } | player::Event::Room(_) => return,
+            });
+        });
+        let p = start(&self.app, events).map_err(|e| format!("{e:#}"))?;
         if let Some((w, size)) = *lock(&self.window) {
             p.player.show(w, size);
         }
+        // (A room's may not be in the library here.)
+        let listed = self.app.game(&p.entry.id).is_some();
+        let answer = json!({"id": p.entry.id, "listed": listed});
         *playing = Some(p);
-        Ok(Value::Null)
+        Ok(answer)
     }
 }
 
@@ -480,13 +547,20 @@ pub unsafe extern "C" fn texel_open(
         })
     });
     match app {
-        Ok(app) => Box::into_raw(Box::new(Texel {
-            app,
-            playing: Mutex::default(),
-            window: Mutex::default(),
-            keys: Mutex::default(),
-            tell,
-        })),
+        Ok(app) => {
+            let moves = tell.clone();
+            pads::listen(move |m| {
+                let m = format!("{m:?}").to_lowercase();
+                moves.tell(&json!({"event": "pad", "move": m}));
+            });
+            Box::into_raw(Box::new(Texel {
+                app,
+                playing: Mutex::default(),
+                window: Mutex::default(),
+                keys: Mutex::default(),
+                tell,
+            }))
+        }
         Err(e) => {
             if !error.is_null() {
                 // SAFETY: the caller's.
@@ -509,6 +583,7 @@ pub unsafe extern "C" fn texel_close(texel: *mut Texel) {
         // SAFETY: the caller's.
         let texel = unsafe { Box::from_raw(texel) };
         let tell = texel.tell.clone();
+        pads::deaf();
         drop(texel);
         *tell.open.write().unwrap_or_else(PoisonError::into_inner) = false;
     }

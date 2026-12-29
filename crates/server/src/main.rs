@@ -23,6 +23,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
+use axum::serve::ListenerExt;
 use clap::Parser;
 use texel_library::{artwork, codes, dat, images, names, openbios, overrides, pagecache, scan as library, zipimage};
 
@@ -375,7 +376,14 @@ async fn main() -> anyhow::Result<()> {
     let app = api::router(state.clone());
     let listener = tokio::net::TcpListener::bind(config.listen)
         .await
-        .with_context(|| format!("binding {}", config.listen))?;
+        .with_context(|| format!("binding {}", config.listen))?
+        // Rooms' inputs are small messages, wanted at once: not held back
+        // to go with the next.
+        .tap_io(|stream| {
+            if let Err(e) = stream.set_nodelay(true) {
+                tracing::debug!(error = %e, "small messages may wait");
+            }
+        });
     tracing::info!(listen = %config.listen, "serving");
     // The connection's address: visitors' limits (see `limits`).
     axum::serve(

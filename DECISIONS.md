@@ -2289,3 +2289,25 @@ Release was a workflow of its own, started by CI's end (D201). It had to check w
 - **The right to publish images** is that job's alone.
 - **yamllint's version** is in `.github/yamllint/requirements.in`, with everything it installs pinned by hash in `requirements.txt` beside it; Renovate updates both, as any Python project's. The version was in the workflow, found by an expression of ours.
 - **yamllint's own defaults** for the start of documents (`---`, required) and for truthy values.
+
+## D257. Rooms in the desktop app: the website's protocol, written again
+
+The app opens and joins the website's rooms: same codes, members, controllers, chat, split screen and rollback, and what the host starts opens for everyone.
+
+- **The same messages, a second implementation.** `crates/player/src/netplay.rs` is `netplay.ts` in Rust: lockstep for the PlayStation 2, rollback for the PlayStation. Running the website's own code in the app would have needed a JavaScript engine beside the console; sharing one written in Rust would have meant rewriting what works in browsers. Its tests play whole rooms with late, lost and repeated messages, members who come, leave and drift.
+- **The disc.** The server's copy when it has the game: a copy in the player's folder is used if its serial and track sizes are the same, else everybody plays the server's. A game the server has not is played by those who have the same disc in their folders (or choose it, in a browser). A BIOS everyone can have is preferred.
+- **Guests keep nothing**: the host's memory cards and state come with the game, and only the host's are saved.
+- **In a room the game goes on behind the menu**, beside it rather than under it. Save states, cheats and fast-forward are not offered: the others would not follow.
+- **No direct connections** between players yet (DEFERRED): inputs go through the server, as datagrams where it has them. The server no longer lets small messages wait for the next (`TCP_NODELAY`).
+- **Found with it, and fixed in both:**
+  - A member still loading the game was given a controller at once, in the host's machine only, and drifted. The host now names only members who run the game.
+  - A member who left the game (the host started another, a connection was lost) lost their controller for good. One freed by its holder's leaving now goes to the next who comes; one the host took back by hand stays free. A new host with nobody holding a controller takes the first.
+- **Lines are batched** by the PlayStation's scaled renderer (`ps1-gpu`), as triangles are: each pixel finds which of a line's steps cover it, at most as many as the scale. They ran one by one, each in a single thread of the graphics card: a menu of Tekken 3 with 270 of them a frame fell from 50 to 12 frames a second at 3x on a fast card, on the website with WebGPU too. A test compares them with the software's, at each scale.
+
+## D258. A controller works the app's menus
+
+- **By place, not by order.** Kirigami's pages are made for a mouse and Tab. The D-pad looks for the nearest control in that direction on the screen, those scrolled away included, so that new pages work without a word about controllers. Shoulder buttons change page or tab.
+- **Keys do the rest**: choosing sends a space, going back Escape, and lists and sliders get the arrows. What works with a keyboard works with a controller.
+- **The Guide button opens the game's menu**, or Select and Start held for a second, for controllers without one (or whose Guide button the system keeps).
+- **A button held when the menu closes** reaches the game once released and pressed again.
+- **Only while the app is in front**: another application may be using the controller.

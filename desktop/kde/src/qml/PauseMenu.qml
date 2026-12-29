@@ -14,6 +14,13 @@ FocusScope {
     readonly property var own: player.info.settings ?? {}
     property var settings: ({})
 
+    /// In a room: beside the game, which goes on.
+    readonly property bool together: player.together
+    /// The tabs there are. In a room, the others would not follow a state
+    /// loaded or a cheat.
+    readonly property var places: together ? [2, 3] : [0, 1, 2, 3]
+    readonly property int place: places[tabs.currentIndex] ?? places[0]
+
     Kirigami.Theme.inherit: false
     Kirigami.Theme.colorSet: Kirigami.Theme.Window
 
@@ -27,10 +34,22 @@ FocusScope {
         player.refresh();
     }
 
+    /// Another tab, of those that are there.
+    function turnTab(by: int): void {
+        tabs.currentIndex = (tabs.currentIndex + by + places.length) % places.length;
+        tabs.currentItem.forceActiveFocus(Qt.TabFocusReason);
+    }
+    onTogetherChanged: {
+        if (visible) {
+            // (Once the tabs are those.)
+            Qt.callLater(() => tabs.currentIndex = together ? 1 : 0);
+        }
+    }
+
     onVisibleChanged: {
         if (visible) {
             settings = Backend.call("settings");
-            tabs.currentIndex = 0;
+            tabs.currentIndex = together ? 1 : 0;
             resume.forceActiveFocus();
         }
     }
@@ -44,18 +63,19 @@ FocusScope {
 
     Rectangle {
         anchors.fill: parent
+        visible: !menu.together
         color: "black"
         opacity: 0.6
     }
 
     Controls.Pane {
         anchors.centerIn: parent
-        width: Math.min(parent.width - Kirigami.Units.gridUnit * 2, Kirigami.Units.gridUnit * 36)
-        height: Math.min(parent.height - Kirigami.Units.gridUnit * 2, Kirigami.Units.gridUnit * 32)
+        width: menu.together ? parent.width : Math.min(parent.width - Kirigami.Units.gridUnit * 2, Kirigami.Units.gridUnit * 36)
+        height: menu.together ? parent.height : Math.min(parent.height - Kirigami.Units.gridUnit * 2, Kirigami.Units.gridUnit * 32)
         padding: Kirigami.Units.gridUnit
         background: Rectangle {
             color: Kirigami.Theme.backgroundColor
-            radius: Kirigami.Units.cornerRadius
+            radius: menu.together ? 0 : Kirigami.Units.cornerRadius
         }
 
         contentItem: ColumnLayout {
@@ -85,6 +105,7 @@ FocusScope {
                 }
                 Controls.Button {
                     text: menu.player.visibility === Window.FullScreen ? i18nc("@action:button", "Leave Full Screen") : i18nc("@action:button", "Full Screen")
+                    display: menu.together ? Controls.AbstractButton.IconOnly : Controls.AbstractButton.TextBesideIcon
                     icon.name: "view-fullscreen-symbolic"
                     onClicked: menu.player.toggleFullScreen()
                 }
@@ -92,6 +113,7 @@ FocusScope {
                     Layout.fillWidth: true
                 }
                 Controls.Button {
+                    visible: !menu.together
                     text: i18nc("@action:button Restart the console", "Restart")
                     icon.name: "system-reboot-symbolic"
                     onClicked: restart.open()
@@ -106,19 +128,17 @@ FocusScope {
             Controls.TabBar {
                 id: tabs
                 Layout.fillWidth: true
-                Controls.TabButton {
-                    text: i18nc("@title:tab", "Save States")
-                }
-                Controls.TabButton {
-                    text: i18nc("@title:tab", "Cheats")
-                }
-                Controls.TabButton {
-                    text: i18nc("@title:tab", "Settings")
+                Repeater {
+                    model: menu.places
+                    delegate: Controls.TabButton {
+                        required property int modelData
+                        text: [i18nc("@title:tab", "Save States"), i18nc("@title:tab", "Cheats"), i18nc("@title:tab", "Settings"), i18nc("@title:tab", "Play Together")][modelData]
+                    }
                 }
             }
 
             StackLayout {
-                currentIndex: tabs.currentIndex
+                currentIndex: menu.place
                 Layout.fillWidth: true
                 Layout.fillHeight: true
 
@@ -200,7 +220,7 @@ FocusScope {
 
                 CodesList {
                     gameId: menu.player.gameId
-                    active: menu.visible && tabs.currentIndex === 1
+                    active: menu.visible && menu.place === 1
                 }
 
                 Controls.ScrollView {
@@ -210,7 +230,7 @@ FocusScope {
                         width: settingsView.availableWidth
                         Controls.ComboBox {
                             Kirigami.FormData.label: i18nc("@label:listbox", "Disc:")
-                            visible: (menu.game.discs ?? []).length > 1
+                            visible: (menu.game.discs ?? []).length > 1 && !menu.together
                             model: (menu.game.discs ?? []).map((d, i) => i18n("Disc %1", i + 1))
                             onActivated: i => {
                                 Backend.call("disc", {id: menu.game.discs[i]});
@@ -237,7 +257,7 @@ FocusScope {
                             onToggled: menu.change({smooth: checked})
                         }
                         Controls.CheckBox {
-                            visible: menu.game.console === "ps1"
+                            visible: menu.game.console === "ps1" && !menu.together
                             text: i18nc("@option:check", "Widescreen 3D")
                             checked: !!menu.own.widescreen
                             onToggled: menu.changeGame({widescreen: checked, shape: checked ? "16:9" : "4:3"})
@@ -253,6 +273,38 @@ FocusScope {
                             text: i18nc("@action:button The PlayStation controller's", "Press the Analog Button")
                             visible: menu.game.console === "ps1"
                             onClicked: Backend.call("analog", {port: 0})
+                        }
+                    }
+                }
+
+                Controls.ScrollView {
+                    id: roomView
+                    contentWidth: availableWidth
+                    ColumnLayout {
+                        width: roomView.availableWidth
+                        RoomPanel {
+                            Layout.fillWidth: true
+                            visible: !!Backend.room.code
+                        }
+                        Controls.Label {
+                            Layout.fillWidth: true
+                            visible: !Backend.room.code
+                            wrapMode: Text.Wrap
+                            text: i18n("Open a room on your Texel server: this game becomes the room's, and your friends play it with you, in the application or in a browser.")
+                        }
+                        Controls.Button {
+                            visible: !Backend.room.code
+                            text: i18nc("@action:button", "Open a Room")
+                            icon.name: "list-add-symbolic"
+                            onClicked: {
+                                enabled = false;
+                                Backend.ask("openRoom", {}, (ok, error) => {
+                                    enabled = true;
+                                    if (error) {
+                                        menu.player.say(error);
+                                    }
+                                });
+                            }
                         }
                     }
                 }

@@ -7,11 +7,10 @@
 //! them, fills, copies and transfers, and the native VRAM textures are read
 //! from when it changed. Compute kernels replay them with its integer
 //! arithmetic, so both draw the same pixels (the tests compare them).
-//! Triangles and rectangles are batched: each batch is one dispatch over
-//! the area it covers, where every thread owns a pixel and goes through
-//! the batch's primitives in order. Lines, whose scaled blocks overlap, and
-//! copies whose source and destination overlap, run in order, in one
-//! thread.
+//! Triangles, rectangles and lines are batched: each batch is one dispatch
+//! over the area it covers, where every thread owns a pixel and goes through
+//! the batch's primitives in order. Copies whose source and destination
+//! overlap run in order, in one thread.
 
 /// For surface targets (a browser's canvas, say).
 pub use wgpu;
@@ -33,7 +32,6 @@ const JOB_STRIDE: u64 = 256;
 #[derive(Clone, Copy)]
 enum Kernel {
     Draw,
-    Line,
     Upload,
     Rescale,
     Fill,
@@ -199,18 +197,9 @@ impl GpuRenderer {
             })
         };
         // In `Kernel` order.
-        let pipelines = [
-            "draw",
-            "line",
-            "upload",
-            "rescale",
-            "fill",
-            "copy",
-            "copy_in_order",
-            "write",
-        ]
-        .map(pipeline)
-        .into();
+        let pipelines = ["draw", "upload", "rescale", "fill", "copy", "copy_in_order", "write"]
+            .map(pipeline)
+            .into();
         Self {
             pipelines,
             display: pipeline("display"),
@@ -311,19 +300,22 @@ impl GpuRenderer {
                     self.primitives += 1;
                 }
                 Command::Line { pixel, a, b, area } => {
-                    batch.flush(&mut dispatches, s, &mut self.batches);
-                    let at = header(&mut words, 2, pixel, *area);
-                    let w = [
-                        a.0, a.1, a.2, a.3, a.4, b.0, b.1, b.2, b.3, b.4, area[0], area[1], area[2], area[3],
+                    // Blocks as large as the scale, from the ends' corners.
+                    let size = pixel.scale - 1;
+                    let bbox = [
+                        a.0.min(b.0).max(area[0]),
+                        a.1.min(b.1).max(area[1]),
+                        (a.0.max(b.0) + size).min(area[2]),
+                        (a.1.max(b.1) + size).min(area[3]),
                     ];
-                    words[at + 17..at + 31].copy_from_slice(&w.map(|v| v as u32));
-                    dispatches.push(job(
-                        Kernel::Line,
-                        [(at / PRIM_WORDS) as u32, 0, 0, 0],
-                        [0; 4],
-                        s,
-                        (1, 1),
-                    ));
+                    if bbox[0] > bbox[2] || bbox[1] > bbox[3] {
+                        continue;
+                    }
+                    batch.prepare(&words, &mut dispatches, bbox, s, &mut self.batches);
+                    let at = header(&mut words, 2, pixel, bbox);
+                    let w = [a.0, a.1, a.2, a.3, a.4, b.0, b.1, b.2, b.3, b.4];
+                    words[at + 17..at + 27].copy_from_slice(&w.map(|v| v as u32));
+                    batch.add(bbox);
                     self.primitives += 1;
                 }
                 other => {
@@ -732,7 +724,7 @@ fn encode_triangle(words: &mut Vec<u32>, pixel: &PixelMode, s: &Spans) {
     w[58] = s.flat.2 as u32;
 }
 
-/// Triangles and rectangles gathered for one dispatch.
+/// Triangles, rectangles and lines gathered for one dispatch.
 #[derive(Default)]
 struct Batch {
     first: usize,
@@ -995,5 +987,99 @@ impl Output {
         }
         queue.submit([encoder.finish()]);
         queue.present(frame);
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use texel_ps1::gpu_record::{Prim, Replay};
+
+    /// Lines each way, short and long, shaded, blended with what is there
+    /// and with themselves, masked, cut by the drawing area: as the
+    /// software draws them. Passes without a graphics card.
+    #[test]
+    fn lines_are_the_softwares() {
+        let Ok(mut gpu) = GpuRenderer::new_blocking() else {
+            eprintln!("no graphics card: not tested");
+            return;
+        };
+        let mut seed = 1u32;
+        let mut random = |n: i32| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (seed >> 8) as i32 % n
+        };
+        for scale in 1..=4 {
+            let mut commands = vec![Command::Rescale { scale: scale as u32 }];
+            for y in 0..30 {
+                commands.push(Command::Fill {
+                    x: 0,
+                    y: y * 8,
+                    w: 320,
+                    h: 8,
+                    color: random(0x1_0000) as u16,
+                });
+            }
+            for k in 0..400 {
+                let mut end = |from: (i32, i32)| {
+                    let (x, y) = match k % 4 {
+                        0 => (random(340), from.1),
+                        1 => (from.0, random(260)),
+                        2 => (from.0 + random(9) - 4, from.1 + random(9) - 4),
+                        _ => (random(340), random(260)),
+                    };
+                    (x, y, random(256), random(256), random(256))
+                };
+                let start = end((0, 0));
+                let (a, b) = (start, end((start.0, start.1)));
+                let at = |p: (i32, i32, i32, i32, i32)| (p.0 * scale, p.1 * scale, p.2, p.3, p.4);
+                let pixel = PixelMode {
+                    prim: Prim {
+                        raw: false,
+                        semi: random(3) > 0,
+                        dither: random(2) > 0,
+                        blend: random(4) as u32,
+                        mask_x: 0,
+                        mask_y: 0,
+                        off_x: 0,
+                        off_y: 0,
+                        base_x: 0,
+                        base_y: 0,
+                        depth: 0,
+                        clut_row: 0,
+                        clut_x: 0,
+                    },
+                    textured: false,
+                    shaded: random(2) > 0,
+                    check_mask: random(4) == 0,
+                    set_mask: random(8) == 0,
+                    scale,
+                };
+                commands.push(Command::Line {
+                    pixel,
+                    a: at(a),
+                    b: at(b),
+                    area: [10 * scale, 7 * scale, 310 * scale - 1, 230 * scale - 1],
+                });
+            }
+            let mut software = Replay::new();
+            software.apply(&commands);
+            gpu.submit(&commands);
+            let shown = Display {
+                x: 0,
+                y: 0,
+                w: 320,
+                h: 240,
+                depth24: false,
+                off: false,
+            };
+            let mut there = Vec::new();
+            software.render_display(shown, &mut there);
+            let (w, _, here) = gpu.display(shown, software.native()).unwrap();
+            let wrong = here.chunks(4).zip(there.chunks(4)).position(|(a, b)| a != b);
+            assert_eq!(wrong.map(|i| (i % w, i / w)), None, "at {scale}x");
+            assert_eq!(here.len(), there.len());
+            assert!(here.chunks(4).any(|p| p != &here[..4]), "something is drawn");
+        }
     }
 }

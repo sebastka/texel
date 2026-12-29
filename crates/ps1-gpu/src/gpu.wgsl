@@ -293,7 +293,42 @@ fn exact_triangle(p: u32, x: i32, y: i32) {
     pixel(p, x, y, r, g, b, u, v);
 }
 
-// A batch of triangles and rectangles: a thread per pixel of the area they
+// A line of blocks a native pixel wide, as the software GPU's
+// `Raster::line`: a step moves by a pixel along its longer side, so that
+// as many steps as the scale cover this pixel at most. Those that do, in
+// order (each blends with what the one before left).
+fn line(p: u32, x: i32, y: i32) {
+    let s = i32(words[p + 12u]);
+    let flags = words[p + 1u];
+    let ax = bitcast<i32>(words[p + 17u]);
+    let ay = bitcast<i32>(words[p + 18u]);
+    let bx = bitcast<i32>(words[p + 22u]);
+    let by = bitcast<i32>(words[p + 23u]);
+    let wide = abs(bx - ax) >= abs(by - ay);
+    let steps = max(abs(bx - ax), abs(by - ay));
+    let along = select(y - ay, x - ax, wide);
+    let forward = select(by >= ay, bx >= ax, wide);
+    let first = max(select(-along, along - s + 1, forward), 0);
+    let last = min(select(s - 1 - along, along, forward), steps);
+    for (var i = first; i <= last; i++) {
+        let dx = x - lerp(ax, bx, i, steps);
+        let dy = y - lerp(ay, by, i, steps);
+        if (dx < 0 || dx >= s || dy < 0 || dy >= s) {
+            continue;
+        }
+        var r = bitcast<i32>(words[p + 19u]);
+        var g = bitcast<i32>(words[p + 20u]);
+        var b = bitcast<i32>(words[p + 21u]);
+        if ((flags & 2u) != 0u) {
+            r = lerp(r, bitcast<i32>(words[p + 24u]), i, steps);
+            g = lerp(g, bitcast<i32>(words[p + 25u]), i, steps);
+            b = lerp(b, bitcast<i32>(words[p + 26u]), i, steps);
+        }
+        pixel(p, x, y, r, g, b, 0, 0);
+    }
+}
+
+// A batch of triangles, rectangles and lines: a thread per pixel of the area they
 // cover goes through them in order. a: first primitive, count, area x, y.
 @compute @workgroup_size(8, 8)
 fn draw(@builtin(global_invocation_id) id: vec3<u32>) {
@@ -310,50 +345,14 @@ fn draw(@builtin(global_invocation_id) id: vec3<u32>) {
             case 0u: {
                 triangle(p, x, y);
             }
+            case 2u: {
+                line(p, x, y);
+            }
             case 3u: {
                 exact_triangle(p, x, y);
             }
             default: {
                 rect(p, x, y);
-            }
-        }
-    }
-}
-
-// A line, in one thread (its blocks overlap: their order matters), as the
-// software GPU's `Raster::line`. a.x: the primitive.
-@compute @workgroup_size(1)
-fn line() {
-    let p = job.a.x * PRIM_WORDS;
-    let s = i32(words[p + 12u]);
-    let flags = words[p + 1u];
-    let ax = bitcast<i32>(words[p + 17u]);
-    let ay = bitcast<i32>(words[p + 18u]);
-    let bx = bitcast<i32>(words[p + 22u]);
-    let by = bitcast<i32>(words[p + 23u]);
-    let x1 = bitcast<i32>(words[p + 27u]);
-    let y1 = bitcast<i32>(words[p + 28u]);
-    let x2 = bitcast<i32>(words[p + 29u]);
-    let y2 = bitcast<i32>(words[p + 30u]);
-    let steps = max(abs(bx - ax), abs(by - ay));
-    for (var i = 0; i <= steps; i++) {
-        let x = lerp(ax, bx, i, steps);
-        let y = lerp(ay, by, i, steps);
-        var r = bitcast<i32>(words[p + 19u]);
-        var g = bitcast<i32>(words[p + 20u]);
-        var b = bitcast<i32>(words[p + 21u]);
-        if ((flags & 2u) != 0u) {
-            r = lerp(r, bitcast<i32>(words[p + 24u]), i, steps);
-            g = lerp(g, bitcast<i32>(words[p + 25u]), i, steps);
-            b = lerp(b, bitcast<i32>(words[p + 26u]), i, steps);
-        }
-        for (var dy = 0; dy < s; dy++) {
-            for (var dx = 0; dx < s; dx++) {
-                let px = x + dx;
-                let py = y + dy;
-                if (px >= x1 && px <= x2 && py >= y1 && py <= y2) {
-                    pixel(p, px, py, r, g, b, 0, 0);
-                }
             }
         }
     }

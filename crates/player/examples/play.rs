@@ -37,11 +37,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         disc: Some(texel_player::disc::from_library(&found, None)?),
         cards: [Some(Vec::new()), None],
         state: state.first().map(std::fs::read).transpose()?,
+        microphones: false,
         settings: Settings {
             scale: std::env::var("SCALE").ok().and_then(|s| s.parse().ok()).unwrap_or(1),
             ..Settings::default()
         },
     };
+    pads::in_game(true);
     let player = Player::start(game, |e| match e {
         Event::Card { slot, image } => println!("card {slot} written: {} bytes", image.len()),
         e => println!("{e:?}"),

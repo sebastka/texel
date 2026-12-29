@@ -575,12 +575,17 @@ export class Room {
         this.notice(`${this.name(id)} left.`);
         this.members.delete(id);
         this.peers?.sync(this.members.keys());
-        this.ports = this.ports.map((ids) => ids.filter((x) => x !== id)) as Ports;
+        if (this.ports.some((ids) => ids.includes(id))) {
+          this.ports = this.ports.map((ids) => ids.filter((x) => x !== id)) as Ports;
+          // Freed, not kept free by the host: for who comes next.
+          this.assigned = false;
+        }
         break;
       }
       case "host":
         this.host = Number(msg.id);
         this.epoch = Number(msg.epoch);
+        if (this.isHost && this.ports.every((ids) => !ids.length)) this.ports = [[this.host], []];
         this.notice(this.isHost ? "You are now the host." : `${this.name(this.host)} is now the host.`);
         this.on.host();
         break;

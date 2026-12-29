@@ -94,6 +94,95 @@ pub fn usual() -> Mapping {
     .unwrap_or([0; 16])
 }
 
+/// What a controller does in menus.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Move {
+    Up,
+    Down,
+    Left,
+    Right,
+    Accept,
+    Back,
+    /// The page or tab before, after.
+    Previous,
+    Next,
+    /// Opens the game's menu, or closes it: the Guide button; Select and
+    /// Start held a second, for controllers without one, or whose Guide
+    /// button is the system's.
+    Menu,
+}
+
+const MOVES: [Move; 9] = [
+    Move::Up,
+    Move::Down,
+    Move::Left,
+    Move::Right,
+    Move::Accept,
+    Move::Back,
+    Move::Previous,
+    Move::Next,
+    Move::Menu,
+];
+
+/// A direction held moves again after this, then so often.
+const AGAIN_AFTER: Duration = Duration::from_millis(400);
+const AGAIN_EVERY: Duration = Duration::from_millis(110);
+const HELD_FOR_MENU: Duration = Duration::from_secs(1);
+
+/// A controller, followed from one read to the next.
+#[derive(Default)]
+struct Hand {
+    /// The moves held, a bit each.
+    held: u16,
+    again: Option<Instant>,
+    /// Select and Start: since when.
+    both: Option<Instant>,
+    /// Controls held since a menu closed: not the game's until released.
+    stale: Held,
+}
+
+impl Hand {
+    /// The moves made since the last read; in a game, only the menu's.
+    fn moves(&mut self, held: &Held, menus: bool, now: Instant) -> Vec<Move> {
+        let button = |b: SDL_GamepadButton| held.has(b.0 as Control);
+        // Well pushed: menus are not walked through by a stick at rest.
+        let [x, y, ..] = held.sticks;
+        let far = |v: i16, to: i16| i32::from(v) * i32::from(to) > 18_000;
+        let both = button(SDL_GAMEPAD_BUTTON_BACK) && button(SDL_GAMEPAD_BUTTON_START);
+        if both {
+            self.both.get_or_insert(now);
+        } else {
+            self.both = None;
+        }
+        let on = [
+            button(SDL_GAMEPAD_BUTTON_DPAD_UP) || far(y, -1),
+            button(SDL_GAMEPAD_BUTTON_DPAD_DOWN) || far(y, 1),
+            button(SDL_GAMEPAD_BUTTON_DPAD_LEFT) || far(x, -1),
+            button(SDL_GAMEPAD_BUTTON_DPAD_RIGHT) || far(x, 1),
+            button(SDL_GAMEPAD_BUTTON_SOUTH),
+            button(SDL_GAMEPAD_BUTTON_EAST),
+            button(SDL_GAMEPAD_BUTTON_LEFT_SHOULDER),
+            button(SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER),
+            button(SDL_GAMEPAD_BUTTON_GUIDE) || self.both.is_some_and(|t| now - t >= HELD_FOR_MENU),
+        ];
+        let bits = on.iter().enumerate().fold(0, |m, (i, on)| m | u16::from(*on) << i);
+        let mut new = bits & !self.held;
+        self.held = bits;
+        if !menus {
+            self.again = None;
+            new &= 1 << 8;
+        } else if new & 0xf != 0 {
+            self.again = Some(now + AGAIN_AFTER);
+        } else if bits & 0xf == 0 {
+            self.again = None;
+        } else if self.again.is_some_and(|t| now >= t) {
+            self.again = Some(now + AGAIN_EVERY);
+            new |= bits & 0xf;
+        }
+        (0..9).filter(|i| new & 1 << i != 0).map(|i| MOVES[i]).collect()
+    }
+}
+
 /// A controller plugged in.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Controller {
@@ -106,7 +195,7 @@ pub struct Controller {
 
 /// What a controller has held: SDL's buttons as bits, the triggers, the
 /// sticks.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 struct Held {
     buttons: u32,
     triggers: [i16; 2],
@@ -121,6 +210,17 @@ impl Held {
             TRIGGER.. => self.triggers.get(usize::from(c - TRIGGER)).is_some_and(|&t| t > 8000),
             _ => false,
         }
+    }
+
+    /// Without what `other` has, but for its sticks.
+    fn without(mut self, other: &Self) -> Self {
+        self.buttons &= !other.buttons;
+        for (t, o) in self.triggers.iter_mut().zip(other.triggers) {
+            if o > 0 {
+                *t = 0;
+            }
+        }
+        self
     }
 
     fn pad(&self, mapping: &Mapping) -> Pad {
@@ -150,7 +250,10 @@ struct Plugged {
     kind: String,
     name: String,
     held: Held,
+    hand: Hand,
 }
+
+type Listener = Box<dyn Fn(Move) + Send>;
 
 #[derive(Default)]
 struct State {
@@ -163,6 +266,8 @@ struct State {
     rumble: [(u8, u8); 2],
     /// Someone plays: read often.
     playing: usize,
+    /// The game has the controllers; else menus do.
+    in_game: bool,
 }
 
 impl State {
@@ -186,6 +291,8 @@ impl State {
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
+/// Who hears of moves in menus.
+static LISTENER: Mutex<Option<Listener>> = Mutex::new(None);
 
 fn with<T>(f: impl FnOnce(&mut State) -> T) -> T {
     start();
@@ -221,14 +328,42 @@ pub fn map(kind: &str, mapping: Option<Mapping>) {
     });
 }
 
-/// What is held on a port's controller.
+/// What controllers do in menus is told to `f`, from their thread.
+pub fn listen(f: impl Fn(Move) + Send + 'static) {
+    *lock(&LISTENER) = Some(Box::new(f));
+    start();
+}
+
+/// Nobody listens any more: once this returns, nothing is told.
+pub fn deaf() {
+    *lock(&LISTENER) = None;
+}
+
+/// Whether the game has the controllers, or menus do: one at a time, and
+/// what is held as it changes is neither's until released.
+pub fn in_game(on: bool) {
+    with(|s| {
+        if on && !s.in_game {
+            for p in &mut s.plugged {
+                p.hand.stale = p.held;
+            }
+        }
+        s.in_game = on;
+    });
+}
+
+/// What is held on a port's controller, in the game.
 pub fn held(port: usize) -> Pad {
     with(|s| {
+        if !s.in_game {
+            return Pad::default();
+        }
         let Some(p) = s.on_port().get(port).copied().flatten().map(|i| &s.plugged[i]) else {
             return Pad::default();
         };
         let usual = usual();
-        p.held.pad(s.mappings.get(&p.kind).unwrap_or(&usual))
+        let held = p.held.without(&p.hand.stale);
+        held.pad(s.mappings.get(&p.kind).unwrap_or(&usual))
     })
 }
 
@@ -382,8 +517,11 @@ fn watch() {
                         CStr::from_ptr(name).to_string_lossy().into_owned()
                     },
                     held: Held::default(),
+                    hand: Hand::default(),
                 });
             }
+            let mut moves = Vec::new();
+            let menus = !s.in_game;
             for p in &mut s.plugged {
                 let gamepad = p.gamepad as *mut SDL_Gamepad;
                 let axis = |a| SDL_GetGamepadAxis(gamepad, a);
@@ -402,6 +540,14 @@ fn watch() {
                         axis(SDL_GAMEPAD_AXIS_RIGHTY),
                     ],
                 };
+                let stale = &mut p.hand.stale;
+                stale.buttons &= p.held.buttons;
+                for (s, t) in stale.triggers.iter_mut().zip(p.held.triggers) {
+                    if t < 4000 {
+                        *s = 0;
+                    }
+                }
+                moves.extend(p.hand.moves(&p.held, menus, Instant::now()));
             }
             // Rumble lasts two seconds at most: asked again meanwhile.
             let again = rumbled.elapsed() > Duration::from_secs(1);
@@ -422,6 +568,11 @@ fn watch() {
             }
             let pause = if s.playing > 0 { 2 } else { 30 };
             drop(state);
+            if !moves.is_empty()
+                && let Some(f) = &*lock(&LISTENER)
+            {
+                moves.into_iter().for_each(f);
+            }
             std::thread::sleep(Duration::from_millis(pause));
         }
     }
@@ -469,6 +620,7 @@ mod tests {
             kind: kind.into(),
             name: String::new(),
             held: Held::default(),
+            hand: Hand::default(),
         };
         let mut s = State {
             plugged: vec![plugged(1, "a"), plugged(2, "b"), plugged(3, "b")],
@@ -479,6 +631,50 @@ mod tests {
         assert_eq!(s.on_port(), [Some(1), Some(0)]);
         s.chosen = [Some("b".into()), Some("b".into())];
         assert_eq!(s.on_port(), [Some(1), Some(2)]);
+    }
+
+    #[test]
+    fn menus_are_walked_through() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let held = |buttons: &[SDL_GamepadButton], y| Held {
+            buttons: buttons.iter().fold(0, |m, b| m | 1 << b.0),
+            sticks: [0, y, 0, 0],
+            ..Held::default()
+        };
+        let mut h = Hand::default();
+        // A press moves once, then again while held.
+        let down = held(&[], 30_000);
+        assert_eq!(h.moves(&down, true, at(0)), [Move::Down]);
+        assert_eq!(h.moves(&down, true, at(300)), []);
+        assert_eq!(h.moves(&down, true, at(410)), [Move::Down]);
+        assert_eq!(h.moves(&down, true, at(450)), []);
+        assert_eq!(h.moves(&held(&[], 5000), true, at(500)), []);
+        let cross = held(&[SDL_GAMEPAD_BUTTON_SOUTH], 0);
+        assert_eq!(h.moves(&cross, true, at(600)), [Move::Accept]);
+        assert_eq!(h.moves(&cross, true, at(5000)), []);
+        // In a game, only the menu's: Guide, or Select and Start a while.
+        assert_eq!(h.moves(&down, false, at(6000)), []);
+        assert_eq!(
+            h.moves(&held(&[SDL_GAMEPAD_BUTTON_GUIDE], 0), false, at(6100)),
+            [Move::Menu]
+        );
+        let both = held(&[SDL_GAMEPAD_BUTTON_BACK, SDL_GAMEPAD_BUTTON_START], 0);
+        assert_eq!(h.moves(&both, false, at(7000)), []);
+        assert_eq!(h.moves(&both, false, at(8100)), [Move::Menu]);
+        assert_eq!(h.moves(&both, true, at(9200)), []);
+    }
+
+    #[test]
+    fn what_a_menu_had_held_is_not_the_games() {
+        let held = |buttons| Held {
+            buttons,
+            triggers: [20_000, 0],
+            ..Held::default()
+        };
+        let pad = held(0b11).without(&held(0b01)).pad(&usual());
+        // Cross and L2 stay out, Circle is in.
+        assert_eq!(pad.buttons, 1 << 13);
     }
 
     #[test]

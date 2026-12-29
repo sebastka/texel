@@ -113,6 +113,8 @@ One Rust library (`crates/desktop-ffi`) does everything but the interface, which
 - **The window.** A game has its own, its picture in a child window (`GameView`) the library draws in. The pause menu is drawn over a still of the picture, the child window hidden.
 - **Files**, in the XDG directories: `texel/settings.json` in the configuration, memory cards (`cards/ps1/*.mcd`, `cards/ps2/*.ps2`), save states and the server session in the data; names, covers, codes, zips' seek indexes and the server's disc blocks in the cache. Cards and states are the formats the web app has.
 - **Signed in to a server** (D255), its games, BIOSes, cards and states are listed with the computer's. Its discs are read as they are played, in blocks kept in the cache (40 GB at most). A card is written here before it is sent, and kept until it is.
+- **Rooms** (`crates/player/src/netplay.rs`, `crates/desktop/src/room.rs`): the website's protocol, so that both play in the same room. The session runs in the console's thread and decides which frame runs next, and with whose inputs; `room.rs` holds the connection to the server and knows who is there. Inputs go over the room's WebSocket, or as datagrams where the server has them (D257).
+- **A controller in the menus.** The console's side reads the controllers (SDL) and says "up" or "accept"; the interface finds the nearest control that way by where things are on screen (`padnavigator.cpp`, D258).
 
 ## The PlayStation core
 

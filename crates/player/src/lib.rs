@@ -10,6 +10,7 @@
 
 mod console;
 pub mod disc;
+pub mod netplay;
 pub mod pads;
 mod sound;
 mod video;
@@ -35,6 +36,8 @@ pub struct Game {
     pub cards: [Option<Vec<u8>>; 2],
     /// A state to start from (`Player::save_state`'s).
     pub state: Option<Vec<u8>>,
+    /// SingStar's microphones are plugged in (PlayStation 2).
+    pub microphones: bool,
     pub settings: Settings,
 }
 
@@ -92,6 +95,8 @@ pub enum Event {
     Card { slot: usize, image: Vec<u8> },
     /// Codes that cannot run, and why.
     CodesRefused(Vec<(String, String)>),
+    /// How the room's game goes, when that changes.
+    Room(netplay::Status),
     /// The game stopped: nothing runs any more.
     Failed(String),
 }
@@ -116,6 +121,8 @@ enum Do {
     Reset,
     Disc(Disc, Reply<()>),
     Analog(usize),
+    Room(netplay::Room, Arc<dyn Fn(netplay::Out) + Send + Sync>),
+    Net(netplay::In),
     Stop,
 }
 
@@ -215,9 +222,33 @@ impl Player {
         self.send(Do::Disc(disc, Box::new(done)));
     }
 
+    /// For a room's connection.
+    pub fn line(&self) -> Line {
+        Line(self.to.clone())
+    }
+
     /// The controller's Analog button.
     pub fn press_analog(&self, port: usize) {
         self.send(Do::Analog(port));
+    }
+}
+
+/// A player's end of a room's connection. It outlives the player: nothing
+/// hears it then.
+#[derive(Clone)]
+pub struct Line(Sender<Do>);
+
+impl Line {
+    /// The game is a room's from now on, run in step with its members: `out`
+    /// is told what to send them, from the player's threads. In a room
+    /// already, its session starts again.
+    pub fn join(&self, room: netplay::Room, out: impl Fn(netplay::Out) + Send + Sync + 'static) {
+        let _ = self.0.send(Do::Room(room, Arc::new(out)));
+    }
+
+    /// What came from the room.
+    pub fn send(&self, msg: netplay::In) {
+        let _ = self.0.send(Do::Net(msg));
     }
 }
 

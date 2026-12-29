@@ -179,7 +179,9 @@ Each room's host chooses three netplay settings in the room bar, all on at first
 
 ## The desktop app
 
-A native application for KDE Plasma, on Linux: the same emulators, without a browser. It needs a graphics card with Vulkan. Rooms are not in it yet.
+A native application for KDE Plasma, on Linux: the same emulators, without a browser. It needs a graphics card with Vulkan.
+
+Signed in to your server, it opens and joins the same rooms as the website: friends play together in the app and in browsers. A controller works the menus too: the D-pad or left stick moves, the bottom button chooses, the right one goes back, the shoulder buttons change page; in a game, the Guide button (or Select and Start held for a second) opens the menu.
 
 ```sh
 nix run github:sebastka/texel#texel-desktop

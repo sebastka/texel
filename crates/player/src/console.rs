@@ -8,10 +8,11 @@ use std::time::{Duration, Instant};
 
 use texel_disc::FileReader;
 use texel_library::scan::Console;
-use texel_ps1::System;
+use texel_ps1::{Rewind, System};
 use texel_ps2::Ps2;
 use texel_ps2::gs::Rendering;
 
+use crate::netplay::{self, Half, Session, Step};
 use crate::pads::{self, Pad};
 use crate::sound::Sound;
 use crate::video::{Draw, GsState, Handle, Look};
@@ -66,6 +67,20 @@ fn restore_there(ps2: &Ps2, video: &Handle) {
     })));
 }
 
+/// The PlayStation's native picture is drawn by the drawing thread too, and
+/// asked for when the console reads it.
+fn defer(system: &mut System, video: &Handle) {
+    let v = video.clone();
+    system.set_gpu_deferred(Some(Box::new(move |commands, vram| {
+        v.send(Draw::Ps1(commands, None));
+        if let Some(there) = v.ask(Draw::Vram)
+            && there.len() == vram.len()
+        {
+            vram.copy_from_slice(&there);
+        }
+    })));
+}
+
 fn compile_ps2(ps2: &mut Ps2) -> Result<(), String> {
     texel_native_jit::attach_ps2(ps2)?;
     texel_native_jit::thread_vu1(ps2);
@@ -81,15 +96,7 @@ impl Machine {
                 let mut system = Box::new(System::new(&game.bios).map_err(|e| e.to_string())?);
                 texel_native_jit::attach_ps1(&mut system)?;
                 system.set_gpu_recording(true);
-                let v = video.clone();
-                system.set_gpu_deferred(Some(Box::new(move |commands, vram| {
-                    v.send(Draw::Ps1(commands, None));
-                    if let Some(there) = v.ask(Draw::Vram)
-                        && there.len() == vram.len()
-                    {
-                        vram.copy_from_slice(&there);
-                    }
-                })));
+                defer(&mut system, video);
                 for (slot, card) in cards.into_iter().enumerate() {
                     let card = card.map(|c| Some(c).filter(|c| !c.is_empty()));
                     system.set_memory_card(slot, card).map_err(|e| e.to_string())?;
@@ -106,6 +113,9 @@ impl Machine {
                 let mut ps2 = Box::new(Ps2::new(&game.bios));
                 draw_elsewhere(&mut ps2, video);
                 compile_ps2(&mut ps2)?;
+                if game.microphones {
+                    ps2.plug_microphones(true);
+                }
                 for (slot, card) in cards.into_iter().enumerate() {
                     ps2.bus.iop.sio2.cards[slot] = card.map(|c| {
                         let image = Some(&c[..]).filter(|c| !c.is_empty());
@@ -292,6 +302,47 @@ impl Machine {
         Vec::new()
     }
 
+    fn set_card(&mut self, slot: usize, image: Vec<u8>) -> Result<(), String> {
+        match self {
+            Self::Ps1(s) => s
+                .set_memory_card(slot, Some(Some(image).filter(|i| !i.is_empty())))
+                .map_err(|e| e.to_string()),
+            Self::Ps2(p) => {
+                let image = Some(&image[..]).filter(|i| !i.is_empty());
+                p.bus.iop.sio2.cards[slot] = Some(Box::new(texel_ps2::memcard::MemoryCard::new(image)));
+                Ok(())
+            }
+        }
+    }
+
+    fn card(&self, slot: usize) -> Option<&[u8]> {
+        match self {
+            Self::Ps1(s) => s.memory_card(slot),
+            Self::Ps2(p) => p.bus.iop.sio2.cards[slot].as_ref().map(|c| &c.data[..]),
+        }
+    }
+
+    /// In a room, or alone (again).
+    fn in_room(&mut self, on: bool, video: &Handle) -> Result<(), String> {
+        if on {
+            // Every member has a card in each slot: a blank one, not kept.
+            for slot in 0..2 {
+                if self.card(slot).is_none() {
+                    self.set_card(slot, Vec::new())?;
+                }
+            }
+        }
+        if let Self::Ps1(s) = self {
+            // Rollback keeps the native picture every frame: drawn here.
+            if on {
+                s.set_gpu_deferred(None);
+            } else {
+                defer(s, video);
+            }
+        }
+        Ok(())
+    }
+
     /// The memory cards written since the last call.
     fn cards(&mut self, events: &(dyn Fn(Event) + Send + Sync)) {
         for slot in 0..2 {
@@ -312,6 +363,101 @@ fn set_codes(s: &mut System, codes: &Codes) -> Vec<(String, String)> {
     s.set_overclock(codes.overclock.unwrap_or(100));
     s.set_ram_size((codes.ram_mib.unwrap_or(2) as usize) << 20);
     s.set_codes(&codes.codes)
+}
+
+/// The machine, for a room's session.
+struct Seat<'a> {
+    machine: &'a mut Machine,
+    video: &'a Handle,
+    sound: &'a mut Vec<i16>,
+    show: bool,
+    /// The PlayStation as it was, by slot (`netplay`'s rollback).
+    rewinds: &'a mut Vec<Rewind>,
+}
+
+impl netplay::Machine for Seat<'_> {
+    fn pal(&self) -> bool {
+        self.machine.pal()
+    }
+    fn hold(&mut self, port: usize, pad: Pad) {
+        self.machine.hold(port, pad);
+    }
+    fn press_analog(&mut self, port: usize) {
+        self.machine.press_analog(port);
+    }
+    fn sing(&mut self, rate: u32, samples: &[i16]) {
+        if let Machine::Ps2(p) = self.machine {
+            p.microphone_samples(rate, samples.as_chunks().0.to_vec());
+        }
+    }
+    fn frame(&mut self) {
+        self.machine.frame(self.video, self.sound, self.show);
+    }
+    fn again(&mut self) {
+        match self.machine {
+            // (Its drawing goes with the next frame's.)
+            Machine::Ps1(s) => {
+                s.run_frame();
+                s.take_audio(&mut Vec::new());
+            }
+            Machine::Ps2(_) => self.machine.frame(self.video, &mut Vec::new(), false),
+        }
+    }
+    fn checksum(&mut self) -> u32 {
+        match self.machine {
+            Machine::Ps1(s) => {
+                s.sync_vram();
+                fold(s.state_checksum())
+            }
+            Machine::Ps2(p) => p.checksum(),
+        }
+    }
+    fn save(&mut self) -> Result<Vec<u8>, String> {
+        self.machine.save(self.video)
+    }
+    fn load(&mut self, state: &[u8]) -> Result<(), String> {
+        self.machine.load(state, self.video)
+    }
+    fn card(&self, slot: usize) -> Vec<u8> {
+        self.machine.card(slot).map(<[u8]>::to_vec).unwrap_or_default()
+    }
+    fn set_card(&mut self, slot: usize, image: Vec<u8>) -> Result<(), String> {
+        self.machine.set_card(slot, image)
+    }
+    fn keep(&mut self, slot: usize) {
+        if let Machine::Ps1(s) = self.machine {
+            if self.rewinds.len() <= slot {
+                self.rewinds.resize_with(slot + 1, Rewind::default);
+            }
+            s.sync_vram();
+            s.save_rewind(&mut self.rewinds[slot]);
+        }
+    }
+    fn back(&mut self, slot: usize) -> Result<(), String> {
+        match (&mut *self.machine, self.rewinds.get(slot)) {
+            (Machine::Ps1(s), Some(r)) => s.load_rewind(r).map_err(|e| e.to_string()),
+            _ => Err("no state kept there".into()),
+        }
+    }
+    fn kept_checksum(&self, slot: usize) -> Option<u32> {
+        let r = self.rewinds.get(slot).filter(|r| r.is_set())?;
+        Some(fold(r.checksum()))
+    }
+    fn redraw(&mut self) {
+        if let Machine::Ps1(s) = self.machine {
+            s.redraw_gpu_held();
+        }
+    }
+    fn release(&mut self) {
+        if let Machine::Ps1(s) = self.machine {
+            s.set_gpu_held(false);
+        }
+    }
+}
+
+/// A checksum as the room's members compare it.
+fn fold(h: u64) -> u32 {
+    (h ^ (h >> 32)) as u32
 }
 
 /// A frame shown waits for room; others (going fast) only add to it.
@@ -346,13 +492,14 @@ pub fn run(
     let renderer = video.ready()?;
     let mut machine = Machine::new(&mut game, video)?;
     let mut settings = game.settings.clone();
-    let look = |s: &Settings| {
+    let look = |s: &Settings, hidden: Option<Half>| {
         video.send(Draw::Look(Look {
             smooth: s.smooth,
             ratio: s.ratio,
+            hidden: hidden.map_or(0, |h| h as u32 + 1),
         }));
     };
-    look(&settings);
+    look(&settings, None);
     let refused = |r: Vec<(String, String)>| {
         if !r.is_empty() {
             events(Event::CodesRefused(r));
@@ -372,6 +519,12 @@ pub fn run(
     let mut shown = Instant::now();
     let mut cards = Instant::now();
     let (mut second, mut frames) = (Instant::now(), 0);
+    let mut session: Option<Session> = None;
+    let mut rewinds = Vec::new();
+    let mut status = None;
+    let mut hidden = None;
+    // The session waits for the others: for its messages first.
+    let mut waits = false;
     loop {
         // What is asked, between frames.
         loop {
@@ -385,13 +538,49 @@ pub fn run(
                     Err(RecvTimeoutError::Disconnected) => Do::Stop,
                 }
             } else {
-                match from.try_recv() {
+                let d = if std::mem::take(&mut waits) {
+                    from.recv_timeout(Duration::from_millis(2))
+                } else {
+                    from.try_recv().map_err(|e| match e {
+                        TryRecvError::Empty => RecvTimeoutError::Timeout,
+                        TryRecvError::Disconnected => RecvTimeoutError::Disconnected,
+                    })
+                };
+                match d {
                     Ok(d) => d,
-                    Err(TryRecvError::Empty) => break,
-                    Err(TryRecvError::Disconnected) => Do::Stop,
+                    Err(RecvTimeoutError::Timeout) => break,
+                    Err(RecvTimeoutError::Disconnected) => Do::Stop,
                 }
             };
+            let in_step = session.as_ref().is_some_and(|s| s.started() || s.waiting());
             match d {
+                // The others would wait too.
+                Do::Pause(_) | Do::Reset | Do::Load(..) | Do::Disc(..) if in_step => {}
+                Do::Room(room, out) => {
+                    if session.is_none() {
+                        machine.in_room(true, video)?;
+                    }
+                    session = Some(Session::new(room, matches!(machine, Machine::Ps2(_)), out));
+                    (paused, fast) = (false, false);
+                    if let Some(s) = &mut sound {
+                        s.pause(false);
+                    }
+                    next = Instant::now();
+                }
+                Do::Net(msg) => {
+                    if let Some(s) = &mut session {
+                        s.receive(
+                            msg,
+                            &mut Seat {
+                                machine: &mut machine,
+                                video,
+                                sound: &mut samples,
+                                show: false,
+                                rewinds: &mut rewinds,
+                            },
+                        )?;
+                    }
+                }
                 Do::Pause(on) => {
                     paused = on;
                     if let Some(s) = &mut sound {
@@ -407,13 +596,13 @@ pub fn run(
                     (second, frames) = (next, 0);
                 }
                 Do::Fast(on) => {
-                    fast = on;
+                    fast = on && !in_step;
                     next = Instant::now();
                 }
                 Do::Set(new) => {
                     refused(machine.set(Some(&settings), &new));
                     if (new.smooth, new.ratio) != (settings.smooth, settings.ratio) {
-                        look(&new);
+                        look(&new, hidden);
                     }
                     if let Some(s) = &mut sound {
                         s.set_volume(new.volume);
@@ -454,7 +643,10 @@ pub fn run(
                     refused(machine.set(None, &settings));
                 }
                 Do::Disc(disc, done) => done(machine.change_disc(disc)),
-                Do::Analog(port) => machine.press_analog(port),
+                Do::Analog(port) => match &mut session {
+                    Some(s) if in_step => s.press_analog(),
+                    _ => machine.press_analog(port),
+                },
                 Do::Stop => {
                     machine.cards(events);
                     drop(playing);
@@ -463,9 +655,35 @@ pub fn run(
             }
         }
 
+        if let Some(s) = &mut session {
+            s.tick();
+            let now = s.status();
+            if status.as_ref() != Some(&now) {
+                events(Event::Room(now.clone()));
+                status = Some(now);
+            }
+            if s.hidden() != hidden {
+                hidden = s.hidden();
+                look(&settings, hidden);
+            }
+            if s.waiting() {
+                waits = true;
+                next = Instant::now();
+                continue;
+            }
+            // The room is gone: a host plays on, alone.
+            if !s.started() {
+                session = None;
+                rewinds.clear();
+                status = None;
+                machine.in_room(false, video)?;
+            }
+        }
+
         // On time: slept until shortly before, then waited for closely.
         let now = Instant::now();
-        if !fast && now < next {
+        let hurry = fast || session.as_ref().is_some_and(|s| s.behind() > 0);
+        if !hurry && now < next {
             let left = next - now;
             if left > Duration::from_micros(300) {
                 std::thread::sleep(left - Duration::from_micros(200));
@@ -475,28 +693,59 @@ pub fn run(
                 std::hint::spin_loop();
             }
         }
-        for port in 0..2 {
+        let show = !hurry || shown.elapsed() >= FAST_SHOWS_EVERY;
+        let held = |port: usize, machine: &Machine, plays: usize| {
             let mut pad = pads::held(port).with(lock(keys)[port]);
             // Nothing else reads the left stick on a controller without: it
             // plays as the directions.
-            if !machine.analog(port) {
+            if !machine.analog(plays) {
                 let [x, y, ..] = pad.axes;
                 let to = |on: bool, bit: u16| if on { 1 << bit } else { 0 };
                 pad.buttons |= to(y < 64, 4) | to(x > 192, 5) | to(y > 192, 6) | to(x < 64, 7);
             }
-            machine.hold(port, pad);
+            pad
+        };
+        let step = if let Some(s) = &mut session {
+            // One player a computer: the first controller here, whichever it
+            // is there.
+            s.input = held(0, &machine, usize::from(s.mine()[1] && !s.mine()[0]));
+            s.step(&mut Seat {
+                machine: &mut machine,
+                video,
+                sound: &mut samples,
+                show,
+                rewinds: &mut rewinds,
+            })
+        } else {
+            for port in 0..2 {
+                let pad = held(port, &machine, port);
+                machine.hold(port, pad);
+            }
+            machine.frame(video, &mut samples, show);
+            Step::Ran
+        };
+        if step == Step::Waits {
+            waits = true;
+            continue;
         }
-        let show = !fast || shown.elapsed() >= FAST_SHOWS_EVERY;
-        if show {
+        if show && step == Step::Ran {
             shown = Instant::now();
         }
-        machine.frame(video, &mut samples, show);
-        for port in 0..2 {
-            let (small, large) = machine.rumble(port);
-            pads::rumble(port, small, large);
+        if let Some(s) = &session {
+            let mine = s.mine();
+            let (small, large) = (0..2)
+                .filter(|p| mine[*p])
+                .map(|p| machine.rumble(p))
+                .fold((0, 0), |a, b| (a.0.max(b.0), a.1.max(b.1)));
+            pads::rumble(0, small, large);
+        } else {
+            for port in 0..2 {
+                let (small, large) = machine.rumble(port);
+                pads::rumble(port, small, large);
+            }
         }
         if let Some(s) = &mut sound
-            && !fast
+            && !hurry
         {
             s.play(&samples);
         }
@@ -510,7 +759,7 @@ pub fn run(
             cards = now;
             machine.cards(events);
         }
-        frames += 1;
+        frames += u32::from(step == Step::Ran);
         let since = second.elapsed();
         if since >= Duration::from_secs(1) {
             events(Event::Speed {

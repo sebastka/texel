@@ -566,7 +566,8 @@ export class Session {
         else if (wasRunning) {
           // The controllers stay with who has them (who left let go of theirs).
           this.wantedPorts = this.ports.map((ids) => ids.filter((x) => this.members.has(x))) as Ports;
-          this.autoAssigned = true;
+          this.autoAssigned = this.wantedPorts.every((ids) => ids.length > 0);
+          if (this.wantedPorts.every((ids) => !ids.length)) this.wantedPorts = [[this.me], []];
           this.begin(this.frame);
         } else {
           // Not in step yet: nothing to go on from. The page stops the game.
@@ -585,7 +586,7 @@ export class Session {
         const id = Number(msg.id);
         this.members.delete(id);
         this.askers.delete(id);
-        if (this.isHost) this.wantedPorts = this.wantedPorts.map((ids) => ids.filter((x) => x !== id)) as Ports;
+        this.letGo(id);
         this.report();
         break;
       }
@@ -594,7 +595,7 @@ export class Session {
         if (from !== null) {
           const m = this.members.get(from);
           if (m) m.playing = false;
-          if (this.isHost) this.wantedPorts = this.wantedPorts.map((ids) => ids.filter((x) => x !== from)) as Ports;
+          this.letGo(from);
           this.report();
         }
         break;
@@ -623,10 +624,13 @@ export class Session {
         if (from !== null) {
           const m = this.members.get(from);
           if (m) m.playing = true;
-          // The first guest to arrive gets the second controller.
-          if (this.isHost && !this.autoAssigned && !this.wantedPorts[1].length) {
-            this.wantedPorts = [this.wantedPorts[0], [from]];
-            this.autoAssigned = true;
+          // The first guest to arrive gets the second controller, or the
+          // one whose holder left.
+          const free = ([1, 0] as const).find((p) => !this.wantedPorts[p].length);
+          const held = this.wantedPorts.some((ids) => ids.includes(from));
+          if (this.isHost && !this.autoAssigned && !held && free !== undefined) {
+            this.wantedPorts = this.wantedPorts.map((ids, p) => (p === free ? [from] : ids)) as Ports;
+            this.autoAssigned = this.wantedPorts.every((ids) => ids.length > 0);
           }
           this.report();
         }
@@ -1005,6 +1009,24 @@ export class Session {
     return true;
   }
 
+  /** Host: takes a member's controllers back. */
+  private letGo(id: number) {
+    // (They may come back at once, for a state of their own.)
+    this.sentAt.delete(id);
+    if (!this.isHost || !this.wantedPorts.some((ids) => ids.includes(id))) return;
+    this.wantedPorts = this.wantedPorts.map((ids) => ids.filter((x) => x !== id)) as Ports;
+    // Freed, not kept free by the host: for who comes next.
+    this.autoAssigned = false;
+  }
+
+  /** The host's word on who holds the controllers: only those who run the
+   * game. One still getting the state would hold it, in its own machine,
+   * for frames the others ran without it, and drift apart. */
+  private givenPorts(): Ports {
+    if (!this.isHost) return [[], []];
+    return this.wantedPorts.map((ids) => ids.filter((id) => this.members.get(id)?.playing === true)) as Ports;
+  }
+
   /** Sends this member's input for the frames up to `f` + its delay. */
   private sendInputs(f: number) {
     let sent = false;
@@ -1013,7 +1035,7 @@ export class Session {
         buttons: this.input.buttons,
         axes: [...this.input.axes],
         analog: this.pendingAnalog,
-        ports: this.isHost ? this.wantedPorts : [[], []],
+        ports: this.givenPorts(),
         sound: this.sound(),
       };
       this.pendingAnalog = false;

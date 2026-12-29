@@ -28,6 +28,8 @@ pub(crate) struct Known {
     entries: Vec<Entry>,
     /// Those here, then the server's others.
     bioses: Vec<BiosEntry>,
+    /// What the server has.
+    pub remote: Arc<Remote>,
 }
 
 /// A game, as listed: its first disc, when it has several.
@@ -155,8 +157,29 @@ pub(crate) fn region(tags: &[String], serial: Option<&str>) -> Option<&'static s
     }
 }
 
+impl Entry {
+    /// A room's game that the library does not list.
+    pub(crate) fn of_room(console: Console, disc: &str) -> Self {
+        Self {
+            id: disc.to_owned(),
+            key: disc.to_owned(),
+            console,
+            title: String::new(),
+            sort: String::new(),
+            tags: Vec::new(),
+            serial: None,
+            discs: vec![disc.to_owned()],
+            error: None,
+            size: 0,
+            played: None,
+            here: false,
+            server: None,
+        }
+    }
+}
+
 impl Known {
-    fn new(library: Library, dats: Arc<AllDats>, codes: Arc<CodeDb>, remote: &Remote) -> Self {
+    fn new(library: Library, dats: Arc<AllDats>, codes: Arc<CodeDb>, remote: Arc<Remote>) -> Self {
         let mut identities: HashMap<String, Identity> = HashMap::new();
         for g in &library.games {
             // (Its files are not hashed here: names come from serials and
@@ -172,6 +195,7 @@ impl Known {
             groups,
             entries: Vec::new(),
             bioses: Vec::new(),
+            remote: remote.clone(),
         };
         known.entries = known
             .library
@@ -187,7 +211,7 @@ impl Known {
             .map(|g| known.entry(g))
             .collect();
         known.bioses = known.library.bios.iter().map(|b| known.bios_entry(b)).collect();
-        known.add_remote(remote);
+        known.add_remote(&remote);
         known.entries.sort_by_cached_key(|e| e.sort.to_lowercase());
         known
     }
@@ -257,6 +281,29 @@ impl Known {
         }
     }
 
+    /// The server's id of a disc: its own, or that of its copy there (the
+    /// same serial).
+    pub fn on_server(&self, disc: &str) -> Option<String> {
+        if let Some(id) = server::id_of(disc) {
+            return Some(id.to_owned());
+        }
+        let g = self.library.game(disc)?;
+        let there = self.remote.games.iter();
+        there
+            .filter(|r| r.console == g.console && r.error.is_none())
+            .find(|r| r.serial.is_some() && r.serial == g.serial)
+            .map(|r| r.id.clone())
+    }
+
+    /// The BIOSes a room's game may use: the server's.
+    pub fn bios_on_server(&self, id: &str) -> bool {
+        self.remote.bioses.iter().any(|b| b.id == id)
+    }
+
+    pub fn entries(&self) -> &[Entry] {
+        &self.entries
+    }
+
     pub fn find(&self, id: &str) -> Option<&Entry> {
         self.entries.iter().find(|e| e.id == id)
     }
@@ -285,7 +332,16 @@ impl Known {
     /// console's before an open-source one, a verified one before others,
     /// the newest, one that is here.
     pub fn bios_for(&self, e: &Entry, chosen: Option<&str>) -> Option<&BiosEntry> {
-        let of_console = || self.bioses.iter().filter(|b| b.console == e.console);
+        self.bios_among(e, chosen, |_| true)
+    }
+
+    pub fn bios_among(
+        &self,
+        e: &Entry,
+        chosen: Option<&str>,
+        among: impl Fn(&BiosEntry) -> bool,
+    ) -> Option<&BiosEntry> {
+        let of_console = || self.bioses.iter().filter(|b| b.console == e.console && among(b));
         if let Some(b) = chosen.and_then(|id| of_console().find(|b| b.id == id)) {
             return Some(b);
         }
@@ -378,7 +434,7 @@ impl App {
                 !refused(g) || seen.insert(g.files.first().map_or_else(|| g.rel.clone().into(), |f| f.path.clone()))
             });
             let codes = Arc::new(CodeDb::load(&catalog));
-            Known::new(library, dats, codes, &remote)
+            Known::new(library, dats, codes, remote)
         })
         .await;
         match known {

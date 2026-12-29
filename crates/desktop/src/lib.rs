@@ -8,6 +8,7 @@
 
 mod library;
 mod play;
+mod room;
 mod saves;
 mod server;
 mod settings;
@@ -23,6 +24,7 @@ pub use texel_player as player;
 
 pub use library::{BiosEntry, Code, CodeList, Entry, shown_title};
 pub use play::{Options, Playing};
+pub use room::RoomStatus;
 pub use saves::{Card, StateSlot};
 pub use server::ServerStatus;
 pub use settings::{GameSettings, Settings};
@@ -44,6 +46,13 @@ pub enum Event {
     Server,
     /// A game's zipped disc was read, and can be played.
     Prepared { id: String, error: Option<String> },
+    /// Something of the room changed (`App::room_status`).
+    Room,
+    /// The room's host started a game, which this member is to follow
+    /// (`App::play_room`), or stopped it (no title).
+    RoomGame { title: Option<String> },
+    /// Out of the room, and why (empty: this member left).
+    RoomEnded { why: String },
     /// Something went wrong that the player should know of.
     Problem { text: String },
 }
@@ -99,6 +108,8 @@ pub struct App {
     catalog: Mutex<Catalog>,
     covers: Mutex<library::Covers>,
     server: Mutex<server::ServerState>,
+    room: Mutex<Option<Arc<room::Room>>>,
+    running: Mutex<Option<play::Running>>,
     /// Memory cards go to the server one at a time.
     sending: tokio::sync::Mutex<()>,
     /// Held while a zipped disc is read for the first time.
@@ -138,6 +149,8 @@ impl App {
             catalog: Mutex::new(catalog),
             covers: Mutex::default(),
             server: Mutex::default(),
+            room: Mutex::default(),
+            running: Mutex::default(),
             sending: tokio::sync::Mutex::default(),
             zips: Mutex::default(),
             runtime: Background(Some(runtime)),

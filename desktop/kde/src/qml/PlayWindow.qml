@@ -11,6 +11,14 @@ Kirigami.AbstractApplicationWindow {
 
     required property string gameId
     required property string gameTitle
+    /// In a room, playing what its host started: nothing of it is kept.
+    property bool guest: false
+    /// Run in step with a room: it does not stop for one of them.
+    readonly property bool together: running && !!Backend.room.game
+    /// The keyboard and the controllers are the game's.
+    readonly property bool playing: running && !menu
+    /// Another game takes its place.
+    property bool superseded: false
     /// Its settings when it started, and the application's.
     property var info: ({})
     property var settings: ({})
@@ -52,6 +60,10 @@ Kirigami.AbstractApplicationWindow {
             show();
         }
         first = state;
+        if (guest) {
+            play();
+            return;
+        }
         preparing = Backend.call("prepare", {id: gameId}) === true;
         if (!preparing) {
             play();
@@ -60,14 +72,23 @@ Kirigami.AbstractApplicationWindow {
 
     function play(): void {
         starting = true;
-        Backend.ask("play", first > 0 ? {id: gameId, state: first} : {id: gameId}, (ok, error) => {
+        const [call, args] = guest ? ["playRoom", {}] : ["play", first > 0 ? {id: gameId, state: first} : {id: gameId}];
+        Backend.ask(call, args, (ok, error) => {
             root.starting = false;
             if (root.closed) {
-                root.finish();
+                // (The one that took its place stops it, if it did not.)
+                root.finish(!root.superseded);
             } else if (error) {
                 root.failure = error;
             } else {
                 root.running = true;
+                if (root.guest) {
+                    // Its own settings (the picture's shape), when it is
+                    // in the library here too.
+                    root.gameId = ok.listed ? ok.id : "";
+                    root.refresh();
+                    return;
+                }
                 // The other discs, for when they are asked for.
                 for (const disc of root.info.game?.discs ?? []) {
                     if (disc !== gameId) {
@@ -80,10 +101,13 @@ Kirigami.AbstractApplicationWindow {
 
     /// Reads the game's settings and save states again.
     function refresh(): void {
+        if (!gameId) {
+            return;
+        }
         info = Backend.call("game", {id: gameId}) ?? {};
         const here = info.states ?? [];
         states = here.concat(states.filter(s => s.slot > 100));
-        if (info.game?.server) {
+        if (info.game?.server && !guest) {
             Backend.ask("serverStates", {id: gameId}, (ok, error) => {
                 if (ok) {
                     root.states = here.concat(ok);
@@ -93,8 +117,10 @@ Kirigami.AbstractApplicationWindow {
     }
 
     /// The window is closed, and nothing is starting any more.
-    function finish(): void {
-        Backend.call("stop");
+    function finish(stop: bool): void {
+        if (stop) {
+            Backend.call("stop");
+        }
         ended();
         destroy(1000);
     }
@@ -121,6 +147,12 @@ Kirigami.AbstractApplicationWindow {
         if (!running || menu) {
             return;
         }
+        if (together) {
+            // The game goes on, beside it.
+            menu = true;
+            requestActivate();
+            return;
+        }
         Backend.call("pause", {on: true});
         // The picture stays under the menu.
         still = Backend.temporary("still-" + ++stills + ".png");
@@ -131,6 +163,28 @@ Kirigami.AbstractApplicationWindow {
         menu = false;
         still = "";
         Backend.call("pause", {on: false});
+    }
+
+    /// A controller's way back.
+    function back(): void {
+        if (menu) {
+            closeMenu();
+        } else if (failure) {
+            leave();
+        }
+    }
+    function turnTab(by: int): void {
+        if (menu) {
+            pauseMenu.turnTab(by);
+        }
+    }
+
+    /// Whether this can be done; not when it would leave the others behind.
+    function alone(): bool {
+        if (together) {
+            say(i18n("Not while playing in a room"));
+        }
+        return !together;
     }
 
     function say(text: string): void {
@@ -144,12 +198,14 @@ Kirigami.AbstractApplicationWindow {
         container.visible = false;
         closed = true;
         if (!starting) {
-            finish();
+            finish(true);
         }
     }
 
+    onPlayingChanged: Backend.call("inGame", {on: playing})
+
     onActiveChanged: {
-        if (!active && running && !menu && settings.pauseInBackground) {
+        if (!active && running && !menu && !together && settings.pauseInBackground) {
             openMenu();
         }
     }
@@ -203,15 +259,28 @@ Kirigami.AbstractApplicationWindow {
     WindowContainer {
         id: container
         anchors.fill: parent
-        visible: root.running && !root.menu
+        anchors.rightMargin: root.menu && root.together ? pauseMenu.width : 0
+        visible: root.running && (!root.menu || root.together)
         window: GameView {
             id: view
-            playing: root.running && !root.menu
+            playing: root.playing
             onMenuWanted: root.openMenu()
             onFullScreenWanted: root.toggleFullScreen()
-            onSaveWanted: Backend.call("saveState", {slot: root.slot})
-            onLoadWanted: root.load(root.slot)
-            onFastWanted: on => Backend.call("fast", {on: on})
+            onSaveWanted: {
+                if (root.alone()) {
+                    Backend.call("saveState", {slot: root.slot});
+                }
+            }
+            onLoadWanted: {
+                if (root.alone()) {
+                    root.load(root.slot);
+                }
+            }
+            onFastWanted: on => {
+                if (!root.together) {
+                    Backend.call("fast", {on: on});
+                }
+            }
         }
     }
 
@@ -248,14 +317,17 @@ Kirigami.AbstractApplicationWindow {
         anchors.centerIn: parent
         width: Math.min(parent.width, parent.height * ratio)
         height: width / ratio
-        visible: root.menu
+        visible: root.menu && !root.together
         source: root.menu ? Backend.url(root.still) : ""
         cache: false
     }
 
     PauseMenu {
         id: pauseMenu
-        anchors.fill: parent
+        anchors.top: parent.top
+        anchors.bottom: parent.bottom
+        anchors.right: parent.right
+        width: root.together ? Math.min(parent.width, Kirigami.Units.gridUnit * 26) : parent.width
         visible: root.menu
         player: root
     }
