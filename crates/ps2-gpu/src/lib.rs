@@ -19,7 +19,7 @@ use wgpu::util::DeviceExt;
 
 use std::sync::{Arc, Mutex};
 
-use prims::{PAGE_WORDS, PRIM_WORDS, Pages, Prim, REG_WORDS, Read, Written};
+use prims::{BODY_WORDS, HEAD_WORDS, PAGE_WORDS, Pages, Prim, REG_WORDS, Read, Written};
 
 /// GS local memory, in 32-bit words.
 const VRAM_WORDS: u64 = 1024 * 1024;
@@ -76,15 +76,19 @@ pub struct GpuGs {
     /// Batches and primitives submitted, for diagnostics.
     pub batches: u64,
     pub primitives: u64,
-    /// `submit`'s lists, kept for their room: primitives' words, their
-    /// register sets, transfers' pixels and CLUT loads, dispatches.
+    /// `submit`'s lists, kept for their room: primitives' heads, their
+    /// bodies (with room for one more past `Open::bodies`), their register
+    /// sets, transfers' pixels and CLUT loads, dispatches.
     prims: Vec<u32>,
+    bodies: Vec<u32>,
     sets: Vec<u32>,
     data: Vec<u32>,
     dispatches: Vec<Dispatch>,
     jobs: Vec<u32>,
-    /// Upload buffers kept from run to run: primitives, data, jobs.
-    uploads: [Option<wgpu::Buffer>; 3],
+    /// What `feed` goes on with: the batch being gathered, its registers.
+    open: Open,
+    /// Upload buffers kept from run to run: primitives, data, jobs, bodies.
+    uploads: [Option<wgpu::Buffer>; 4],
     /// Writes go through buffers mapped already (`Staging`), not
     /// `write_buffer`: for Firefox.
     pub staged: bool,
@@ -97,6 +101,19 @@ pub struct GpuGs {
     pub adapter: String,
     /// Where pictures are shown, if anywhere.
     output: Option<Output>,
+}
+
+/// A list of commands being taken in pieces (`GpuGs::feed`).
+#[derive(Default)]
+struct Open {
+    batch: Batch,
+    /// The registers of the last draws, the CLUT slot they were drawn with,
+    /// and what they come to.
+    context: Option<(DrawRegs, u32, prims::Context)>,
+    /// PRIM of the last register set stored, when it is the context's.
+    last_prim: Option<u32>,
+    /// Words of `GpuGs::bodies` used.
+    bodies: usize,
 }
 
 /// Buffers to write through, mapped again once the GPU has read them: in
@@ -229,6 +246,7 @@ impl GpuGs {
                 storage(4, true),
                 storage(5, false),
                 storage(6, false),
+                storage(7, true),
             ],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -274,11 +292,13 @@ impl GpuGs {
             primitives: 0,
             ended: [0; 4],
             prims: Vec::new(),
+            bodies: Vec::new(),
             sets: Vec::new(),
             data: Vec::new(),
             dispatches: Vec::new(),
             jobs: Vec::new(),
-            uploads: [None, None, None],
+            open: Open::default(),
+            uploads: [None, None, None, None],
             staged: false,
             staging: Staging::default(),
             adapter,
@@ -289,74 +309,116 @@ impl GpuGs {
     /// Runs commands recorded by the software GS, in order, with the
     /// register sets their draws index (`Gs::draw_sets`).
     pub fn submit(&mut self, commands: &[Command], draw_sets: &[DrawRegs]) {
+        self.feed(commands, draw_sets);
+        self.finish();
+    }
+
+    /// Takes a piece of a list of commands: `finish` draws them all. Commands
+    /// taken a few at a time stay in the processor's cache; a frame's are
+    /// megabytes.
+    pub fn feed(&mut self, commands: &[Command], draw_sets: &[DrawRegs]) {
         let mut prims = std::mem::take(&mut self.prims);
         let mut sets = std::mem::take(&mut self.sets);
         let mut data = std::mem::take(&mut self.data);
         let mut dispatches = std::mem::take(&mut self.dispatches);
-        prims.clear();
-        sets.clear();
-        data.clear();
-        dispatches.clear();
-        let mut batch = Batch::default();
-        let mut context: Option<(u32, u32, prims::Context)> = None;
-        let mut last_set: Option<(u32, u32, u32)> = None;
+        let mut bodies = std::mem::take(&mut self.bodies);
+        let Open {
+            mut batch,
+            mut context,
+            mut last_prim,
+            bodies: mut used,
+        } = std::mem::take(&mut self.open);
+        // The register set the context was looked up for, in this piece.
+        let mut current: Option<(u32, u32)> = None;
         for command in commands {
             match command {
                 Command::Draw { kind, regs, vertices } => {
                     // The registers' context, again only when they change.
-                    if context
-                        .as_ref()
-                        .is_none_or(|(r, clut, _)| r != regs || *clut != self.clut_slot)
-                    {
+                    if current != Some((*regs, self.clut_slot)) {
                         let Some(set) = draw_sets.get(*regs as usize) else {
                             continue;
                         };
-                        context = Some((*regs, self.clut_slot, prims::Context::new(set, self.clut_slot)));
+                        if context
+                            .as_ref()
+                            .is_none_or(|(r, clut, _)| r != set || *clut != self.clut_slot)
+                        {
+                            context = Some((*set, self.clut_slot, prims::Context::new(set, self.clut_slot)));
+                            last_prim = None;
+                            batch.seen.clear();
+                        }
+                        current = Some((*regs, self.clut_slot));
                     }
                     let Some((_, _, c)) = &context else { continue };
-                    // The record straight into the list (taken back when
-                    // nothing is covered).
-                    let at = prims.len();
-                    prims.resize(at + PRIM_WORDS, 0);
-                    let words = (&mut prims[at..]).try_into().expect("PRIM_WORDS words");
-                    let Some(mut prim) = prims::setup(*kind, c, vertices, words) else {
-                        prims.truncate(at);
+                    // The record's body straight into the list, which counts
+                    // it only when something is covered.
+                    if bodies.len() < used + BODY_WORDS {
+                        bodies.resize((2 * bodies.len()).max(1 << 16), 0);
+                    }
+                    let body = (&mut bodies[used..used + BODY_WORDS])
+                        .try_into()
+                        .expect("BODY_WORDS words");
+                    let Some(shape) = prims::shape(*kind, c, vertices, body) else {
                         continue;
                     };
-                    let mut why = if batch.count == BATCH {
-                        Some(3)
+                    let mut prim = shape.prim;
+                    // Where the batch has the same registers' draws already,
+                    // it can do nothing they did not: only counted.
+                    if batch.count < BATCH
+                        && batch.seen.has(&shape.bbox)
+                        && match batch.seen.reads {
+                            Reads::Apart => true,
+                            Reads::Itself(r) => prims::harmless(c, &shape) == Some(r),
+                        }
+                    {
+                        batch.count(&shape.bbox);
                     } else {
-                        batch.conflicts(&prim)
-                    };
-                    if matches!(why, Some(0 | 1)) {
-                        // Its texture's memory is in the way: what it
-                        // samples may not be.
-                        let words = (&prims[at..]).try_into().expect("PRIM_WORDS words");
-                        prim.reads = prim.reads.and_then(|whole| prims::sampled(c, vertices, words, &whole));
-                        why = batch.conflicts(&prim);
-                    }
-                    if let Some(why) = why {
-                        self.ended[why] += 1;
-                        batch.flush(&mut dispatches, &mut data, &mut self.batches);
-                    }
-                    if batch.count == 0 {
-                        batch.first = (at / PRIM_WORDS) as u32;
+                        let mut p = prims::memory(*kind, c, vertices, &shape);
+                        prim = p.prim;
+                        let mut why = if batch.count == BATCH {
+                            Some(3)
+                        } else {
+                            batch.conflicts(&p)
+                        };
+                        let mut whole = true;
+                        if matches!(why, Some(0 | 1)) {
+                            // Its texture's memory is in the way: what it
+                            // samples may not be.
+                            p.reads = p.reads.and_then(|r| prims::sampled(c, vertices, &shape, &r));
+                            whole = false;
+                            why = batch.conflicts(&p);
+                        }
+                        if let Some(why) = why {
+                            self.ended[why] += 1;
+                            batch.flush(&mut dispatches, &mut data, &mut self.batches);
+                        }
+                        if batch.count == 0 {
+                            batch.first = (prims.len() / HEAD_WORDS) as u32;
+                        }
+                        batch.add(&p);
+                        if whole {
+                            let reads = if p.touches_itself() {
+                                prims::harmless(c, &shape).map(Reads::Itself)
+                            } else {
+                                Some(Reads::Apart)
+                            };
+                            if let Some(reads) = reads {
+                                batch.seen.add(&p.bbox, reads);
+                            }
+                        }
                     }
                     // Register sets after the primitives, each stored once
                     // while consecutive primitives share it (compared only
                     // when the context or PRIM changed); its index above the
                     // kind's two bits.
-                    let key = (*regs, self.clut_slot, prim.prim);
-                    if last_set != Some(key) {
-                        let mut set = *c.regs();
-                        set[0] = prim.prim;
+                    if last_prim != Some(prim) {
+                        let set = c.set(prim);
                         if sets.len() < REG_WORDS || sets[sets.len() - REG_WORDS..] != set {
                             sets.extend_from_slice(&set);
                         }
-                        last_set = Some(key);
+                        last_prim = Some(prim);
                     }
-                    prims[at] |= ((sets.len() / REG_WORDS - 1) as u32) << 2;
-                    batch.add(&prim);
+                    prims.extend_from_slice(&shape.head((sets.len() / REG_WORDS - 1) as u32, used as u32));
+                    used += shape.len;
                     self.primitives += 1;
                 }
                 Command::Pixels {
@@ -430,19 +492,41 @@ impl GpuGs {
                 }
             }
         }
-        batch.flush(&mut dispatches, &mut data, &mut self.batches);
+        (self.prims, self.sets, self.data, self.dispatches) = (prims, sets, data, dispatches);
+        self.bodies = bodies;
+        self.open = Open {
+            batch,
+            context,
+            last_prim,
+            bodies: used,
+        };
+    }
+
+    /// Draws what `feed` took since the last time.
+    pub fn finish(&mut self) {
+        let mut prims = std::mem::take(&mut self.prims);
+        let mut data = std::mem::take(&mut self.data);
+        let mut dispatches = std::mem::take(&mut self.dispatches);
+        let mut open = std::mem::take(&mut self.open);
+        open.batch.flush(&mut dispatches, &mut data, &mut self.batches);
         if !dispatches.is_empty() {
             // The register sets go after the primitives (draws find them
             // from job.b.x).
             let first_set = prims.len() as u32;
-            prims.extend_from_slice(&sets);
-            self.run(&prims, &data, &dispatches, first_set);
+            prims.extend_from_slice(&self.sets);
+            let bodies = std::mem::take(&mut self.bodies);
+            self.run(&prims, &bodies[..open.bodies], &data, &dispatches, first_set);
+            self.bodies = bodies;
         }
-        (self.prims, self.sets, self.data, self.dispatches) = (prims, sets, data, dispatches);
+        prims.clear();
+        data.clear();
+        dispatches.clear();
+        self.sets.clear();
+        (self.prims, self.data, self.dispatches) = (prims, data, dispatches);
     }
 
     /// Encodes and submits dispatches, with their primitives and data.
-    fn run(&mut self, prims: &[u32], data: &[u32], dispatches: &[Dispatch], first_set: u32) {
+    fn run(&mut self, prims: &[u32], bodies: &[u32], data: &[u32], dispatches: &[Dispatch], first_set: u32) {
         let stride = JOB_STRIDE as usize / 4;
         let mut jobs = std::mem::take(&mut self.jobs);
         jobs.clear();
@@ -457,13 +541,19 @@ impl GpuGs {
         let prims_buffer = self.upload(0, "prims", storage, prims);
         let data_buffer = self.upload(1, "data", storage, data);
         let jobs_buffer = self.upload(2, "jobs", wgpu::BufferUsages::UNIFORM, &jobs);
-        let bind = self.bind_group(&prims_buffer, &jobs_buffer, &data_buffer);
+        let bodies_buffer = self.upload(3, "bodies", storage, bodies);
+        let bind = self.bind_group(&prims_buffer, &bodies_buffer, &jobs_buffer, &data_buffer);
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("gs") });
         self.write(
             &mut encoder,
-            &[(&prims_buffer, prims), (&data_buffer, data), (&jobs_buffer, &jobs)],
+            &[
+                (&prims_buffer, prims),
+                (&bodies_buffer, bodies),
+                (&data_buffer, data),
+                (&jobs_buffer, &jobs),
+            ],
         );
         self.jobs = jobs;
         {
@@ -527,7 +617,13 @@ impl GpuGs {
         self.staging.used = Some(staging);
     }
 
-    fn bind_group(&self, prims: &wgpu::Buffer, jobs: &wgpu::Buffer, data: &wgpu::Buffer) -> wgpu::BindGroup {
+    fn bind_group(
+        &self,
+        prims: &wgpu::Buffer,
+        bodies: &wgpu::Buffer,
+        jobs: &wgpu::Buffer,
+        data: &wgpu::Buffer,
+    ) -> wgpu::BindGroup {
         self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("gs"),
             layout: &self.layout,
@@ -563,6 +659,10 @@ impl GpuGs {
                 wgpu::BindGroupEntry {
                     binding: 6,
                     resource: self.snap.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: bodies.as_entire_binding(),
                 },
             ],
         })
@@ -621,7 +721,7 @@ impl GpuGs {
             contents: &jobs,
             usage: wgpu::BufferUsages::UNIFORM,
         });
-        let bind = self.bind_group(&empty("prims"), &jobs, &empty("data"));
+        let bind = self.bind_group(&empty("prims"), &empty("bodies"), &jobs, &empty("data"));
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("display") });
@@ -681,7 +781,31 @@ impl GpuGs {
     /// when called (later commands do not change them), ready when the
     /// future is (natively, at once).
     pub fn read_state(&self) -> impl std::future::Future<Output = (Vec<u32>, Vec<u32>)> + 'static {
-        let words = VRAM_WORDS + 256;
+        let cluts = u64::from(self.clut_slot) * 256 * 4;
+        let read = self.copy_out(&[(&self.vram, 0, VRAM_WORDS), (&self.cluts, cluts, 256)]);
+        async move {
+            let mut out = read.await;
+            let clut = out.split_off(VRAM_WORDS as usize);
+            (out, clut)
+        }
+    }
+
+    /// `words` words of the GS memory from `first` on, as `read_state`.
+    pub fn read_memory(&self, first: u32, words: u32) -> impl std::future::Future<Output = Vec<u32>> + 'static {
+        self.copy_out(&[(&self.vram, u64::from(first) * 4, u64::from(words))])
+    }
+
+    /// An empty submission: Firefox looks whether the GPU is done with what
+    /// it was given when more comes, else every now and then only (a
+    /// readback alone took 50 ms).
+    pub fn poke(&self) {
+        self.queue.submit([]);
+    }
+
+    /// Parts of buffers (from which byte, how many words) one after another,
+    /// copied when called.
+    fn copy_out(&self, parts: &[(&wgpu::Buffer, u64, u64)]) -> impl std::future::Future<Output = Vec<u32>> + use<> {
+        let words: u64 = parts.iter().map(|p| p.2).sum();
         let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("state"),
             size: words * 4,
@@ -689,14 +813,11 @@ impl GpuGs {
             mapped_at_creation: false,
         });
         let mut encoder = self.device.create_command_encoder(&Default::default());
-        encoder.copy_buffer_to_buffer(&self.vram, 0, &staging, 0, VRAM_WORDS * 4);
-        encoder.copy_buffer_to_buffer(
-            &self.cluts,
-            u64::from(self.clut_slot) * 256 * 4,
-            &staging,
-            VRAM_WORDS * 4,
-            256 * 4,
-        );
+        let mut at = 0;
+        for &(buffer, from, n) in parts {
+            encoder.copy_buffer_to_buffer(buffer, from, &staging, at, n * 4);
+            at += n * 4;
+        }
         self.queue.submit([encoder.finish()]);
         let mapped = Mapped::default();
         let signal = mapped.0.clone();
@@ -711,13 +832,12 @@ impl GpuGs {
         let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
         async move {
             let ok = mapped.await;
-            let mut out = match staging.slice(..).get_mapped_range() {
+            let out = match staging.slice(..).get_mapped_range() {
                 Ok(view) if ok => view.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect(),
                 _ => vec![0; words as usize],
             };
             staging.unmap();
-            let clut = out.split_off(VRAM_WORDS as usize);
-            (out, clut)
+            out
         }
     }
 
@@ -747,6 +867,12 @@ impl GpuGs {
         self.queue
             .write_buffer(&self.cluts, 0, &bytes(&clut[..clut.len().min(256)]));
         self.queue.submit([]);
+    }
+
+    /// Waits for the card to have done all it was given (natively).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn wait(&self) {
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
     }
 
     /// Copies `words` 32-bit words of a buffer back (native: blocking).
@@ -842,7 +968,7 @@ impl std::future::Future for Mapped {
 struct Batch {
     first: u32,
     count: usize,
-    area: Option<[i32; 4]>,
+    tiles: Tiles,
     /// The memory it draws into, by layout, and reads.
     writes: Vec<Written>,
     reads: Vec<Read>,
@@ -851,6 +977,77 @@ struct Batch {
     /// What its primitives read of the snapshot: GS memory copied before
     /// the draw.
     snapshot: Pages,
+    /// Where the current registers' draws went already.
+    seen: Seen,
+}
+
+/// How a batch's draws of the current registers read their texture.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reads {
+    /// None of its pages are drawn into.
+    Apart,
+    /// Some are, harmlessly: these bytes, through this layout when each
+    /// pixel reads its own word (`prims::harmless`).
+    Itself((u8, Option<u32>)),
+}
+
+/// Where a batch has draws of the current registers that read all of their
+/// texture, all in the same way: cells of 64×32 pixels, the smallest page. A
+/// later one with the same registers that reads so too, within those, writes
+/// and reads nothing the batch does not already: it cannot conflict with it
+/// (what came between would have ended the batch, conflicting with those
+/// before).
+struct Seen {
+    reads: Reads,
+    /// The cells' rows, a bit a column (the GS draws within 2048 pixels).
+    rows: [u32; 64],
+    any: bool,
+}
+
+impl Default for Seen {
+    fn default() -> Self {
+        Self {
+            reads: Reads::Apart,
+            rows: [0; 64],
+            any: false,
+        }
+    }
+}
+
+impl Seen {
+    /// A covered area's rows of cells, and its columns' bits.
+    fn cells(bbox: &[i32; 4]) -> (std::ops::RangeInclusive<usize>, u32) {
+        let [x0, y0, x1, y1] = *bbox;
+        let (first, last) = (x0 as u32 >> 6 & 31, (x1 - 1) as u32 >> 6 & 31);
+        let columns = (u32::MAX << first) & (u32::MAX >> (31 - last));
+        ((y0 as usize >> 5 & 63)..=((y1 - 1) as usize >> 5 & 63), columns)
+    }
+
+    fn has(&self, bbox: &[i32; 4]) -> bool {
+        if !self.any {
+            return false;
+        }
+        let (rows, columns) = Self::cells(bbox);
+        self.rows[rows].iter().all(|r| r & columns == columns)
+    }
+
+    fn add(&mut self, bbox: &[i32; 4], reads: Reads) {
+        if self.any && self.reads != reads {
+            return;
+        }
+        self.reads = reads;
+        let (rows, columns) = Self::cells(bbox);
+        for r in &mut self.rows[rows] {
+            *r |= columns;
+        }
+        self.any = true;
+    }
+
+    fn clear(&mut self) {
+        if self.any {
+            *self = Self::default();
+        }
+    }
 }
 
 impl Batch {
@@ -884,20 +1081,17 @@ impl Batch {
         self.writes.iter().any(|w| w.pages.overlaps(pages))
     }
 
-    fn add(&mut self, p: &Prim) {
+    /// A primitive more, over `bbox`.
+    fn count(&mut self, bbox: &[i32; 4]) {
+        self.tiles.add(bbox, self.count);
         self.count += 1;
+    }
+
+    fn add(&mut self, p: &Prim) {
+        self.count(&p.bbox);
         if let (true, Some(r)) = (p.prim & prims::PRIM_SNAPSHOT != 0, &p.reads) {
             self.snapshot.join(&r.pages);
         }
-        self.area = Some(match self.area {
-            None => p.bbox,
-            Some(a) => [
-                a[0].min(p.bbox[0]),
-                a[1].min(p.bbox[1]),
-                a[2].max(p.bbox[2]),
-                a[3].max(p.bbox[3]),
-            ],
-        });
         for w in p.writes.iter().flatten() {
             match self
                 .writes
@@ -944,20 +1138,67 @@ impl Batch {
                 groups: (4, 1),
             });
         }
-        if let (true, Some(area)) = (self.count > 0, self.area) {
+        let mut tiles = std::mem::take(&mut self.tiles);
+        if self.count > 0 {
             let mut job = Job::default();
-            job.words[..4].copy_from_slice(&[self.first, self.count as u32, area[0] as u32, area[1] as u32]);
+            job.words[..3].copy_from_slice(&[self.first, self.count as u32, data.len() as u32]);
+            let count = tiles.drain(data);
             dispatches.push(Dispatch {
                 kernel: Kernel::Draw,
                 job,
-                groups: (
-                    ((area[2] - area[0]) as u32).div_ceil(8),
-                    ((area[3] - area[1]) as u32).div_ceil(8),
-                ),
+                // The groups of 8×8 pixels in a tile, and the tiles.
+                groups: (32, count),
             });
             *batches += 1;
         }
-        *self = Batch::default();
+        *self = Batch {
+            tiles,
+            ..Default::default()
+        };
+    }
+}
+
+/// The tiles of 64×32 pixels a batch draws in, each with which of the batch's
+/// primitives meet it, by runs of 32 (a bit each, `BATCH` / 32 of them): the
+/// card looks at no others. (Every group of pixels in the area a batch covers
+/// looking at all of its primitives was most of the card's work.)
+#[derive(Default)]
+struct Tiles {
+    /// Each tile's runs, `Seen`'s rows of columns; empty until one is used.
+    runs: Vec<u32>,
+    /// Those with any.
+    used: Vec<u32>,
+}
+
+impl Tiles {
+    /// The batch's primitive `n` covers `bbox`.
+    fn add(&mut self, bbox: &[i32; 4], n: usize) {
+        if self.runs.is_empty() {
+            self.runs.resize(64 * 32, 0);
+        }
+        let [x0, y0, x1, y1] = bbox.map(|v| v as usize);
+        let bit = 1 << (n / 32);
+        for row in y0 >> 5..=(y1 - 1) >> 5 {
+            for column in x0 >> 6..=(x1 - 1) >> 6 {
+                let tile = (row & 63) << 5 | (column & 31);
+                let runs = &mut self.runs[tile];
+                if *runs == 0 {
+                    self.used.push(tile as u32);
+                }
+                *runs |= bit;
+            }
+        }
+    }
+
+    /// Writes them for the card, two words each (the tile, its runs), and
+    /// forgets them: how many.
+    fn drain(&mut self, data: &mut Vec<u32>) -> u32 {
+        for &tile in &self.used {
+            data.extend([tile, std::mem::take(&mut self.runs[tile as usize])]);
+        }
+        let count = self.used.len();
+        self.used.clear();
+        count as u32
     }
 }
 

@@ -266,16 +266,31 @@ pub struct Bus {
     #[serde(skip)]
     pub tag_watch: Option<TagWatch>,
     /// With the GS elsewhere: draws what the GIF forwards so far, then
-    /// copies the GS memory (false: it could not), waiting for it.
+    /// copies the GS memory asked for (false: it could not), waiting for it.
     #[serde(skip)]
     pub fetch_vram: Option<FetchVram>,
-    /// The copy the last readback took (see `readback`).
+    /// The copy the last readback took, and which words of it (see
+    /// `readback`).
     #[serde(skip)]
-    vram_copy: Option<crate::gs::mem::Memory>,
+    vram_copy: Option<(crate::gs::mem::Memory, std::ops::Range<u32>)>,
+    /// Times to send what there is to draw before the frame's end, and the
+    /// cycles since the last (see `draw_ahead`).
+    #[serde(skip)]
+    ahead: (u32, u64),
 }
 
-/// See `Bus::fetch_vram`: the GIF, the GS (its display registers), the copy.
-pub type FetchVram = Box<dyn FnMut(&mut Gif, &Gs, &mut [u32]) -> bool>;
+/// Words of GS memory copied for a few small readbacks, at most, rather than
+/// all of it.
+const FEW: u32 = 1 << 17;
+
+/// How many times what a game draws is sent early after a readback: a few
+/// frames' worth.
+const AHEAD: u32 = 100;
+
+/// See `Bus::fetch_vram`: the GIF, the GS (its display registers), the first
+/// word asked for, where to copy it and those after (none: only draws, and
+/// is not waited for).
+pub type FetchVram = Box<dyn FnMut(&mut Gif, &Gs, u32, &mut [u32]) -> bool>;
 
 /// What a save state keeps since format 16 of what may be under way
 /// between two frames, which earlier ones left out: a machine given the
@@ -391,6 +406,7 @@ impl Bus {
             store_pc: 0,
             fetch_vram: None,
             vram_copy: None,
+            ahead: (0, 0),
             value_watch: None,
             path3_seen: false,
             signal_late: 0,
@@ -773,7 +789,6 @@ impl Bus {
             }
             // VIF1's FIFO towards the EE: a readback's data (`Gs::local_to_host`).
             0x1000_5000..0x1000_5010 if width == 16 => {
-                self.sync_vu1(Why::Gs);
                 self.readback();
                 self.gs.read_download().unwrap_or(0)
             }
@@ -1552,7 +1567,6 @@ impl Bus {
         // the GPU's rendering without `fetch_vram`) memory stays as it was:
         // the console's transfer would wait for data that never comes.
         if ch == 1 && self.reg(base) & 1 == 0 {
-            self.sync_vu1(Why::Gs);
             self.readback();
             let (mut madr, qwc) = (self.reg(base + MADR), self.qwc(base));
             let pc = std::mem::replace(&mut self.store_pc, 0xDA00_0001);
@@ -1954,25 +1968,77 @@ impl Bus {
         self.gs.privileged.imr & MASKED == MASKED
     }
 
+    /// In a game that reads GS memory back, what it draws is sent as the frame
+    /// goes, not when it asks for the memory: VU1, the GS's worker and the
+    /// GPU then work beside the EE, and are nearly done by then (they took
+    /// half of SSX's frames after it asked). Changes nothing the EE sees.
+    pub(crate) fn draw_ahead(&mut self, cycles: u64) {
+        /// About a twentieth of a frame.
+        const EVERY: u64 = 1 << 18;
+        if self.ahead.0 == 0 {
+            return;
+        }
+        self.ahead.1 += cycles;
+        if self.ahead.1 < EVERY {
+            return;
+        }
+        self.ahead = (self.ahead.0 - 1, 0);
+        self.draw_now();
+    }
+
+    /// What VU1 and the GIF got so far goes to the GS's worker, if any.
+    fn draw_now(&mut self) {
+        if let Some(fetch) = self.fetch_vram.as_mut()
+            && self.vu1q.place(&mut self.gif)
+        {
+            fetch(&mut self.gif, &self.gs, 0, &mut []);
+        }
+    }
+
     /// The data of a local to host transfer, before it is read, when the GS
     /// memory is the GPU's: from the copy the last readback took, or a new
     /// one when something may have written GS memory since (a game reads
-    /// its picture back in strips, a transfer each).
+    /// its picture back in strips, a transfer each). First only the pages
+    /// the transfer reads, if it is small (SSX looks each frame whether the
+    /// sun shows, 16×8 pixels of the depth buffer,
+    /// or two places), and those between it and the ones before; all of the
+    /// memory once that is much.
     fn readback(&mut self) {
+        // The GS's worker draws what VU1 makes while VU1 is waited for.
+        if self.vu1q.pending() {
+            self.draw_now();
+        }
+        self.sync_vu1(Why::Gs);
         if !self.gs.download_wanted() {
             return;
         }
-        if let Some(fetch) = self.fetch_vram.as_mut()
-            && !(self.gif.memory_unchanged && self.vram_copy.is_some())
-        {
-            let copy = self.vram_copy.get_or_insert_with(Default::default);
-            if fetch(&mut self.gif, &self.gs, &mut copy.words) {
-                self.gif.memory_unchanged = true;
-            } else {
-                self.vram_copy = None;
+        if let Some(fetch) = self.fetch_vram.as_mut() {
+            let mut wanted = self.gs.download_words();
+            let (copy, held) = self.vram_copy.get_or_insert_with(Default::default);
+            if !self.gif.memory_unchanged {
+                *held = 0..0;
+            }
+            if wanted.start < held.start || wanted.end > held.end {
+                if held.end > 0 {
+                    let both = wanted.start.min(held.start)..wanted.end.max(held.end);
+                    // The second or third small one, or strips of a picture.
+                    wanted = if both.end - both.start <= FEW {
+                        both
+                    } else {
+                        0..crate::gs::mem::WORDS
+                    };
+                }
+                let to = &mut copy.words[wanted.start as usize..wanted.end as usize];
+                self.ahead.0 = AHEAD;
+                if fetch(&mut self.gif, &self.gs, wanted.start, to) {
+                    self.gif.memory_unchanged = true;
+                    *held = wanted;
+                } else {
+                    self.vram_copy = None;
+                }
             }
         }
-        self.gs.serve_download(self.vram_copy.as_ref());
+        self.gs.serve_download(self.vram_copy.as_ref().map(|c| &c.0));
     }
 
     /// Runs VU1's queued work (see `vu1q`): before anything reads or
@@ -2094,7 +2160,8 @@ mod tests {
 
     /// A readback with the GS elsewhere (`fetch_vram`): the data comes from
     /// a copy of its memory, taken again only once something else was sent
-    /// there (Going Commando's menu reads its picture back in 52 strips).
+    /// there (Going Commando's menu reads its picture back in 52 strips), or
+    /// for what a small one left out.
     #[test]
     fn readback_from_the_gs_elsewhere() {
         use crate::gs::{mem::psm, reg};
@@ -2102,16 +2169,22 @@ mod tests {
         let mut bus = Bus::new(&[]);
         bus.gs.rendering = crate::gs::Rendering::Record;
         bus.gif.set_forward(true);
-        let fetches = Rc::new(RefCell::new(0));
+        let fetches = Rc::new(RefCell::new(Vec::new()));
         let count = fetches.clone();
         let mut there = (Gif::default(), Gs::default());
-        bus.fetch_vram = Some(Box::new(move |gif, _, to| {
+        bus.fetch_vram = Some(Box::new(move |gif, _, first, to| {
             let mut stream = Vec::new();
             gif.forward_to(&mut stream);
-            crate::vu1q::replay_forwarded(&stream, &mut there.0, &mut there.1, &mut |_, _| Err("no VU1".into()))
-                .expect("a stream");
-            to.copy_from_slice(&there.1.mem.words);
-            *count.borrow_mut() += 1;
+            crate::vu1q::replay_forwarded(
+                &stream,
+                &mut there.0,
+                &mut there.1,
+                &mut |_, _| Err("no VU1".into()),
+                &mut |_| {},
+            )
+            .expect("a stream");
+            to.copy_from_slice(&there.1.mem.words[first as usize..][..to.len()]);
+            count.borrow_mut().push((first, to.len()));
             true
         }));
         let registers = |bus: &mut Bus, regs: &[(u8, u64)]| {
@@ -2137,12 +2210,12 @@ mod tests {
             bus.gif.write(2, 2 << 58 | 1 << 15 | 1, &mut bus.gs);
             bus.gif.write(2, data, &mut bus.gs);
         };
-        let back = |bus: &mut Bus, x: u64| {
+        let back = |bus: &mut Bus, x: u64, y: u64| {
             registers(
                 bus,
                 &[
                     (reg::BITBLTBUF, 1 << 16 | u64::from(psm::CT32) << 24),
-                    (reg::TRXPOS, x | 3 << 16),
+                    (reg::TRXPOS, x | y << 16),
                     (reg::TRXREG, 4 | 1 << 32),
                     (reg::TRXDIR, 1),
                 ],
@@ -2154,12 +2227,20 @@ mod tests {
             bus.read128(0x1000)
         };
         upload(&mut bus, data);
-        assert_eq!(back(&mut bus, 2), data);
-        assert_eq!(back(&mut bus, 4), data >> 64);
-        assert_eq!(*fetches.borrow(), 1);
+        assert_eq!(back(&mut bus, 2, 3), data);
+        assert_eq!(back(&mut bus, 4, 3), data >> 64);
+        assert_eq!(*fetches.borrow(), [(0, 2048)]);
         upload(&mut bus, !data);
-        assert_eq!(back(&mut bus, 2), !data);
-        assert_eq!(*fetches.borrow(), 2);
+        assert_eq!(back(&mut bus, 2, 3), !data);
+        assert_eq!(*fetches.borrow(), [(0, 2048); 2]);
+        // The next page: both then; far from there, all of the memory.
+        let all = crate::gs::mem::WORDS as usize;
+        assert_eq!(back(&mut bus, 2, 35), 0);
+        assert_eq!(back(&mut bus, 2, 3), !data);
+        assert_eq!(back(&mut bus, 1002, 2000), 0);
+        assert_eq!(back(&mut bus, 2, 67), 0);
+        assert_eq!(back(&mut bus, 2, 3), !data);
+        assert_eq!(*fetches.borrow(), [(0, 2048), (0, 2048), (0, 4096), (0, all)]);
     }
 
     /// PAL timing once the game sets the CRTC's SYNCV for it (625

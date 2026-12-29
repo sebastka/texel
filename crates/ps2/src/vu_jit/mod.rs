@@ -92,6 +92,13 @@ struct Program {
     generation: u64,
 }
 
+impl Program {
+    /// Whether micro memory has the instructions it was compiled from.
+    fn is_in(&self, micro: &[u8]) -> bool {
+        self.words.iter().all(|&(at, w)| word(micro, at) == w)
+    }
+}
+
 /// Entries a program is recompiled with, at most: jump tables have more
 /// than 16 (Midnight Club 3's VU1 renderer: past 16, two of its targets
 /// stopped it for the interpreter, which ran the rest, 2.5% of VU1's time).
@@ -161,7 +168,7 @@ impl VuJit {
             if p.generation == generation {
                 return true;
             }
-            let same = p.words.iter().all(|&(at, w)| word(&vu.micro, at) == w);
+            let same = p.is_in(&vu.micro);
             if same {
                 p.generation = generation;
             }
@@ -216,8 +223,25 @@ impl VuJit {
         // Stopped where no block starts (a jump through a register,
         // to a PC found at run time): compiled again with a block
         // there, for the next run.
-        let p = &programs[0];
         let at = vu.pc;
+        if !programs[0].starts.contains(&at)
+            && let Some(k) = programs
+                .iter()
+                .position(|p| p.starts.contains(&at) && p.is_in(&vu.micro))
+        {
+            // Another version has it: that one, next time. (A game changing
+            // some of its microcode in the middle of a frame, back at the
+            // next one's start: the program compiled before the change, with
+            // nothing of what changes, went on after it, was compiled again
+            // with what changed, so fitted no more the next frame, and was
+            // compiled from nothing, a jump at a time: 30 times a frame in
+            // True Crime.)
+            let mut p = programs.remove(k);
+            p.generation = vu.micro_gen;
+            programs.insert(0, p);
+            return Ran::Stopped;
+        }
+        let p = &programs[0];
         if !p.starts.contains(&at) && p.entries.len() < ENTRIES {
             let mut entries = p.entries.clone();
             entries.push(at);

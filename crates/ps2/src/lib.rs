@@ -571,6 +571,7 @@ impl Ps2 {
             }
             let reply = self.iop_receive();
             self.bus.sif.take(reply);
+            self.bus.draw_ahead(u64::from(slices) * SLICE);
         }
         self.ee.settle(&mut self.bus);
         // The last epoch's exchange, for the IOP's side.

@@ -23,6 +23,8 @@ export class GsClient {
   readonly renderer: string;
   /** The GPU's counts after the last frame shown (see `GsWorker.gpuStats`). */
   stats: number[] | null = null;
+  /** How long the GS worker had been busy at that frame (ms). */
+  busyMs = 0;
   /** Called with the GS worker's errors. */
   onError: (message: string) => void = (m) => console.error("The GS worker failed:", m);
   private ahead = 0;
@@ -94,20 +96,21 @@ export class GsClient {
     });
   }
 
-  /** GS memory after everything sent so far, waiting for it (a game reads
-   * it back in the middle of a frame); null when it cannot be had. Valid
-   * until the next call: the core copies it at once. */
-  fetch(): Uint8Array | null {
+  /** `words` words of GS memory from `first` on, after everything sent so
+   * far, waiting for them (a game reads it back in the middle of a frame);
+   * null when they cannot be had. Valid until the next call: the core
+   * copies them at once. */
+  fetch(first: number, words: number): Uint8Array | null {
     if (this.fetchLost) return null;
     this.shared ??= new SharedArrayBuffer(8 + GS_MEMORY_BYTES);
     const flag = new Int32Array(this.shared, 0, 1);
     Atomics.store(flag, 0, 0);
     const started = performance.now();
-    this.worker.postMessage({ type: "fetch", shared: this.shared } satisfies ToGs);
+    this.worker.postMessage({ type: "fetch", shared: this.shared, first, words } satisfies ToGs);
     Atomics.wait(flag, 0, 0, FETCH_MS);
     this.fetches++;
     this.fetchMs += performance.now() - started;
-    if (Atomics.load(flag, 0) === 1) return new Uint8Array(this.shared, 8);
+    if (Atomics.load(flag, 0) === 1) return new Uint8Array(this.shared, 8, 4 * words);
     this.fetchLost = true;
     this.onError("the GS worker did not give its memory back: what the game reads from it will be missing");
     return null;
@@ -155,6 +158,7 @@ export class GsClient {
       case "presented":
         this.ahead = Math.max(0, this.ahead - 1);
         if (m.stats) this.stats = m.stats;
+        this.busyMs = m.busyMs;
         this.tellCaughtUp();
         break;
       case "drawn":

@@ -211,3 +211,66 @@ fn entries_found_at_run_time_start_blocks() {
     v.validate_all(&with.module).expect("valid");
     assert_eq!(with.words.len(), prog.len());
 }
+
+/// A game that changes part of its microcode in the middle of a frame, and
+/// back at the next one's start: once each version was compiled with the
+/// jumps it takes, nothing is compiled any more.
+#[test]
+fn versions_with_the_jumps_they_take() {
+    use super::{Program, Ran, VuBackend, VuJit};
+    use crate::{gif::Gif, gs::Gs, vu::Vu};
+
+    /// Its programs all stop at the PC in VI1.
+    struct Stops(u32);
+    impl VuBackend for Stops {
+        fn install(&mut self, _: &[u8]) -> Option<u32> {
+            self.0 += 1;
+            Some(self.0)
+        }
+        fn release(&mut self, _: u32) {}
+        fn call(&mut self, _: u32, vu: &mut Vu, _: &mut Gif, _: &mut Gs) -> u32 {
+            vu.pc = u32::from(vu.vi[1]);
+            1
+        }
+        fn helper_index(&self) -> u32 {
+            7
+        }
+        fn quotient_index(&self) -> u32 {
+            8
+        }
+    }
+
+    // JR VI1, and code at 10 and at 100: what changes.
+    let mut prog = vec![(NOP | E, LNOP); 128];
+    prog[0] = (NOP, 0x24 << 25 | 1 << 11);
+    let first = micro(&prog);
+    prog[100] = (up(0x28) | E, LNOP);
+    let second = micro(&prog);
+
+    let (mut vu, mut gif, mut gs) = (Vu::new(1), Gif::default(), Gs::default());
+    let mut jit = VuJit::new(Box::new(Stops(0)));
+    let mut compiled = Vec::new();
+    for _ in 0..6 {
+        for (code, jumps) in [(&first, [10, 20]), (&second, [10, 100])] {
+            vu.micro.copy_from_slice(code);
+            vu.micro_gen += 1;
+            for _ in 0..4 {
+                for to in jumps {
+                    vu.pc = 0;
+                    vu.vi[1] = to;
+                    if !jit.find(0, &vu) {
+                        assert!(jit.compile(0, &vu));
+                    }
+                    let has = |p: &Program| p.starts.contains(&u32::from(to));
+                    if !has(&jit.starts[0].programs[0]) {
+                        assert_eq!(jit.call(0, &mut vu, &mut gif, &mut gs), Ran::Stopped);
+                        let p = &jit.starts[0].programs[0];
+                        assert!(has(p) && p.is_in(&vu.micro));
+                    }
+                }
+            }
+        }
+        compiled.push(jit.stats.compiled);
+    }
+    assert_eq!(compiled[1..], [compiled[1]; 5], "{compiled:?}");
+}

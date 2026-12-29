@@ -32,10 +32,11 @@ const Z16S: u32 = 0x3Au;
 // GS memory as the batch began (see prims.rs's `feedback`): what textures
 // are read from while `from_snapshot`.
 @group(0) @binding(6) var<storage, read_write> snap: array<u32>;
+@group(0) @binding(7) var<storage, read> bodies: array<u32>;
 var<private> from_snapshot: bool = false;
 
 struct Job {
-    // Draw: first primitive, count, origin of the dispatch's area; where
+    // Draw: first primitive, count, its tiles' first word in `data`; where
     // the register sets start (b.x).
     // Pixels: offset in `data`, count, rectangle.
     a: vec4<u32>,
@@ -203,21 +204,27 @@ fn field(v: u32, lo: u32, n: u32) -> u32 {
 
 // --- Primitives ---------------------------------------------------------------
 //
-// A primitive is PRIM_WORDS words (see prims.rs, which writes them):
+// A primitive has a head of HEAD_WORDS words in `prims` (see prims.rs, which
+// writes them; short, for `draw` to look through a batch's):
 //   0      kind (0 rectangle, 1 triangle, 2 line) in bits 0-1; its register
 //          set's index from bit 2
-//   1-4    bounding box: x0, y0, x1, y1 (end excluded)
-//   5-13   triangles: edge values at (x0, y0), steps per pixel and per row
+//   1-2    bounding box: x0 and y0, x1 and y1 (end excluded), 16 bits each
+//   3      where its body starts in `bodies`
+// Its body is as long as it needs:
+//   0      flat color
+//   then   the attributes its registers use (where, the register set's
+//          REG_LAYOUT says), as planes: value at (x0, y0), per pixel, per
+//          row; of z, r g b a, s t q or u v, fog
+//   last   triangles: 3 edge values at (x0, y0), 3 steps per pixel, 3 per row
 //          lines: x0, y0, x1, y1 (i32, 1/16 pixels), steps (i32)
-//   14-46  attribute planes, 11 × (value at (x0, y0), per pixel, per row):
-//          z, r, g, b, a, s, t, q, u, v, fog
-//   47     flat color
-// A register set is REG_WORDS words, after the primitives (from job.b.x in
-// a draw), shared by consecutive primitives:
+// A register set is REG_WORDS words, after the heads (from job.b.x in a
+// draw), shared by consecutive primitives:
 //   0-15   registers (see REG_*)
 //   16-21  mipmap levels 1 to 6: base pointer, buffer width from bit 14
+//   22     where bodies have z, r, s or u, fog and what follows them: six
+//          bits each, 0 when the registers do not use it
 
-const PRIM_WORDS: u32 = 48u;
+const HEAD_WORDS: u32 = 4u;
 const REG_WORDS: u32 = 24u;
 const MIPS: u32 = 16u;
 const REG_PRIM: u32 = 0u;
@@ -236,17 +243,18 @@ const REG_TA1: u32 = 12u;
 const REG_FOGCOL: u32 = 13u;
 const REG_FLAGS: u32 = 14u;  // bit 0: FBA, bit 1: COLCLAMP; TEX1: 2-4 MXL, 8 LCM, 9-10 L, 11 MMAG, 12-14 MMIN, 16-27 K
 const REG_CLUT: u32 = 15u;   // the CLUT slot
+const REG_LAYOUT: u32 = 22u;
 
-fn pw(p: u32, i: u32) -> u32 { return prims[p * PRIM_WORDS + i]; }
-fn pf(p: u32, i: u32) -> f32 { return bitcast<f32>(prims[p * PRIM_WORDS + i]); }
-fn pi(p: u32, i: u32) -> i32 { return bitcast<i32>(prims[p * PRIM_WORDS + i]); }
+fn head(p: u32, i: u32) -> u32 { return prims[p * HEAD_WORDS + i]; }
+fn bi(at: u32) -> i32 { return bitcast<i32>(bodies[at]); }
+fn bf(at: u32) -> f32 { return bitcast<f32>(bodies[at]); }
 /// Word `i` of primitive `p`'s register set.
-fn rw(p: u32, i: u32) -> u32 { return prims[job.b.x + (prims[p * PRIM_WORDS] >> 2u) * REG_WORDS + i]; }
+fn rw(p: u32, i: u32) -> u32 { return prims[job.b.x + (head(p, 0u) >> 2u) * REG_WORDS + i]; }
 
-/// Attribute `k` at pixel offset (i, j) from the bounding box's corner.
-fn plane(p: u32, k: u32, i: f32, j: f32) -> f32 {
-    let at = 14u + k * 3u;
-    return pf(p, at) + pf(p, at + 1u) * i + pf(p, at + 2u) * j;
+/// The attribute whose plane is at `at`, at pixel offset (i, j) from the
+/// bounding box's corner.
+fn plane(at: u32, i: f32, j: f32) -> f32 {
+    return bf(at) + bf(at + 1u) * i + bf(at + 2u) * j;
 }
 
 /// floor((a * steps + (b - a) * n) / (16 * steps)): a line's pixel n.
@@ -257,30 +265,17 @@ fn line_at(a: i32, b: i32, n: i32, steps: i32) -> i32 {
     return select((num - den + 1) / den, num / den, num >= 0);
 }
 
-/// Whether primitive `p` covers pixel (x, y); for lines, the position
-/// along them (in the planes' i), else -1.
-fn cover(p: u32, x: i32, y: i32) -> vec2<f32> {
-    let kind = pw(p, 0u) & 3u;
-    let i = x - pi(p, 1u);
-    let j = y - pi(p, 2u);
-    if (kind == 0u) {
-        return vec2<f32>(1.0, 0.0);
-    }
-    if (kind == 1u) {
-        for (var k = 0u; k < 3u; k++) {
-            let w = pi(p, 5u + k) + pi(p, 8u + k) * i + pi(p, 11u + k) * j;
-            if (w < 0) { return vec2<f32>(0.0, 0.0); }
-        }
-        return vec2<f32>(1.0, 0.0);
-    }
+/// The position along the line whose ends are at `at` (0 to 1: the planes' i)
+/// of pixel (x, y), or -1 when it is not on it.
+fn line_position(at: u32, x: i32, y: i32) -> f32 {
     // A line: its pixels are floor(a + (b - a) * n / steps), with the ends
     // in 1/16 pixels (exactly, in integers), and each column (or row, along
     // its major axis) has at most one.
-    let ax = pi(p, 5u);
-    let ay = pi(p, 6u);
-    let bx = pi(p, 7u);
-    let by = pi(p, 8u);
-    let steps = max(pi(p, 9u), 1);
+    let ax = bi(at);
+    let ay = bi(at + 1u);
+    let bx = bi(at + 2u);
+    let by = bi(at + 3u);
+    let steps = max(bi(at + 4u), 1);
     let major_x = abs(bx - ax) >= abs(by - ay);
     let c = select(f32(y * 16 + 8 - ay), f32(x * 16 + 8 - ax), major_x);
     let span = f32(select(by - ay, bx - ax, major_x));
@@ -288,10 +283,10 @@ fn cover(p: u32, x: i32, y: i32) -> vec2<f32> {
     for (var n = guess - 1; n <= guess + 1; n++) {
         if (n < 0 || n >= steps) { continue; }
         if (line_at(ax, bx, n, steps) == x && line_at(ay, by, n, steps) == y) {
-            return vec2<f32>(1.0, f32(n) / f32(steps));
+            return f32(n) / f32(steps);
         }
     }
-    return vec2<f32>(0.0, 0.0);
+    return -1.0;
 }
 
 // --- Textures ------------------------------------------------------------------
@@ -442,6 +437,31 @@ fn sample_level(p: u32, level: u32, uu: f32, vv: f32, linear: bool) -> vec4<u32>
 // --- The pixel pipeline (draw.rs's fragment) ------------------------------------
 
 fn shade(p: u32, x: u32, y: u32, z_in: u32, color: vec4<u32>, tc: vec3<f32>, fog_in: u32) {
+    // Depth first: where it fails nothing is written, whatever the alpha
+    // test says, and the texture is not needed.
+    let test = rw(p, REG_TEST);
+    let zbuf = rw(p, REG_ZBUF);
+    let zmsk = ((zbuf >> 31u) & 1u) != 0u;
+    let frame = rw(p, REG_FRAME);
+    let fbp = field(frame, 0u, 9u) * 32u;
+    let fbw = field(frame, 16u, 6u);
+    let fpsm = field(frame, 24u, 6u);
+    let zbp = field(zbuf, 0u, 9u) * 32u;
+    let zpsm = field(zbuf, 24u, 4u) | 0x30u;
+    var zmax = 0xFFFFFFFFu;
+    if (zpsm == Z24) { zmax = 0xFFFFFFu; }
+    if (zpsm == Z16 || zpsm == Z16S) { zmax = 0xFFFFu; }
+    let z = min(z_in, zmax);
+    let zte = ((test >> 16u) & 1u) != 0u;
+    if (zte) {
+        let ztst = field(test, 17u, 2u);
+        if (ztst == 0u) { return; }
+        if (ztst >= 2u) {
+            let old = mem_read(zpsm, zbp, fbw, x, y);
+            if (ztst == 2u && z < old) { return; }
+            if (ztst == 3u && z <= old) { return; }
+        }
+    }
     let prim = rw(p, REG_PRIM);
     let fge = ((prim >> 5u) & 1u) != 0u;
     let abe = ((prim >> 6u) & 1u) != 0u;
@@ -484,9 +504,6 @@ fn shade(p: u32, x: u32, y: u32, z_in: u32, color: vec4<u32>, tc: vec3<f32>, fog
         g = (f * g + (255u - f) * ((fc >> 8u) & 0xFFu)) >> 8u;
         b = (f * b + (255u - f) * ((fc >> 16u) & 0xFFu)) >> 8u;
     }
-    let test = rw(p, REG_TEST);
-    let zbuf = rw(p, REG_ZBUF);
-    let zmsk = ((zbuf >> 31u) & 1u) != 0u;
     var write_fb = true;
     var write_z = !zmsk;
     var write_alpha = true;
@@ -510,26 +527,6 @@ fn shade(p: u32, x: u32, y: u32, z_in: u32, color: vec4<u32>, tc: vec3<f32>, fog
                 case 2u: { write_fb = false; }
                 default: { write_z = false; write_alpha = false; }
             }
-        }
-    }
-    let frame = rw(p, REG_FRAME);
-    let fbp = field(frame, 0u, 9u) * 32u;
-    let fbw = field(frame, 16u, 6u);
-    let fpsm = field(frame, 24u, 6u);
-    let zbp = field(zbuf, 0u, 9u) * 32u;
-    let zpsm = field(zbuf, 24u, 4u) | 0x30u;
-    var zmax = 0xFFFFFFFFu;
-    if (zpsm == Z24) { zmax = 0xFFFFFFu; }
-    if (zpsm == Z16 || zpsm == Z16S) { zmax = 0xFFFFu; }
-    let z = min(z_in, zmax);
-    let zte = ((test >> 16u) & 1u) != 0u;
-    if (zte) {
-        let ztst = field(test, 17u, 2u);
-        if (ztst == 0u) { return; }
-        if (ztst >= 2u) {
-            let old = mem_read(zpsm, zbp, fbw, x, y);
-            if (ztst == 2u && z < old) { return; }
-            if (ztst == 3u && z <= old) { return; }
         }
     }
     let fbmsk = rw(p, REG_FBMSK);
@@ -598,80 +595,163 @@ fn shade(p: u32, x: u32, y: u32, z_in: u32, color: vec4<u32>, tc: vec3<f32>, fog
 
 // --- Kernels ------------------------------------------------------------------------
 
-// A batch: job.a = (first primitive, count, x0, y0) of the dispatch's area,
-// job.b.x = the first register set's word.
+// A batch: job.a = (first primitive, count, first word in `data`), job.b.x =
+// the first register set's word. Its tiles of 64×32 pixels, in `data`: two
+// words each, the tile (its column in bits 0-4, its row from bit 5) and which
+// runs of 32 of the batch's primitives meet it (a bit each).
 //
-// Each group first finds the primitives whose box meets its 8×8 pixels (a
-// bit each, each invocation looking at its share); its pixels then go
-// through those only, in order.
-// (As many as lib.rs's BATCH has primitives.)
-const NEAR_WORDS: u32 = 32u;
-var<workgroup> near: array<atomic<u32>, NEAR_WORDS>;
+// A tile (the group's y) is 32 groups of 8×8 pixels (its x). First, each
+// invocation takes its share of the primitives in the tile's runs and marks
+// which of the group's pixels each covers (a bit a primitive); then each
+// pixel goes through those that cover it, in order. (Pixels looking for them
+// themselves, one primitive after another, was most of the card's work with
+// meshes of small triangles.)
+// (32 runs: as many primitives as lib.rs's BATCH.)
+const RUNS: u32 = 32u;
+/// Each pixel's primitives, by run; and those that cover the whole group.
+var<workgroup> covers: array<atomic<u32>, 2048>;
+var<workgroup> covers_all: array<atomic<u32>, RUNS>;
+
+/// Marks the pixels of the group at (left, top) that primitive `n` of the
+/// batch covers.
+fn mark(n: u32, left: i32, top: i32) {
+    let p = job.a.x + n;
+    let corner = head(p, 1u);
+    let end = head(p, 2u);
+    let px = i32(corner & 0xFFFFu);
+    let py = i32(corner >> 16u);
+    let x0 = max(px - left, 0);
+    let y0 = max(py - top, 0);
+    let x1 = min(i32(end & 0xFFFFu) - left, 8);
+    let y1 = min(i32(end >> 16u) - top, 8);
+    if (x0 >= x1 || y0 >= y1) { return; }
+    let run = n >> 5u;
+    let bit = 1u << (n & 31u);
+    let kind = head(p, 0u) & 3u;
+    let whole = x1 - x0 == 8 && y1 - y0 == 8;
+    // The edges' values at the group's corner, and their steps (a
+    // rectangle's: always inside).
+    var w = vec3<i32>(0);
+    var sx = vec3<i32>(0);
+    var sy = vec3<i32>(0);
+    let at = head(p, 3u) + (rw(p, REG_LAYOUT) >> 24u);
+    if (kind == 1u) {
+        sx = vec3<i32>(bi(at + 3u), bi(at + 4u), bi(at + 5u));
+        sy = vec3<i32>(bi(at + 6u), bi(at + 7u), bi(at + 8u));
+        w = vec3<i32>(bi(at), bi(at + 1u), bi(at + 2u)) + sx * (left - px) + sy * (top - py);
+    }
+    if (whole && kind != 2u) {
+        // Inside at its four corners (the steps are under 2^20).
+        let a = w + sx * 7;
+        let b = w + sy * 7;
+        let c = a + sy * 7;
+        if (all(min(min(w, a), min(b, c)) >= vec3<i32>(0)) && all(w < vec3<i32>(1 << 30u))) {
+            atomicOr(&covers_all[run], bit);
+            return;
+        }
+    }
+    // One loop over the box, not two: the invocations, in step, would wait
+    // for the longest of each row.
+    var x = x0;
+    var y = y0;
+    loop {
+        var inside: bool;
+        if (kind == 2u) {
+            inside = line_position(at, left + x, top + y) >= 0.0;
+        } else {
+            inside = all(w + sx * x + sy * y >= vec3<i32>(0));
+        }
+        if (inside) { atomicOr(&covers[u32(y * 8 + x) * RUNS + run], bit); }
+        x++;
+        if (x == x1) {
+            x = x0;
+            y++;
+            if (y == y1) { break; }
+        }
+    }
+}
 
 @compute @workgroup_size(8, 8)
 fn draw(
-    @builtin(global_invocation_id) id: vec3<u32>,
+    @builtin(local_invocation_id) id: vec3<u32>,
     @builtin(local_invocation_index) mine: u32,
     @builtin(workgroup_id) group: vec3<u32>,
 ) {
-    let left = i32(job.a.z + group.x * 8u);
-    let top = i32(job.a.w + group.y * 8u);
-    for (var n = mine; n < job.a.y; n += 64u) {
-        let p = job.a.x + n;
-        if (left + 8 > pi(p, 1u) && top + 8 > pi(p, 2u) && left < pi(p, 3u) && top < pi(p, 4u)) {
-            atomicOr(&near[n / 32u], 1u << (n % 32u));
-        }
+    let tile = data[job.a.z + 2u * group.y];
+    let runs = data[job.a.z + 2u * group.y + 1u];
+    let left = i32((tile & 31u) * 64u + (group.x & 7u) * 8u);
+    let top = i32((tile >> 5u) * 32u + (group.x >> 3u) * 8u);
+    // Two runs at a time: half of the invocations each.
+    var rest = runs;
+    var half = mine >> 5u;
+    while (rest != 0u) {
+        let n = countTrailingZeros(rest) * 32u + (mine & 31u);
+        rest &= rest - 1u;
+        if (half == 0u && n < job.a.y) { mark(n, left, top); }
+        half ^= 1u;
     }
     workgroupBarrier();
-    let x = i32(job.a.z + id.x);
-    let y = i32(job.a.w + id.y);
-    let words = (job.a.y + 31u) / 32u;
-    var word = 0u;
-    var bits = atomicLoad(&near[0]);
+    let x = left + i32(id.x);
+    let y = top + i32(id.y);
+    rest = runs;
+    var run = 0u;
+    var bits = 0u;
     loop {
         while (bits == 0u) {
-            word++;
-            if (word >= words) { return; }
-            bits = atomicLoad(&near[word]);
+            if (rest == 0u) { return; }
+            run = countTrailingZeros(rest);
+            rest &= rest - 1u;
+            bits = atomicLoad(&covers[mine * RUNS + run]) | atomicLoad(&covers_all[run]);
         }
-        let n = word * 32u + countTrailingZeros(bits);
+        let p = job.a.x + run * 32u + countTrailingZeros(bits);
         bits &= bits - 1u;
-        let p = job.a.x + n;
-        if (x < pi(p, 1u) || y < pi(p, 2u) || x >= pi(p, 3u) || y >= pi(p, 4u)) { continue; }
-        let c = cover(p, x, y);
-        if (c.x == 0.0) { continue; }
+        let kind = head(p, 0u) & 3u;
+        let body = head(p, 3u);
+        let places = rw(p, REG_LAYOUT);
         // Rectangles and triangles: planes by pixel; lines: by position.
-        var i = f32(x - pi(p, 1u));
-        var j = f32(y - pi(p, 2u));
-        if ((pw(p, 0u) & 3u) == 2u) { i = c.y; j = 0.0; }
-        let z = u32(clamp(plane(p, 0u, i, j), 0.0, 4294967040.0));
+        let corner = head(p, 1u);
+        var i = f32(x - i32(corner & 0xFFFFu));
+        var j = f32(y - i32(corner >> 16u));
+        if (kind == 2u) {
+            i = line_position(body + (places >> 24u), x, y);
+            j = 0.0;
+        }
+        var z = 0u;
+        let z_at = field(places, 0u, 6u);
+        if (z_at != 0u) { z = u32(clamp(plane(body + z_at, i, j), 0.0, 4294967040.0)); }
         var color: vec4<u32>;
-        if ((rw(p, REG_PRIM) & 8u) != 0u) {
+        let rgba_at = field(places, 6u, 6u);
+        if (rgba_at != 0u) {
+            let at = body + rgba_at;
             color = vec4<u32>(
-                u32(clamp(plane(p, 1u, i, j), 0.0, 255.0)),
-                u32(clamp(plane(p, 2u, i, j), 0.0, 255.0)),
-                u32(clamp(plane(p, 3u, i, j), 0.0, 255.0)),
-                u32(clamp(plane(p, 4u, i, j), 0.0, 255.0)),
+                u32(clamp(plane(at, i, j), 0.0, 255.0)),
+                u32(clamp(plane(at + 3u, i, j), 0.0, 255.0)),
+                u32(clamp(plane(at + 6u, i, j), 0.0, 255.0)),
+                u32(clamp(plane(at + 9u, i, j), 0.0, 255.0)),
             );
         } else {
-            let f = pw(p, 47u);
+            let f = bodies[body];
             color = vec4<u32>(f & 0xFFu, (f >> 8u) & 0xFFu, (f >> 16u) & 0xFFu, f >> 24u);
         }
         var tc = vec3<f32>(0.0, 0.0, 1.0);
-        if ((rw(p, REG_PRIM) & 16u) != 0u) {
+        let tex_at = field(places, 12u, 6u);
+        if (tex_at != 0u) {
+            let at = body + tex_at;
             if ((rw(p, REG_PRIM) & 0x100u) != 0u) {
-                tc = vec3<f32>(plane(p, 8u, i, j) / 16.0, plane(p, 9u, i, j) / 16.0, 1.0);
+                tc = vec3<f32>(plane(at, i, j) / 16.0, plane(at + 3u, i, j) / 16.0, 1.0);
             } else {
-                var q = plane(p, 7u, i, j);
+                var q = plane(at + 6u, i, j);
                 if (q == 0.0) { q = 1.0; }
                 let t0 = rw(p, REG_TEX0);
                 let t1 = rw(p, REG_TEX0_HI);
                 let w = f32(1u << min(field(t0, 26u, 4u), 10u));
                 let h = f32(1u << min(field(t0, 30u, 2u) | (field(t1, 0u, 2u) << 2u), 10u));
-                tc = vec3<f32>(plane(p, 5u, i, j) / q * w, plane(p, 6u, i, j) / q * h, q);
+                tc = vec3<f32>(plane(at, i, j) / q * w, plane(at + 3u, i, j) / q * h, q);
             }
         }
-        let fog = u32(max(plane(p, 10u, i, j), 0.0));
+        var fog = 0u;
+        let fog_at = field(places, 18u, 6u);
+        if (fog_at != 0u) { fog = u32(max(plane(body + fog_at, i, j), 0.0)); }
         shade(p, u32(x), u32(y), z, color, tc, fog);
     }
 }

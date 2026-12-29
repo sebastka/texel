@@ -371,12 +371,14 @@ pub fn mark_vu1(records: &mut Vec<u8>, first: u32, upto: u32) {
 
 /// What a GIF forwarded (`Gif::forward_to`), to this GIF and GS; `vu1`
 /// gives the GIF data of VU1's engine's batches `first` to `upto` (see
-/// `rec::VU1`), records of paths and packet ends.
+/// `rec::VU1`), records of paths and packet ends. `after` is called after
+/// each piece, to take what the GS recorded so far, say.
 pub fn replay_forwarded(
     records: &[u8],
     gif: &mut Gif,
     gs: &mut Gs,
     vu1: &mut dyn FnMut(u32, u32) -> Result<Vec<u8>, String>,
+    after: &mut dyn FnMut(&mut Gs),
 ) -> Result<(), String> {
     let mut r = Reader(records);
     while !r.0.is_empty() {
@@ -384,7 +386,13 @@ pub fn replay_forwarded(
             rec::VU1 if r.0.len() >= 8 => {
                 let first = r.u32();
                 let data = vu1(first, r.u32())?;
-                replay_forwarded(&data, gif, gs, &mut |_, _| Err("VU1's data within VU1's data".into()))?;
+                replay_forwarded(
+                    &data,
+                    gif,
+                    gs,
+                    &mut |_, _| Err("VU1's data within VU1's data".into()),
+                    after,
+                )?;
             }
             rec::PATH if r.0.len() >= 5 => {
                 let path = r.u8() as usize;
@@ -393,6 +401,7 @@ pub fn replay_forwarded(
                     return Err("a truncated GIF stream".into());
                 }
                 gif.write_bytes(path, r.bytes(16 * n), gs);
+                after(gs);
             }
             rec::KICK_END => gif.end_kick(),
             t => return Err(format!("not a GIF stream (record {t})")),
@@ -1672,16 +1681,22 @@ mod tests {
                 let mut stream = Vec::new();
                 gif.forward_to(&mut stream);
                 let data: &std::cell::RefCell<Vec<(u32, Vec<u8>)>> = &data;
-                replay_forwarded(&stream, far_gif, far_gs, &mut |first, upto| {
-                    let mut out = Vec::new();
-                    data.borrow_mut().retain(|(n, d)| {
-                        if (first..=upto).contains(n) {
-                            out.extend_from_slice(d);
-                        }
-                        *n > upto
-                    });
-                    Ok(out)
-                })
+                replay_forwarded(
+                    &stream,
+                    far_gif,
+                    far_gs,
+                    &mut |first, upto| {
+                        let mut out = Vec::new();
+                        data.borrow_mut().retain(|(n, d)| {
+                            if (first..=upto).contains(n) {
+                                out.extend_from_slice(d);
+                            }
+                            *n > upto
+                        });
+                        Ok(out)
+                    },
+                    &mut |_| {},
+                )
                 .unwrap();
             };
             for part in words.chunks(7) {

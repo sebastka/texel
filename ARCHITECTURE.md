@@ -123,7 +123,7 @@ Controllers come from the keyboard and the Gamepad API (`input.ts`, `gamepad.ts`
 
 | Part | State |
 |---|---|
-| Emotion Engine | MIPS R5900: interpreter with COP0 (exceptions, TLB), the FPU, the MMI SIMD instructions; compiled to WebAssembly in browsers, a block at a time, 64 blocks to a module compiled in the background (D30, D70) |
+| Emotion Engine | MIPS R5900: interpreter with COP0 (exceptions, TLB), the FPU, the MMI SIMD instructions; compiled to WebAssembly in browsers, a block at a time, 64 blocks to a module compiled in the background, or at once when a loop waits for it (D30, D70, D250) |
 | Vector units | VU0 (macro mode, as the EE's COP2, and microprograms) and VU1: interpreter with the flags' pipeline, microprograms compiled to WebAssembly (four lanes at once, in its SIMD) (D49). VU1's work is queued until the EE side needs it, and can run in its own worker (D57) |
 | VIF0, VIF1 | UNPACK (all formats, masks, modes), MPG, MSCAL/MSCNT, DIRECT, double buffering |
 | GIF | Paths 1 to 3: PACKED, REGLIST and IMAGE; path 3 waits while masked (GIF_MODE, VIF1's MSKPATH3), as GIF_STAT reports (D76) |
@@ -215,7 +215,7 @@ It prints what the BIOS kernel writes to its debug port (its start-up log) and w
 | `FIND=imm` (hex) | Loads, stores, LUI, ADDIU and ORI with that immediate, in all of EE RAM |
 | `TEXDUMP=TEX0` (hex) | That texture as it is in GS memory, at the end (`texture.pgm`: indices; `texture.ppm`: colours), and its first texels' raw values |
 
-The GS on the GPU (`crates/ps2-gpu`, with wgpu: Vulkan, Metal or DirectX 12 natively, WebGPU in browsers) is checked against the software GS: `cargo run --release -p texel-ps2-gpu --example compare-ps2 -- PS2-BIOS [SECONDS] [OUT_DIR]` boots a BIOS with both and prints, every second, how many GS memory words differ (`PAGES=1`: by page), writing both displayed frames (`GPU_ONLY=1`: the GPU alone, to measure it; it takes `DISC`, `MC1` and `PRESS` too). Its tests (`cargo test -p texel-ps2-gpu`) draw with both and compare the whole GS memory; without a GPU, they pass and say so.
+The GS on the GPU (`crates/ps2-gpu`, with wgpu: Vulkan, Metal or DirectX 12 natively, WebGPU in browsers) is checked against the software GS: `cargo run --release -p texel-ps2-gpu --example compare-ps2 -- PS2-BIOS [SECONDS] [OUT_DIR]` boots a BIOS with both and prints, every second, how many GS memory words differ (`PAGES=1`: by page), writing both displayed frames (`GPU_ONLY=1`: the GPU alone, to measure it; it takes `DISC`, `MC1` and `PRESS` too). It is a rasteriser in compute shaders: a batch of primitives is one dispatch over the 64×32 tiles they touch, each 8×8 group first marks which pixels each primitive covers, then each pixel shades those that cover it, in order (D249). Its tests (`cargo test -p texel-ps2-gpu`) draw with both and compare the whole GS memory; without a GPU, they pass and say so.
 
 The compilers and VU1's worker are checked in WebAssembly with Node.js (in `frontend`, after `pnpm run wasm`), each failing unless both machines reach the same state every second:
 

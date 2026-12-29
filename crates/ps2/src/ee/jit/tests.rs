@@ -4,6 +4,8 @@
 
 use super::SEGMENT;
 use super::compile::{Places, Source, compile, idle_candidate};
+use crate::bus::Bus;
+use crate::ee::Ee;
 
 const VA: u32 = 0x0010_0000;
 
@@ -537,5 +539,87 @@ fn jumps_nest_whatever_their_order() {
         }
         let c = compiled(words);
         assert_eq!(c.words as usize, end);
+    }
+}
+
+/// A backend that only counts: handles from 100 for modules compiled in the
+/// background (once `arrived`), from 200 for those compiled at once.
+#[derive(Default)]
+struct Counting {
+    sent: Vec<(u32, usize)>,
+    arrived: bool,
+    released: Vec<u32>,
+}
+
+impl super::Backend for std::rc::Rc<std::cell::RefCell<Counting>> {
+    fn submit(&mut self, _module: &[u8], count: usize) -> u32 {
+        self.borrow_mut().sent.push((7, count));
+        7
+    }
+
+    fn ready(&mut self) -> Vec<(u32, Option<Vec<u32>>)> {
+        let mut b = self.borrow_mut();
+        if !b.arrived {
+            return Vec::new();
+        }
+        let sent = std::mem::take(&mut b.sent);
+        sent.into_iter()
+            .map(|(n, count)| (n, Some((100..100 + count as u32).collect())))
+            .collect()
+    }
+
+    fn compile_now(&mut self, _module: &[u8], count: usize) -> Option<Vec<u32>> {
+        Some((200..200 + count as u32).collect())
+    }
+
+    fn call(&mut self, _: u32, _: &mut Ee, _: &mut Bus, left: u32) -> u32 {
+        left
+    }
+
+    fn release(&mut self, func: u32) {
+        self.borrow_mut().released.push(func);
+    }
+
+    fn exec_index(&self) -> u32 {
+        0
+    }
+}
+
+/// A block that ran too often without its module gets it at once, with its
+/// batch's others, whether the browser has it already or not; what the
+/// browser gives back later is dropped.
+#[test]
+fn a_module_compiled_at_once_replaces_the_one_awaited() {
+    for sent in [false, true] {
+        let backend = std::rc::Rc::new(std::cell::RefCell::new(Counting::default()));
+        let mut jit = super::Jit::new(Box::new(backend.clone()));
+        for k in 0..2u32 {
+            let va = 0x8010_0000 + 0x100 * k;
+            jit.blocks.insert(va, super::Entry::Queued(u64::from(k)));
+            jit.queue.push(super::Pending {
+                va,
+                pa: va & 0x1FFF_FFFF,
+                len: 1,
+                ticket: u64::from(k),
+                compiled: compiled(vec![0x03E0_0008, 0]),
+            });
+        }
+        if sent {
+            jit.flush();
+        }
+        jit.compile_now(1);
+        let funcs = |jit: &super::Jit| {
+            [0x8010_0000u32, 0x8010_0100].map(|va| match jit.blocks[&va] {
+                super::Entry::Compiled { func, .. } => func,
+                _ => 0,
+            })
+        };
+        assert_eq!(funcs(&jit), [200, 201]);
+        assert_eq!(jit.stats.urgent, 1);
+        backend.borrow_mut().arrived = true;
+        jit.flush();
+        assert_eq!(funcs(&jit), [200, 201], "sent {sent}");
+        let released = backend.borrow().released.clone();
+        assert_eq!(released, if sent { vec![100, 101] } else { vec![] });
     }
 }

@@ -10,7 +10,7 @@ mod privileged;
 mod record;
 
 pub use privileged::{CSR_VSINT, Privileged, REG_NAMES};
-pub use record::{Command, DrawRegs, Recording, Rendering, Vertices};
+pub use record::{Command, DrawRegs, Recording, Rendering, Vertices, Window};
 
 use mem::{Memory, bits, psm};
 use privileged::{CSR_FINISH, CSR_SIGNAL};
@@ -106,6 +106,60 @@ pub struct Vertex {
     pub v: u32,
 }
 
+/// The vertices waiting for their primitive to be complete: at most three.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(from = "Vec<Vertex>", into = "Vec<Vertex>")]
+struct Queue {
+    v: [Vertex; 3],
+    n: usize,
+}
+
+impl From<Vec<Vertex>> for Queue {
+    fn from(from: Vec<Vertex>) -> Self {
+        let mut q = Self::default();
+        // (The last ones, should a damaged state have more.)
+        for v in &from[from.len().saturating_sub(2)..] {
+            q.v[q.n] = *v;
+            q.n += 1;
+        }
+        q
+    }
+}
+
+impl From<Queue> for Vec<Vertex> {
+    fn from(from: Queue) -> Self {
+        from.get().to_vec()
+    }
+}
+
+impl Queue {
+    fn get(&self) -> &[Vertex] {
+        &self.v[..self.n.min(3)]
+    }
+
+    fn clear(&mut self) {
+        self.n = 0;
+    }
+
+    /// Adds a vertex: whether there are `needed` now.
+    #[inline]
+    fn push(&mut self, v: Vertex, needed: usize) -> bool {
+        // (PRIM written between vertices empties it: never full here.)
+        let at = self.n.min(2);
+        self.v[at] = v;
+        self.n = at + 1;
+        self.n >= needed
+    }
+
+    /// Keeps `n` vertices, those at `from`.
+    #[inline]
+    fn keep(&mut self, from: [usize; 2], n: usize) {
+        self.v[0] = self.v[from[0]];
+        self.v[1] = self.v[from[1]];
+        self.n = n;
+    }
+}
+
 /// A host to local memory transfer under way.
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 struct Transfer {
@@ -124,7 +178,7 @@ pub struct Gs {
     /// The general registers, by address.
     #[serde(with = "serde_big_array::BigArray")]
     pub regs: [u64; 0x63],
-    vertices: Vec<Vertex>,
+    vertices: Queue,
     /// Q from the last ST (packed mode) or RGBAQ.
     q: f32,
     transfer: Transfer,
@@ -161,6 +215,9 @@ pub struct Gs {
     draw_sets: Vec<DrawRegs>,
     #[serde(skip)]
     sets_current: bool,
+    /// The last register set's.
+    #[serde(skip)]
+    window: Window,
     /// Diagnostics, when set: the transfers started (direction, then the
     /// destination's base, width, format, position and size, the source's
     /// base, width and format, the 64-bit words of data the transfer
@@ -262,7 +319,7 @@ impl Default for Gs {
             privileged: Privileged::default(),
             mem: Memory::default(),
             regs: [0; 0x63],
-            vertices: Vec::with_capacity(4),
+            vertices: Queue::default(),
             q: 1.0,
             transfer: Transfer::default(),
             download: std::collections::VecDeque::new(),
@@ -276,6 +333,7 @@ impl Default for Gs {
             commands: Vec::new(),
             draw_sets: Vec::new(),
             sets_current: false,
+            window: Window::default(),
             transfer_log: None,
             dma_source: 0,
             probe: None,
@@ -480,9 +538,69 @@ impl Gs {
             u: field(uv, 0, 14),
             v: field(uv, 16, 14),
         };
-        self.vertices.push(v);
-        let prim = self.regs[reg::PRIM as usize];
-        let kind = field(prim, 0, 3);
+        self.push_vertex(v, kick);
+    }
+
+    /// Vertices of PACKED data, each three quadwords (ST, RGBAQ, then XYZF2
+    /// with `with_fog`, else XYZ2), as `Gif::packed` gives them one register
+    /// at a time: most of what games draw comes so. `q` is the path's.
+    pub(crate) fn packed_vertices(&mut self, quadwords: &[[u8; 16]], with_fog: bool, q: &mut u32) {
+        let fog = field(self.regs[reg::FOG as usize], 56, 8) as u8;
+        for [st, rgba, xyz] in quadwords.as_chunks::<3>().0 {
+            let st = u128::from_le_bytes(*st);
+            let xyz = u128::from_le_bytes(*xyz);
+            let w = |k: u32| (xyz >> (32 * k)) as u32;
+            *q = (st >> 64) as u32;
+            self.q = f32::from_bits(*q);
+            let rgba = [rgba[0], rgba[4], rgba[8], rgba[12]];
+            self.regs[reg::ST as usize] = st as u64;
+            self.regs[reg::RGBAQ as usize] = u64::from(u32::from_le_bytes(rgba)) | u64::from(*q) << 32;
+            let (x, y) = (w(0) & 0xFFFF, w(1) & 0xFFFF);
+            let kick = w(3) & (1 << 15) == 0;
+            let (z, f, r) = if with_fog {
+                (w(2) >> 4 & 0xFF_FFFF, (w(3) >> 4) as u8, [reg::XYZF3, reg::XYZF2])
+            } else {
+                (w(2), fog, [reg::XYZ3, reg::XYZ2])
+            };
+            self.regs[r[usize::from(kick)] as usize] =
+                u64::from(x | y << 16) | u64::from(z) << 32 | if with_fog { u64::from(f) << 56 } else { 0 };
+            let uv = self.regs[reg::UV as usize];
+            let v = Vertex {
+                x,
+                y,
+                z,
+                fog: f,
+                rgba,
+                s: f32::from_bits(st as u32),
+                t: f32::from_bits((st >> 32) as u32),
+                q: self.q,
+                u: field(uv, 0, 14),
+                v: field(uv, 16, 14),
+            };
+            self.push_vertex(v, kick);
+        }
+    }
+
+    /// Vertices of a register list of UV and XYZ2 pairs, a pair a quadword.
+    pub(crate) fn listed_vertices(&mut self, quadwords: &[[u8; 16]]) {
+        for q in quadwords {
+            let q = u128::from_le_bytes(*q);
+            self.regs[reg::UV as usize] = q as u64;
+            self.regs[reg::XYZ2 as usize] = (q >> 64) as u64;
+            self.vertex((q >> 64) as u64, false, true);
+        }
+    }
+
+    /// Whether writes to registers are watched (diagnostics): then they go
+    /// one at a time.
+    pub(crate) fn watched(&self) -> bool {
+        self.reg_log.is_some()
+    }
+
+    /// A vertex queued, and the primitive drawn when complete (`kick`).
+    #[inline]
+    fn push_vertex(&mut self, v: Vertex, kick: bool) {
+        let kind = field(self.regs[reg::PRIM as usize], 0, 3);
         let needed = match kind {
             0 => 1,
             1 | 2 | 6 => 2,
@@ -492,48 +610,34 @@ impl Gs {
                 return;
             }
         };
-        if self.vertices.len() < needed {
+        if !self.vertices.push(v, needed) {
             return;
         }
         if kick {
-            let verts = Vertices::new(&self.vertices[self.vertices.len() - needed..]);
             if self.rendering.software() {
+                let verts = Vertices::new(self.vertices.get());
                 self.draw(kind, &verts);
             }
             if self.rendering.records() {
                 let regs = self.draw_set();
-                self.commands.push(Command::Draw {
-                    kind,
-                    regs,
-                    vertices: verts,
-                });
+                // Those off the screen, or between its pixels, are left out:
+                // half of the triangles in some games.
+                if kind < 3 || self.window.covers(self.vertices.get()) {
+                    self.commands.push(Command::Draw {
+                        kind,
+                        regs,
+                        vertices: Vertices::new(self.vertices.get()),
+                    });
+                }
             }
             self.drawn += 1;
         }
         // What stays queued for the next primitive.
         match kind {
-            2 => {
-                let last = self.vertices[self.vertices.len() - 1];
-                self.vertices.clear();
-                self.vertices.push(last);
-            }
-            // Moved one by one, not shifted (`Vec::remove`'s copy of a
-            // length known at run time is a call in wasm).
-            4 if self.vertices.len() == 3 => {
-                self.vertices[0] = self.vertices[1];
-                self.vertices[1] = self.vertices[2];
-                self.vertices.truncate(2);
-            }
-            5 if self.vertices.len() == 3 => {
-                self.vertices[1] = self.vertices[2];
-                self.vertices.truncate(2);
-            }
-            4 => {
-                self.vertices.remove(0);
-            }
-            5 => {
-                self.vertices.remove(1);
-            }
+            // The last.
+            2 => self.vertices.keep([1, 1], 1),
+            4 => self.vertices.keep([1, 2], 2),
+            5 => self.vertices.keep([0, 2], 2),
             _ => self.vertices.clear(),
         }
     }
@@ -651,6 +755,29 @@ impl Gs {
     /// Whether a local to host transfer waits for the GPU's memory.
     pub fn download_wanted(&self) -> bool {
         self.download_wanted
+    }
+
+    /// The words of memory the transfer waiting reads: whole pages around a
+    /// small rectangle, all of it for others.
+    pub fn download_words(&self) -> std::ops::Range<u32> {
+        /// Pixels, at most, in a small one.
+        const SMALL: u32 = 4096;
+        const PAGE: u32 = 2048;
+        let b = self.regs[reg::BITBLTBUF as usize];
+        let p = self.regs[reg::TRXPOS as usize];
+        let r = self.regs[reg::TRXREG as usize];
+        let (w, h) = (field(r, 0, 12), field(r, 32, 12));
+        if w * h == 0 || w * h > SMALL {
+            return 0..mem::WORDS;
+        }
+        let (mut first, mut last) = (mem::WORDS, 0);
+        for k in 0..w * h {
+            let (x, y) = ((field(p, 0, 11) + k % w) % 2048, (field(p, 16, 11) + k / w) % 2048);
+            let word = mem::word_of(field(b, 24, 6), field(b, 0, 14), field(b, 16, 6), x, y);
+            first = first.min(word);
+            last = last.max(word);
+        }
+        first / PAGE * PAGE..(last / PAGE + 1) * PAGE
     }
 
     /// The data of the transfer waiting, from a copy of the GPU's memory

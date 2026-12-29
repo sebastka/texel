@@ -7,7 +7,7 @@
 //! pixels, as in the GS registers.
 
 pub const MEM_SIZE: usize = 4 * 1024 * 1024;
-const WORDS: u32 = (MEM_SIZE / 4) as u32;
+pub const WORDS: u32 = (MEM_SIZE / 4) as u32;
 
 /// Pixel storage formats.
 pub mod psm {
@@ -233,6 +233,17 @@ impl Default for Memory {
         Self {
             words: vec![0; WORDS as usize].into_boxed_slice(),
         }
+    }
+}
+
+/// The word a pixel of any format is in.
+pub fn word_of(format: u32, bp: u32, bw: u32, x: u32, y: u32) -> u32 {
+    match format {
+        psm::CT16 | psm::CT16S | psm::Z16 | psm::Z16S => addr16(bp, bw, x, y, format) / 2,
+        psm::T8 => addr8(bp, bw, x, y) / 4,
+        psm::T4 => addr4(bp, bw, x, y) / 8,
+        psm::Z32 | psm::Z24 => addr32(bp, bw, x, y, true),
+        _ => addr32(bp, bw, x, y, false),
     }
 }
 

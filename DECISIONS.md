@@ -2205,3 +2205,41 @@ A game in a room froze without a word: a filter before the server had taken the 
 - **In a room** the others wait for this member meanwhile, as for a slow one.
 - **The filter's side**: whoever runs one should let `/api/games/<id>/files/<n>/blocks/<n>` and `/api/games/<id>/images/<kind>` through when they are answered with success (README).
 - **Checks.** A proxy that redirects elsewhere, or hangs up, then lets through: Tekken 3 in Chromium and Firefox, Jak and Daxter in Chromium from its first block; each goes on, frame times unchanged. Leaving the game while refused works.
+
+## D249. The PS2's graphics: less work a primitive, for the processor and for the card
+
+Kya, Jak II and Need for Speed Underground 2's demo waited for the GS worker: 50,000 to 90,000 primitives a frame, each prepared whole whatever it draws. Behind it stood the graphics card: 24 ms a frame in Kya, on a fast one, where a pixel's 8×8 group went through every primitive near it, all 64 pixels in step.
+
+- **What covers nothing is not recorded** (`gs/record.rs`, `Window`): off the scissor, between two pixels, without area. Half of Kya's triangles.
+- **Vertices are taken in runs** (`gif.rs`): the two layouts games send most (PACKED ST, RGBAQ, XYZ; REGLIST UV, XYZ2) go straight to the vertex queue, not a register at a time.
+- **A primitive's record is a head and a body** (`prims.rs`): the head says where it is, the body holds only the attributes its registers use. 48 words before; as few as 5 now.
+- **Where a batch has drawn already, nothing is checked again** (`Seen`): with the same registers, in the same 64×32 cells, a primitive cannot meet a conflict the earlier ones did not. Kya's conflict tests nearly all go.
+- **Commands reach the GPU's lists 1,024 draws at a time** (`feed`, `finish`): they stay in the processor's cache; a frame's are megabytes.
+- **The card looks for coverage first** (`gs.wgsl`). A batch's primitives are listed by tile of 64×32 pixels, in runs of 32. In each 8×8 group the invocations share out those primitives and mark which pixels each covers; then each pixel shades only those that cover it, in order. The depth test comes before the texture.
+- **Tried, and dropped**: keeping a pixel's colour and depth in registers between primitives (no gain); a few runs marked at a time instead of all (none either); rectangles marked by rows and columns (one game better, two worse).
+- **Measured.** GS worker, ms a frame in Chromium: Kya 18.8 to 11.2, Jak II 17.2 to 11.1, the demo 23.9 to 14.9. The card (RX 6900 XT): Kya 23.4 to 7.8, Jak II about 20 to 8.7, the demo 9.9 to 9.3. Frames a second: the demo 39 to 60 (Firefox 36 to 48), Kya 50 to 54, Jak II 51 to 53, where the emulation worker is now the limit.
+- **Checks.** The whole state, GS memory with it, is the same to the bit before and after on four games in Chromium and two in Firefox. Two new tests: vertices in runs against one register at a time, and a pile of 6,000 primitives of all kinds on the GPU against software.
+
+## D250. A loop that waits for its compiled code gets it at once
+
+Loading stuttered: up to 130 ms a frame, a few frames at a time. A block of EE code was compiled in the background, and put in use at the end of a frame; the browser only hands a module back between two frames. So a loop just loaded (unpacking a level, most often) was interpreted for three frames, 3 to 5 million instructions each.
+
+- **Compiled at once** (`ee/jit`, `URGENT`): after 4,096 blocks interpreted for want of their module, the module of the one running is compiled there and then (`Backend::compile_now`), a millisecond or so. What the browser returns later is dropped.
+- **Modules ready are put in use before a frame**, not only after.
+- **Past 128 blocks compiled in a frame, a block must have run 64 times**, not twice: much of what a game runs while it loads, it runs a few times only.
+- **Not needed after that: remembering each game's code from one time to the next.** It would save the rest of the compiling, some 0.3 to 1 s spread over a start; see DEFERRED.md.
+- **Measured** over the first 52 s of three games, Chromium: frames over 50 ms from 16 to 4 (Jak and Daxter), 22 to 2 (Nightfire), 44 to 7 (GTA III); time beyond 20 ms a frame from 1.8 to 0.8 s, 1.7 to 0.3 s, 4.2 to 1.1 s. In Firefox, over the first 38 s of the same games: frames over 100 ms from 38 to none, over 50 ms from 58 to 5. The speed once playing is the same.
+- **Checks.** The same state at the end of those 52 s, to the bit, before and after; the timing never depends on what is compiled. A test for a module compiled at once while the browser has it too.
+
+## D251. Three games far under full speed, four causes
+
+Timing 83 scenes of the PS2 library (.reports/PS2-ROADMAP.md) left three under 50 frames a second in Chromium: True Crime 19, SSX 23, Tony Hawk's Pro Skater 3 39. They had four causes, and none was the emulation's raw speed.
+
+- **True Crime: its picture recoloured in place**, in 7,800 strips of 16×2 pixels, each a batch. D244's test for a pixel reading its own word wanted the texture to start where the frame does; the game takes each page of the frame as a texture of its own. Any page of the frame will do now (`is_own_word`): 7,849 batches a frame to 69.
+- **True Crime again: VU1's programs compiled for ever** (`vu_jit`), 14 a frame. The game changes some of its microcode in the middle of each frame. A program compiled before the change, with nothing of what changes in it, still fitted after it; at a jump into the changed part it was compiled again with that, so it no longer fitted the next frame's start, and was compiled from nothing, a jump at a time. Complete versions of both were kept, unused. Now a program that stops at a jump it does not know gives way to a version that does: 4,632 compilations over 320 frames to 115.
+- **Tony Hawk's Pro Skater 3: its waits cut short**, by an interrupt every 0.1 ms. A wait (`ee/wait.rs`) was given up at each interrupt and looked for again, which took longer than what was left of it. A wait that changes nothing is now kept through the interrupt: back at its start with the registers it uses, its memory and its code as they were, the EE is in it still (`same_wait`). 44% of the EE's time skipped, from 3%.
+- **SSX: 384 bytes of GS memory a frame**, the depth buffer around the sun. Four things, of which the first two matter in any game that reads back: only the pages asked for are copied, not 4 MB (all of it once a game reads much of a picture, as before); the GPU is given an empty submission every quarter of a millisecond while a readback is awaited, browsers looking every few milliseconds only whether it is done (52 ms a readback to 18 in Firefox); what the game draws is sent as the frame goes, not when it asks (`draw_ahead`); and the GS worker gives the GPU 4,096 draws at a time, which it draws while the next are prepared.
+- **What is left in SSX** is its own order: it draws its whole frame at once, then waits for the depth. VU1, the preparation and the card can hardly overlap (.reports/DEFERRED.md).
+- **Guesses that measuring proved wrong**, for the next time: that SSX waited for the 4 MB copy, then for drawing sent too late (it waited for the browser to look); that True Crime's VU1 was interpreted, then that it had many versions of its microcode (it had two).
+- **Measured** in Chromium: True Crime 19 to 92 frames a second, Tony Hawk's Pro Skater 3 39 to 65, SSX 23 to 31, Tony Hawk's Pro Skater 4 50 to 59; in Firefox, 12 to 63, 34 to 90, 13 to 30, and SSX 3 28 to 42.
+- **Checks.** The state after 120 frames, GS memory with it, is the same to the bit before and after in those three, Jak II and Kya. New tests: a wait gone on with after an interrupt (and not when the handler changed its memory or its code); small readbacks; a channel changed in place page by page, against software; two versions of a program alternating.

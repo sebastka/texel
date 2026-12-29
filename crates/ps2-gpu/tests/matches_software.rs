@@ -37,13 +37,14 @@ fn upload(gs: &mut Gs, bp: u64, format: u32, w: u64, h: u64, data: &[u64]) {
     }
 }
 
-/// Replays the software GS's commands on the GPU and compares memories.
-fn check(mut gs: Gs) {
+/// Replays the software GS's commands on the GPU and compares memories; the
+/// batches it took (none without a GPU).
+fn check(mut gs: Gs) -> u64 {
     let mut gpu = match GpuGs::new_blocking() {
         Ok(gpu) => gpu,
         Err(e) => {
             eprintln!("skipped: {e}");
-            return;
+            return 0;
         }
     };
     let recorded = gs.take_commands();
@@ -60,6 +61,7 @@ fn check(mut gs: Gs) {
         vram[differ[0]],
         gs.mem.words[differ[0]]
     );
+    gpu.batches
 }
 
 #[test]
@@ -297,4 +299,97 @@ fn mipmapped_triangles() {
         }
         check(gs);
     }
+}
+
+/// A pile of small and large primitives of every kind over one another, in
+/// and out of the scissor: each pixel's coverage, their order, depth and
+/// blending, in many batches' worth.
+#[test]
+fn a_pile_of_primitives() {
+    let mut seed = 0x2545_F491_4F6C_DD1Du64;
+    let mut rand = move |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % n
+    };
+    for _ in 0..4 {
+        let mut gs = Gs::default();
+        gs.rendering = Rendering::Both;
+        // 320×224, a depth buffer after it.
+        gs.write_reg(reg::FRAME_1, 5 << 16);
+        gs.write_reg(reg::ZBUF_1, 40);
+        gs.write_reg(reg::SCISSOR_1, 3 | 317 << 16 | 5 << 32 | 219 << 48);
+        gs.write_reg(reg::XYOFFSET_1, (1024 * 16 + 5) | ((1024 * 16 + 9) << 32));
+        gs.write_reg(reg::ALPHA_1, 0x44);
+        gs.write_reg(reg::PRMODECONT, 1);
+        gs.write_reg(reg::TEST_1, 5 << 16);
+        for k in 0..6000 {
+            if k % 700 == 0 {
+                gs.write_reg(reg::TEST_1, (2 * rand(2) + 3) << 16);
+            }
+            let kind = rand(7);
+            // Lines not blended: software draws a pixel of a short one twice
+            // at times (1.5 pixels are two steps), the GPU once.
+            let blend = if matches!(kind, 1 | 2) { 0 } else { rand(2) << 6 };
+            gs.write_reg(reg::PRIM, kind | blend);
+            gs.write_reg(reg::RGBAQ, rand(1 << 32));
+            let size = [40, 100, 300, 5000][(rand(16) as usize).min(15) / 5];
+            let (x, y) = (rand(340 * 16), rand(240 * 16));
+            // Flat in depth too: planes' rounding is another matter.
+            let z = rand(1 << 16);
+            for _ in 0..3 + rand(4) {
+                let at = |v: u64, r: u64| (1024 * 16 - 100 + v + r) & 0xFFFF;
+                let (x, y) = (at(x, rand(size)), at(y, rand(size)));
+                gs.write_reg(reg::XYZ2, x | y << 16 | z << 32);
+            }
+        }
+        check(gs);
+    }
+}
+
+/// A picture's channel changed in place through a CLUT, in strips of 16×2,
+/// each page of the frame a texture of its own (True Crime's effect, some
+/// 8,000 strips a frame): as in software, in a few batches.
+#[test]
+fn a_channel_of_each_page_in_place() {
+    let mut gs = gs();
+    gs.write_reg(reg::FRAME_1, 2 << 16);
+    gs.write_reg(reg::SCISSOR_1, (127 << 16) | (63 << 48));
+    let noise = |n: u64| (n + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let pages: Vec<u64> = (0..4 * 1024).map(|n| noise(n) ^ noise(n) >> 29).collect();
+    for (page, data) in pages.chunks(1024).enumerate() {
+        upload(&mut gs, 32 * page as u64, psm::CT32, 64, 32, data);
+    }
+    let clut: Vec<u64> = (0..128).map(|n| noise(n + 7777)).collect();
+    upload(&mut gs, 1024, psm::CT32, 16, 16, &clut);
+    for page in 0..4u32 {
+        let (left, top) = (page % 2 * 64, page / 2 * 32);
+        gs.write_reg(
+            reg::TEX0_1,
+            u64::from(page * 32)
+                | 2 << 14
+                | u64::from(psm::T8) << 20
+                | 7 << 26
+                | 6 << 30
+                | 1 << 34
+                | 1 << 35
+                | 1024 << 37
+                | 1 << 61,
+        );
+        for y in (0..32).step_by(2) {
+            for x in (0..64).step_by(8) {
+                // The texel of the red of the strip's first pixel (see
+                // `Texture::is_own_word`).
+                let (u, v) = (x * 2 + 4 * ((y / 2) & 1), y * 2);
+                gs.write_reg(reg::PRIM, 0x116);
+                gs.write_reg(reg::UV, uv(u, v) + (8 | 8 << 16));
+                gs.write_reg(reg::XYZ2, xyz(left + x, top + y));
+                gs.write_reg(reg::UV, uv(u + 8, v + 2) + (8 | 8 << 16));
+                gs.write_reg(reg::XYZ2, xyz(left + x + 8, top + y + 2));
+            }
+        }
+    }
+    let batches = check(gs);
+    assert!(batches <= 8, "{batches} batches");
 }

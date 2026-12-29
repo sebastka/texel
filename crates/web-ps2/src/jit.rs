@@ -87,27 +87,30 @@ impl WebBackend {
 
     /// `submit`'s, at once.
     fn submit_now(&mut self, number: u32, module: &[u8], count: usize) {
-        let funcs = (|| {
-            let module = WebAssembly::Module::new(&Uint8Array::from(module).into()).ok()?;
-            let instance = WebAssembly::Instance::new(&module, &self.imports).ok()?;
-            let exports = instance.exports();
-            let mut slots = {
-                let free = &mut self.shared.borrow_mut().free;
-                let reused = count.min(free.len());
-                free.split_off(free.len() - reused)
-            };
-            if slots.len() < count {
-                let more = (count - slots.len()) as u32;
-                let first = self.table.grow(more).ok()?;
-                slots.extend(first..first + more);
-            }
-            for (k, &slot) in slots.iter().enumerate() {
-                let block = Reflect::get(&exports, &format!("b{k}").into()).ok()?;
-                self.table.set(slot, block.unchecked_ref()).ok()?;
-            }
-            Some(slots)
-        })();
+        let funcs = self.compile_batch(module, count);
         self.shared.borrow_mut().done.push((number, funcs));
+    }
+
+    /// Compiles a module of `count` functions, at once.
+    fn compile_batch(&mut self, module: &[u8], count: usize) -> Option<Vec<u32>> {
+        let module = WebAssembly::Module::new(&Uint8Array::from(module).into()).ok()?;
+        let instance = WebAssembly::Instance::new(&module, &self.imports).ok()?;
+        let exports = instance.exports();
+        let mut slots = {
+            let free = &mut self.shared.borrow_mut().free;
+            let reused = count.min(free.len());
+            free.split_off(free.len() - reused)
+        };
+        if slots.len() < count {
+            let more = (count - slots.len()) as u32;
+            let first = self.table.grow(more).ok()?;
+            slots.extend(first..first + more);
+        }
+        for (k, &slot) in slots.iter().enumerate() {
+            let block = Reflect::get(&exports, &format!("b{k}").into()).ok()?;
+            self.table.set(slot, block.unchecked_ref()).ok()?;
+        }
+        Some(slots)
     }
 
     /// Compiles a module exporting one function, `block`, at once: a VU
@@ -164,6 +167,10 @@ impl Backend for WebBackend {
             shared.borrow_mut().done.push((number, funcs));
         });
         number
+    }
+
+    fn compile_now(&mut self, module: &[u8], count: usize) -> Option<Vec<u32>> {
+        self.compile_batch(module, count)
     }
 
     fn ready(&mut self) -> Vec<(u32, Option<Vec<u32>>)> {

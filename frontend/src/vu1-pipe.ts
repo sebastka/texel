@@ -241,6 +241,8 @@ export class Vu1Data {
   private pin = -1;
   /** The last batch handed over (or dropped). */
   private last = 0;
+  /** Time spent waiting for VU1's worker (ms), for diagnostics. */
+  waitMs = 0;
 
   constructor(buffer: SharedArrayBuffer) {
     this.pipe = new Pipe(buffer);
@@ -293,7 +295,9 @@ export class Vu1Data {
       }
       const seen = this.pipe.signal();
       if (this.pipe.used() === 0) {
+        const started = performance.now();
         this.pipe.waitSignal(seen);
+        this.waitMs += performance.now() - started;
         continue;
       }
       this.drain();

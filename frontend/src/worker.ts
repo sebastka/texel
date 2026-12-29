@@ -304,7 +304,7 @@ function useGsClient(ps2emu: Ps2Emulator, client: GsClient) {
   ps2emu.setGsWorker(
     (bytes: Uint8Array) => client.send(bytes),
     () => client.read(),
-    typeof SharedArrayBuffer !== "undefined" && scope.crossOriginIsolated ? () => client.fetch() : undefined,
+    typeof SharedArrayBuffer !== "undefined" && scope.crossOriginIsolated ? (first: number, words: number) => client.fetch(first, words) : undefined,
   );
   client.onError = (message) => post({ type: "error", message: `drawing: ${message}` });
   gsClient = client;

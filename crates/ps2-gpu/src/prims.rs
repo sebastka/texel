@@ -1,13 +1,18 @@
-//! Primitive setup, on the CPU: a recorded draw becomes a record of
-//! `PRIM_WORDS` words for the shader (see gs.wgsl): its covered area, edge
-//! functions (triangles) or end points (lines), its attributes as planes;
-//! and the registers its pixels need, `REG_WORDS` words that consecutive
+//! Primitive setup, on the CPU: a recorded draw becomes a record for the
+//! shader (see gs.wgsl), in two parts: a head of `HEAD_WORDS` words, with its
+//! covered area; and a body only as long as it needs, with its colour, the
+//! attributes its registers use as planes, and edge functions (triangles) or
+//! end points (lines). And the registers its pixels need, `REG_WORDS` words that consecutive
 //! primitives mostly share (stored once, see `GpuGs::submit`). The same
 //! setup as the software GS's draw.rs, so that both draw the same pixels.
 
-use texel_ps2::gs::{DrawRegs, Vertex};
+use texel_ps2::gs::{DrawRegs, Vertex, Window};
 
-pub const PRIM_WORDS: usize = 48;
+pub const HEAD_WORDS: usize = 4;
+/// The longest body.
+pub const BODY_WORDS: usize = 37;
+/// Words where `shape` writes a body: `BODY_WORDS` at most.
+pub type Body = [u32; BODY_WORDS];
 pub const REG_WORDS: usize = 24;
 
 const KIND_RECT: u32 = 0;
@@ -29,6 +34,14 @@ pub struct Prim {
     /// Memory it writes (frame and depth buffers) and reads (its texture).
     pub writes: [Option<Written>; 2],
     pub reads: Option<Read>,
+}
+
+impl Prim {
+    /// Whether its texture is in pages it draws into.
+    pub fn touches_itself(&self) -> bool {
+        self.reads
+            .is_some_and(|r| self.writes.iter().flatten().any(|w| w.pages.overlaps(&r.pages)))
+    }
 }
 
 /// Memory a primitive's texture is read from: pages, and the bytes of their
@@ -165,53 +178,86 @@ struct Buffer {
     lanes: u8,
 }
 
-/// The eleven attributes of a vertex: z, r, g, b, a, s, t, q, u, v, fog.
-fn attrs(v: &Vertex) -> [f64; 11] {
-    [
-        f64::from(v.z),
-        f64::from(v.rgba[0]),
-        f64::from(v.rgba[1]),
-        f64::from(v.rgba[2]),
-        f64::from(v.rgba[3]),
-        f64::from(v.s),
-        f64::from(v.t),
-        f64::from(v.q),
-        f64::from(v.u),
-        f64::from(v.v),
-        f64::from(v.fog),
-    ]
-}
-
 fn color(v: &Vertex) -> u32 {
     u32::from_le_bytes(v.rgba)
 }
 
-struct Env {
-    ofx: i32,
-    ofy: i32,
-    /// The scissor, end excluded, within the 2048×2048 space.
-    clip: [i32; 4],
+fn rgba(v: &Vertex) -> [f64; 4] {
+    v.rgba.map(f64::from)
 }
 
-fn env(r: &DrawRegs) -> Env {
-    let s = r.scissor;
-    Env {
-        ofx: field(r.xyoffset, 0, 16) as i32,
-        ofy: field(r.xyoffset, 32, 16) as i32,
-        clip: [
-            field(s, 0, 11) as i32,
-            field(s, 32, 11) as i32,
-            (field(s, 16, 11) as i32 + 1).min(2048),
-            (field(s, 48, 11) as i32 + 1).min(2048),
-        ],
+fn stq(v: &Vertex) -> [f64; 3] {
+    [v.s, v.t, v.q].map(f64::from)
+}
+
+fn uv(v: &Vertex) -> [f64; 2] {
+    [v.u, v.v].map(f64::from)
+}
+
+/// Writes a group's planes, the same everywhere, from word `at`.
+fn flat<const N: usize>(body: &mut Body, at: u8, a: [f64; N]) {
+    for (k, v) in a.into_iter().enumerate() {
+        let at = usize::from(at) + 3 * k;
+        put_f(body, at, v);
+        body[at + 1] = 0;
+        body[at + 2] = 0;
     }
 }
+
+/// Where the attributes a context's draws use are in their records' bodies,
+/// after the colour (word 0, for flat shading), three words each; 0 for
+/// those not used (working them all out was most of a triangle's setup).
+#[derive(Clone, Copy, Default)]
+struct Layout {
+    /// The depth test compares or writes it.
+    z: u8,
+    /// Gouraud shading.
+    rgba: u8,
+    /// s, t and q, or u and v.
+    stq: u8,
+    uv: u8,
+    fog: u8,
+    /// Past them: a triangle's edges, or a line's ends.
+    end: u8,
+}
+
+impl Layout {
+    fn new(prim: u32, z: bool) -> Self {
+        let mut end = 1;
+        let mut group = |used: bool, attributes: u8| {
+            let at = if used { end } else { 0 };
+            end += if used { 3 * attributes } else { 0 };
+            at
+        };
+        let (textured, by_uv) = (prim & 0x10 != 0, prim & 0x100 != 0);
+        Self {
+            z: group(z, 1),
+            rgba: group(prim & 8 != 0, 4),
+            stq: group(textured && !by_uv, 3),
+            uv: group(textured && by_uv, 2),
+            fog: group(prim & 0x20 != 0, 1),
+            end,
+        }
+    }
+
+    /// As the shader reads it, in a register set (`REG_LAYOUT`): six bits
+    /// each.
+    fn word(&self) -> u32 {
+        [self.z, self.rgba, self.stq.max(self.uv), self.fog, self.end]
+            .iter()
+            .rev()
+            .fold(0, |w, &at| w << 6 | u32::from(at))
+    }
+}
+
+/// Register sets' word with their `Layout`.
+const REG_LAYOUT: usize = 22;
 
 /// What a draw's registers give each primitive drawn with them, worked out
 /// once while they stay the same (see `GpuGs::submit`): the drawing
 /// environment, the record's registers, and the memory touched.
 pub struct Context {
-    e: Env,
+    e: Window,
     regs: [u32; REG_WORDS],
     /// The frame and depth buffers, their width in pages.
     frame: Option<Buffer>,
@@ -219,6 +265,12 @@ pub struct Context {
     fbw: u32,
     /// The texture, for primitives that read what they draw (`feedback`).
     tex: Option<Texture>,
+    /// Without Gouraud shading (its bit cleared: see `Shape::prim`), and as
+    /// PRIM says.
+    layouts: [Layout; 2],
+    /// Its draws change nothing: the frame buffer masked whole, depth not
+    /// written; or a depth test that never passes.
+    idle: bool,
 }
 
 /// What `feedback` needs of a context's texture.
@@ -253,18 +305,18 @@ impl Texture {
     /// of its v, so games copy a channel of a 32-bit frame buffer to another
     /// reading it as 8-bit, in sprites 8 or 16 pixels by 2, thousands a
     /// frame: they read one byte of words they write another of.
-    fn lanes(&self, prim: u32, words: &[u32; PRIM_WORDS]) -> u8 {
+    fn lanes(&self, s: &Shape) -> u8 {
         match self.psm {
             0x01 | 0x31 => return 0b0111,
             0x1B | 0x24 | 0x2C => return 0b1000,
             0x13 => {}
             _ => return ALL_LANES,
         }
-        let exact = self.is_exact(prim, words);
+        let exact = self.is_exact(s);
         let texels = |axis: usize| {
             exact.then(|| {
-                let pixels = words[3 + axis] as i32 - words[1 + axis] as i32;
-                let (first, last) = (texel_at(words, axis, 0), texel_at(words, axis, pixels - 1));
+                let pixels = s.bbox[2 + axis] - s.bbox[axis];
+                let (first, last) = (s.texel_at(axis, 0), s.texel_at(axis, pixels - 1));
                 (first.0.min(last.0), first.1.max(last.1))
             })
         };
@@ -312,24 +364,23 @@ impl Texture {
 
     /// Whether `texel_at` tells all the texels a primitive samples: a
     /// rectangle's, unfiltered, by UV.
-    fn is_exact(&self, prim: u32, words: &[u32; PRIM_WORDS]) -> bool {
-        words[0] & 3 == KIND_RECT && prim & 0x100 != 0 && !self.linear && !self.levels
+    fn is_exact(&self, s: &Shape) -> bool {
+        s.kind == KIND_RECT && s.prim & 0x100 != 0 && !self.linear && !self.levels
     }
 
     /// Whether each pixel samples only the pixel it draws, of the frame
     /// buffer: a rectangle by UV, one to one. Filtered too, when it samples
     /// at the texels' centres: the others around then weigh nothing.
-    fn is_own_pixel(&self, prim: u32, words: &[u32; PRIM_WORDS]) -> bool {
-        if !self.is_frame || self.levels || words[0] & 3 != KIND_RECT || prim & 0x100 == 0 {
+    fn is_own_pixel(&self, s: &Shape) -> bool {
+        if !self.is_frame || self.levels || s.kind != KIND_RECT || s.prim & 0x100 == 0 {
             return false;
         }
         // (Within a sixteenth of a texel, less what the GPU's rounding may
         // add: see the shader's `sample_level`.)
         let within = if self.linear { 0.5..0.55 } else { 0.0625..0.9375 };
         (0..2).all(|axis| {
-            let at = 14 + 3 * (8 + axis);
-            let (first, step) = (f32::from_bits(words[at]), f32::from_bits(words[at + 1 + axis]));
-            let (from, end) = (words[1 + axis] as i32, words[3 + axis] as i32);
+            let (first, step) = s.uv[axis];
+            let (from, end) = (s.bbox[axis], s.bbox[2 + axis]);
             step == 16.0
                 && within.contains(&(first / 16.0 - from as f32))
                 && self.modes[axis] != 3
@@ -339,25 +390,28 @@ impl Texture {
     }
 
     /// Whether each pixel samples only the 32-bit word it draws, of a frame
-    /// buffer read as 8-bit: a channel changed in place through a CLUT.
-    fn is_own_word(&self, frame: &Buffer, fbw: u32, prim: u32, words: &[u32; PRIM_WORDS]) -> bool {
-        if self.psm != 0x13
-            || !matches!(frame.psm, 0x00 | 0x01)
-            || self.block != frame.block
-            || !self.is_exact(prim, words)
-        {
+    /// buffer read as 8-bit: a channel changed in place through a CLUT. The
+    /// texture may start at any page of the frame (True Crime takes each
+    /// page as a texture of its own).
+    fn is_own_word(&self, frame: &Buffer, fbw: u32, s: &Shape) -> bool {
+        if self.psm != 0x13 || !matches!(frame.psm, 0x00 | 0x01) || !self.is_exact(s) {
             return false;
         }
-        let [x0, y0, x1, y1] = std::array::from_fn(|k| words[1 + k] as i32);
+        let Some(apart) = self.block.checked_sub(frame.block).filter(|b| b % 32 == 0) else {
+            return false;
+        };
+        // The pixels, from the corner of the texture's first page.
+        let (left, top) = ((apart / 32 % fbw * 64) as i32, (apart / 32 / fbw * 32) as i32);
+        let [x0, y0, x1, y1] = s.bbox;
+        let [x0, y0, x1, y1] = [x0 - left, y0 - top, x1 - left, y1 - top];
         // Rows of pages: as many pages in each, or the first only.
         if (self.width >> 1).max(1) != fbw && y1 > 32 {
             return false;
         }
         // The texel at the corner, a texel a pixel from there.
         let corner = |axis: usize| {
-            let at = 14 + 3 * (8 + axis);
-            let (low, high) = texel_at(words, axis, 0);
-            (low == high && f32::from_bits(words[at + 1 + axis]) == 16.0).then_some(low)
+            let (low, high) = s.texel_at(axis, 0);
+            (low == high && s.uv[axis].1 == 16.0).then_some(low)
         };
         let (Some(u0), Some(v0)) = (corner(0), corner(1)) else {
             return false;
@@ -440,22 +494,13 @@ impl Texture {
     }
 }
 
-/// The texel (before wrapping) a rectangle drawn by UV samples along an axis,
-/// `n` pixels from its corner: the first and last it can be, a sixteenth of
-/// a texel around (far more than the GPU's rounding).
-fn texel_at(words: &[u32; PRIM_WORDS], axis: usize, n: i32) -> (i32, i32) {
-    let at = 14 + 3 * (8 + axis);
-    let texel = (f32::from_bits(words[at]) + f32::from_bits(words[at + 1 + axis]) * n as f32) / 16.0;
-    ((texel - 0.0625).floor() as i32, (texel + 0.0625).floor() as i32)
-}
-
 /// The memory a primitive samples exactly (see `Texture::sampled` and
-/// `Texture::lanes`; its record in `words`), where its whole texture
+/// `Texture::lanes`), where its whole texture
 /// (`Prim::reads`) is in the way.
-pub fn sampled(c: &Context, v: &[Vertex], words: &[u32; PRIM_WORDS], whole: &Read) -> Option<Read> {
+pub fn sampled(c: &Context, v: &[Vertex], s: &Shape, whole: &Read) -> Option<Read> {
     c.tex.as_ref().map(|t| Read {
         pages: t.sampled(c.regs[0], v),
-        lanes: t.lanes(c.regs[0], words),
+        lanes: t.lanes(s),
         own: whole.own,
     })
 }
@@ -465,9 +510,16 @@ pub fn sampled(c: &Context, v: &[Vertex], words: &[u32; PRIM_WORDS], whole: &Rea
 pub const PRIM_SNAPSHOT: u32 = 1 << 31;
 
 impl Context {
-    /// The register set's words (PRIM first, as the context's draws set it).
-    pub fn regs(&self) -> &[u32; REG_WORDS] {
-        &self.regs
+    /// The register set's words, for a primitive whose PRIM is `prim`.
+    pub fn set(&self, prim: u32) -> [u32; REG_WORDS] {
+        let mut set = self.regs;
+        set[0] = prim;
+        set[REG_LAYOUT] = self.layout(prim).word();
+        set
+    }
+
+    fn layout(&self, prim: u32) -> &Layout {
+        &self.layouts[usize::from(prim & 8 != 0)]
     }
 
     pub fn new(r: &DrawRegs, clut: u32) -> Self {
@@ -581,81 +633,96 @@ impl Context {
                 wraps: matches!(field(r.clamp, 0, 2), 0 | 3) || matches!(field(r.clamp, 2, 2), 0 | 3),
             }
         });
+        let test = field(r.test, 16, 1) != 0;
+        let writes_depth = test && field(r.zbuf, 32, 1) == 0;
+        let layouts = [prim as u32 & !8, prim as u32].map(|p| Layout::new(p, depth.is_some()));
         Self {
-            e: env(r),
+            e: r.window(),
             regs: words,
             frame,
             depth,
             fbw,
             tex,
+            layouts,
+            idle: (frame.is_none() && !writes_depth) || (test && field(r.test, 17, 2) == 0),
         }
     }
 }
 
-fn put_f(words: &mut [u32; PRIM_WORDS], at: usize, v: f64) {
-    words[at] = (v as f32).to_bits();
+fn put_f(body: &mut Body, at: usize, v: f64) {
+    body[at] = (v as f32).to_bits();
 }
 
-/// Sets up a draw with its registers' context, its record into `words`
-/// (zeros, for the GPU's list: no copy). `None` when nothing is covered.
-pub fn setup(kind: u32, c: &Context, v: &[Vertex], words: &mut [u32; PRIM_WORDS]) -> Option<Prim> {
-    let e = &c.e;
-    let mut prim = u64::from(c.regs[0]);
-    let bbox = match kind {
-        0 => {
-            let x = (v[0].x as i32 - e.ofx + 8) >> 4;
-            let y = (v[0].y as i32 - e.ofy + 8) >> 4;
-            prim &= !8;
-            words[0] = KIND_RECT;
-            let a = attrs(&v[0]);
-            for (k, value) in a.iter().enumerate() {
-                put_f(words, 14 + 3 * k, *value);
-            }
-            words[47] = color(&v[0]);
-            [x, y, x + 1, y + 1]
-        }
-        1 | 2 => line(e, &v[0], &v[1], words, &mut prim)?,
-        3..=5 => triangle(e, v, words)?,
-        _ => {
-            prim &= !8;
-            sprite(e, &v[0], &v[1], words)?
-        }
-    };
-    let bbox = [
-        bbox[0].max(e.clip[0]).max(0),
-        bbox[1].max(e.clip[1]).max(0),
-        bbox[2].min(e.clip[2]),
-        bbox[3].min(e.clip[3]),
-    ];
-    if bbox[0] >= bbox[2] || bbox[1] >= bbox[3] {
+/// A primitive's shape: what it covers, its record's body written.
+pub struct Shape {
+    /// PRIM as the kind leaves it: no Gouraud shading for points and
+    /// sprites, nor for some lines.
+    pub prim: u32,
+    kind: u32,
+    /// The covered area: x0, y0, x1, y1 (end excluded).
+    pub bbox: [i32; 4],
+    /// Its body's words.
+    pub len: usize,
+    /// A rectangle's u and v (when it is drawn by them): at its corner, and
+    /// a pixel's change along x and y.
+    uv: [(f32, f32); 2],
+}
+
+impl Shape {
+    /// The head of its record: its register set's index above the kind's two
+    /// bits, its area, where its body is.
+    pub fn head(&self, set: u32, body: u32) -> [u32; HEAD_WORDS] {
+        let b = self.bbox.map(|v| v as u32);
+        [self.kind | set << 2, b[0] | b[1] << 16, b[2] | b[3] << 16, body]
+    }
+
+    /// The texel (before wrapping) a rectangle drawn by UV samples along an
+    /// axis, `n` pixels from its corner: the first and last it can be, a
+    /// sixteenth of a texel around (far more than the GPU's rounding).
+    fn texel_at(&self, axis: usize, n: i32) -> (i32, i32) {
+        let (first, step) = self.uv[axis];
+        let texel = (first + step * n as f32) / 16.0;
+        ((texel - 0.0625).floor() as i32, (texel + 0.0625).floor() as i32)
+    }
+}
+
+/// Sets up a draw with its registers' context, its record's body into `body`
+/// (whatever it holds, for the GPU's list: no copy). `None` when nothing is
+/// covered, or changed.
+pub fn shape(kind: u32, c: &Context, v: &[Vertex], body: &mut Body) -> Option<Shape> {
+    if c.idle {
         return None;
     }
-    // Planes are relative to the box's corner: the box may have shrunk.
-    if words[0] != KIND_LINE {
-        let (di, dj) = (bbox[0] - words[1] as i32, bbox[1] - words[2] as i32);
-        if di != 0 || dj != 0 {
-            for k in 0..11 {
-                let at = 14 + 3 * k;
-                let base = f64::from(f32::from_bits(words[at]));
-                let dx = f64::from(f32::from_bits(words[at + 1]));
-                let dy = f64::from(f32::from_bits(words[at + 2]));
-                put_f(words, at, base + dx * f64::from(di) + dy * f64::from(dj));
-            }
-            if words[0] == KIND_TRIANGLE {
-                for k in 0..3 {
-                    let w = words[5 + k] as i32 as i64
-                        + i64::from(words[8 + k] as i32) * i64::from(di)
-                        + i64::from(words[11 + k] as i32) * i64::from(dj);
-                    words[5 + k] = w.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32 as u32;
-                }
-            }
+    let mut s = Shape {
+        prim: c.regs[0],
+        kind: KIND_RECT,
+        bbox: [0; 4],
+        len: 0,
+        uv: [(0.0, 0.0); 2],
+    };
+    match kind {
+        0 => {
+            let x = (v[0].x as i32 - c.e.ofx + 8) >> 4;
+            let y = (v[0].y as i32 - c.e.ofy + 8) >> 4;
+            s.bbox = c.e.clipped([x, y, x + 1, y + 1])?;
+            point(c, &v[0], body, &mut s);
         }
+        1 | 2 => line(c, &v[0], &v[1], body, &mut s)?,
+        3..=5 => triangle(c, v, body, &mut s)?,
+        _ => sprite(c, &v[0], &v[1], body, &mut s)?,
     }
-    for (k, b) in bbox.iter().enumerate() {
-        words[1 + k] = *b as u32;
-    }
-    // PRIM as the kind leaves it (no Gouraud shading for points and
-    // sprites, nor for some lines).
+    Some(s)
+}
+
+/// `shape`, and the memory the primitive touches.
+pub fn setup(kind: u32, c: &Context, v: &[Vertex], body: &mut Body) -> Option<Prim> {
+    let s = shape(kind, c, v, body)?;
+    Some(memory(kind, c, v, &s))
+}
+
+/// The memory a primitive set up by `shape` touches.
+pub fn memory(kind: u32, c: &Context, v: &[Vertex], s: &Shape) -> Prim {
+    let (mut prim, bbox) = (s.prim, s.bbox);
     let drawn = |buffer: Option<Buffer>| {
         buffer.map(|b| {
             let mut pages = Pages::default();
@@ -668,7 +735,6 @@ pub fn setup(kind: u32, c: &Context, v: &[Vertex], words: &mut [u32; PRIM_WORDS]
         })
     };
     let writes = [drawn(c.frame), drawn(c.depth)];
-    let mut prim = prim as u32;
     // Its whole texture; with one it draws into itself, also the bytes it
     // samples, and whether each pixel's own.
     let mut reads = c.tex.as_ref().map(|t| Read {
@@ -679,21 +745,40 @@ pub fn setup(kind: u32, c: &Context, v: &[Vertex], words: &mut [u32; PRIM_WORDS]
     if let (Some(t), Some(r)) = (&c.tex, &mut reads)
         && writes.iter().flatten().any(|w| w.pages.overlaps(&r.pages))
     {
-        r.lanes = t.lanes(prim, words);
-        r.own = c
-            .frame
-            .filter(|f| t.is_own_pixel(prim, words) || (f.lanes & r.lanes != 0 && t.is_own_word(f, c.fbw, prim, words)))
-            .map(|f| f.layout);
+        (r.lanes, r.own) = itself(c, t, s);
         if feedback(c, t, r, kind, v, bbox, &writes) {
             prim |= PRIM_SNAPSHOT;
         }
     }
-    Some(Prim {
+    Prim {
         prim,
         bbox,
         writes,
         reads,
-    })
+    }
+}
+
+/// Of a primitive whose texture is where it draws: the bytes it samples, and
+/// the layout through which each pixel reads its own word only, if any.
+fn itself(c: &Context, t: &Texture, s: &Shape) -> (u8, Option<u32>) {
+    let lanes = t.lanes(s);
+    let own = c
+        .frame
+        .filter(|f| t.is_own_pixel(s) || (f.lanes & lanes != 0 && t.is_own_word(f, c.fbw, s)))
+        .map(|f| f.layout);
+    (lanes, own)
+}
+
+/// How a primitive that draws into its texture's pages reads them, when it
+/// reads nothing that it or another pixel of it writes: other bytes of the
+/// words, or each pixel its own word. `None` otherwise (or with a depth
+/// buffer, which might be there too).
+pub fn harmless(c: &Context, s: &Shape) -> Option<(u8, Option<u32>)> {
+    let (Some(t), Some(f), None) = (&c.tex, c.frame, c.depth) else {
+        return None;
+    };
+    let (lanes, own) = itself(c, t, s);
+    (lanes & f.lanes == 0 || own == Some(f.layout)).then_some((lanes, own))
 }
 
 /// Whether a primitive reads, as its texture, memory it draws into itself
@@ -757,99 +842,128 @@ fn feedback(
     true
 }
 
-fn sprite(e: &Env, a: &Vertex, b: &Vertex, words: &mut [u32; PRIM_WORDS]) -> Option<[i32; 4]> {
-    let (ax, ay) = (a.x as i32 - e.ofx, a.y as i32 - e.ofy);
-    let (bx, by) = (b.x as i32 - e.ofx, b.y as i32 - e.ofy);
-    let (x0, x1) = (ax.min(bx), ax.max(bx));
-    let (y0, y1) = (ay.min(by), ay.max(by));
-    let bbox = [(x0 + 15) >> 4, (y0 + 15) >> 4, (x1 + 15) >> 4, (y1 + 15) >> 4];
-    words[0] = KIND_RECT;
-    let (va, vb) = (attrs(a), attrs(b));
-    // Along each axis, from a to b: s and u with x, t and v with y.
-    let span = |p0: i32, p1: i32, c0: f64, c1: f64, start: i32| -> (f64, f64) {
-        if p0 == p1 {
-            (c0, 0.0)
-        } else {
-            let d = (c1 - c0) * 16.0 / f64::from(p1 - p0);
-            (c0 + (c1 - c0) * f64::from(start * 16 - p0) / f64::from(p1 - p0), d)
-        }
-    };
-    for k in 0..11 {
-        let at = 14 + 3 * k;
-        let (base, dx, dy) = match k {
-            5 | 8 => {
-                let (b0, d) = span(ax, bx, va[k], vb[k], bbox[0]);
-                (b0, d, 0.0)
-            }
-            6 | 9 => {
-                let (b0, d) = span(ay, by, va[k], vb[k], bbox[1]);
-                (b0, 0.0, d)
-            }
-            _ => (vb[k], 0.0, 0.0),
-        };
-        put_f(words, at, base);
-        put_f(words, at + 1, dx);
-        put_f(words, at + 2, dy);
+/// A flat rectangle's record: a vertex's attributes as they are.
+fn point(c: &Context, v: &Vertex, body: &mut Body, s: &mut Shape) {
+    s.prim &= !8;
+    s.kind = KIND_RECT;
+    let at = c.layout(s.prim);
+    s.len = at.end.into();
+    body[0] = color(v);
+    if at.z != 0 {
+        flat(body, at.z, [f64::from(v.z)]);
     }
-    words[47] = color(b);
-    words[1] = bbox[0] as u32;
-    words[2] = bbox[1] as u32;
-    Some(bbox)
+    if at.stq != 0 {
+        flat(body, at.stq, stq(v));
+    }
+    if at.uv != 0 {
+        flat(body, at.uv, uv(v));
+        s.uv = [v.u, v.v].map(|v| (v as f32, 0.0));
+    }
+    if at.fog != 0 {
+        flat(body, at.fog, [f64::from(v.fog)]);
+    }
 }
 
-fn line(e: &Env, a: &Vertex, b: &Vertex, words: &mut [u32; PRIM_WORDS], prim: &mut u64) -> Option<[i32; 4]> {
-    let (x0, y0) = (
-        f64::from(a.x as i32 - e.ofx) / 16.0,
-        f64::from(a.y as i32 - e.ofy) / 16.0,
-    );
-    let (x1, y1) = (
-        f64::from(b.x as i32 - e.ofx) / 16.0,
-        f64::from(b.y as i32 - e.ofy) / 16.0,
-    );
-    let steps = (x1 - x0).abs().max((y1 - y0).abs()).round() as i32;
-    let (va, vb) = (attrs(a), attrs(b));
-    words[47] = color(b);
-    if steps == 0 {
-        // A single pixel.
-        *prim &= !8;
-        words[0] = KIND_RECT;
-        for (k, &v) in va.iter().enumerate() {
-            put_f(words, 14 + 3 * k, v);
+fn sprite(c: &Context, a: &Vertex, b: &Vertex, body: &mut Body, s: &mut Shape) -> Option<()> {
+    let e = &c.e;
+    let (ax, ay) = (a.x as i32 - e.ofx, a.y as i32 - e.ofy);
+    let (bx, by) = (b.x as i32 - e.ofx, b.y as i32 - e.ofy);
+    let whole = [ax.min(bx), ay.min(by), ax.max(bx), ay.max(by)].map(|v| (v + 15) >> 4);
+    let bbox = e.clipped(whole)?;
+    s.bbox = bbox;
+    // Flat but the texture's coordinates.
+    point(c, b, body, s);
+    // Along each axis, from a to b: s and u with x, t and v with y.
+    let mut span = |at: usize, axis: usize, p0: i32, p1: i32, c0: f64, c1: f64| {
+        let step = ((c1 - c0) * 16.0 / f64::from(p1 - p0)) as f32;
+        let mut base = (c0 + (c1 - c0) * f64::from(whole[axis] * 16 - p0) / f64::from(p1 - p0)) as f32;
+        // Planes are relative to the box's corner: the scissor may have
+        // moved it.
+        let moved = bbox[axis] - whole[axis];
+        if moved != 0 {
+            base = (f64::from(base) + f64::from(step) * f64::from(moved)) as f32;
         }
-        let (x, y) = (x0.floor() as i32, y0.floor() as i32);
-        words[1] = x as u32;
-        words[2] = y as u32;
-        return Some([x, y, x + 1, y + 1]);
+        body[at] = base.to_bits();
+        body[at + 1 + axis] = step.to_bits();
+        (base, step)
+    };
+    let at = c.layout(s.prim);
+    if at.stq != 0 {
+        let at = usize::from(at.stq);
+        span(at, 0, ax, bx, a.s.into(), b.s.into());
+        span(at + 3, 1, ay, by, a.t.into(), b.t.into());
     }
-    words[0] = KIND_LINE;
-    // Ends in 1/16 pixels: pixel n is floor(a + (b - a) * n / steps), in
-    // integers, as the software GS does.
+    if at.uv != 0 {
+        let at = usize::from(at.uv);
+        s.uv = [
+            span(at, 0, ax, bx, a.u.into(), b.u.into()),
+            span(at + 3, 1, ay, by, a.v.into(), b.v.into()),
+        ];
+    }
+    Some(())
+}
+
+fn line(c: &Context, a: &Vertex, b: &Vertex, body: &mut Body, s: &mut Shape) -> Option<()> {
+    let e = &c.e;
+    // Ends in 1/16 pixels.
     let (a16, b16) = (
         (a.x as i32 - e.ofx, a.y as i32 - e.ofy),
         (b.x as i32 - e.ofx, b.y as i32 - e.ofy),
     );
-    words[5] = a16.0 as u32;
-    words[6] = a16.1 as u32;
-    words[7] = b16.0 as u32;
-    words[8] = b16.1 as u32;
-    words[9] = steps as u32;
-    // Planes along the line: by its position t in [0, 1).
-    for k in 0..11 {
-        put_f(words, 14 + 3 * k, va[k]);
-        put_f(words, 15 + 3 * k, vb[k] - va[k]);
+    let sixteenth = |v: i32| f64::from(v) / 16.0;
+    let (x0, y0) = (sixteenth(a16.0), sixteenth(a16.1));
+    let (x1, y1) = (sixteenth(b16.0), sixteenth(b16.1));
+    let steps = (x1 - x0).abs().max((y1 - y0).abs()).round() as i32;
+    if steps == 0 {
+        // A single pixel.
+        let (x, y) = (x0.floor() as i32, y0.floor() as i32);
+        s.bbox = e.clipped([x, y, x + 1, y + 1])?;
+        point(c, a, body, s);
+        body[0] = color(b);
+        return Some(());
     }
     // Pixels move monotonically: the first and last bound them.
     let first = line_pixel(a16, b16, 0, steps);
     let last = line_pixel(a16, b16, steps - 1, steps);
-    let bbox = [
+    s.bbox = e.clipped([
         first.0.min(last.0),
         first.1.min(last.1),
         first.0.max(last.0) + 1,
         first.1.max(last.1) + 1,
-    ];
-    words[1] = bbox[0] as u32;
-    words[2] = bbox[1] as u32;
-    Some(bbox)
+    ])?;
+    s.kind = KIND_LINE;
+    let at = c.layout(s.prim);
+    body[0] = color(b);
+    // Pixel n is floor(a + (b - a) * n / steps), in integers, as the
+    // software GS does.
+    let end = usize::from(at.end);
+    s.len = end + 5;
+    body[end..end + 5].copy_from_slice(&[a16.0, a16.1, b16.0, b16.1, steps].map(|v| v as u32));
+    // Planes along the line: by its position t in [0, 1).
+    fn along<const N: usize>(body: &mut Body, at: u8, a: [f64; N], b: [f64; N]) {
+        for k in 0..N {
+            let at = usize::from(at) + 3 * k;
+            put_f(body, at, a[k]);
+            put_f(body, at + 1, b[k] - a[k]);
+            body[at + 2] = 0;
+        }
+    }
+    if at.z != 0 {
+        along(body, at.z, [a.z.into()], [b.z.into()]);
+    }
+    if at.rgba != 0 {
+        along(body, at.rgba, rgba(a), rgba(b));
+    }
+    if at.stq != 0 {
+        along(body, at.stq, stq(a), stq(b));
+    }
+    if at.uv != 0 {
+        along(body, at.uv, uv(a), uv(b));
+    }
+    if at.fog != 0 {
+        along(body, at.fog, [a.fog.into()], [b.fog.into()]);
+    }
+    Some(())
 }
 
 /// Pixel `n` of a line from `a` to `b` (1/16 pixels) in `steps` pixels.
@@ -859,27 +973,27 @@ fn line_pixel(a: (i32, i32), b: (i32, i32), n: i32, steps: i32) -> (i32, i32) {
     (at(a.0, b.0), at(a.1, b.1))
 }
 
-fn triangle(e: &Env, v: &[Vertex], words: &mut [u32; PRIM_WORDS]) -> Option<[i32; 4]> {
-    let p: [(i64, i64); 3] =
-        std::array::from_fn(|i| (i64::from(v[i].x as i32 - e.ofx), i64::from(v[i].y as i32 - e.ofy)));
+/// Triangles in a box of at most as many pixels are looked at pixel by
+/// pixel: many of a detailed model's cover none.
+const TINY: i32 = 4;
+
+fn triangle(c: &Context, v: &[Vertex], body: &mut Body, s: &mut Shape) -> Option<()> {
+    let e = &c.e;
+    let v: &[Vertex; 3] = v.try_into().ok()?;
+    let p = [0, 1, 2].map(|i| (v[i].x as i32 - e.ofx, v[i].y as i32 - e.ofy));
+    // The corner the edges and planes start from is the scissor's when the
+    // triangle reaches beyond it, to keep them small.
+    let bbox = e.bounds(v)?;
+    let p = p.map(|(x, y)| (i64::from(x), i64::from(y)));
     let edge = |a: (i64, i64), b: (i64, i64), c: (i64, i64)| (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0);
     let area = edge(p[0], p[1], p[2]);
     if area == 0 {
         return None;
     }
     let sign = area.signum();
-    let minx = p.iter().map(|q| q.0).min().unwrap_or(0);
-    let maxx = p.iter().map(|q| q.0).max().unwrap_or(0);
-    let miny = p.iter().map(|q| q.1).min().unwrap_or(0);
-    let maxy = p.iter().map(|q| q.1).max().unwrap_or(0);
-    // The box is clipped later; the corner the edges start from is the
-    // scissor's when the triangle reaches beyond it, to keep them small.
-    let bx0 = (((minx + 15) >> 4) as i32).max(e.clip[0]);
-    let by0 = (((miny + 15) >> 4) as i32).max(e.clip[1]);
-    let bbox = [bx0, by0, ((maxx + 15) >> 4) as i32, ((maxy + 15) >> 4) as i32];
     let edges = [(1, 2), (2, 0), (0, 1)];
-    let start = (i64::from(bx0) * 16, i64::from(by0) * 16);
-    let mut w = [0i64; 3];
+    let start = (i64::from(bbox[0]) * 16, i64::from(bbox[1]) * 16);
+    let mut w = [0i32; 3];
     let mut unbiased = [0i64; 3];
     let mut sx = [0i64; 3];
     let mut sy = [0i64; 3];
@@ -890,32 +1004,67 @@ fn triangle(e: &Env, v: &[Vertex], words: &mut [u32; PRIM_WORDS]) -> Option<[i32
         // and a top edge right (dy = 0, dx > 0).
         let bias = if (dy == 0 && dx > 0) || dy < 0 { 0 } else { -1 };
         unbiased[k] = edge(p[i], p[j], start) * sign;
-        w[k] = unbiased[k] + bias;
+        w[k] = (unbiased[k] + bias).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
         sx[k] = -dy * 16;
         sy[k] = dx * 16;
     }
-    // Attribute planes, from the barycentric weights' (as draw.rs).
-    let inv = 1.0 / (area * sign) as f64;
-    let base_w: [f64; 3] = unbiased.map(|u| u as f64 * inv);
-    let step_x: [f64; 3] = sx.map(|s| s as f64 * inv);
-    let step_y: [f64; 3] = sy.map(|s| s as f64 * inv);
-    let a = [attrs(&v[0]), attrs(&v[1]), attrs(&v[2])];
-    for k in 0..11 {
-        let at = |weights: [f64; 3]| a[0][k] * weights[0] + a[1][k] * weights[1] + a[2][k] * weights[2];
-        put_f(words, 14 + 3 * k, at(base_w));
-        put_f(words, 15 + 3 * k, at(step_x));
-        put_f(words, 16 + 3 * k, at(step_y));
+    let (across, down) = (bbox[2] - bbox[0], bbox[3] - bbox[1]);
+    if across * down <= TINY {
+        // (As the shader's `cover`, in its 32 bits.)
+        let covered = |x: i32, y: i32| {
+            (0..3).all(|k| {
+                w[k].wrapping_add((sx[k] as i32).wrapping_mul(x))
+                    .wrapping_add((sy[k] as i32).wrapping_mul(y))
+                    >= 0
+            })
+        };
+        if !(0..down).any(|y| (0..across).any(|x| covered(x, y))) {
+            return None;
+        }
     }
-    words[0] = KIND_TRIANGLE;
-    words[47] = color(&v[2]);
+    s.kind = KIND_TRIANGLE;
+    s.bbox = bbox;
+    let at = c.layout(s.prim);
+    body[0] = color(&v[2]);
+    let end = usize::from(at.end);
+    s.len = end + 9;
     for k in 0..3 {
-        words[5 + k] = w[k].clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32 as u32;
-        words[8 + k] = sx[k] as i32 as u32;
-        words[11 + k] = sy[k] as i32 as u32;
+        body[end + k] = w[k] as u32;
+        body[end + 3 + k] = sx[k] as i32 as u32;
+        body[end + 6 + k] = sy[k] as i32 as u32;
     }
-    words[1] = bx0 as u32;
-    words[2] = by0 as u32;
-    Some(bbox)
+    // Attribute planes, from the barycentric weights' (as draw.rs): each
+    // vertex's at the corner, and its change by pixel and by row.
+    let inv = 1.0 / (area * sign) as f64;
+    let weights: [[f64; 3]; 3] =
+        std::array::from_fn(|k| [unbiased[k] as f64 * inv, sx[k] as f64 * inv, sy[k] as f64 * inv]);
+    if at.z != 0 {
+        planes(body, at.z, &weights, v.each_ref().map(|v| [v.z.into()]));
+    }
+    if at.rgba != 0 {
+        planes(body, at.rgba, &weights, v.each_ref().map(rgba));
+    }
+    if at.stq != 0 {
+        planes(body, at.stq, &weights, v.each_ref().map(stq));
+    }
+    if at.uv != 0 {
+        planes(body, at.uv, &weights, v.each_ref().map(uv));
+    }
+    if at.fog != 0 {
+        planes(body, at.fog, &weights, v.each_ref().map(|v| [v.fog.into()]));
+    }
+    Some(())
+}
+
+/// A group's planes over a triangle, from its values at the vertices.
+#[inline(always)]
+fn planes<const N: usize>(body: &mut Body, at: u8, weights: &[[f64; 3]; 3], a: [[f64; N]; 3]) {
+    for k in 0..N {
+        for step in 0..3 {
+            let v = a[0][k] * weights[0][step] + a[1][k] * weights[1][step] + a[2][k] * weights[2][step];
+            put_f(body, usize::from(at) + 3 * k + step, v);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -960,19 +1109,19 @@ mod tests {
     /// after sprite in a batch.
     #[test]
     fn channels_of_a_frame_buffer() {
-        let sprite = |mask: u64, u: u16, v: u16| {
+        let at_page = |page: u64, at: [u16; 2], mask: u64, u: u16, v: u16| {
             let regs = DrawRegs {
                 prim: 0x156,
                 frame: 8 << 16 | mask << 32,
                 zbuf: 0x0A00_0000 | 1 << 32,
                 test: 0x30000,
-                tex0: 2 << 14 | 0x13 << 20 | 10 << 26 | 10 << 30,
+                tex0: (page * 32) | 2 << 14 | 0x13 << 20 | 10 << 26 | 10 << 30,
                 tex1: 1,
                 clamp: 0xF73,
                 scissor: 511 << 16 | 511 << 48,
                 ..Default::default()
             };
-            let at = |x: u16, y: u16, u: u16, v: u16| Vertex {
+            let corner = |x: u16, y: u16, u: u16, v: u16| Vertex {
                 x: (x * 16).into(),
                 y: (y * 16).into(),
                 u: (u * 16 + 8).into(),
@@ -981,10 +1130,12 @@ mod tests {
                 ..Default::default()
             };
             let c = Context::new(&regs, 0);
-            let mut words = [0; PRIM_WORDS];
-            let v = [at(24, 10, u, v), at(32, 12, u + 8, v + 2)];
+            let mut words = [0; BODY_WORDS];
+            let [x, y] = at;
+            let v = [corner(x, y, u, v), corner(x + 8, y + 2, u + 8, v + 2)];
             setup(6, &c, &v, &mut words).expect("drawn")
         };
+        let sprite = |mask, u, v| at_page(0, [24, 10], mask, u, v);
         let lanes = |p: &Prim| (p.reads.expect("textured").lanes, p.prim & PRIM_SNAPSHOT != 0);
         // Red (bit 3 of u always 0) and green, into alpha.
         let red = sprite(0x00FF_FFFF, 52, 20);
@@ -1003,6 +1154,14 @@ mod tests {
         // Another pixel's, four to the right or two rows down.
         for other in [sprite(0xFFFF_FF00, 48, 20), sprite(0xFFFF_FF00, 52, 24)] {
             assert_eq!((lanes(&other), own(&other)), ((0b0001, true), None));
+        }
+        // The texture the frame's page three rows down, two along (8 a row),
+        // the sprite there; or a page beside.
+        let there = at_page(26, [2 * 64 + 24, 3 * 32 + 10], 0, 52, 20);
+        assert_eq!(own(&there), there.writes[0].map(|w| w.layout));
+        assert_eq!(there.prim & PRIM_SNAPSHOT, 0);
+        for page in [25, 27, 18, 34] {
+            assert_eq!(own(&at_page(page, [2 * 64 + 24, 3 * 32 + 10], 0, 52, 20)), None);
         }
     }
 
@@ -1031,7 +1190,7 @@ mod tests {
                 q: 1.0,
                 ..Default::default()
             };
-            let mut words = [0; PRIM_WORDS];
+            let mut words = [0; BODY_WORDS];
             let c = Context::new(&regs, 0);
             let p = setup(6, &c, &[at(480, 32), at(512, 64)], &mut words).expect("drawn");
             (p.reads.expect("textured").own.is_some(), p.prim & PRIM_SNAPSHOT != 0)

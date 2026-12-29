@@ -139,6 +139,15 @@ impl Gif {
                     let n = ((p.nloop * p.nreg - p.index) as usize).min(qwords.len() - k);
                     self.path = path;
                     self.qwords[path] += n as u64;
+                    // Vertices, whole ones: in a loop of their own.
+                    let vertices = p.nreg == 3 && matches!(p.regs & 0xFFF, 0x412 | 0x512) && p.index == 0;
+                    if vertices && n >= 3 && self.find.is_none() && !gs.watched() {
+                        let n = n - n % 3;
+                        gs.packed_vertices(&qwords[k..k + n], p.regs & 0xF00 == 0x400, &mut self.q);
+                        Self::advance_by(&mut self.paths[path], n as u32);
+                        k += n;
+                        continue;
+                    }
                     for q in &qwords[k..k + n] {
                         let p = &mut self.paths[path];
                         let desc = ((p.regs >> (4 * p.index)) & 15) as u8;
@@ -156,6 +165,24 @@ impl Gif {
                     self.qwords[path] += n as u64;
                     self.paths[path].nloop -= n as u32;
                     gs.write_images(&qwords[k..k + n]);
+                    k += n;
+                    continue;
+                }
+                // A register list of texture coordinates and positions, in
+                // turn, two of each a loop.
+                if p.nloop != 0
+                    && p.format == 1
+                    && p.nreg == 4
+                    && p.regs & 0xFFFF == 0x5353
+                    && p.index == 0
+                    && self.capture.is_none()
+                    && !gs.watched()
+                {
+                    let n = (2 * p.nloop as usize).min(qwords.len() - k);
+                    self.path = path;
+                    self.qwords[path] += n as u64;
+                    gs.listed_vertices(&qwords[k..k + n]);
+                    Self::advance_by(&mut self.paths[path], 2 * n as u32);
                     k += n;
                     continue;
                 }
@@ -761,7 +788,14 @@ mod tests {
                         let mut records = Vec::new();
                         g.forward_to(&mut records);
                         let (mut gif, mut gs) = (Gif::default(), Gs::default());
-                        crate::vu1q::replay_forwarded(&records, &mut gif, &mut gs, &mut |_, _| Ok(Vec::new())).unwrap();
+                        crate::vu1q::replay_forwarded(
+                            &records,
+                            &mut gif,
+                            &mut gs,
+                            &mut |_, _| Ok(Vec::new()),
+                            &mut |_| {},
+                        )
+                        .unwrap();
                         state(&gif, &gs)
                     };
                     assert!(
@@ -771,6 +805,94 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Vertices taken many at a time (`packed_vertices`, `listed_vertices`)
+    /// queue and record what they do a register at a time, in every kind of
+    /// primitive, and from any vertex.
+    #[test]
+    fn vertices_in_runs() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut rand = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        for round in 0..300 {
+            // The scissor and FOG, by A+D.
+            let mut q = vec![
+                3 | 1 << 60 | 0xEu128 << 64,
+                500 << 16 | 300 << 48 | u128::from(reg::SCISSOR_1) << 64,
+                u128::from(rand(256)) << 56 | u128::from(reg::FOG) << 64,
+                1 | u128::from(reg::PRMODECONT) << 64,
+            ];
+            for _ in 0..6 {
+                let nloop = u128::from(rand(12));
+                let (format, nreg, regs) = [(0u128, 3u128, 0x412u128), (0, 3, 0x512), (1, 4, 0x5353)][rand(3) as usize];
+                let prim = u128::from(rand(8)) | 0x10;
+                q.push(nloop | 1 << 46 | prim << 47 | format << 58 | nreg << 60 | regs << 64);
+                // Positions about the screen, near each other at times.
+                let mut at = || u128::from(rand(3) * 4096 + rand(64) * [1, 16][rand(2) as usize]);
+                let mut xy = || (at(), at());
+                for _ in 0..nloop {
+                    if format == 0 {
+                        q.push(u128::from(seed_word(&mut xy)) | 0x3F80_0000 << 64);
+                        q.push(u128::from(seed_word(&mut xy)) & 0xFF_0000_00FF | 0x80 << 64 | 0x7F << 96);
+                        let (x, y) = xy();
+                        let adc = u128::from(x & 7 == 0);
+                        q.push(x | y << 32 | 0x1234_5670 << 64 | adc << 111 | 0xAB0 << 96);
+                    } else {
+                        for _ in 0..2 {
+                            let ((u, v), (x, y)) = (xy(), xy());
+                            q.push(u | v << 16 | (x | y << 16 | 99 << 32) << 64);
+                        }
+                    }
+                }
+            }
+            let bytes: Vec<u8> = q.iter().flat_map(|q| q.to_le_bytes()).collect();
+            let run = |sizes: &mut dyn FnMut() -> usize, bulk: bool| {
+                let (mut gif, mut gs) = (Gif::default(), Gs::default());
+                gs.rendering = crate::gs::Rendering::Record;
+                let mut at = 0;
+                while at < q.len() {
+                    let n = sizes().min(q.len() - at);
+                    if bulk {
+                        gif.write_bytes(2, &bytes[16 * at..16 * (at + n)], &mut gs);
+                    } else {
+                        q[at..at + n].iter().for_each(|&x| gif.write(2, x, &mut gs));
+                    }
+                    at += n;
+                }
+                let state = (
+                    postcard::to_allocvec(&gif).unwrap(),
+                    postcard::to_allocvec(&gs).unwrap(),
+                );
+                (state, gs.take_commands())
+            };
+            let one = run(&mut || 1, false);
+            let all = run(&mut || usize::MAX, true);
+            let mut k = round;
+            let some = run(
+                &mut || {
+                    k = (k * 5 + 3) % 17;
+                    k + 1
+                },
+                true,
+            );
+            for (bulk, how) in [(all, "all"), (some, "some")] {
+                assert!(one.0 == bulk.0, "round {round}, {how} at once: the state differs");
+                assert!(
+                    one.1.commands == bulk.1.commands && one.1.sets == bulk.1.sets,
+                    "round {round}, {how} at once: the draws differ"
+                );
+            }
+        }
+    }
+
+    fn seed_word(xy: &mut impl FnMut() -> (u128, u128)) -> u64 {
+        let (x, y) = xy();
+        ((x * 0x9E37) ^ (y << 32)) as u64
     }
 
     #[test]

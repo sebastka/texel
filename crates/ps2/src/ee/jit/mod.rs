@@ -61,6 +61,18 @@ const BATCH: usize = 64;
 /// frame taking long.
 const PER_FRAME: u32 = 1024;
 
+/// Past this many compiled in a frame, a block must have run `HOTTER` times:
+/// compiling takes some 50 µs a block, as long as running it a few hundred
+/// times in the interpreter.
+const MANY: u32 = 128;
+const HOTTER: u32 = 64;
+
+/// Blocks interpreted for want of their module, together, before the module
+/// of the one running is compiled at once: about as long as that takes. The
+/// browser's compilations in the background only end between two frames, and
+/// a loop just loaded can take five times a frame's time interpreted.
+const URGENT: u32 = 4096;
+
 /// What compiles modules and runs their function: the browser, through
 /// the module running the emulator (where the little unsafe code calling
 /// into compiled blocks, and back, lives).
@@ -73,6 +85,12 @@ pub trait Backend {
     /// The modules compiled since the last call: their numbers and their
     /// functions' handles, in order (`None`: it failed).
     fn ready(&mut self) -> Vec<(u32, Option<Vec<u32>>)>;
+
+    /// Compiles `module` (as `submit`) at once: its functions. `None`: it
+    /// failed, or this backend only compiles in the background.
+    fn compile_now(&mut self, _module: &[u8], _count: usize) -> Option<Vec<u32>> {
+        None
+    }
 
     /// Runs function `func` (from `ready`) on `ee` and `bus`, for at
     /// most `left` instructions (with the blocks it goes on with): returns
@@ -121,6 +139,8 @@ pub struct Stats {
     pub runs: u64,
     /// Instructions interpreted while their block's module compiled.
     pub queued: u64,
+    /// Modules compiled at once, for a block that ran too often without.
+    pub urgent: u64,
     /// Why instructions were interpreted: in a delay slot, the block did
     /// not fit in the slice, not compiled yet, left to the interpreter.
     pub delay: u64,
@@ -207,6 +227,9 @@ pub struct Jit {
     resume: bool,
     /// Blocks compiled in this frame (see `PER_FRAME`).
     this_frame: u32,
+    /// Blocks interpreted for want of their module since one was last
+    /// compiled at once (see `URGENT`).
+    waited: u32,
     /// How the blocks' VU0 macro-mode adds add (`Vu::exact_adds`) and how
     /// their FPU multiplies and divides (`Ee::exact_fpu`), then how VU0
     /// divides (`Vu::exact_divider`): set with the disc, after the BIOS ran
@@ -237,6 +260,7 @@ impl Jit {
             next_ticket: 0,
             resume: false,
             this_frame: 0,
+            waited: 0,
             exact: (false, false, false),
             stats: Stats::default(),
         }
@@ -267,7 +291,7 @@ impl Jit {
 
     /// The modules compiled since: their blocks run compiled from now on,
     /// unless their code changed meanwhile (`invalidate` dropped them).
-    fn take_ready(&mut self) {
+    pub fn take_ready(&mut self) {
         for (number, funcs) in self.backend.ready() {
             let Some(queue) = self.compiling.remove(&number) else {
                 for func in funcs.into_iter().flatten() {
@@ -275,30 +299,61 @@ impl Jit {
                 }
                 continue;
             };
-            let funcs = funcs.filter(|f| f.len() == queue.len());
-            if funcs.is_none() {
-                self.stats.failed += queue.len() as u64;
-            }
-            for (k, p) in queue.into_iter().enumerate() {
-                let current = matches!(self.blocks.get(&p.va), Some(Entry::Queued(t)) if *t == p.ticket);
-                match funcs.as_ref().map(|f| f[k]) {
-                    Some(func) if current => {
-                        self.stats.compiled += 1;
-                        self.blocks.insert(
-                            p.va,
-                            Entry::Compiled {
-                                pa: p.pa,
-                                len: p.len,
-                                func,
-                            },
-                        );
-                    }
-                    Some(func) => self.backend.release(func),
-                    None if current => {
-                        self.blocks.insert(p.va, Entry::Interpreted);
-                    }
-                    None => {}
+            self.put_in_use(queue, funcs);
+        }
+    }
+
+    /// The module of the block with this ticket, wherever it is waiting,
+    /// compiled now.
+    #[cold]
+    fn compile_now(&mut self, ticket: u64) {
+        let has = |queue: &[Pending]| queue.iter().any(|p| p.ticket == ticket);
+        let queue = if has(&self.queue) {
+            std::mem::take(&mut self.queue)
+        } else if let Some(number) = self.compiling.iter().find(|(_, q)| has(q)).map(|(&n, _)| n) {
+            // Sent already: what comes back later is dropped (`take_ready`).
+            self.compiling.remove(&number).unwrap_or_default()
+        } else {
+            return;
+        };
+        let compiled: Vec<&Compiled> = queue.iter().map(|p| &p.compiled).collect();
+        let module = batch(&compiled);
+        if let Some(funcs) = self.backend.compile_now(&module, queue.len()) {
+            self.stats.urgent += 1;
+            self.put_in_use(queue, Some(funcs));
+        } else {
+            // In the background, then.
+            let number = self.backend.submit(&module, queue.len());
+            self.compiling.insert(number, queue);
+        }
+    }
+
+    /// A module's blocks run compiled from now on, those still current
+    /// (`funcs`: `None`, it failed).
+    fn put_in_use(&mut self, queue: Vec<Pending>, funcs: Option<Vec<u32>>) {
+        let funcs = funcs.filter(|f| f.len() == queue.len());
+        if funcs.is_none() {
+            self.stats.failed += queue.len() as u64;
+        }
+        for (k, p) in queue.into_iter().enumerate() {
+            let current = matches!(self.blocks.get(&p.va), Some(Entry::Queued(t)) if *t == p.ticket);
+            match funcs.as_ref().map(|f| f[k]) {
+                Some(func) if current => {
+                    self.stats.compiled += 1;
+                    self.blocks.insert(
+                        p.va,
+                        Entry::Compiled {
+                            pa: p.pa,
+                            len: p.len,
+                            func,
+                        },
+                    );
                 }
+                Some(func) => self.backend.release(func),
+                None if current => {
+                    self.blocks.insert(p.va, Entry::Interpreted);
+                }
+                None => {}
             }
         }
     }
@@ -529,8 +584,13 @@ impl Ee {
                 jit.resume = true;
                 return None;
             }
-            Entry::Queued(_) => {
+            Entry::Queued(ticket) => {
                 jit.stats.queued += 1;
+                jit.waited += 1;
+                if jit.waited >= URGENT {
+                    jit.waited = 0;
+                    jit.compile_now(ticket);
+                }
                 return None;
             }
             Entry::Compiled { pa: at, len, func } if at == pa => {
@@ -560,7 +620,7 @@ impl Ee {
                     *slot = Slot::default();
                 }
             }
-            Entry::Cold(n) if n + 1 < HOT => {
+            Entry::Cold(n) if n + 1 < HOT || jit.this_frame >= MANY && n + 1 < HOTTER => {
                 *entry = Entry::Cold(n + 1);
                 jit.stats.cold += 1;
                 return None;

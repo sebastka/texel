@@ -24,6 +24,12 @@
 //! a few hardware registers and call the kernel are not waits. That a loop
 //! is not left before a time is checked by a pass at that time: loops wait
 //! for a time to come, or for a change; none is left for a moment only.
+//!
+//! A wait an interrupt ended is most often gone on with once it is handled:
+//! back at the anchor with all a pass depends on as it was, it is a wait
+//! still, without another look (`Ee::same_wait`). Games with a timer going
+//! off thousands of times a second (Tony Hawk's Pro Skater 3) spend their
+//! waits so.
 
 use std::collections::HashMap;
 
@@ -109,6 +115,11 @@ struct Log {
     steps: u32,
     path: u64,
     time: u32,
+    /// The instructions it ran: their addresses and themselves.
+    code: Vec<(u32, u32)>,
+    /// The registers it may have used, a bit each: general, and COP0's.
+    gpr: u32,
+    cop0: u32,
     /// It read the time: Count, a performance counter, a timer.
     timed: bool,
     /// What it added to the performance counters.
@@ -116,6 +127,26 @@ struct Log {
 }
 
 impl Log {
+    /// Notes the registers `i` uses (or more).
+    fn uses(&mut self, i: u32) {
+        let (op, rs, rt, rd) = (i >> 26, (i >> 21) & 31, (i >> 16) & 31, (i >> 11) & 31);
+        self.gpr |= 1 << rs | 1 << rt | 1 << rd;
+        // JAL, the branches with link: ra.
+        if op == 0x03 || op == 0x01 {
+            self.gpr |= 1 << 31;
+        }
+        const EXCEPTION: u32 = 1 << cop0::STATUS | 1 << cop0::CAUSE | 1 << cop0::EPC;
+        match op {
+            // SYSCALL.
+            0x00 if i & 0x3F == 0x0C => self.cop0 |= EXCEPTION,
+            // MFC0, MTC0; ERET (ErrorEPC too). EI and DI: Status alone,
+            // always counted.
+            0x10 if rs < 0x10 => self.cop0 |= 1 << rd,
+            0x10 if i & 0x3F == 0x18 => self.cop0 |= EXCEPTION | 1 << 30,
+            _ => {}
+        }
+    }
+
     fn touch(&mut self, bus: &Bus, quad: u32) {
         if !self.memory.iter().rev().any(|m| m.0 == quad) {
             self.memory.push((quad, load(bus, quad)));
@@ -308,6 +339,8 @@ struct Wait {
     depth: u64,
     /// What its passes count.
     steps: Option<Steps>,
+    /// The addresses' mapping it was found with (`Cop0::mapping`).
+    mapping: u32,
 }
 
 /// A look for a wait: a place the EE went through, whether it comes back.
@@ -317,6 +350,9 @@ struct Probe {
     slices: u32,
 }
 
+/// Slices an interrupted wait's anchor is looked out for: its handler's time.
+const BACK_WITHIN: u32 = 64;
+
 /// See the module's documentation.
 #[derive(Default)]
 pub struct Waits {
@@ -324,6 +360,9 @@ pub struct Waits {
     pub on: bool,
     active: Option<Box<Wait>>,
     probe: Option<Probe>,
+    /// The last wait, when an interrupt ended it and a pass of it changes
+    /// nothing (see `Ee::same_wait`).
+    ended: Option<Box<Wait>>,
     /// Slices until the next look, and between the last two.
     rest: u32,
     every: u32,
@@ -361,11 +400,14 @@ pub struct Stats {
     pub found: u64,
     pub refused: u64,
     pub steps: u64,
+    /// Waits gone on with after an interrupt.
+    pub resumed: u64,
 }
 
 impl Waits {
     /// A look is over, in vain so far.
     fn rest_more(&mut self) {
+        self.ended = None;
         self.probe = None;
         self.every = (self.every * 2).clamp(PROBE_EVERY[0], PROBE_EVERY[1]);
         self.rest = self.every;
@@ -561,6 +603,7 @@ impl Ee {
             return false;
         }
         let i = bus.read32(pa);
+        let pa_code = pa;
         let k = kind(i);
         let mut register = None;
         let mut at = None;
@@ -612,6 +655,8 @@ impl Ee {
             .wrapping_mul(0x9E37_79B9_7F4A_7C15)
             .rotate_left(23);
         log.steps += 1;
+        log.code.push((pa_code, i));
+        log.uses(i);
         let before = self.cycles;
         log.timed |= matches!(i & 0xFFE0_F800, 0x4000_4800 | 0x4000_C800);
         self.waits.stats.steps += 1;
@@ -657,11 +702,42 @@ impl Ee {
         None
     }
 
+    /// At the anchor of a wait an interrupt ended: whether it is in it still.
+    /// What a pass uses is as it was, so passes still change nothing.
+    fn same_wait(&mut self, bus: &mut Bus, mut w: Box<Wait>) -> bool {
+        let regs = self.regs();
+        let (a, b, log) = (&regs, &w.regs, &w.log);
+        let cop0 = (log.cop0 | 1 << cop0::STATUS) & !(1 << cop0::COUNT);
+        let same = (a.pc, a.next_pc) == (b.pc, b.next_pc)
+            && (0..32).all(|r| log.gpr >> r & 1 == 0 || a.gpr[r] == b.gpr[r])
+            && (0..32).all(|r| cop0 >> r & 1 == 0 || a.cop0[r] == b.cop0[r])
+            && (a.hi, a.lo, a.sa, a.perf[0]) == (b.hi, b.lo, b.sa, b.perf[0])
+            && a.fpu == b.fpu
+            && !a.delay_pending
+            && !a.pending_di
+            && self.cop0.mapping() == w.mapping
+            && log.memory.iter().all(|m| load(bus, m.0) == m.1)
+            && log.registers.iter().all(|r| read(bus, r.0, r.1) == r.2)
+            && log.code.iter().all(|&(pa, i)| bus.read32(pa) == i);
+        if same {
+            w.regs = regs;
+            self.waits.active = Some(w);
+            self.waits.every = 0;
+            self.waits.stats.resumed += 1;
+        }
+        same
+    }
+
     /// At the probe's anchor again: whether the loop is a wait, which the EE
     /// then is in. The machine is left as it was.
-    fn try_wait(&mut self, bus: &mut Bus) -> bool {
+    fn try_wait(&mut self, bus: &mut Bus, ended: Option<Box<Wait>>) -> bool {
         let anchor = self.pc;
         let now = self.cycles;
+        if let Some(w) = ended
+            && self.same_wait(bus, w)
+        {
+            return true;
+        }
         if self.waits.refused.get(&anchor).is_some_and(|r| now < r.0) {
             return false;
         }
@@ -705,6 +781,7 @@ impl Ee {
                 ahead: 0,
                 depth: 0,
                 steps: None,
+                mapping: self.cop0.mapping(),
             });
         }
         if one.is_some() && !first.timed {
@@ -721,6 +798,7 @@ impl Ee {
                     ahead: 512,
                     depth: 0,
                     steps,
+                    mapping: self.cop0.mapping(),
                 });
             }
             self.set_regs(&regs);
@@ -752,6 +830,7 @@ impl Ee {
             ahead: 512,
             depth: DEPTH,
             steps: None,
+            mapping: self.cop0.mapping(),
         })
     }
 
@@ -993,6 +1072,10 @@ impl Ee {
         self.cop0.regs[cop0::CAUSE] = self.cop0.regs[cop0::CAUSE] & !LINES | lines;
         // Soon again, if it waits on.
         self.waits.rest = 0;
+        // (No time read, nothing changed or counted by its passes.)
+        if w.safe == u64::MAX && w.steps.is_none() && (w.regs.cop0[cop0::CAUSE] ^ lines) & LINES != 0 {
+            self.waits.ended = Some(w);
+        }
     }
 
     /// An interrupt line changed (or the caller needs the machine): out of
@@ -1017,6 +1100,15 @@ impl Ee {
             w.rest -= 1;
         } else {
             w.charge();
+            // The last wait's anchor, after an interrupt.
+            if let Some(ended) = &w.ended {
+                w.probe = Some(Probe {
+                    anchor: ended.regs.pc,
+                    sp: ended.regs.gpr[29] as u32,
+                    slices: BACK_WITHIN,
+                });
+                return;
+            }
             if w.spent > CREDIT && !w.put_off {
                 w.put_off = true;
                 w.rest = POOR_EVERY;
@@ -1076,8 +1168,9 @@ impl Ee {
         if c.regs[cop0::CAUSE] & c.regs[cop0::STATUS] & LINES != 0 || self.delay_pending || self.pending_di {
             return false;
         }
+        let ended = self.waits.ended.take();
         self.waits.rest_more();
-        self.try_wait(bus)
+        self.try_wait(bus, ended)
     }
 }
 
@@ -1238,6 +1331,56 @@ mod tests {
             bus.intc.stat = u32::from(k % 29 == 25);
         };
         check(&code, true, interrupt);
+    }
+
+    /// A wait an interrupt ends is gone on with, not looked into again;
+    /// unless its handler changed what the loop reads, or the loop.
+    #[test]
+    fn gone_on_with_after_an_interrupt() {
+        let code = [i(0x23, 16, 6, 32), i(0x2B, 16, 6, 36), i(0x04, 0, 0, -3), 0];
+        // The handler counts, in a register the loop leaves alone; `more`
+        // changes something one time in four (the wait found right after still
+        // depends on the pass before: it is looked for again once more).
+        let run_with = |on: bool, more: fn(u32, &mut Bus)| {
+            let mut bus = Bus::new(&[0; 64]);
+            for (k, w) in code.iter().enumerate() {
+                bus.write32((CODE & 0x1FFF_FFFF) + 4 * k as u32, *w);
+            }
+            for (n, w) in [i(0x09, 26, 26, 1), 0x4200_0018].iter().enumerate() {
+                bus.write32(0x200 + 4 * n as u32, *w);
+            }
+            bus.intc.mask = 1;
+            let mut ee = Ee::new();
+            ee.cop0.regs[cop0::STATUS] = cop0::STATUS_IE | cop0::STATUS_EIE | 1 << 10;
+            (ee.pc, ee.next_pc) = (CODE, CODE + 4);
+            ee.gpr[16] = u128::from(DATA);
+            ee.waits.on = on;
+            for k in 0..2000 {
+                ee.waits.slice(ee.cycles, ee.debt, &bus);
+                ee.run(&mut bus, 512);
+                bus.advance(512);
+                bus.intc.stat = u32::from(k % 29 == 25);
+                if k % 116 == 25 {
+                    more(k, &mut bus);
+                }
+                ee.check_interrupts(&mut bus);
+            }
+            ee.settle(&mut bus);
+            let data = (DATA & 0x1FFF_FFFF) as usize;
+            (
+                (ee.gpr.to_vec(), ee.pc, ee.cycles, bus.ram[data..data + 64].to_vec()),
+                ee.waits.stats,
+            )
+        };
+        let nothing: fn(u32, &mut Bus) = |_, _| {};
+        let flag: fn(u32, &mut Bus) = |k, bus| bus.write32((DATA & 0x1FFF_FFFF) + 32, k);
+        let itself: fn(u32, &mut Bus) = |k, bus| bus.write32(CODE & 0x1FFF_FFFF, i(0x23, 16, 6, (k % 8 * 4) as i32));
+        for (more, resumed) in [(nothing, 60..80), (flag, 20..50), (itself, 20..60)] {
+            let (a, b) = (run_with(false, more), run_with(true, more));
+            assert!(a.0 == b.0);
+            assert!(resumed.contains(&b.1.resumed), "{:?}", b.1);
+            assert!(b.1.skipped > 1500 * 512, "{:?}", b.1);
+        }
     }
 
     /// A loop turning interrupts on for an instruction each pass (as a

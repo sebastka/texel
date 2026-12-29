@@ -664,6 +664,10 @@ impl Ps2Emulator {
     pub fn run_frame(&mut self) {
         #[cfg(target_arch = "wasm32")]
         self.gs_moved();
+        // Those compiled since the last frame.
+        if let Some(jit) = &mut self.ps2.ee.jit {
+            jit.take_ready();
+        }
         self.ps2.run(self.ps2.bus.frame_cycles());
         // The blocks compiled in the frame go to the browser.
         if let Some(jit) = &mut self.ps2.ee.jit {
@@ -1136,9 +1140,12 @@ impl Ps2Emulator {
                 read: None,
                 out: Vec::new(),
             };
-            let f = move |gif: &mut texel_ps2::gif::Gif, gs: &texel_ps2::gs::Gs, to: &mut [u32]| {
+            let f = move |gif: &mut texel_ps2::gif::Gif, gs: &texel_ps2::gs::Gs, first: u32, to: &mut [u32]| {
                 link.frame(gif, gs);
-                let Ok(memory) = fetch.call0(&JsValue::NULL) else {
+                if to.is_empty() {
+                    return true;
+                }
+                let Ok(memory) = fetch.call2(&JsValue::NULL, &first.into(), &(to.len() as u32).into()) else {
                     return false;
                 };
                 let Ok(memory) = memory.dyn_into::<js_sys::Uint8Array>() else {
@@ -1175,6 +1182,16 @@ pub struct GsWorker {
     /// (`setVu1Source`).
     vu1: Option<js_sys::Function>,
 }
+
+/// Commands the GS worker gathers before it prepares them for the GPU: about
+/// 130 bytes each, for a processor's second-level cache.
+#[cfg(target_arch = "wasm32")]
+const DRAWS_AT_ONCE: usize = 1024;
+
+/// Pieces of so many commands the GPU is given at a time: it draws them
+/// while the next ones are prepared, not after the whole frame.
+#[cfg(target_arch = "wasm32")]
+const PIECES_AT_ONCE: u32 = 4;
 
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen]
@@ -1239,7 +1256,22 @@ impl GsWorker {
                     }
                     Ok(out)
                 };
-                texel_ps2::vu1q::replay_forwarded(stream, &mut self.gif, &mut self.gs, &mut vu1)
+                // The draws taken a few at a time, while they are in the
+                // processor's cache.
+                let gpu = &mut self.gpu;
+                let mut fed = 0;
+                let mut after = |gs: &mut texel_ps2::gs::Gs| {
+                    if gs.commands().len() >= DRAWS_AT_ONCE {
+                        gpu.feed(gs.commands(), gs.draw_sets());
+                        gs.clear_commands();
+                        fed += 1;
+                        if fed == PIECES_AT_ONCE {
+                            fed = 0;
+                            gpu.finish();
+                        }
+                    }
+                };
+                texel_ps2::vu1q::replay_forwarded(stream, &mut self.gif, &mut self.gs, &mut vu1, &mut after)
                     .map_err(|e| JsError::new(&e))?;
                 self.gpu.submit(self.gs.commands(), self.gs.draw_sets());
                 self.gs.clear_commands();
@@ -1286,18 +1318,24 @@ impl GsWorker {
         })
     }
 
-    /// GS memory, for a game reading it back: a promise of its bytes.
+    /// `words` words of GS memory from `first` on, for a game reading it
+    /// back: a promise of their bytes.
     #[wasm_bindgen(js_name = readMemory)]
-    pub fn read_memory(&self) -> js_sys::Promise {
-        let read = self.gpu.read_state();
+    pub fn read_memory(&self, first: u32, words: u32) -> js_sys::Promise {
+        let read = self.gpu.read_memory(first, words);
         wasm_bindgen_futures::future_to_promise(async move {
-            let (vram, _) = read.await;
+            let vram = read.await;
             let mut bytes = vec![0u8; 4 * vram.len()];
             for (b, w) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(&vram) {
                 *b = w.to_le_bytes();
             }
             Ok(js_sys::Uint8Array::from(&bytes[..]).into())
         })
+    }
+
+    /// Has the browser look whether the GPU is done (see `GpuGs::poke`).
+    pub fn poke(&self) {
+        self.gpu.poke();
     }
 
     /// The GPU's name (empty when the browser does not tell).

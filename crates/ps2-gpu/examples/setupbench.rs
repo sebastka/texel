@@ -58,11 +58,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         ctx = Some((*regs, texel_ps2_gpu::prims::Context::new(r.regs(*regs), 0)));
                         changes += 1;
                     }
-                    let mut words = [0u32; texel_ps2_gpu::prims::PRIM_WORDS];
+                    let mut words = [0u32; texel_ps2_gpu::prims::BODY_WORDS];
                     if let Some((_, cx)) = &ctx
                         && texel_ps2_gpu::prims::setup(*kind, cx, vertices, &mut words).is_some()
                     {
-                        kept += u64::from(words[1]);
+                        kept += u64::from(words[0]);
                     }
                 }
             }
@@ -80,7 +80,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             s * 1e9 / draws as f64,
             s * 1e3 / frames as f64
         );
+        gpu.read_vram();
+        // The card's time: each frame submitted, then waited for.
+        let mut waits = 0.0;
+        for f in &recorded {
+            gpu.submit(&f.commands, &f.sets);
+            let t = std::time::Instant::now();
+            gpu.wait();
+            waits += t.elapsed().as_secs_f64();
+        }
+        println!("card: {:.2} ms a frame", waits * 1e3 / frames as f64);
     }
+    let vram = gpu.read_vram();
+    println!(
+        "memory {:016x}",
+        vram.iter().fold(0xcbf29ce484222325u64, |h, &w| (h ^ u64::from(w))
+            .wrapping_mul(0x100000001b3))
+    );
     Ok(())
 }
 

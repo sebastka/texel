@@ -12,7 +12,9 @@
 //! directly (`OSD=1`: through the browser instead).
 //!
 //! `LOAD=state` starts from a save state (with the same BIOS and disc),
-//! `SAVE=state` saves one at the end.
+//! `SAVE=state` saves one at the end; `SAVEAT=205,265` one at each of these
+//! times too (whole seconds), with its picture, as `SAVEDIR/205.state` and
+//! `.ppm`.
 //!
 //! `GSDUMP=file.gs` saves what reaches the GS during the run as a PCSX2 GS
 //! dump (uncompressed), for PCSX2 or the `gsdump` example to replay.
@@ -338,6 +340,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .collect()
     });
     let mut break_saved = false;
+    let save_at: Vec<u64> = std::env::var("SAVEAT")
+        .unwrap_or_default()
+        .split(',')
+        .filter_map(|v| v.parse().ok())
+        .collect();
+    let save_dir = std::path::PathBuf::from(std::env::var("SAVEDIR").unwrap_or_else(|_| ".".into()));
     // ELF=path: an EE program (a test's, say) run in place of the one the
     // BIOS starts (see `Ee::exec_elf`).
     // What reaches the IOP's tty is printed then (the program's printf).
@@ -446,6 +454,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if w > 0 {
                 let path = dir.join(format!("frame-{:03}.ppm", done / EE_CLOCK));
                 write_ppm(&path, w, h, &frame)?;
+            }
+        }
+        if done % EE_CLOCK < slice && save_at.contains(&(done / EE_CLOCK)) {
+            let at = done / EE_CLOCK;
+            std::fs::write(save_dir.join(format!("{at}.state")), ps2.save_state())?;
+            let (w, h) = ps2.bus.gs.display(&mut frame);
+            if w > 0 {
+                write_ppm(&save_dir.join(format!("{at}.ppm")), w, h, &frame)?;
             }
         }
         print_lines(&mut out, "EE  | ", &ps2.bus.sio_out, &mut ee_printed)?;

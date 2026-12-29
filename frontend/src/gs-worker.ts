@@ -25,7 +25,7 @@ export type ToGs =
   | { type: "read"; id: number }
   /** GS memory wanted at once (a game reads it back): into `shared`, whose
    * first word then says so (1, or 2 when it failed). */
-  | { type: "fetch"; shared: SharedArrayBuffer }
+  | { type: "fetch"; shared: SharedArrayBuffer; first: number; words: number }
   /** VU1's worker sends its GIF data here directly, through this pipe
    * (vu1-pipe.ts's `Vu1Data`). */
   | { type: "vu1"; data: SharedArrayBuffer }
@@ -44,8 +44,9 @@ export type FromGs =
   | { type: "ready"; renderer: string }
   | { type: "failed"; message: string }
   /** A "present" done (the emulation worker counts them, to wait when this
-   * worker falls behind); the GPU's counts so far. */
-  | { type: "presented"; stats: number[] | null }
+   * worker falls behind); the GPU's counts so far, and the time this worker
+   * has been busy (ms). */
+  | { type: "presented"; stats: number[] | null; busyMs: number }
   /** And drawn by the graphics card (counted too: it may fall behind). */
   | { type: "drawn" }
   | { type: "state"; id: number; data: ArrayBuffer | null; message?: string }
@@ -65,6 +66,26 @@ let told = false;
 /** How late a browser may tell that an idle card is done (ms), for frames
  * to wait for it: one that looks only now and then would slow the game. */
 const TOLD_WITHIN = 8;
+/** Between two pokes at the GPU while a game waits for memory (ms). */
+const POKE_MS = 0.25;
+
+/** Pokes at the GPU until the function returned is called: browsers look
+ * every few milliseconds only whether it is done. By messages: timers are
+ * no quicker than 4 ms. */
+function poke(): () => void {
+  const { port1, port2 } = new MessageChannel();
+  let last = performance.now();
+  port1.onmessage = () => {
+    const now = performance.now();
+    if (now - last >= POKE_MS) {
+      last = now;
+      gs?.poke();
+    }
+    port2.postMessage(0);
+  };
+  port2.postMessage(0);
+  return () => port1.close();
+}
 /** A frame counts as drawn after this long all the same (ms): a card lost
  * must not stop the game. */
 const DRAWN_WITHIN = 1_000;
@@ -99,6 +120,12 @@ function sayDrawn() {
   const late = setTimeout(say, DRAWN_WITHIN);
   (gs.workDone() as Promise<void>).then(say, say);
 }
+/** Time spent on messages before the current one (ms), and when that one
+ * started. */
+let busyBefore = 0;
+let handling = 0;
+/** Time busy so far (ms), less what was spent waiting for VU1's data. */
+const busy = () => busyBefore + performance.now() - handling - (vu1Data?.waitMs ?? 0);
 /** Messages that came while starting, taken once started. */
 let waiting: ToGs[] | null = [];
 
@@ -143,7 +170,7 @@ function handle(msg: ToGs) {
         }
         gs.present(msg.width, msg.height, msg.smooth, msg.hidden ? HIDDEN_CODES[msg.hidden] : 0);
       }
-      post({ type: "presented", stats: gs ? Array.from(gs.gpuStats) : null });
+      post({ type: "presented", stats: gs ? Array.from(gs.gpuStats) : null, busyMs: busy() });
       sayDrawn();
       break;
     case "read": {
@@ -171,7 +198,9 @@ function handle(msg: ToGs) {
         break;
       }
       const to = new Uint8Array(msg.shared, 8);
-      (gs.readMemory() as Promise<Uint8Array>)
+      const stop = poke();
+      (gs.readMemory(msg.first, msg.words) as Promise<Uint8Array>)
+        .finally(stop)
         .then((bytes) => {
           to.set(bytes);
           answer(1);
@@ -184,7 +213,7 @@ function handle(msg: ToGs) {
     }
     case "paint":
       painter?.paint(new Uint8ClampedArray(msg.pixels), msg.width, msg.height, msg.viewport, msg.smooth, msg.hidden);
-      post({ type: "presented", stats: null });
+      post({ type: "presented", stats: null, busyMs: busy() });
       post({ type: "drawn" });
       break;
     case "start":
@@ -194,6 +223,7 @@ function handle(msg: ToGs) {
 
 scope.onmessage = (e: MessageEvent<ToGs>) => {
   const msg = e.data;
+  handling = performance.now();
   try {
     if (msg.type === "start") {
       start(msg).catch((err: unknown) => post({ type: "error", message: String(err) }));
@@ -206,5 +236,7 @@ scope.onmessage = (e: MessageEvent<ToGs>) => {
     handle(msg);
   } catch (err) {
     post({ type: "error", message: String(err) });
+  } finally {
+    busyBefore += performance.now() - handling;
   }
 };

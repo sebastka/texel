@@ -336,6 +336,74 @@ impl DrawRegs {
     }
 }
 
+/// Where a draw's vertices land on the screen: XYOFFSET, and the scissor
+/// (in pixels, end excluded, within the 2048×2048 space).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Window {
+    pub ofx: i32,
+    pub ofy: i32,
+    pub clip: [i32; 4],
+}
+
+impl DrawRegs {
+    pub fn window(&self) -> Window {
+        let s = self.scissor;
+        Window {
+            ofx: field(self.xyoffset, 0, 16) as i32,
+            ofy: field(self.xyoffset, 32, 16) as i32,
+            clip: [
+                field(s, 0, 11) as i32,
+                field(s, 32, 11) as i32,
+                (field(s, 16, 11) as i32 + 1).min(2048),
+                (field(s, 48, 11) as i32 + 1).min(2048),
+            ],
+        }
+    }
+}
+
+impl Window {
+    /// The pixels whose centres are within the box around `v` (a triangle's
+    /// or a sprite's vertices) and the scissor; `None` when there are none.
+    #[inline]
+    pub fn bounds(&self, v: &[Vertex]) -> Option<[i32; 4]> {
+        let (mut x0, mut y0, mut x1, mut y1) = (u32::MAX, u32::MAX, 0, 0);
+        for v in v {
+            (x0, y0) = (x0.min(v.x), y0.min(v.y));
+            (x1, y1) = (x1.max(v.x), y1.max(v.y));
+        }
+        let pixel = |p: u32, offset: i32| (p as i32 - offset + 15) >> 4;
+        self.clipped([
+            pixel(x0, self.ofx),
+            pixel(y0, self.ofy),
+            pixel(x1, self.ofx),
+            pixel(y1, self.ofy),
+        ])
+    }
+
+    /// What of an area the scissor leaves, if anything.
+    #[inline]
+    pub fn clipped(&self, area: [i32; 4]) -> Option<[i32; 4]> {
+        let c = &self.clip;
+        let b = [
+            area[0].max(c[0]),
+            area[1].max(c[1]),
+            area[2].min(c[2]),
+            area[3].min(c[3]),
+        ];
+        (b[0] < b[2] && b[1] < b[3]).then_some(b)
+    }
+
+    #[inline]
+    pub(super) fn covers(&self, v: &[Vertex]) -> bool {
+        // (Triangles without a surface too: strips are joined by them.)
+        let flat = |[a, b, c]: &[Vertex; 3]| {
+            let d = |p: u32, q: u32| i64::from(p) - i64::from(q);
+            d(b.x, a.x) * d(c.y, a.y) == d(b.y, a.y) * d(c.x, a.x)
+        };
+        self.bounds(v).is_some() && !v.try_into().is_ok_and(flat)
+    }
+}
+
 /// A primitive's vertices (one to three), kept inline: a draw allocates
 /// nothing. Reads as a slice.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -557,6 +625,7 @@ impl Gs {
     pub(super) fn draw_set(&mut self) -> u32 {
         if !self.sets_current {
             let regs = self.draw_regs();
+            self.window = regs.window();
             if self.draw_sets.last() != Some(&regs) {
                 self.draw_sets.push(regs);
             }
