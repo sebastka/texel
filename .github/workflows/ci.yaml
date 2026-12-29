@@ -35,18 +35,60 @@ jobs:
       - run: cargo test --locked
 
   # The desktop app: Qt, KDE Frameworks and SDL as nixpkgs has them. The
-  # package's build runs its crates' tests.
+  # package's build runs its crates' tests. For publish-desktop, it is then
+  # exported with all it needs to run (its closure).
   desktop:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: x86_64, runner: ubuntu-latest}
+          - {arch: aarch64, runner: ubuntu-24.04-arm}
+    name: desktop (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    env:
+      ARCH: ${{ matrix.arch }}
+      PUBLISHED: ${{ github.event_name != 'pull_request' && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v')) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Compare a version's tag with Cargo.toml
+        if: github.ref_type == 'tag'
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::the tag is $GITHUB_REF_NAME, the version in Cargo.toml $version"
+            exit 1
+          fi
       - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
       - run: >-
           nix develop .#desktop -c cargo clippy --locked --all-targets
           -p texel-player -p texel-desktop -p texel-desktop-ffi -- -D warnings
-      - run: nix build .#texel-desktop --no-link --print-build-logs
+      - run: nix build .#texel-desktop --out-link result --print-build-logs
+      - name: Export the closure
+        if: env.PUBLISHED == 'true'
+        # With pipefail, which the default shell is without.
+        shell: bash
+        run: |
+          mkdir dist
+          out="$(readlink -f result)"
+          nix-store --query --requisites "$out" > closure
+          mapfile -t closure < closure
+          # zstd as flake.lock has it.
+          nix-store --export "${closure[@]}" \
+            | nix shell --inputs-from . nixpkgs#zstd -c zstd -T0 -12 -q -o "dist/texel-desktop-$ARCH-linux.closure.zst"
+          echo "$out" > "dist/texel-desktop-$ARCH-linux.storepath"
+          ls -l dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: env.PUBLISHED == 'true'
+        with:
+          name: texel-desktop-${{ matrix.arch }}
+          path: dist/*
+          if-no-files-found: error
+          # Compressed already.
+          compression-level: 0
+          retention-days: 3
 
   yamllint:
     runs-on: ubuntu-latest
@@ -164,3 +206,74 @@ jobs:
           cache-to: type=gha,mode=max
           provenance: mode=max
           sbom: true
+
+  # Publishes the desktop app the desktop jobs exported, once everything has
+  # passed: master's as the `edge` pre-release, always at the same addresses;
+  # a version tag's as that version's release. Nothing of the project runs
+  # here, where the rights to publish and attest are.
+  publish-desktop:
+    needs: [rust, desktop, yamllint, deny, docker]
+    if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_type == 'tag' && github.ref_name || 'edge' }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: texel-desktop-*
+          path: dist
+          merge-multiple: true
+      - name: Hash the files
+        working-directory: dist
+        run: |
+          sha256sum -- * > ../SHA256SUMS
+          mv ../SHA256SUMS .
+          cat SHA256SUMS
+      # `gh attestation verify <file> --repo <this repository>`
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*
+      - name: Write the notes
+        run: |
+          cat > notes.md <<EOF
+          The desktop app for KDE Plasma, built and checked by CI from commit $GITHUB_SHA, with everything it needs to run.
+
+          To install it without building it, on a computer with Nix:
+
+          \`\`\`sh
+          file=texel-desktop-\$(uname -m)-linux
+          url=$GITHUB_SERVER_URL/$GH_REPO/releases/download/$TAG
+          curl -fLO "\$url/\$file.closure.zst" -O "\$url/\$file.storepath" -O "\$url/SHA256SUMS"
+          sha256sum --check --ignore-missing SHA256SUMS
+          nix shell nixpkgs#zstd -c zstd -dc "\$file.closure.zst" | sudo nix-store --import
+          nix profile add "\$(cat "\$file.storepath")"
+          \`\`\`
+
+          Where the files come from: \`gh attestation verify <file> --repo $GH_REPO\`.
+          EOF
+      # Uploaded to a draft first: the files in place are only missing for
+      # the moment between the two last releases.
+      - name: Replace the edge pre-release
+        if: github.ref_type != 'tag'
+        run: |
+          gh release delete edge-next --yes 2> /dev/null || true
+          gh release create edge-next --draft --prerelease --target "$GITHUB_SHA" --title "Edge" --notes-file notes.md dist/*
+          gh release delete edge --yes 2> /dev/null || true
+          gh api -X PATCH "repos/$GH_REPO/git/refs/tags/edge" -f sha="$GITHUB_SHA" -F force=true --silent \
+            || gh api -X POST "repos/$GH_REPO/git/refs" -f ref=refs/tags/edge -f sha="$GITHUB_SHA" --silent
+          gh release edit edge-next --tag edge --draft=false --prerelease
+      - name: Publish the version
+        if: github.ref_type == 'tag'
+        run: |
+          # (Run again: only the files are.)
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" --clobber dist/*
+          else
+            gh release create "$TAG" --verify-tag --title "$TAG" --notes-file notes.md --generate-notes dist/*
+          fi

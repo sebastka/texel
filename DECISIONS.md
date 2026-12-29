@@ -2311,3 +2311,13 @@ The app opens and joins the website's rooms: same codes, members, controllers, c
 - **The Guide button opens the game's menu**, or Select and Start held for a second, for controllers without one (or whose Guide button the system keeps).
 - **A button held when the menu closes** reaches the game once released and pressed again.
 - **Only while the app is in front**: another application may be using the controller.
+
+## D259. The desktop app is published as closures
+
+CI publishes the desktop app already built, for x86_64 and aarch64: what `nix build .#texel-desktop` gives and all it needs to run, as `nix-store --export` writes it, compressed (450 MB for x86_64), with its store path, `SHA256SUMS` and a build attestation.
+
+- **A closure, not a program alone**: what Nix builds refers to its libraries by their paths in the store. Imported, it runs whatever the computer has; there is no binary cache to keep.
+- **Named as the image's tags are**: master's is `edge`, one pre-release replaced each time, so that its addresses never change; a tag `v*` makes that version's release. The new files go to a draft first, so `edge` is only missing for a moment. Older builds of master are not kept: any commit can be built from the flake.
+- **The version is Cargo.toml's** alone; the package and CMake read it there, and a tag that differs from it fails.
+- **Rights.** The jobs that run the project's code only hand files over. The last job, `publish-desktop`, hashes, attests and publishes them once every check has passed, and runs nothing of the project.
+- **Both architectures are built and tested for every change**, each on its own kind of machine. Games go the same way on both: four PlayStation 2 games run two seconds from a state, compiled, gave the same hashes of the machine on x86-64 and on (emulated) ARM.

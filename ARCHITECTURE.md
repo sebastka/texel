@@ -159,7 +159,7 @@ Determinism matters throughout: save states, netplay and the compilers' checks (
 
 ## Development
 
-`nix develop` gives the toolchain: Rust (with the wasm32 target), wasm-bindgen, binaryen, Node.js, pnpm, chdman, and (on Linux) the Vulkan loader. CI runs `cargo fmt --check`, `cargo clippy -D warnings` (natively and for wasm32), `cargo test`, `yamllint --strict`, the web app's build and type check, a smoke test of the container image, and the desktop app's package.
+`nix develop` gives the toolchain: Rust (with the wasm32 target), wasm-bindgen, binaryen, Node.js, pnpm, chdman, and (on Linux) the Vulkan loader. CI runs `cargo fmt --check`, `cargo clippy -D warnings` (natively and for wasm32), `cargo test`, `yamllint --strict`, the web app's build and type check, a smoke test of the container image, and the desktop app's package on x86_64 and aarch64. Once all of it has passed, master and version tags are published: the image, and the desktop app's closures (D256, D259).
 
 The crates that need SDL 3 (`player`, `desktop`, `desktop-ffi`) are left out of plain `cargo` commands. `nix develop .#desktop` has what they and the interface are built with:
 

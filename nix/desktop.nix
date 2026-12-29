@@ -16,7 +16,7 @@
 }:
 
 let
-  version = "0.1.0";
+  inherit ((lib.importTOML ../Cargo.toml).workspace.package) version;
   root = ../.;
   meta = {
     homepage = "https://github.com/sebastka/texel";
@@ -106,7 +106,10 @@ stdenv.mkDerivation {
     qtsvg
     qtwayland
   ]);
-  cmakeFlags = [ (lib.cmakeFeature "TEXEL_LIBRARY" "${library}/lib/libtexel_app.a") ];
+  cmakeFlags = [
+    (lib.cmakeFeature "TEXEL_LIBRARY" "${library}/lib/libtexel_app.a")
+    (lib.cmakeFeature "TEXEL_VERSION" version)
+  ];
   # wgpu loads the Vulkan loader at run time: the drivers come from the
   # system (hardware.graphics).
   qtWrapperArgs = [ "--prefix LD_LIBRARY_PATH : ${lib.makeLibraryPath [ vulkan-loader ]}" ];

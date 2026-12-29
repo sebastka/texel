@@ -1,5 +1,11 @@
 cmake_minimum_required(VERSION 3.29)
-project(texel-desktop VERSION 0.1.0 LANGUAGES CXX)
+set(TEXEL_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/../..)
+set(TEXEL_VERSION "" CACHE STRING "The version, when Cargo.toml is not there (packages)")
+if(NOT TEXEL_VERSION)
+    file(STRINGS ${TEXEL_ROOT}/Cargo.toml TEXEL_VERSION REGEX "^version = " LIMIT_COUNT 1)
+    string(REGEX REPLACE "^version = \"(.*)\"$" "\\1" TEXEL_VERSION "${TEXEL_VERSION}")
+endif()
+project(texel-desktop VERSION ${TEXEL_VERSION} LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -23,7 +29,6 @@ pkg_check_modules(SDL3 REQUIRED IMPORTED_TARGET sdl3)
 
 # The emulators and the library, built by Cargo: here, or before (packages).
 set(TEXEL_LIBRARY "" CACHE FILEPATH "libtexel_app.a, when Cargo built it already")
-set(TEXEL_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/../..)
 if(NOT TEXEL_LIBRARY)
     set(TEXEL_TARGET ${CMAKE_CURRENT_BINARY_DIR}/cargo)
     set(TEXEL_LIBRARY ${TEXEL_TARGET}/profiling/libtexel_app.a)

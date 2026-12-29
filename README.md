@@ -187,6 +187,19 @@ Signed in to your server, it opens and joins the same rooms as the website: frie
 nix run github:sebastka/texel#texel-desktop
 ```
 
+That builds it, emulators included. **To install it already built**, with everything it needs, for x86_64 and aarch64:
+
+```sh
+file=texel-desktop-$(uname -m)-linux
+url=https://github.com/sebastka/texel/releases/download/edge
+curl -fLO "$url/$file.closure.zst" -O "$url/$file.storepath" -O "$url/SHA256SUMS"
+sha256sum --check --ignore-missing SHA256SUMS
+nix shell nixpkgs#zstd -c zstd -dc "$file.closure.zst" | sudo nix-store --import
+nix profile add "$(cat "$file.storepath")"
+```
+
+`edge` is master's last commit to pass CI, as for the image; a version is under its tag (`v1.2.3`). GitHub attests that this repository's CI made the files: `gh attestation verify <file> --repo sebastka/texel`. A NixOS configuration building the app reuses what was imported only with the same nixpkgs as `flake.lock`.
+
 It works by itself: choose the folders with your games and your BIOS images in Settings. The files can be what the server takes (CUE/BIN, ISO, CHD, PBP, zips). Memory cards are files, which can be imported and exported.
 
 It can also sign in to a Texel server (Settings, Texel Server): your browser opens, and asks whether to let the application in. The server's games are then listed with yours, and are read as they are played; its memory cards and your save states there can be used from both, so a game saved in the application goes on in the browser, and the other way round.
