@@ -186,8 +186,8 @@ importers:
   .:
     devDependencies:
       '@fontsource/share-tech-mono':
-        specifier: 5.3.1
-        version: 5.3.1
+        specifier: 6.0.0
+        version: 6.0.0
       typescript:
         specifier: 7.1.2
         version: 7.1.2
@@ -197,8 +197,8 @@ importers:
 
 packages:
 
-  '@fontsource/share-tech-mono@5.3.1':
-    resolution: {integrity: sha512-QmsitwQJrPROoa7K+31Fik5fCMSI8guDcOQ10UBUIP/Eh9c7C4byol/182c9UvVCKDmIQ/uoTGHJE5TzHa82kQ==}
+  '@fontsource/share-tech-mono@6.0.0':
+    resolution: {integrity: sha512-CCthASJn85NjQuRboTyDwtv6k8b4Ls6IvhVQuCGMAXJ6xJKC6yB8PUlJ63DoOScmkJa/cMoUZsNUGpyX7mHJJg==}
 
   '@oxc-project/types@0.164.0':
     resolution: {integrity: sha512-1JjEcP70HexWwqyVcprAljkmeuPuX455ayiUrqnbXEt3NeN/N0+qxCkln3Gywccyd625TfmrqY3nwoLyKO6r6g==}
@@ -610,7 +610,7 @@ packages:
 
 snapshots:
 
-  '@fontsource/share-tech-mono@5.3.1': {}
+  '@fontsource/share-tech-mono@6.0.0': {}
 
   '@oxc-project/types@0.164.0': {}
 
