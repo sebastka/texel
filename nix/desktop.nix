@@ -12,6 +12,7 @@
   sdl3,
   vulkan-loader,
   cacert,
+  zstd,
   kdePackages,
 }:
 
@@ -25,6 +26,41 @@ let
       "x86_64-linux"
       "aarch64-linux"
     ];
+  };
+
+  # The crates that are not ours, compiled from the manifests alone: built
+  # again when a manifest, Cargo.lock, the toolchain or nixpkgs changes, not
+  # with every commit (CI keeps it). The library's own derivation with empty
+  # crates, so that Cargo takes the result for its own.
+  dependencies = library.overrideAttrs {
+    pname = "texel-app-dependencies";
+    src = lib.fileset.toSource {
+      inherit root;
+      fileset = lib.fileset.unions [
+        ../Cargo.toml
+        ../Cargo.lock
+        (lib.fileset.fileFilter (file: file.name == "Cargo.toml") ../crates)
+      ];
+    };
+    postPatch = ''
+      for crate in crates/*/; do
+        mkdir -p "$crate/src"
+        touch "$crate/src/lib.rs"
+      done
+      echo 'fn main() {}' > crates/server/src/main.rs
+    '';
+    postConfigure = "";
+    # Without the empty crates: all sources are of 1970, Cargo would take
+    # these for up to date.
+    installPhase = ''
+      runHook preInstall
+      find target -depth \( -name 'texel-*' -o -name 'texel_*' -o -name 'libtexel_*' \) -exec rm -r {} +
+      rm -rf target/*/release-tmp
+      mkdir $out
+      tar -c target | zstd -T0 -9 --long=27 -q -o $out/target.tar.zst
+      runHook postInstall
+    '';
+    dontFixup = true;
   };
 
   library =
@@ -47,8 +83,15 @@ let
         nativeBuildInputs = [
           cmake
           pkg-config
+          zstd
         ];
         dontUseCmakeConfigure = true;
+        # The copy of the crates' sources is dated now, after what was
+        # compiled from it: build scripts would all run again.
+        prePatch = ''
+          find "$cargoDepsCopy" -exec touch -h -d @1 {} +
+        '';
+        postConfigure = "zstd -dc ${dependencies}/target.tar.zst | tar -x";
         # Its own TLS library, inside: a static library carries none along.
         preBuild = "unset AWS_LC_SYS_USE_SYSTEM";
         preCheck = "unset AWS_LC_SYS_USE_SYSTEM";
@@ -114,7 +157,7 @@ stdenv.mkDerivation {
   # system (hardware.graphics).
   qtWrapperArgs = [ "--prefix LD_LIBRARY_PATH : ${lib.makeLibraryPath [ vulkan-loader ]}" ];
 
-  passthru = { inherit library; };
+  passthru = { inherit library dependencies; };
   meta = meta // {
     description = "Play your PlayStation and PlayStation 2 games";
     mainProgram = "texel-desktop";

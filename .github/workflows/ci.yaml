@@ -18,7 +18,12 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # Nobody debugs here, and the caches are smaller without.
+  CARGO_PROFILE_DEV_DEBUG: "0"
 
+# GitHub keeps 10 GB of caches, dropping what was used last first. So only
+# master saves any, which every other run can read (a pull request's could
+# only be read by itself).
 jobs:
   rust:
     runs-on: ubuntu-latest
@@ -29,6 +34,8 @@ jobs:
       # Installs the toolchain, components and targets of rust-toolchain.toml.
       - run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/master' }}
       - run: cargo fmt --all --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo clippy --locked -p texel-web --target wasm32-unknown-unknown -- -D warnings
@@ -62,9 +69,45 @@ jobs:
             exit 1
           fi
       - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+      # Clippy's. What it holds was made with flake.lock's compilers and
+      # libraries: another flake.lock starts afresh.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ hashFiles('flake.lock', 'flake.nix', 'nix/desktop.nix') }}
+          cmd-format: nix develop .#desktop -c {0}
+          save-if: ${{ github.ref == 'refs/heads/master' }}
       - run: >-
           nix develop .#desktop -c cargo clippy --locked --all-targets
           -p texel-player -p texel-desktop -p texel-desktop-ffi -- -D warnings
+      # The package's: the crates that are not ours, compiled
+      # (nix/desktop.nix), under the path Nix gives them, which changes with
+      # all that goes into them.
+      - name: Name the compiled dependencies
+        id: dependencies
+        run: |
+          out="$(nix eval --raw .#texel-desktop.dependencies.outPath)"
+          echo "out=$out" >> "$GITHUB_OUTPUT"
+      - id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/nix-dependencies
+          key: nix-${{ steps.dependencies.outputs.out }}
+      - name: Load the compiled dependencies
+        if: steps.cache.outputs.cache-hit == 'true'
+        env:
+          OUT: ${{ steps.dependencies.outputs.out }}
+        run: nix copy --no-check-sigs --from "file://$HOME/nix-dependencies" "$OUT"
+      - name: Compile the dependencies
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          nix build .#texel-desktop.dependencies --no-link --print-build-logs
+          # Compressed already.
+          nix copy --to "file://$HOME/nix-dependencies?compression=none" .#texel-desktop.dependencies
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: steps.cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/master'
+        with:
+          path: ~/nix-dependencies
+          key: nix-${{ steps.dependencies.outputs.out }}
       - run: nix build .#texel-desktop --out-link result --print-build-logs
       - name: Export the closure
         if: env.PUBLISHED == 'true'
@@ -142,7 +185,8 @@ jobs:
           load: true
           tags: texel:ci
           cache-from: type=gha
-          cache-to: type=gha,mode=max
+          # max: the compiled dependencies are in no layer of the image.
+          cache-to: ${{ github.ref == 'refs/heads/master' && 'type=gha,mode=max' || '' }}
       # Signed out, the library is closed; with an invitation, registered,
       # it opens.
       - name: Smoke test the image
@@ -165,7 +209,7 @@ jobs:
 
   # Publishes the image, once everything above has passed: master's as
   # `edge`, a version tag's under its version. Built from the layers the
-  # docker job has just cached.
+  # docker job has just cached (master's, for a tag).
   release:
     needs: [rust, desktop, yamllint, deny, docker]
     if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v'))
@@ -203,7 +247,6 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
-          cache-to: type=gha,mode=max
           provenance: mode=max
           sbom: true
 
