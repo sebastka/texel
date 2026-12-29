@@ -1,4 +1,4 @@
-// The library's games, filtered and sorted for the grid.
+// The library's games, filtered and sorted for the list.
 #pragma once
 
 #include <QAbstractListModel>
@@ -13,7 +13,27 @@ class GameList : public QAbstractListModel
 {
     Q_OBJECT
 public:
-    enum Role { Id = Qt::UserRole + 1, Title, Console, Tags, Error, Cover, Played, Sort };
+    enum Role {
+        Id = Qt::UserRole + 1,
+        Title,
+        Console,
+        Serial,
+        About,
+        Year,
+        Genre,
+        Developer,
+        Publisher,
+        Region,
+        Languages,
+        Marks,
+        Numbers,
+        Missing,
+        Dump,
+        Here,
+        Error,
+        Cover,
+        Played,
+    };
     using QAbstractListModel::QAbstractListModel;
 
     int rowCount(const QModelIndex &parent = {}) const override;
@@ -21,8 +41,13 @@ public:
     QHash<int, QByteArray> roleNames() const override;
 
     void set(const QVariantList &games);
+    /// The same game, more of it known.
+    void setGame(const QVariantMap &game);
     void setCover(const QString &id, const QString &path);
     QUrl cover(const QString &id) const;
+    const QVariantMap &game(int row) const { return m_games[row]; }
+    /// Its values for a filter ("genre"...); none: unknown.
+    QStringList values(int row, const QString &filter) const;
 
 Q_SIGNALS:
     void coverWanted(const QString &id) const;
@@ -40,10 +65,14 @@ class GameModel : public QSortFilterProxyModel
     QML_ELEMENT
     QML_UNCREATABLE("Backend.games")
     Q_PROPERTY(QString text MEMBER m_text WRITE setText NOTIFY filterChanged)
-    /// "ps1", "ps2"; empty: both.
-    Q_PROPERTY(QString console MEMBER m_console WRITE setConsole NOTIFY filterChanged)
-    /// The last played first.
-    Q_PROPERTY(bool recent MEMBER m_recent WRITE setRecent NOTIFY filterChanged)
+    /// The console shown, on every page with its tab: "ps1", "ps2".
+    Q_PROPERTY(QString console MEMBER m_console WRITE setConsole NOTIFY consoleChanged)
+    /// What the console's games must have: "year", "genre", "developer",
+    /// "publisher", "region", "dump" → a value (empty: unknown).
+    Q_PROPERTY(QVariantMap filters READ filters NOTIFY filterChanged)
+    /// "title", "year", "genre", "developer", "region", "dump", "played".
+    Q_PROPERTY(QString order MEMBER m_order WRITE setOrder NOTIFY orderChanged)
+    Q_PROPERTY(bool descending MEMBER m_descending WRITE setDescending NOTIFY orderChanged)
     /// Games in the library, whatever the filter.
     Q_PROPERTY(int total READ total NOTIFY totalChanged)
     Q_PROPERTY(int count READ count NOTIFY countChanged)
@@ -53,20 +82,35 @@ public:
 
     void setText(const QString &text);
     void setConsole(const QString &console);
-    void setRecent(bool recent);
+    void setOrder(const QString &order);
+    void setDescending(bool descending);
+    QVariantMap filters() const { return m_filters[m_console]; }
     int total() const { return m_list.rowCount(); }
     int count() const { return rowCount(); }
+    /// A console's games.
+    Q_INVOKABLE int countOf(const QString &console) const;
+    /// Has the games a value for a filter; undefined: any.
+    Q_INVOKABLE void filter(const QString &key, const QVariant &value);
+    Q_INVOKABLE void clearFilters();
+    /// A filter's values among the games the others let through:
+    /// {value, count}, in order.
+    Q_INVOKABLE QVariantList choices(const QString &key) const;
     /// A game's cover; empty, and `coverWanted`, when it is not here yet.
     Q_INVOKABLE QUrl coverOf(const QString &id) const { return m_list.cover(id); }
 
     void set(const QVariantList &games);
+    void setGame(const QVariantMap &game);
     void setCover(const QString &id, const QString &path) { m_list.setCover(id, path); }
 
 Q_SIGNALS:
     void filterChanged();
+    void consoleChanged();
+    void orderChanged();
     void totalChanged();
     void countChanged();
     void coverWanted(const QString &id);
+    /// The games, or what is known of them.
+    void gamesChanged();
 
 protected:
     bool filterAcceptsRow(int row, const QModelIndex &parent) const override;
@@ -74,9 +118,14 @@ protected:
 
 private:
     void refilter();
+    /// `but`: a filter not applied.
+    bool passes(int row, const QString &but) const;
 
     GameList m_list;
     QString m_text;
     QString m_console;
-    bool m_recent = false;
+    /// By console.
+    QHash<QString, QVariantMap> m_filters;
+    QString m_order;
+    bool m_descending = false;
 };

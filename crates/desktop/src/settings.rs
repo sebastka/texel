@@ -16,6 +16,8 @@ pub struct Settings {
     /// Names, covers, codes and the open-source BIOSes come from the
     /// internet.
     pub online: bool,
+    /// The games as covers, not as a table.
+    pub covers: bool,
     pub volume: f32,
     pub smooth: bool,
     /// The PlayStation's resolution, times its own.
@@ -43,6 +45,7 @@ impl Default for Settings {
             games: Vec::new(),
             bioses: Vec::new(),
             online: true,
+            covers: false,
             volume: 1.0,
             smooth: true,
             scale: 3,

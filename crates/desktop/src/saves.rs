@@ -222,14 +222,28 @@ impl App {
         Ok(())
     }
 
-    /// Takes in a card from another emulator's file: its name here.
-    pub fn import_card(self: &Arc<Self>, console: Console, file: &Path) -> anyhow::Result<String> {
+    /// A card's image, in another emulator's file.
+    fn read_card(console: Console, file: &Path) -> anyhow::Result<Vec<u8>> {
+        // (Not a film's, chosen by mistake.)
+        let size = std::fs::metadata(file)?.len();
+        ensure!(size <= 64 << 20, "that file is not a memory card");
         let image = std::fs::read(file)?;
         if let Err(e) = texel_cards::list(console.into(), &image)
             && e != texel_cards::CardError::Unformatted
         {
             bail!("{e}");
         }
+        Ok(image)
+    }
+
+    /// Puts another emulator's file in a card's place.
+    pub fn replace_card(self: &Arc<Self>, console: Console, name: &str, file: &Path) -> anyhow::Result<()> {
+        self.save_card(console, name, &Self::read_card(console, file)?)
+    }
+
+    /// Takes in a card from another emulator's file: its name here.
+    pub fn import_card(self: &Arc<Self>, console: Console, file: &Path) -> anyhow::Result<String> {
+        let image = Self::read_card(console, file)?;
         let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or(FIRST_CARD);
         let stem: String = stem.chars().filter(|c| !"/\\:*?\"<>|".contains(*c)).take(50).collect();
         let stem = Some(stem.trim_matches(['.', ' ']))
@@ -255,11 +269,25 @@ impl App {
         self.save_card(console, card, &image)
     }
 
-    pub fn copy_save(self: &Arc<Self>, console: Console, card: &str, save: &str, to: &str) -> anyhow::Result<()> {
+    /// Copies a save to another card, or moves it there.
+    pub fn copy_save(
+        self: &Arc<Self>,
+        console: Console,
+        card: &str,
+        save: &str,
+        to: &str,
+        away: bool,
+    ) -> anyhow::Result<()> {
+        ensure!(card != to, "that is the card it is on");
         let from = self.card(console, card)?;
         let mut image = self.card(console, to)?;
         texel_cards::copy(console.into(), &from, save, &mut image).map_err(|e| anyhow::anyhow!("{e}"))?;
-        self.save_card(console, to, &image)
+        self.save_card(console, to, &image)?;
+        // (Only once the copy is kept.)
+        if away {
+            self.delete_save(console, card, save)?;
+        }
+        Ok(())
     }
 
     // --- States -----------------------------------------------------------------
@@ -356,6 +384,9 @@ mod tests {
         assert_eq!(a.import_card(Console::Ps1, &out).unwrap(), "Fighting 2");
         // Another console's, or nothing like a card: refused.
         assert!(a.import_card(Console::Ps2, &out).is_err());
+        a.replace_card(Console::Ps1, "Fighting 2", &out).unwrap();
+        assert!(a.replace_card(Console::Ps2, FIRST_CARD, &out).is_err());
+        assert!(a.copy_save(Console::Ps1, FIRST_CARD, "x", FIRST_CARD, true).is_err());
         a.delete_card(Console::Ps1, "Fighting 2").unwrap();
         let cards = a.cards(Console::Ps1);
         assert_eq!(cards.len(), 2);

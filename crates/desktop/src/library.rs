@@ -9,17 +9,21 @@ use serde::Serialize;
 use texel_library::artwork::{self, ImageKind};
 use texel_library::codes::{CodeDb, GameCodes};
 use texel_library::dat::{self, AllDats};
+use texel_library::details::Details;
 use texel_library::names::{self, DiscGroup, Identity};
-use texel_library::scan::{self, Bios, Console, Game, Library, Root};
+use texel_library::overrides::Overrides;
+use texel_library::scan::{self, Bios, Console, Firmware, Game, Library, Root};
+use texel_library::words::{self, BiosFacts, Dump, Tags};
 use texel_library::{codes, openbios};
 
-use crate::server::{self, PREFIX, Remote, RemoteBios};
+use crate::about::Hashes;
+use crate::server::{self, PREFIX, Remote, RemoteBios, RemoteFirmware};
 use crate::{App, Event, lock};
 
 /// What a look through the directories found.
 #[derive(Default)]
 pub(crate) struct Known {
-    pub library: Library,
+    pub library: Arc<Library>,
     pub dats: Arc<AllDats>,
     pub codes: Arc<CodeDb>,
     /// By game.
@@ -28,6 +32,7 @@ pub(crate) struct Known {
     entries: Vec<Entry>,
     /// Those here, then the server's others.
     bioses: Vec<BiosEntry>,
+    firmware: Vec<FirmwareEntry>,
     /// What the server has.
     pub remote: Arc<Remote>,
 }
@@ -46,9 +51,22 @@ pub struct Entry {
     pub sort: String,
     /// Region, languages, revision...
     pub tags: Vec<String>,
+    /// The same, sorted out.
+    #[serde(flatten)]
+    pub told: Tags,
+    /// Redump's name for it.
+    pub name: Option<String>,
     pub serial: Option<String>,
     /// All its discs' ids, in order.
     pub discs: Vec<String>,
+    /// Their numbers, and those of its others, which are not here.
+    pub numbers: Vec<u32>,
+    pub missing: Vec<u32>,
+    /// What checking it against Redump told.
+    pub dump: Dump,
+    pub details: Option<Details>,
+    /// Its description's first sentence.
+    pub about: String,
     /// Why it cannot be played.
     pub error: Option<String>,
     pub size: u64,
@@ -67,15 +85,48 @@ pub struct BiosEntry {
     /// 16 digits of its SHA-1.
     pub id: String,
     pub console: Console,
+    /// The consoles it is from, or what else it is.
     pub name: String,
+    /// The developers' consoles it is from too.
+    pub debug: Vec<String>,
+    /// "Console", or another kind: "PSP", "OpenBIOS"...
+    pub kind: &'static str,
     pub region: String,
+    /// The region, in words.
+    pub region_name: &'static str,
     pub version: Option<String>,
     pub date: Option<String>,
     pub file: String,
-    /// A dump known to be good.
+    pub sha1: String,
+    /// A dump known to be good, and who lists it.
     pub verified: Option<bool>,
+    pub verified_by: Option<String>,
     pub open_source: bool,
+    /// The source it was built from, when known: where to see it.
+    pub commit: Option<String>,
+    pub commit_url: Option<String>,
     pub here: bool,
+    /// The one its region's games are played with, unless told otherwise.
+    pub preferred: bool,
+    /// Games in the library it boots.
+    pub games: usize,
+    /// What is worth knowing about it.
+    pub description: String,
+}
+
+/// PS2 firmware found with the BIOSes: listed only.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FirmwareEntry {
+    /// Its kind's title: "DVD player"...
+    pub kind: &'static str,
+    pub name: String,
+    pub file: String,
+    pub sha1: String,
+    pub version: String,
+    pub date: Option<String>,
+    pub verified: Option<bool>,
+    pub note: &'static str,
 }
 
 /// A cheat or patch code, as listed.
@@ -158,6 +209,16 @@ pub(crate) fn region(tags: &[String], serial: Option<&str>) -> Option<&'static s
 }
 
 impl Entry {
+    /// With what was found of it since the library was looked through.
+    fn describe(&mut self, found: &HashMap<String, Details>) {
+        if self.details.is_none()
+            && let Some(d) = found.get(&self.id)
+        {
+            self.about = about(Some(d));
+            self.details = Some(d.clone());
+        }
+    }
+
     /// A room's game that the library does not list.
     pub(crate) fn of_room(console: Console, disc: &str) -> Self {
         Self {
@@ -167,8 +228,15 @@ impl Entry {
             title: String::new(),
             sort: String::new(),
             tags: Vec::new(),
+            told: Tags::default(),
+            name: None,
             serial: None,
             discs: vec![disc.to_owned()],
+            numbers: Vec::new(),
+            missing: Vec::new(),
+            dump: Dump::Unchecked,
+            details: None,
+            about: String::new(),
             error: None,
             size: 0,
             played: None,
@@ -179,12 +247,17 @@ impl Entry {
 }
 
 impl Known {
-    fn new(library: Library, dats: Arc<AllDats>, codes: Arc<CodeDb>, remote: Arc<Remote>) -> Self {
+    fn new(
+        library: Arc<Library>,
+        dats: Arc<AllDats>,
+        codes: Arc<CodeDb>,
+        remote: Arc<Remote>,
+        hashes: &Hashes,
+    ) -> Self {
         let mut identities: HashMap<String, Identity> = HashMap::new();
         for g in &library.games {
-            // (Its files are not hashed here: names come from serials and
-            // sizes.)
-            identities.insert(g.id.clone(), names::identify(dats.get(g.console), g, |_| None));
+            // (Files not checked: names come from serials and sizes.)
+            identities.insert(g.id.clone(), names::identify(dats.get(g.console), g, |f| hashes.of(f)));
         }
         let groups = names::disc_groups(&dats, &library, |g| identities.get(&g.id).and_then(|i| i.name.clone()));
         let mut known = Self {
@@ -195,6 +268,7 @@ impl Known {
             groups,
             entries: Vec::new(),
             bioses: Vec::new(),
+            firmware: Vec::new(),
             remote: remote.clone(),
         };
         known.entries = known
@@ -211,26 +285,137 @@ impl Known {
             .map(|g| known.entry(g))
             .collect();
         known.bioses = known.library.bios.iter().map(|b| known.bios_entry(b)).collect();
+        known.firmware = known.library.firmware.iter().map(|f| known.firmware_entry(f)).collect();
         known.add_remote(&remote);
         known.entries.sort_by_cached_key(|e| e.sort.to_lowercase());
+        known.tell_bioses_apart();
         known
+    }
+
+    /// The same, its files' checksums now these.
+    pub fn again(&self, hashes: &Hashes) -> Self {
+        Self::new(
+            self.library.clone(),
+            self.dats.clone(),
+            self.codes.clone(),
+            self.remote.clone(),
+            hashes,
+        )
+    }
+
+    /// Redump's name for a disc here.
+    pub fn name_of(&self, id: &str) -> Option<&str> {
+        self.identities.get(id)?.name.as_deref()
+    }
+
+    /// What a game here is looked up by: its title, its tags, its YAML file.
+    pub fn sought(&self, id: &str) -> Option<(&str, &[String], Option<&Overrides>)> {
+        let (g, i) = (self.library.game(id)?, self.identities.get(id)?);
+        Some((&i.title, &i.tags, g.overrides.as_ref()))
+    }
+
+    pub fn has_sbi(&self, g: &Game) -> bool {
+        self.identities
+            .get(&g.id)
+            .is_some_and(|i| names::sbi(self.dats.get(g.console), g, || i.clone()).is_some())
+    }
+
+    /// What the checks told of a game here: of its first disc that is not
+    /// as it should be.
+    fn dump(&self, discs: &[String]) -> Dump {
+        discs
+            .iter()
+            .filter_map(|id| Some((self.library.game(id)?, self.identities.get(id)?)))
+            .map(|(g, i)| Dump::new(g.error.as_deref(), i.verified, i.name.is_some(), Dump::Unchecked))
+            .find(|d| *d != Dump::Verified)
+            .unwrap_or(Dump::Verified)
+    }
+
+    /// In the order they are listed; each region's best; what to say of
+    /// each.
+    fn tell_bioses_apart(&mut self) {
+        const KINDS: [&str; 5] = ["Console", "PSP", "OpenBIOS", "OpenPS2BIOS", "Other"];
+        const REGIONS: [&str; 7] = ["NTSC-U", "PAL", "NTSC-J", "NTSC-Asia", "NTSC-China", "any", "unknown"];
+        let at = |list: &[&str], x: &str| list.iter().position(|y| *y == x).unwrap_or(list.len());
+        self.bioses.sort_by_cached_key(|b| {
+            let date = b.date.clone().unwrap_or_default();
+            (at(&KINDS, b.kind), at(&REGIONS, &b.region), date, b.file.clone())
+        });
+        let mut best: HashMap<(Console, &str), &BiosEntry> = HashMap::new();
+        for b in &self.bioses {
+            let kept = best.entry((b.console, &b.region)).or_insert(b);
+            if b.rank() > kept.rank() {
+                *kept = b;
+            }
+        }
+        let best: HashSet<(Console, String)> = best.into_values().map(|b| (b.console, b.id.clone())).collect();
+        for b in &mut self.bioses {
+            b.preferred = b.region != "unknown" && best.contains(&(b.console, b.id.clone()));
+            let of_console = self.entries.iter().filter(|e| e.console == b.console);
+            b.games = of_console
+                .filter(|e| b.region == "any" || region(&e.tags, e.serial.as_deref()) == Some(&b.region))
+                .count();
+            let retail: Vec<String> = b.name.split(", ").map(str::to_owned).collect();
+            b.description = words::describe_bios(
+                b.console == Console::Ps2,
+                &BiosFacts {
+                    sha1: &b.sha1,
+                    region: &b.region,
+                    version: b.version.as_deref(),
+                    variant: (b.kind != "Console").then_some(&b.name),
+                    retail: &retail,
+                    verified: b.verified,
+                    verified_by: b.verified_by.as_deref(),
+                    preferred: b.preferred,
+                },
+            );
+        }
+    }
+
+    pub fn firmware(&self) -> &[FirmwareEntry] {
+        &self.firmware
+    }
+
+    fn firmware_entry(&self, f: &Firmware) -> FirmwareEntry {
+        let (model, loaded) = names::bios_model(self.dats.get(Console::Ps2), &f.sha1);
+        firmware(RemoteFirmware {
+            kind: f.kind.as_str().to_owned(),
+            file: f.file.clone(),
+            sha1: f.sha1.clone(),
+            version: f.version.clone(),
+            date: f.date.clone(),
+            verified: loaded.then_some(model.is_some()),
+            model: model.map(|(m, _)| m),
+        })
     }
 
     fn entry(&self, g: &Game) -> Entry {
         let identity = self.identities.get(&g.id);
         let title = identity.map_or_else(|| g.fallback_title(), |i| i.title.clone());
+        let tags = identity.map(|i| i.tags.clone()).unwrap_or_default();
+        let group = self.groups.get(&g.id);
+        let discs = group.map_or_else(
+            || vec![g.id.clone()],
+            |d| d.discs.iter().map(|d| d.id.clone()).collect(),
+        );
         Entry {
             id: g.id.clone(),
             key: g.serial.clone().unwrap_or_else(|| g.id.clone()),
             console: g.console,
             title: shown_title(&title),
             sort: title,
-            tags: identity.map(|i| i.tags.clone()).unwrap_or_default(),
+            told: words::tags(&tags),
+            tags,
+            name: identity.and_then(|i| i.name.clone()),
             serial: g.serial.clone(),
-            discs: self.groups.get(&g.id).map_or_else(
-                || vec![g.id.clone()],
-                |d| d.discs.iter().map(|d| d.id.clone()).collect(),
-            ),
+            dump: self.dump(&discs),
+            discs,
+            numbers: group
+                .map(|d| d.discs.iter().map(|d| d.number).collect())
+                .unwrap_or_default(),
+            missing: group.map(|d| d.missing.clone()).unwrap_or_default(),
+            details: None,
+            about: String::new(),
             error: g.error.clone(),
             size: g.files.iter().map(|f| f.size).sum(),
             played: None,
@@ -251,6 +436,10 @@ impl Known {
                 .find(|e| e.console == g.console && e.serial.is_some() && e.serial == g.serial);
             if let Some(e) = ours {
                 e.server.get_or_insert_with(|| g.id.clone());
+                if e.details.is_none() {
+                    e.about = about(g.details.as_ref());
+                    e.details.clone_from(&g.details);
+                }
                 continue;
             }
             let id = |id: &str| format!("{PREFIX}{id}");
@@ -261,6 +450,13 @@ impl Known {
                 title: shown_title(&g.title),
                 sort: g.title.clone(),
                 tags: g.tags.clone(),
+                told: words::tags(&g.tags),
+                name: g.name.clone(),
+                numbers: g.discs.iter().map(|d| d.number).collect(),
+                missing: g.missing_discs.clone(),
+                dump: Dump::new(g.error.as_deref(), g.verified, g.name.is_some(), Dump::Pending),
+                about: about(g.details.as_ref()),
+                details: g.details.clone(),
                 serial: g.serial.clone(),
                 discs: if g.discs.is_empty() {
                     vec![id(&g.id)]
@@ -279,6 +475,13 @@ impl Known {
                 self.bioses.push(remote_bios(b));
             }
         }
+        for f in &remote.firmware {
+            if !self.firmware.iter().any(|o| o.sha1 == f.sha1) {
+                self.firmware.push(firmware(f.clone()));
+            }
+        }
+        self.firmware
+            .sort_by(|a, b| (a.kind, &a.date, &a.file).cmp(&(b.kind, &b.date, &b.file)));
     }
 
     /// The server's id of a disc: its own, or that of its copy there (the
@@ -310,22 +513,24 @@ impl Known {
 
     fn bios_entry(&self, b: &Bios) -> BiosEntry {
         let (model, loaded) = names::bios_model(self.dats.get(b.console), &b.sha1);
-        BiosEntry {
+        let mut e = remote_bios(&RemoteBios {
             id: b.id.clone(),
             console: b.console,
-            name: match (&b.variant, &model) {
-                (Some(v), _) => (*v).to_owned(),
-                (None, Some((m, _))) => m.clone(),
-                (None, None) => format!("Version {}", b.version.as_deref().unwrap_or("unknown")),
-            },
-            region: b.region.to_owned(),
             version: b.version.clone(),
             date: b.date.clone(),
-            file: b.path.display().to_string(),
-            verified: loaded.then_some(model.is_some()),
-            open_source: b.open_source(),
-            here: true,
-        }
+            region: b.region.to_owned(),
+            // (No list of checksums can vouch for one built from source.)
+            verified: (loaded && !b.open_source()).then_some(model.is_some()),
+            verified_by: model.as_ref().map(|(_, by)| (*by).to_owned()),
+            model: model.map(|(m, _)| m),
+            variant: b.variant.map(str::to_owned),
+            file: b.file.clone(),
+            sha1: b.sha1.clone(),
+            commit: b.commit.clone(),
+        });
+        e.file = b.path.display().to_string();
+        e.here = true;
+        e
     }
 
     /// The BIOS for a game: the one chosen, else the best of its region: a
@@ -351,30 +556,94 @@ impl Known {
                 region.is_none_or(|r| r == b.region) || b.region == "any",
                 !b.open_source,
                 region.is_some_and(|r| r == b.region),
-                b.verified == Some(true),
-                b.date.clone(),
-                b.here,
+                b.rank(),
             )
         })
     }
 }
 
+impl BiosEntry {
+    /// The best of a region has the highest: a dump known to be good, the
+    /// newest, one that is here.
+    fn rank(&self) -> (bool, bool, Option<&str>, bool) {
+        (
+            !self.open_source,
+            self.verified == Some(true),
+            self.date.as_deref(),
+            self.here,
+        )
+    }
+}
+
 fn remote_bios(b: &RemoteBios) -> BiosEntry {
+    let (retail, debug) = words::bios_models(b.model.as_deref());
+    let kind = match b.variant.as_deref() {
+        None => "Console",
+        Some("OpenBIOS") => "OpenBIOS",
+        Some("OpenPS2BIOS") => "OpenPS2BIOS",
+        Some(v) if v.starts_with("PSP") => "PSP",
+        Some(_) => "Other",
+    };
+    let source = match kind {
+        "OpenBIOS" => Some("https://github.com/grumpycoders/pcsx-redux/commit/"),
+        "OpenPS2BIOS" => Some("https://github.com/TamaribaEmu/OpenPS2BIOS/commit/"),
+        _ => None,
+    };
+    let commit = b.commit.clone().filter(|c| c.bytes().all(|b| b.is_ascii_hexdigit()));
     BiosEntry {
         id: b.id.clone(),
         console: b.console,
-        name: match (&b.variant, &b.model) {
-            (Some(n), _) | (None, Some(n)) => n.clone(),
-            (None, None) => format!("Version {}", b.version.as_deref().unwrap_or("unknown")),
+        name: match &b.variant {
+            Some(v) => v.clone(),
+            None if !retail.is_empty() => retail.join(", "),
+            None if !b.file.is_empty() => words::bios_file_name(&b.file).to_owned(),
+            None => format!("Version {}", b.version.as_deref().unwrap_or("unknown")),
         },
+        debug,
+        kind,
         region: b.region.clone(),
+        region_name: words::region_name(&b.region),
         version: b.version.clone(),
-        date: b.date.clone(),
-        file: String::new(),
+        date: b.date.as_deref().map(words::bios_date),
+        file: b.file.clone(),
+        sha1: b.sha1.clone(),
         verified: b.verified,
+        verified_by: b.verified_by.clone(),
         open_source: b.variant.as_deref().is_some_and(|v| v.starts_with("Open")),
+        commit_url: source.zip(commit.as_ref()).map(|(s, c)| format!("{s}{c}")),
+        commit,
+        // (Once all are known: `tell_bioses_apart`.)
         here: false,
+        preferred: false,
+        games: 0,
+        description: String::new(),
     }
+}
+
+fn firmware(f: RemoteFirmware) -> FirmwareEntry {
+    let (kind, name, note) = words::firmware(&f.kind);
+    FirmwareEntry {
+        kind,
+        name: f.model.unwrap_or_else(|| format!("{name} {}", f.version)),
+        file: f.file,
+        sha1: f.sha1,
+        version: f.version,
+        date: f.date.as_deref().map(words::bios_date),
+        verified: f.verified,
+        note,
+    }
+}
+
+/// A description in a sentence.
+fn about(d: Option<&Details>) -> String {
+    let Some(d) = d else { return String::new() };
+    if let Some(s) = &d.summary {
+        return words::first_sentence(s).to_owned();
+    }
+    let mut c = d.tagline.as_deref().unwrap_or_default().chars();
+    c.next()
+        .map(|f| f.to_uppercase().chain(c).chain(['.']).collect())
+        .unwrap_or_default()
 }
 
 impl App {
@@ -390,9 +659,11 @@ impl App {
             // What is here at once, then with the server's.
             let mut remote = Arc::new(Remote::default());
             app.scan_with(dats.clone(), remote.clone()).await;
+            app.fetch_details();
             if let Some(r) = app.list_remote().await {
                 remote = Arc::new(r);
                 app.scan_with(dats, remote.clone()).await;
+                app.fetch_details();
             }
             if catalog.online {
                 let mut changed = dat::refresh(&catalog.http, &catalog.dat_dir(), false).await;
@@ -401,6 +672,7 @@ impl App {
                 if changed {
                     let dats = Arc::new(dat::load(&catalog.dat_dir()).await);
                     app.scan_with(dats, remote).await;
+                    app.fetch_details();
                 }
             }
             app.tell(Event::Scanning { on: false });
@@ -410,6 +682,7 @@ impl App {
     async fn scan_with(self: &Arc<Self>, dats: Arc<AllDats>, remote: Arc<Remote>) {
         let catalog = self.catalog();
         let settings = self.settings();
+        let hashes = lock(&self.checks).hashes.clone();
         let known = tokio::task::spawn_blocking(move || {
             let open = catalog.cache.join("openbios");
             // Any directory may hold both consoles' games.
@@ -434,11 +707,12 @@ impl App {
                 !refused(g) || seen.insert(g.files.first().map_or_else(|| g.rel.clone().into(), |f| f.path.clone()))
             });
             let codes = Arc::new(CodeDb::load(&catalog));
-            Known::new(library, dats, codes, remote)
+            Known::new(Arc::new(library), dats, codes, remote, &hashes)
         })
         .await;
         match known {
             Ok(k) => {
+                self.read_details(&k).await;
                 *lock(&self.library) = Arc::new(k);
                 // Names may be known now that were not: covers too.
                 lock(&self.covers).asked.clear();
@@ -452,14 +726,24 @@ impl App {
     pub fn games(&self) -> Vec<Entry> {
         let mut games = self.known().entries.clone();
         let own = self.settings().own;
+        let found = lock(&self.details);
         for g in &mut games {
             g.played = own.get(&g.key).and_then(|o| o.played);
+            g.describe(&found);
         }
         games
     }
 
     pub fn game(&self, id: &str) -> Option<Entry> {
-        self.known().find(id).cloned()
+        let mut e = self.known().find(id).cloned()?;
+        e.played = self.settings().own.get(&e.key).and_then(|o| o.played);
+        e.describe(&lock(&self.details));
+        Some(e)
+    }
+
+    /// PS2 firmware other than BIOSes.
+    pub fn firmware(&self) -> Vec<FirmwareEntry> {
+        self.known().firmware().to_vec()
     }
 
     pub fn bioses(&self) -> Vec<BiosEntry> {

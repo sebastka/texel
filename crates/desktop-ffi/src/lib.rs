@@ -68,10 +68,31 @@ enum Request {
     Game {
         id: String,
     },
+    /// A game as the list has it (`Game` is for its page).
+    Entry {
+        id: String,
+    },
     Cover {
         id: String,
     },
+    /// Its title screen, and a picture of it: "shot" tells. Its description
+    /// too, when it is not known: "game" tells.
+    Shots {
+        id: String,
+    },
+    /// All that is known about it: its description, its files...
+    About {
+        id: String,
+    },
+    /// Checks these games' images against Redump; none given: all that are
+    /// not checked yet.
+    CheckDumps {
+        #[serde(default)]
+        ids: Vec<String>,
+    },
+    StopChecks,
     Bioses,
+    Firmware,
     /// A game's own settings: all of them.
     ChangeGame {
         id: String,
@@ -113,6 +134,7 @@ enum Request {
     RoomSettings {
         rollback: Option<bool>,
         datagrams: Option<bool>,
+        direct: Option<bool>,
     },
 
     /// The game has the controllers from now on, or the menus have
@@ -175,6 +197,14 @@ enum Request {
         name: String,
         save: String,
         to: String,
+        /// Then deletes it where it was.
+        #[serde(default)]
+        away: bool,
+    },
+    ReplaceCard {
+        console: Console,
+        name: String,
+        file: PathBuf,
     },
 
     Controllers,
@@ -268,10 +298,29 @@ impl Texel {
                     "directory": app.directory(&id),
                 }))
             }
+            Request::Entry { id } => to_json_opt(app.game(&id)),
             Request::Cover { id } => {
                 app.cover(&id);
                 Ok(Value::Null)
             }
+            Request::Shots { id } => {
+                app.shots(&id);
+                app.look_up(&id);
+                Ok(Value::Null)
+            }
+            Request::About { id } => app
+                .about(&id)
+                .map_err(|e| format!("{e:#}"))
+                .and_then(|a| serde_json::to_value(a).map_err(|e| e.to_string())),
+            Request::CheckDumps { ids } => {
+                app.check_dumps(&ids);
+                Ok(Value::Null)
+            }
+            Request::StopChecks => {
+                app.stop_checks();
+                Ok(Value::Null)
+            }
+            Request::Firmware => serde_json::to_value(app.firmware()).map_err(|e| e.to_string()),
             Request::Bioses => serde_json::to_value(app.bioses()).map_err(|e| e.to_string()),
             Request::ChangeGame { id, settings } => {
                 let e = app.game(&id).ok_or("the game is no longer in the library")?;
@@ -304,8 +353,12 @@ impl Texel {
                 app.set_view(view);
                 Ok(Value::Null)
             }
-            Request::RoomSettings { rollback, datagrams } => {
-                app.set_room_settings(rollback, datagrams);
+            Request::RoomSettings {
+                rollback,
+                datagrams,
+                direct,
+            } => {
+                app.set_room_settings(rollback, datagrams, direct);
                 Ok(Value::Null)
             }
             Request::InGame { on } => {
@@ -358,9 +411,17 @@ impl Texel {
                 name,
                 save,
                 to,
+                away,
             } => {
                 self.unused(console, &to)?;
-                done(app.copy_save(console, &name, &save, &to))
+                if away {
+                    self.unused(console, &name)?;
+                }
+                done(app.copy_save(console, &name, &save, &to, away))
+            }
+            Request::ReplaceCard { console, name, file } => {
+                self.unused(console, &name)?;
+                done(app.replace_card(console, &name, &file))
             }
 
             Request::Controllers => Ok(pads::plugged()

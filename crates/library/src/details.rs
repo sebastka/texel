@@ -1,5 +1,6 @@
-//! Artwork (libretro-thumbnails) and optional game details (IGDB), cached
-//! on disk.
+//! What is known about games (description, genres, companies, dates): from
+//! Wikipedia and Wikidata, and from IGDB for who has a login there. Kept on
+//! disk.
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -8,9 +9,9 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
 use crate::artwork::{encode_path_segment, fresh};
-use crate::library::Console;
 use crate::overrides::Overrides;
-use crate::state::{AppState, cache_key, write_atomic};
+use crate::scan::Console;
+use crate::{Catalog, cache_key, write_atomic};
 
 const DETAILS_TTL: Duration = Duration::from_secs(30 * 86_400);
 /// Lookups that found nothing are retried sooner: articles get written,
@@ -50,7 +51,7 @@ fn details_fresh(path: &std::path::Path) -> bool {
 }
 
 /// What is known about a game, merged from Wikipedia/Wikidata and IGDB.
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Details {
     pub summary: Option<String>,
@@ -247,7 +248,7 @@ fn format_date(secs: i64) -> String {
 /// The cache file of a game's details: by console and title, and by the
 /// content of its YAML file, so that editing that file takes effect at once.
 /// PlayStation games keep the keys they had before other consoles.
-fn details_path(state: &AppState, console: Console, title: &str, overrides: Option<&Overrides>) -> PathBuf {
+fn details_path(catalog: &Catalog, console: Console, title: &str, overrides: Option<&Overrides>) -> PathBuf {
     let prefix = match console {
         Console::Ps1 => String::new(),
         Console::Ps2 => "ps2\n".to_owned(),
@@ -256,22 +257,17 @@ fn details_path(state: &AppState, console: Console, title: &str, overrides: Opti
         Some(o) if *o != Overrides::default() => cache_key(&format!("{prefix}{title}\n{o:?}")),
         _ => cache_key(&format!("{prefix}{title}")),
     };
-    state
-        .config
-        .state
-        .join("cache")
-        .join("details")
-        .join(format!("{key}.json"))
+    catalog.cache.join("details").join(format!("{key}.json"))
 }
 
 /// Details already in the cache, without fetching anything.
-pub async fn cached_details(
-    state: &AppState,
+pub async fn cached(
+    catalog: &Catalog,
     console: Console,
     title: &str,
     overrides: Option<&Overrides>,
 ) -> Option<Details> {
-    let bytes = tokio::fs::read(details_path(state, console, title, overrides))
+    let bytes = tokio::fs::read(details_path(catalog, console, title, overrides))
         .await
         .ok()?;
     serde_json::from_slice::<Option<Details>>(&bytes).ok().flatten()
@@ -308,9 +304,12 @@ fn search_titles(title: &str) -> Vec<&str> {
 /// or the background prefetch), so that retries do not prolong the limit.
 static FAILED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, Instant>>> =
     std::sync::LazyLock::new(Default::default);
-const RETRY_AFTER: Duration = Duration::from_secs(15 * 60);
+pub const RETRY_AFTER: Duration = Duration::from_secs(15 * 60);
+pub const REFUSED: Duration = Duration::from_secs(60);
 
-fn failed_recently(title: &str) -> bool {
+/// Whether a title's last lookup was refused, not long ago. The next ones
+/// would be too: `REFUSED` is a good wait before another.
+pub fn failed_recently(title: &str) -> bool {
     let failed = FAILED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     failed.get(title).is_some_and(|at| at.elapsed() < RETRY_AFTER)
 }
@@ -326,25 +325,26 @@ fn set_failed(title: &str, failed: bool) {
 
 /// `overrides`: the game's YAML file, whose pages replace the search.
 pub async fn details(
-    state: &AppState,
+    catalog: &Catalog,
+    igdb: Option<&Igdb>,
     console: Console,
     title: &str,
     tags: &[String],
     overrides: Option<&Overrides>,
 ) -> Option<Details> {
-    let path = details_path(state, console, title, overrides);
-    if details_fresh(&path) || !state.config.fetch_metadata || failed_recently(title) {
-        return cached_details(state, console, title, overrides).await;
+    let path = details_path(catalog, console, title, overrides);
+    if details_fresh(&path) || !catalog.online || failed_recently(title) {
+        return cached(catalog, console, title, overrides).await;
     }
     let platform = platform(console);
     let searches = search_titles(title);
     let wiki = match overrides.filter(|o| o.pins_wiki()) {
-        Some(o) => wikipedia::pinned(&state.http, platform, o).await,
+        Some(o) => wikipedia::pinned(&catalog.http, platform, o).await,
         None => {
             let languages = wikipedia::languages(tags);
             let mut found = Ok(None);
             for search in &searches {
-                found = wikipedia::lookup(&state.http, platform, search, &languages).await;
+                found = wikipedia::lookup(&catalog.http, platform, search, &languages).await;
                 if !matches!(found, Ok(None)) {
                     break;
                 }
@@ -352,12 +352,12 @@ pub async fn details(
             found
         }
     };
-    let igdb = match (&state.igdb, overrides.and_then(Overrides::igdb_slug)) {
-        (Some(igdb), Some(slug)) => igdb.by_slug(&state.http, &slug).await,
+    let igdb = match (igdb, overrides.and_then(Overrides::igdb_slug)) {
+        (Some(igdb), Some(slug)) => igdb.by_slug(&catalog.http, &slug).await,
         (Some(igdb), None) => {
             let mut found = Ok(None);
             for search in &searches {
-                found = igdb.search(&state.http, platform, search).await;
+                found = igdb.search(&catalog.http, platform, search).await;
                 if !matches!(found, Ok(None)) {
                     break;
                 }
@@ -372,7 +372,7 @@ pub async fn details(
     if wiki.is_err() && !matches!(igdb, Ok(Some(_))) {
         // Rate-limited, or offline: keep what the cache has, retry later.
         set_failed(title, true);
-        return cached_details(state, console, title, overrides).await;
+        return cached(catalog, console, title, overrides).await;
     }
     let details = match (wiki.ok().flatten(), igdb.ok().flatten()) {
         (Some(w), Some(i)) => Some(w.merge(i)),
@@ -388,29 +388,10 @@ pub async fn details(
     details
 }
 
-/// Fetches the details of every game that has none cached, one at a time.
-pub async fn prefetch(state: &AppState) {
-    if !state.config.fetch_metadata {
-        return;
-    }
-    let lib = state.library.read().await.clone();
-    let mut fetched = 0;
-    for game in &lib.games {
-        let identity = state.identify(game).await;
-        let overrides = game.overrides.as_ref();
-        if !details_fresh(&details_path(state, game.console, &identity.title, overrides))
-            && !failed_recently(&identity.title)
-        {
-            details(state, game.console, &identity.title, &identity.tags, overrides).await;
-            fetched += 1;
-            // Gently: each lookup is several requests, and Wikimedia
-            // rate-limits bursts.
-            tokio::time::sleep(Duration::from_secs(3)).await;
-        }
-    }
-    if fetched > 0 {
-        tracing::info!(games = fetched, "game details fetched");
-    }
+/// Whether to look a game's details up again: none kept, or old ones, and
+/// not refused lately.
+pub fn wanted(catalog: &Catalog, console: Console, title: &str, overrides: Option<&Overrides>) -> bool {
+    catalog.online && !details_fresh(&details_path(catalog, console, title, overrides)) && !failed_recently(title)
 }
 
 /// Wikipedia (summary) and Wikidata (genres, companies, modes, date).

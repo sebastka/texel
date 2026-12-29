@@ -14,16 +14,20 @@ ecm_add_qml_module(texel-desktop
         qml/Main.qml
         qml/GamesPage.qml
         qml/GameCard.qml
+        qml/GameRow.qml
+        qml/ConsoleTabs.qml
+        qml/Badge.qml
+        qml/DumpBadge.qml
         qml/GamePage.qml
         qml/PlayWindow.qml
         qml/PauseMenu.qml
         qml/CodesList.qml
         qml/Choice.qml
         qml/CardsPage.qml
-        qml/CardPage.qml
         qml/BiosPage.qml
         qml/SettingsPage.qml
         qml/ControllersPage.qml
+        qml/ControllerDiagram.qml
         qml/TogetherPage.qml
         qml/RoomPanel.qml
     RESOURCES

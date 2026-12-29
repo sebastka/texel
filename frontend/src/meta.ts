@@ -1,6 +1,7 @@
 // Turning metadata into words: tags, languages, regions, BIOS descriptions
 // and what verification means.
 
+import biosNotes from "../../crates/library/src/bios-notes.json";
 import { gameRegion, type Bios, type Console, type Game, type GameDetail } from "./api";
 
 const LANGUAGES: Record<string, string> = {
@@ -231,87 +232,8 @@ export function preferredBios(list: Bios[]): Map<Bios["region"], Bios> {
 
 /** What sets known console BIOSes apart, by SHA-1 (a version and region can
  * have several images, e.g. v2.2 J: the SCPH-5000's and the SCPH-5903's).
- * Sources and details: docs/ps1-bios.md. */
-const BIOS_NOTES: Record<string, string> = {
-  // v1.0 J, SCPH-1000
-  "343883a7b555646da8cee54aadd2795b6e7dd070":
-    "The launch BIOS of 1994, with the first kernel: its exception handler has a bug that later versions fixed, and it lacks " +
-    "functions some later games call. Its CD player only opens with an audio CD in the drive. The least compatible: for " +
-    "testing launch-era behaviour.",
-  // v2.0 E, SCPH-1002
-  "20b98f3d80f11cbf5a7bfd0779b0e63760ecc62c":
-    "The earliest European BIOS Redump lists, still with the 1994 kernel and its bugs: less compatible than later ones.",
-  // v2.2 A, SCPH-1001
-  "10155d8d6e6e832d6ea66db9bc098321fb5e8ebf":
-    "Has the 1995 kernel that almost every later BIOS kept, so it is very compatible. The North American BIOS older " +
-    "emulators such as ePSXe long recommended.",
-  // v2.2 J, SCPH-5000
-  ffa7f9a7fb19d773a0c3985a541c8e5623d2c30d:
-    "The Japanese counterpart of the SCPH-1001's v2.2: the same 1995 kernel and menu. libretro lists another image under " +
-    "the name scph5000.bin, so RetroArch cores that check it by checksum reject this one.",
-  // v3.0 J, SCPH-5500
-  b05def971d8ec59f346f2d9ac21fb742e3eb6917: "The Japanese BIOS Beetle PSX and SwanStation (libretro) expect, with the 1995 kernel.",
-  // v3.0 A, SCPH-5501, SCPH-5503, SCPH-7003
-  "0555c6fae8906f3f09baf5988f00e55f88e9f30b":
-    "The North American BIOS Beetle PSX and SwanStation expect, with the 1995 kernel: recommended for North American " +
-    "games. The SCPH-7003 shipped with it too, so despite its model number it has no Sound Scope.",
-  // v3.0 E, SCPH-5502, SCPH-5552
-  f6bc2d1f5eb6593de7d089c425ac681d6fffd3f0:
-    "The European BIOS Beetle PSX and SwanStation expect, with the 1995 kernel: recommended for PAL games. It has the " +
-    "older European menu, redesigned with the SCPH-7002.",
-  // v4.0 J, SCPH-7000, SCPH-7500, SCPH-9000
-  "77b10118d21ac7ffa9b35f9c4fd814da240eb3e9":
-    "The only BIOS with the 1997 kernel, which differs from the 1995 one only in mapping 1 MB of ROM instead of 512 KB. " +
-    "Adds Sound Scope, the CD player's music visualiser (SELECT during audio playback). Lacks the accented characters of " +
-    "non-Japanese BIOSes.",
-  // v4.1 A, SCPH-7001, SCPH-7501, SCPH-7503, SCPH-9001...
-  "14df4f6c1e367ce097c11deae21566b4fe5647a9":
-    "Back on the 1995 kernel, with Sound Scope, the CD player's music visualiser (SELECT during audio playback).",
-  // v4.1 E, SCPH-7002, SCPH-7502, SCPH-9002
-  "8d5de56a79954f29e9006929ba3fed9b6a418c1d":
-    "The same code as the North American v4.1 but for its region letter: the 1995 kernel, Sound Scope, and the " +
-    "redesigned menu shared with the North American and Japanese BIOSes.",
-  // v4.5 A, SCPH-101
-  dcffe16bd90a723499ad46c641424981338d8378:
-    "From the PSone, the smaller redesign of 2000: the latest North American BIOS Redump lists, with the 1995 kernel.",
-  // v1.1 J, SCPH-3000
-  b06f4a861f74270be819aa2a07db8d0563a7cc4e:
-    "The second Japanese BIOS, of January 1995, still with the 1994 kernel and its bugs: for testing early behaviour.",
-  // v2.0 A, SCPH-1001
-  "649895efd79d14790eabb362e94eb0622093dfb9":
-    "The earliest North American BIOS Redump lists, still with the 1994 kernel and its bugs: less compatible than later ones.",
-  // v2.1 A, SCPH-1001
-  ca7af30b50d9756cbd764640126c454cff658479:
-    "An interim version of July 1995, the only one with its kernel: newer than the 1994 one, older than the 1995 one most " +
-    "games were tested with. Prefer v2.2 or later for playing.",
-  // v2.1 E, SCPH-1002
-  "76cf6b1b2a7c571a6ad07f2bac0db6cd8f71e2cc":
-    "European counterpart of the North American v2.1: an interim version with its own kernel. Prefer v2.2 or later for playing.",
-  // v2.1 J, SCPH-3500
-  e38466a4ba8005fba7e9e3c7b9efeba7205bee3f:
-    "Japanese counterpart of the North American v2.1: an interim version with its own kernel. Prefer v2.2 or later for playing.",
-  // v2.2 E, SCPH-1002
-  b6a11579caef3875504fcf3831b8e3922746df2c:
-    "The first European BIOS with the 1995 kernel that almost every later BIOS kept, so it is very compatible.",
-  // v2.2 D, DTL-H1100
-  "73107d468fc7cb1d2c5b18b269715dd889ecef06":
-    "From a development console (region letter D), and much of it differs from the retail v2.2 BIOSes. Not for playing.",
-  // v4.1 A, SCPH-7000W
-  "1b0dbdb23da9dc0776aac58d0755dc80fea20975":
-    "A month older than the other v4.1 BIOSes, and much of it differs from theirs. Has the 1995 kernel.",
-  // v4.3 J, SCPH-100
-  "339a48f4fcf63e10b5b867b8c93cfd40945faf6c":
-    "From the Japanese PSone: the latest Japanese BIOS Redump lists, with the 1995 kernel.",
-  // v4.4 A, SCPH-101
-  "7771d6e90980408f753891648685def6dd42ef6d":
-    "The first North American PSone BIOS, replaced two months later by v4.5. Has the 1995 kernel.",
-  // v4.4 E, SCPH-102
-  beb0ac693c0dc26daf5665b3314db81480fa5c7c:
-    "The first European PSone BIOS: the same code as the North American v4.4 but for its region letter.",
-  // v4.5 E, SCPH-102
-  dbc7339e5d85827c095764fc077b41f78fd2ecae:
-    "From the PSone: the latest European BIOS Redump lists, the same code as the North American v4.5 but for its region letter.",
-};
+ * The desktop application's too. Sources and details: docs/ps1-bios.md. */
+const BIOS_NOTES: Record<string, { note: string } | undefined> = biosNotes;
 
 /** What is worth knowing about a BIOS, beyond its version, date, region
  * and models (shown next to it). */
@@ -331,7 +253,7 @@ export function biosDescription(b: Bios, preferred: boolean): string {
     const region =
       b.region === "NTSC-U" ? "North American" : b.region === "PAL" ? "European and Australian" : b.region === "NTSC-J" ? "Japanese and Asian" : null;
     if (region) parts.push(`Boots ${region} discs.`);
-    const note = BIOS_NOTES[b.sha1];
+    const note = BIOS_NOTES[b.sha1]?.note;
     if (note) parts.push(note);
     else if (b.version === "1.0") parts.push("The first BIOS, from the launch consoles of December 1994.");
     else if (retail.some((m) => /^SCPH-10[0-2]$/.test(m))) parts.push("From the PSone, the smaller redesign of 2000.");

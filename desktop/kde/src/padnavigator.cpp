@@ -170,8 +170,15 @@ QQuickItem *nearest(const QList<QQuickItem *> &among, const QQuickItem *from, co
     QQuickItem *best = nullptr;
     qreal least = std::numeric_limits<qreal>::max();
     for (QQuickItem *i : among) {
-        const QRectF o = place(i);
+        QRectF o = place(i);
         const bool upright = key == Qt::Key_Up || key == Qt::Key_Down;
+        // Tabs are a line across the page, which has one of them open.
+        if (const QQuickItem *bar = upright ? within(i, "QQuickTabBar") : nullptr) {
+            if (bar->isAncestorOf(from) || bar->property("currentItem").value<QQuickItem *>() != i) {
+                continue;
+            }
+            o = place(bar);
+        }
         // One inside the other: neither is beside it.
         if (i == from || i->isAncestorOf(from) || from->isAncestorOf(i)) {
             continue;
@@ -196,7 +203,12 @@ QQuickItem *nearest(const QList<QQuickItem *> &among, const QQuickItem *from, co
         const qreal aside = upright ? std::max({0.0, o.left() - r.right(), r.left() - o.right()})
                                     : std::max({0.0, o.top() - r.bottom(), r.top() - o.bottom()});
         const qreal off = upright ? std::abs(o.center().x() - r.center().x()) : std::abs(o.center().y() - r.center().y());
-        const qreal far = std::max(0.0, ahead) + (upright ? 0.5 : 3) * aside + off / 10;
+        qreal far = std::max(0.0, ahead) + (upright ? 0.5 : 3) * aside + off / 10;
+        // Above or below, even somewhat further, before what is beside: the
+        // list of pages is beside everything.
+        if (upright && aside > 0) {
+            far += 200;
+        }
         if (far < least) {
             least = far;
             best = i;

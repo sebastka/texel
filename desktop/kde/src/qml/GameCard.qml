@@ -11,7 +11,9 @@ Controls.ItemDelegate {
     required property string gameId
     required property string title
     required property string system
-    required property string tags
+    required property string region
+    required property string year
+    required property string about
     required property string error
     required property url cover
 
@@ -22,7 +24,7 @@ Controls.ItemDelegate {
     Keys.onReturnPressed: clicked()
     Keys.onEnterPressed: clicked()
 
-    Controls.ToolTip.text: error ? i18nc("%1: a game, %2: why it cannot be played", "%1: %2", title, error) : [title, tags].filter(Boolean).join("\n")
+    Controls.ToolTip.text: error ? i18nc("%1: a game, %2: why it cannot be played", "%1: %2", title, error) : [title, [year, region].filter(Boolean).join(" · "), about].filter(Boolean).join("\n")
     Controls.ToolTip.visible: hovered
     Controls.ToolTip.delay: Kirigami.Units.toolTipDelay
 
@@ -77,7 +79,7 @@ Controls.ItemDelegate {
         Controls.Label {
             Layout.fillWidth: true
             horizontalAlignment: Text.AlignHCenter
-            text: card.system === "ps2" ? "PlayStation 2" : "PlayStation"
+            text: [card.year, card.region].filter(Boolean).join(" · ")
             font: Kirigami.Theme.smallFont
             opacity: 0.7
             elide: Text.ElideRight

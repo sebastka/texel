@@ -198,8 +198,8 @@ FormCard.FormCardPage {
     }
     FormCard.FormCard {
         FormCard.FormSwitchDelegate {
-            text: i18n("Get names, covers, cheats and open-source BIOSes")
-            description: i18n("From Redump, libretro and the projects that make them. Your games are never sent; the sites see which covers are asked for.")
+            text: i18n("Get names, descriptions, covers, cheats and open-source BIOSes")
+            description: i18n("From Redump, Wikipedia, Wikidata, libretro and the projects that make them. Your games are never sent; the sites see which titles and covers are asked for.")
             checked: !!page.settings.online
             onToggled: page.change({online: checked})
         }

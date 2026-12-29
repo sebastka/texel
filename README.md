@@ -184,7 +184,7 @@ Each room's host chooses three netplay settings in the room bar, all on at first
 
 A native application for KDE Plasma, on Linux: the same emulators, without a browser. It needs a graphics card with Vulkan.
 
-Signed in to your server, it opens and joins the same rooms as the website: friends play together in the app and in browsers. A controller works the menus too: the D-pad or left stick moves, the bottom button chooses, the right one goes back, the shoulder buttons change page; in a game, the Guide button (or Select and Start held for a second) opens the menu.
+Signed in to your server, it opens and joins the same rooms as the website: friends play together in the app and in browsers, with direct connections between them where the server offers them. A controller works the menus too: the D-pad or left stick moves, the bottom button chooses, the right one goes back, the shoulder buttons change page; in a game, the Guide button (or Select and Start held for a second) opens the menu.
 
 ```sh
 nix run github:sebastka/texel#texel-desktop
@@ -204,6 +204,8 @@ nix profile add "$(cat "$file.storepath")"
 The website's footer links to it from the computers it is made for. The app's About page names its version and commit. `edge` is master's last commit to pass CI, as for the image; a version is under its tag (`v1.2.3`). GitHub attests that this repository's CI made the files: `gh attestation verify <file> --repo sebastka/texel`. A NixOS configuration building the app reuses what was imported only with the same nixpkgs as `flake.lock`.
 
 It works by itself: choose the folders with your games and your BIOS images in Settings. The files can be what the server takes (CUE/BIN, ISO, CHD, PBP, EXE, zips). Memory cards are files, which can be imported and exported.
+
+Games, BIOS images and memory cards are listed as on the website, with descriptions, filters and tabs by console. A game's page can check its discs against Redump's list, which reads them whole once; the Games page's menu can check them all.
 
 It can also sign in to a Texel server (Settings, Texel Server): your browser opens, and asks whether to let the application in. The server's games are then listed with yours, and are read as they are played; its memory cards and your save states there can be used from both, so a game saved in the application goes on in the browser, and the other way round.
 

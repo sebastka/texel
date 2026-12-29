@@ -1,17 +1,22 @@
 //! The library a server or an application shows: finds BIOSes and games in
 //! directories (`scan`), names them after Redump's DATs (`dat`, `names`),
-//! reads their images (`images`), and finds their artwork (`artwork`) and
-//! their codes (`codes`).
+//! reads their images (`images`), and finds their artwork (`artwork`),
+//! their details (`details`) and their codes (`codes`); checks their images
+//! against Redump's (`verify`).
 
 pub mod artwork;
 pub mod codes;
 pub mod dat;
+pub mod details;
 pub mod images;
+mod infobox;
 pub mod names;
 pub mod openbios;
 pub mod overrides;
 pub mod pagecache;
 pub mod scan;
+pub mod verify;
+pub mod words;
 pub mod zipimage;
 
 use std::path::{Path, PathBuf};

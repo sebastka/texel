@@ -6,7 +6,9 @@
 //! `App`'s methods answer at once, but for those that say they block; what
 //! takes time ends with an `Event`, from other threads.
 
+mod about;
 mod library;
+mod peers;
 mod play;
 mod room;
 mod saves;
@@ -22,7 +24,9 @@ use texel_library::Catalog;
 pub use texel_library::scan::Console;
 pub use texel_player as player;
 
-pub use library::{BiosEntry, Code, CodeList, Entry, shown_title};
+pub use about::{About, Checking, Source};
+pub use library::{BiosEntry, Code, CodeList, Entry, FirmwareEntry, shown_title};
+pub use peers::{PeerState, PeerStatus};
 pub use play::{Options, Playing};
 pub use room::RoomStatus;
 pub use saves::{Card, StateSlot};
@@ -42,6 +46,17 @@ pub enum Event {
     Scanning { on: bool },
     /// A game's cover was found.
     Cover { id: String, path: PathBuf },
+    /// More is known of a game (`App::game`).
+    Game { id: String },
+    /// A game's title screen ("title"), or a picture of it ("snap"), was
+    /// found.
+    Shot {
+        id: String,
+        kind: &'static str,
+        path: PathBuf,
+    },
+    /// How far the dumps' checks are (none: no longer).
+    Checking { now: Option<Checking> },
     /// The server: signed in, out, or no longer answering.
     Server,
     /// A game's zipped disc was read, and can be played.
@@ -107,6 +122,10 @@ pub struct App {
     library: Mutex<Arc<library::Known>>,
     catalog: Mutex<Catalog>,
     covers: Mutex<library::Covers>,
+    /// The descriptions found, by game; the search for others.
+    details: Mutex<std::collections::HashMap<String, texel_library::details::Details>>,
+    searching: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    checks: Mutex<about::Checks>,
     server: Mutex<server::ServerState>,
     room: Mutex<Option<Arc<room::Room>>>,
     running: Mutex<Option<play::Running>>,
@@ -142,12 +161,16 @@ impl App {
             .enable_all()
             .thread_name("background")
             .build()?;
+        let checks = about::Checks::kept(&places.cache);
         let app = Arc::new(Self {
             places,
             settings: Mutex::new(settings),
             library: Mutex::default(),
             catalog: Mutex::new(catalog),
             covers: Mutex::default(),
+            details: Mutex::default(),
+            searching: Mutex::default(),
+            checks: Mutex::new(checks),
             server: Mutex::default(),
             room: Mutex::default(),
             running: Mutex::default(),

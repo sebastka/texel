@@ -2298,7 +2298,7 @@ The app opens and joins the website's rooms: same codes, members, controllers, c
 - **The disc.** The server's copy when it has the game: a copy in the player's folder is used if its serial and track sizes are the same, else everybody plays the server's. A game the server has not is played by those who have the same disc in their folders (or choose it, in a browser). A BIOS everyone can have is preferred.
 - **Guests keep nothing**: the host's memory cards and state come with the game, and only the host's are saved.
 - **In a room the game goes on behind the menu**, beside it rather than under it. Save states, cheats and fast-forward are not offered: the others would not follow.
-- **No direct connections** between players yet (DEFERRED): inputs go through the server, as datagrams where it has them. The server no longer lets small messages wait for the next (`TCP_NODELAY`).
+- **Direct connections** came with D263; else inputs go through the server, as datagrams where it has them. The server no longer lets small messages wait for the next (`TCP_NODELAY`).
 - **Found with it, and fixed in both:**
   - A member still loading the game was given a controller at once, in the host's machine only, and drifted. The host now names only members who run the game.
   - A member who left the game (the host started another, a connection was lost) lost their controller for good. One freed by its holder's leaving now goes to the next who comes; one the host took back by hand stays free. A new host with nobody holding a controller takes the first.
@@ -2347,3 +2347,21 @@ The keyboard had no sticks: WASD and the arrows were both the D-pad, and games t
 - **Same constants in both players** (`frontend/src/mouse.ts`, `crates/player/src/mouse.rs`): one setting, the speed, multiplies the mouse's moves. A full stick stands for 0.7 pixels per millisecond, tried on Kya; by hand it is still to be judged.
 - **In the browser** the Pointer Lock API captures it, by a click on the picture. Pausing, or Escape, lets it go.
 - **In the desktop app** Wayland's pointer constraints and relative pointer are used; on X11 the pointer is grabbed and put back in the middle (under Xwayland that does not hold it, but the app speaks Wayland there). The picture is a surface inside the window's: KWin grants a lock only on the window's own surface, other compositors on the one under the pointer. The app asks for both.
+
+## D263. Direct connections in the desktop app
+
+The app's rooms have the website's direct connections (WebRTC): with the server's STUN and TURN servers, the same messages and the same retries, so that the app and browsers connect to each other. The host turns them on or off in either.
+
+- **The `webrtc` crate**, all in Rust, with the TLS library the app already has: Google's own library would have added a C++ build of its size. It brings some fifty small crates.
+- **Everything still goes through the server too**, as on the website: a path that fails costs nothing but its gain. Each member's line says how they are reached (direct, relayed, or why not).
+- **Relays over TLS** are checked against the system's certificates.
+- `TEXEL_ICE_RELAY=1` in the environment allows relays only, to test them. Tried between the app and Chromium: straight, and through coturn over UDP and TCP.
+
+## D264. The desktop app's pages say what the website's do
+
+Games, BIOS images and memory cards were bare lists in the app. They now have the website's tabs by console, descriptions, facts, filters, sortable columns and dump badges, and the Controllers page its drawing. Covers side by side are still there, a button away.
+
+- **Descriptions are looked up by the library**, for the server and the app alike: `metadata.rs` moved from the server to `texel-library` (`details.rs`), like the comparison with Redump (`verify.rs`). A game the server has takes the server's description. Others are looked up at Wikipedia and Wikidata one by one, 3 seconds apart; once refused, the next waits a minute (the server's too).
+- **One list of notes on the PlayStation's BIOSes** (`crates/library/src/bios-notes.json`), read by the website's build and by the library. The other words shared by the desktop apps to come are in `words.rs`.
+- **Dumps are checked when asked**, one game or all, not in the background as on the server: it reads whole discs, on someone's own computer. The checksums are kept, by file, size and date. A game checked may get another name: several versions of a disc share a serial, and only the content tells them apart.
+- **The drawing is an SVG** made in QML with the theme's colours, from the website's shapes: Qt draws it as it is.

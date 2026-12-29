@@ -25,6 +25,7 @@ use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
 
+use crate::peers::{Hooks, PeerStatus, Peers};
 use crate::server::Link;
 use crate::{App, Event, lock};
 
@@ -135,6 +136,9 @@ pub struct Member {
     /// Round trip to the server, in ms.
     #[serde(skip_deserializing)]
     pub rtt: Option<f64>,
+    /// The direct connection to them (None: none, or this member).
+    #[serde(skip_deserializing)]
+    pub direct: Option<PeerStatus>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -176,6 +180,9 @@ pub struct RoomStatus {
     pub datagrams_available: bool,
     /// How this member's are.
     pub datagrams_way: Way,
+    /// Inputs also go straight to the other members.
+    pub direct: bool,
+    pub direct_available: bool,
     pub chat: VecDeque<Said>,
     /// What it plays.
     pub title: Option<String>,
@@ -201,6 +208,8 @@ struct Inner {
     relay: Option<(Line, u32)>,
     /// Where the server takes this member's datagrams.
     offer: Option<(u16, String)>,
+    /// The STUN and TURN servers it gave.
+    ice: Value,
 }
 
 /// The room this application is in.
@@ -210,6 +219,8 @@ pub(crate) struct Room {
     /// Left on purpose.
     leaving: AtomicBool,
     datagrams: Mutex<Option<wtransport::Connection>>,
+    /// The direct connections, while the room has them on.
+    peers: Mutex<Option<Arc<Peers>>>,
     link: Arc<Link>,
     app: std::sync::Weak<App>,
     runtime: tokio::runtime::Handle,
@@ -291,6 +302,11 @@ struct After {
     send: Vec<Value>,
     offer: bool,
     close_datagrams: bool,
+    /// The direct connections may be to others, on or off.
+    peers: bool,
+    /// About one of them, from a member.
+    rtc: Option<(u8, Value)>,
+    ice: Option<Value>,
     end: Option<String>,
 }
 
@@ -310,7 +326,61 @@ impl Room {
     }
 
     pub fn status(&self) -> RoomStatus {
-        lock(&self.inner).status.clone()
+        let mut status = lock(&self.inner).status.clone();
+        if let Some(peers) = &*lock(&self.peers) {
+            let mut each = peers.status();
+            for m in &mut status.members {
+                m.direct = each.remove(&m.id);
+            }
+        }
+        status
+    }
+
+    /// Opens or closes the direct connections, as the room's setting says,
+    /// to who is in it.
+    fn sync_peers(self: &Arc<Self>) {
+        let (on, me, ice, ids) = {
+            let inner = lock(&self.inner);
+            let s = &inner.status;
+            let ids: Vec<u8> = s.members.iter().map(|m| m.id).collect();
+            (s.direct && !s.code.is_empty(), s.me, inner.ice.clone(), ids)
+        };
+        let mut peers = lock(&self.peers);
+        if !on {
+            if let Some(p) = peers.take() {
+                p.close();
+            }
+            return;
+        }
+        let peers = peers.get_or_insert_with(|| {
+            let signals = Arc::downgrade(self);
+            let (receives, changes) = (signals.clone(), signals.clone());
+            let hooks = Hooks {
+                signal: Box::new(move |v| {
+                    if let Some(r) = signals.upgrade() {
+                        r.send(v);
+                    }
+                }),
+                receive: Box::new(move |data| {
+                    if let Some(r) = receives.upgrade() {
+                        lock(&r.inner).tell_game(In::Binary(data, Instant::now()));
+                    }
+                }),
+                changed: Box::new(move || {
+                    if let Some(r) = changes.upgrade() {
+                        r.changed();
+                    }
+                }),
+            };
+            Peers::new(me, &ice, hooks, self.runtime.clone())
+        });
+        peers.sync(&ids);
+    }
+
+    fn close_peers(&self) {
+        if let Some(p) = lock(&self.peers).take() {
+            p.close();
+        }
     }
 
     /// The game the room plays now.
@@ -340,6 +410,9 @@ impl Room {
                 let _ = room.to.send(Do::Send(Message::binary(b)));
             }
             Out::Datagram(b) => {
+                if let Some(p) = &*lock(&room.peers) {
+                    p.send(&b);
+                }
                 if let Some(c) = &*lock(&room.datagrams) {
                     // Lost, like any, when it cannot go.
                     let _ = c.send_datagram(b);
@@ -416,9 +489,9 @@ impl Room {
     }
 
     /// Host: the room's settings; those not given stay.
-    pub fn set_settings(&self, rollback: Option<bool>, datagrams: Option<bool>) {
+    pub fn set_settings(&self, rollback: Option<bool>, datagrams: Option<bool>, direct: Option<bool>) {
         let mut v = json!({"type": "settings"});
-        for (k, on) in [("rollback", rollback), ("datagrams", datagrams)] {
+        for (k, on) in [("rollback", rollback), ("datagrams", datagrams), ("direct", direct)] {
             if let Some(on) = on {
                 v[k] = on.into();
             }
@@ -464,6 +537,8 @@ impl Room {
                 s.rollback = on("rollback");
                 s.datagrams = on("datagramsOn");
                 s.datagrams_available = on("datagramsAvailable");
+                s.direct = on("directOn");
+                s.direct_available = on("directAvailable");
                 s.members = serde_json::from_value(msg["members"].clone()).unwrap_or_default();
                 s.chat = serde_json::from_value(msg["chat"].clone()).unwrap_or_default();
                 s.ports = [vec![s.host], Vec::new()];
@@ -476,6 +551,8 @@ impl Room {
                             .into(),
                     );
                 }
+                inner.ice = msg["ice"].clone();
+                after.peers = true;
                 inner.offer = offer(&msg["datagrams"]);
                 after.offer = inner.offer.is_some();
                 after.game = Some(inner.playing.is_some()).filter(|p| *p || inner.is_host());
@@ -518,12 +595,17 @@ impl Room {
                 if on("datagrams") != inner.status.datagrams {
                     said.push(format!("datagrams {}", word(on("datagrams"))));
                 }
+                if on("direct") != inner.status.direct {
+                    said.push(format!("direct connections {}", word(on("direct"))));
+                }
+                inner.status.direct = on("direct");
+                after.peers = true;
                 inner.status.rollback = on("rollback");
                 inner.status.datagrams = on("datagrams");
                 inner.epoch = msg["epoch"].as_u64().map_or(was, |e| e as u32);
                 if !said.is_empty() {
                     let host = inner.name(inner.status.host);
-                    inner.notice(format!("{host} turned {}.", said.join(" and ")));
+                    inner.notice(format!("{host} turned {}.", listed(&said)));
                 }
                 if !on("datagrams") {
                     inner.offer = None;
@@ -544,9 +626,13 @@ impl Room {
                     after.offer = inner.offer.is_some();
                 }
             }
-            // Setting up a direct connection, which this application has
-            // not: the other side goes on without.
-            "rtc" | "ice" => {}
+            // Setting up a direct connection: not the game's.
+            "rtc" => after.rtc = from.map(|f| (f, msg)),
+            // A new TURN login, for the next attempts.
+            "ice" => {
+                inner.ice = msg["ice"].clone();
+                after.ice = Some(inner.ice.clone());
+            }
             _ => {
                 match kind {
                     "joined" => {
@@ -558,6 +644,7 @@ impl Room {
                             }
                             inner.notice(format!("{} joined.", m.name));
                             inner.status.members.push(m);
+                            after.peers = true;
                         }
                     }
                     "left" => {
@@ -565,6 +652,7 @@ impl Room {
                             let name = inner.name(i);
                             inner.notice(format!("{name} left."));
                             inner.status.members.retain(|m| m.id != i);
+                            after.peers = true;
                             if inner.status.ports.iter().any(|ids| ids.contains(&i)) {
                                 for ids in &mut inner.status.ports {
                                     ids.retain(|x| *x != i);
@@ -736,6 +824,17 @@ impl Room {
                             self.join(&inner, line);
                         }
                     }
+                    if after.peers {
+                        self.sync_peers();
+                    }
+                    if let Some(p) = &*lock(&self.peers) {
+                        if let Some((from, m)) = after.rtc {
+                            p.handle(from, m);
+                        }
+                        if let Some(ice) = after.ice {
+                            p.refreshed(&ice);
+                        }
+                    }
                     if after.close_datagrams {
                         self.close_datagrams();
                     }
@@ -775,8 +874,17 @@ impl Room {
             inner.relay = None;
         }
         self.close_datagrams();
+        self.close_peers();
         let _ = tokio::time::timeout(Duration::from_secs(2), sending).await;
         why
+    }
+}
+
+/// "a, b and c".
+fn listed(said: &[String]) -> String {
+    match said {
+        [rest @ .., last] if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+        _ => said.concat(),
     }
 }
 
@@ -888,6 +996,7 @@ impl App {
             to,
             leaving: AtomicBool::new(false),
             datagrams: Mutex::default(),
+            peers: Mutex::default(),
             link,
             app: Arc::downgrade(self),
             runtime: self.runtime.handle().clone(),
@@ -932,9 +1041,9 @@ impl App {
     }
 
     /// Host: the room's settings; those not given stay.
-    pub fn set_room_settings(&self, rollback: Option<bool>, datagrams: Option<bool>) {
+    pub fn set_room_settings(&self, rollback: Option<bool>, datagrams: Option<bool>, direct: Option<bool>) {
         if let Some(r) = self.room() {
-            r.set_settings(rollback, datagrams);
+            r.set_settings(rollback, datagrams, direct);
         }
     }
 

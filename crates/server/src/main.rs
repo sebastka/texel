@@ -7,9 +7,7 @@ mod auth;
 mod db;
 mod diagnostics;
 mod ice;
-mod infobox;
 mod limits;
-mod metadata;
 mod netplay;
 mod reads;
 mod settings;
@@ -25,7 +23,7 @@ use std::time::Duration;
 use anyhow::Context;
 use axum::serve::ListenerExt;
 use clap::Parser;
-use texel_library::{artwork, codes, dat, images, names, openbios, overrides, pagecache, scan as library, zipimage};
+use texel_library::{artwork, codes, dat, details, images, names, openbios, scan as library, zipimage};
 
 #[derive(Parser, Debug, Clone)]
 #[command(version, about)]
@@ -421,7 +419,7 @@ async fn background(state: Arc<state::AppState>) {
         if let Err(e) = state.db.prune_diagnostics().await {
             tracing::warn!(error = %e, "pruning diagnostics failed");
         }
-        metadata::prefetch(&state).await;
+        fetch_details(&state).await;
         if state.config.verify {
             verify::run(&state).await;
         }
@@ -437,6 +435,40 @@ async fn background(state: Arc<state::AppState>) {
             }
             last_scan = tokio::time::Instant::now();
         }
+    }
+}
+
+/// Looks up the details of every game that has none kept, one at a time.
+async fn fetch_details(state: &state::AppState) {
+    let (catalog, lib) = (state.catalog(), state.library.read().await.clone());
+    let mut fetched = 0;
+    for game in &lib.games {
+        let identity = state.identify(game).await;
+        let (title, overrides) = (&identity.title, game.overrides.as_ref());
+        if details::wanted(&catalog, game.console, title, overrides) {
+            details::details(
+                &catalog,
+                state.igdb.as_ref(),
+                game.console,
+                title,
+                &identity.tags,
+                overrides,
+            )
+            .await;
+            fetched += 1;
+            // Gently: each lookup is several requests, and Wikimedia
+            // rate-limits bursts.
+            let refused = details::failed_recently(title);
+            tokio::time::sleep(if refused {
+                details::REFUSED
+            } else {
+                Duration::from_secs(3)
+            })
+            .await;
+        }
+    }
+    if fetched > 0 {
+        tracing::info!(games = fetched, "game details fetched");
     }
 }
 

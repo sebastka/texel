@@ -147,6 +147,12 @@ void Backend::handle(const QVariantMap &data)
         Q_EMIT roomChanged();
     } else if (name == "cover"_L1) {
         m_games.setCover(data[u"id"_s].toString(), data[u"path"_s].toString());
+    } else if (name == "game"_L1) {
+        const QString id = data[u"id"_s].toString();
+        m_games.setGame(answer(u"entry"_s, {{u"id"_s, id}})[u"ok"_s].toMap());
+    } else if (name == "checking"_L1) {
+        m_checking = data[u"now"_s].toMap();
+        Q_EMIT checkingChanged();
     } else if (name == "problem"_L1) {
         Q_EMIT problem(data[u"text"_s].toString());
     }
@@ -192,6 +198,12 @@ void Backend::copy(const QString &text) const
 QString Backend::date(double seconds) const
 {
     return KFormat().formatRelativeDateTime(QDateTime::fromSecsSinceEpoch(qint64(seconds)), QLocale::ShortFormat);
+}
+
+QString Backend::day(const QString &iso) const
+{
+    const QDate d = QDate::fromString(iso, Qt::ISODate);
+    return d.isValid() ? QLocale().toString(d, QLocale::ShortFormat) : iso;
 }
 
 QString Backend::size(double bytes) const

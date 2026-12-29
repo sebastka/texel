@@ -72,6 +72,8 @@ RUN --mount=type=cache,target=/root/.cache/pnpm,sharing=locked \
     npm install --global --no-fund --no-audit "pnpm@$(sed -n 's/.*"packageManager": "pnpm@\(.*\)".*/\1/p' package.json)" \
  && pnpm install --frozen-lockfile
 COPY frontend ./
+# Words the web app shares with the desktop's.
+COPY crates/library/src/bios-notes.json /src/crates/library/src/bios-notes.json
 COPY --from=rust /wasm ./src/wasm
 # The commit and repository for the pages' footer (the context has no git).
 ARG TEXEL_COMMIT=""

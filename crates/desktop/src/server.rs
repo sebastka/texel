@@ -19,7 +19,9 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
 use texel_library::codes::GameCodes;
+use texel_library::details::Details;
 use texel_library::scan::Console;
+use texel_library::verify::FileCheck;
 
 use crate::{App, Event, StateSlot, lock};
 
@@ -52,11 +54,51 @@ pub(crate) struct RemoteGame {
     pub error: Option<String>,
     pub discs: Vec<RemoteDisc>,
     pub size: u64,
+    /// Redump's name for it.
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub verified: Option<bool>,
+    #[serde(default)]
+    pub missing_discs: Vec<u32>,
+    #[serde(default)]
+    pub details: Option<Details>,
+}
+
+/// A game of the server's, as its page there has it.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RemoteDetail {
+    #[serde(default)]
+    pub path: String,
+    pub volume_id: Option<String>,
+    pub files: Vec<FileCheck>,
+    pub redump_tracks: Option<usize>,
+    pub details: Option<Details>,
+    #[serde(default)]
+    pub sbi: bool,
+    #[serde(default)]
+    pub links: std::collections::BTreeMap<String, String>,
+    pub overrides_error: Option<String>,
+}
+
+/// PS2 firmware other than BIOSes.
+#[derive(Clone, Deserialize)]
+pub(crate) struct RemoteFirmware {
+    pub kind: String,
+    pub file: String,
+    pub sha1: String,
+    pub version: String,
+    pub date: Option<String>,
+    pub model: Option<String>,
+    pub verified: Option<bool>,
 }
 
 #[derive(Clone, Deserialize)]
 pub(crate) struct RemoteDisc {
     pub id: String,
+    #[serde(default)]
+    pub number: u32,
 }
 
 #[derive(Clone, Deserialize)]
@@ -70,6 +112,14 @@ pub(crate) struct RemoteBios {
     pub model: Option<String>,
     pub verified: Option<bool>,
     pub variant: Option<String>,
+    #[serde(default)]
+    pub file: String,
+    #[serde(default)]
+    pub sha1: String,
+    #[serde(default)]
+    pub verified_by: Option<String>,
+    #[serde(default)]
+    pub commit: Option<String>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -120,6 +170,7 @@ struct Me {
 pub(crate) struct Remote {
     pub games: Vec<RemoteGame>,
     pub bioses: Vec<RemoteBios>,
+    pub firmware: Vec<RemoteFirmware>,
 }
 
 /// The server signed in to.
@@ -450,7 +501,16 @@ impl App {
         let listed = async {
             let me: Me = link.json("me").await?;
             let (games, bioses) = tokio::try_join!(link.json("games"), link.json("bios"))?;
-            anyhow::Ok((me, Remote { games, bioses }))
+            // (Only listed: a server without it is as good.)
+            let firmware = link.json("firmware").await.unwrap_or_default();
+            anyhow::Ok((
+                me,
+                Remote {
+                    games,
+                    bioses,
+                    firmware,
+                },
+            ))
         }
         .await;
         match listed {
@@ -477,11 +537,17 @@ impl App {
 
     /// A game's picture on the server, kept here.
     pub(crate) async fn remote_cover(&self, id: &str) -> Option<PathBuf> {
-        let path = self.places.cache.join("server/covers").join(plain(id));
+        self.remote_image(id, "boxart").await
+    }
+
+    /// The same, of another kind: "title", "snap".
+    pub(crate) async fn remote_image(&self, id: &str, kind: &str) -> Option<PathBuf> {
+        let dir = if kind == "boxart" { "covers" } else { kind };
+        let path = self.places.cache.join("server").join(dir).join(plain(id));
         if path.is_file() {
             return Some(path);
         }
-        let image = self.link()?.bytes(&format!("games/{id}/images/boxart")).await.ok()?;
+        let image = self.link()?.bytes(&format!("games/{id}/images/{kind}")).await.ok()?;
         crate::write(&path, &image).ok()?;
         Some(path)
     }

@@ -19,6 +19,10 @@ FormCard.FormCardPage {
     /// Here, then the server's.
     property var states: []
     property url cover
+    /// All that is known of it (null: not read yet), and its pictures.
+    property var about: null
+    property var shots: ({})
+    readonly property var details: about?.details ?? game.details ?? null
     readonly property var game: info.game ?? {}
     readonly property var own: info.settings ?? {}
 
@@ -40,6 +44,11 @@ FormCard.FormCardPage {
             });
         }
         cover = Backend.games.coverOf(gameId);
+        Backend.ask("about", {id: gameId}, (ok, error) => {
+            if (ok) {
+                set("about", ok);
+            }
+        });
     }
 
     function set(name: string, list: var): void {
@@ -62,13 +71,16 @@ FormCard.FormCardPage {
         refresh();
         // A zipped disc is read once, ahead of Play.
         Backend.call("prepare", {id: gameId});
+        Backend.call("shots", {id: gameId});
     }
 
     Connections {
         target: Backend
         function onEvent(name: string, data: var): void {
-            if (name === "library" || (name === "cover" && data.id === gamePage.gameId)) {
+            if (name === "library" || ((name === "cover" || name === "game") && data.id === gamePage.gameId)) {
                 gamePage.refresh();
+            } else if (name === "shot" && data.id === gamePage.gameId) {
+                gamePage.shots = Object.assign({}, gamePage.shots, {[data.kind]: Backend.url(data.path)});
             }
         }
     }
@@ -101,7 +113,32 @@ FormCard.FormCardPage {
                 Layout.fillWidth: true
                 wrapMode: Text.Wrap
                 opacity: 0.7
-                text: [gamePage.game.console === "ps2" ? "PlayStation 2" : "PlayStation", gamePage.game.serial].concat(gamePage.game.tags ?? []).filter(Boolean).join(" · ")
+                text: [gamePage.game.console === "ps2" ? "PlayStation 2" : "PlayStation", gamePage.game.serial].filter(Boolean).join(" · ")
+            }
+            Controls.Label {
+                Layout.fillWidth: true
+                visible: text.length > 0
+                wrapMode: Text.Wrap
+                textFormat: Text.PlainText
+                readonly property string line: gamePage.details?.tagline ?? ""
+                text: line.charAt(0).toUpperCase() + line.slice(1)
+            }
+            Flow {
+                Layout.fillWidth: true
+                spacing: Kirigami.Units.smallSpacing
+                Repeater {
+                    model: (gamePage.game.regions ?? []).map(r => ({tag: r, note: ""})).concat(gamePage.game.marks ?? [])
+                    delegate: Badge {
+                        required property var modelData
+                        text: modelData.tag
+                        more: modelData.note ?? ""
+                    }
+                }
+                DumpBadge {
+                    visible: !!gamePage.game.dump
+                    gameId: gamePage.gameId
+                    dump: gamePage.game.dump ?? ""
+                }
             }
             Controls.Label {
                 visible: !!gamePage.own.played
@@ -127,6 +164,50 @@ FormCard.FormCardPage {
         visible: text.length > 0
         type: Kirigami.MessageType.Warning
         text: gamePage.game.error ? gamePage.game.error : gamePage.info.game && !gamePage.info.bios ? i18n("This game needs a BIOS, and there is none for its console: choose a folder with one in the settings.") : ""
+    }
+
+    ColumnLayout {
+        Layout.fillWidth: true
+        Layout.maximumWidth: Kirigami.Units.gridUnit * 30
+        Layout.alignment: Qt.AlignHCenter
+        Layout.leftMargin: Kirigami.Units.gridUnit
+        Layout.rightMargin: Kirigami.Units.gridUnit
+        spacing: Kirigami.Units.smallSpacing
+        visible: !!gamePage.game.id
+
+        Controls.Label {
+            Layout.fillWidth: true
+            wrapMode: Text.Wrap
+            textFormat: Text.PlainText
+            opacity: gamePage.details?.summary ? 1 : 0.7
+            text: gamePage.details?.summary ? gamePage.details.summary.split(/\n+/).join("\n\n") : i18n("No description found for this game.")
+        }
+        Controls.Label {
+            visible: !!gamePage.details?.summary
+            font: Kirigami.Theme.smallFont
+            opacity: 0.7
+            text: gamePage.details?.summarySource === "Wikipedia" ? i18n("From Wikipedia (CC BY-SA)") : i18nc("%1: a website", "From %1", gamePage.details?.summarySource ?? "")
+        }
+        RowLayout {
+            Layout.topMargin: Kirigami.Units.largeSpacing
+            spacing: Kirigami.Units.largeSpacing
+            visible: !!(gamePage.shots.title || gamePage.shots.snap)
+            Repeater {
+                model: ["title", "snap"]
+                delegate: Image {
+                    required property string modelData
+                    visible: status === Image.Ready
+                    source: gamePage.shots[modelData] ?? ""
+                    asynchronous: true
+                    fillMode: Image.PreserveAspectFit
+                    Layout.preferredWidth: Kirigami.Units.gridUnit * 13
+                    Layout.preferredHeight: width * 3 / 4
+                    sourceSize.width: width * Screen.devicePixelRatio
+                    Accessible.role: Accessible.Graphic
+                    Accessible.name: modelData === "title" ? i18n("Its title screen") : i18n("The game running")
+                }
+            }
+        }
     }
 
     FormCard.FormHeader {
@@ -261,12 +342,114 @@ FormCard.FormCardPage {
     }
 
     FormCard.FormHeader {
+        title: i18nc("@title:group", "About")
+    }
+    FormCard.FormCard {
+        Repeater {
+            model: {
+                const g = gamePage.game;
+                const d = gamePage.details;
+                const list = v => (v ?? []).join(", ");
+                const missing = g.missing ?? [];
+                const numbers = (g.numbers ?? []).map(n => [n, i18nc("%1: a number", "Disc %1", n)]).concat(missing.map(n => [n, i18nc("%1: a number", "Disc %1 (not in the library)", n)])).sort((a, b) => a[0] - b[0]);
+                return [
+                    [i18n("Released"), d?.releaseDate ? Backend.day(d.releaseDate) : ""],
+                    [i18n("Genre"), list(d?.genres)],
+                    [i18n("Modes"), list(d?.modes)],
+                    [i18n("Developer"), list(d?.developers)],
+                    [i18n("Publisher"), list(d?.publishers)],
+                    [i18n("Rating"), d?.rating ? i18nc("%1: a number", "%1/100 (IGDB)", Math.round(d.rating)) : ""],
+                    [i18n("Languages"), list(g.languages)],
+                    [i18n("Discs"), numbers.length > 1 ? numbers.map(n => n[1]).join(" · ") : ""],
+                    [i18nc("A disc's label", "Volume"), gamePage.about?.volumeId ?? ""],
+                    [i18n("Redump name"), g.name ?? ""]
+                ].filter(f => f[1]);
+            }
+            delegate: FormCard.FormTextDelegate {
+                required property var modelData
+                text: modelData[0]
+                description: modelData[1]
+            }
+        }
+        Repeater {
+            model: gamePage.about?.sources ?? []
+            delegate: FormCard.FormButtonDelegate {
+                required property var modelData
+                text: modelData.name
+                icon.name: "internet-web-browser-symbolic"
+                onClicked: Qt.openUrlExternally(modelData.url)
+            }
+        }
+    }
+
+    FormCard.FormHeader {
+        title: i18nc("@title:group A copy of a disc", "Dump Verification")
+    }
+    FormCard.FormCard {
+        FormCard.AbstractFormDelegate {
+            background: null
+            contentItem: ColumnLayout {
+                spacing: Kirigami.Units.smallSpacing
+                DumpBadge {
+                    gameId: gamePage.gameId
+                    dump: gamePage.game.dump ?? ""
+                }
+                Repeater {
+                    model: [gamePage.about?.explained, gamePage.about?.countNote, gamePage.about?.sbi ? i18n("LibCrypt: this disc's copy protection checks subchannel data that disc images do not keep. Its SBI file, from Redump, provides it: the game runs as from the original disc.") : "", gamePage.about?.overridesError ? i18nc("%1: why", "The game's YAML file is not used: %1", gamePage.about.overridesError) : "", gamePage.about?.redump].filter(Boolean)
+                    delegate: Controls.Label {
+                        required property string modelData
+                        Layout.fillWidth: true
+                        wrapMode: Text.Wrap
+                        textFormat: Text.PlainText
+                        text: modelData
+                        opacity: modelData === gamePage.about?.redump ? 0.7 : 1
+                    }
+                }
+            }
+        }
+        FormCard.FormButtonDelegate {
+            readonly property bool checking: Backend.checking.id === gamePage.gameId
+            visible: checking || (gamePage.game.here !== false && gamePage.game.dump !== "unreadable" && (gamePage.about?.files ?? []).some(f => !f.sha1))
+            text: checking ? i18nc("@action:button", "Stop") : i18nc("@action:button", "Check Now")
+            description: checking ? i18nc("%1, %2: sizes", "%1 of %2 read", Backend.size(Backend.checking.done), Backend.size(Backend.checking.total)) : i18n("Reads the whole disc once, and compares it with Redump's checksums")
+            trailingLogo.visible: false
+            icon.name: checking ? "process-stop-symbolic" : "document-edit-verify-symbolic"
+            onClicked: checking ? Backend.call("stopChecks") : Backend.call("checkDumps", {ids: [gamePage.gameId]})
+        }
+        FormCard.FormButtonDelegate {
+            id: tracks
+            property bool open: gamePage.game.dump === "mismatch"
+            visible: (gamePage.about?.files ?? []).length > 0
+            text: i18np("One file", "%1 files", (gamePage.about?.files ?? []).length)
+            icon.name: open ? "arrow-up-symbolic" : "arrow-down-symbolic"
+            trailingLogo.visible: false
+            onClicked: open = !open
+        }
+        Repeater {
+            model: tracks.open ? gamePage.about?.files ?? [] : []
+            delegate: FormCard.FormTextDelegate {
+                id: track
+                required property var modelData
+                text: modelData.name
+                description: [Backend.size(modelData.size), modelData.sha1 ? "SHA-1 " + modelData.sha1 : "", modelData.redumpName && modelData.redumpName !== modelData.name ? i18nc("%1: a track's name", "Redump: %1", modelData.redumpName) : "", modelData.matches === false && modelData.redumpSha1 ? i18nc("%1: a checksum", "Redump's SHA-1: %1", modelData.redumpSha1) : ""].filter(Boolean).join("\n")
+                trailing: Kirigami.Icon {
+                    visible: typeof track.modelData.matches === "boolean"
+                    source: track.modelData.matches ? "emblem-ok-symbolic" : "emblem-error"
+                    implicitWidth: Kirigami.Units.iconSizes.smallMedium
+                    implicitHeight: Kirigami.Units.iconSizes.smallMedium
+                    Accessible.name: track.modelData.matches ? i18n("Matches") : i18n("Differs")
+                }
+            }
+        }
+    }
+
+    FormCard.FormHeader {
         title: i18nc("@title:group", "Files")
     }
     FormCard.FormCard {
         FormCard.FormTextDelegate {
             text: i18np("One disc", "%1 discs", (gamePage.game.discs ?? []).length)
-            description: [gamePage.game.size ? Backend.size(gamePage.game.size) : "", gamePage.game.here === false ? i18n("On the server: read as it is played, and kept here") : ""].filter(Boolean).join(" · ")
+            description: [gamePage.about ? Backend.size(gamePage.about.files.reduce((n, f) => n + f.size, 0)) : "", gamePage.about?.path ?? "", gamePage.game.here === false ? i18n("On the server: read as it is played, and kept here") : ""].filter(Boolean).join(" · ")
         }
         FormCard.FormButtonDelegate {
             visible: gamePage.game.here !== false

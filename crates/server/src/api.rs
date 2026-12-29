@@ -17,9 +17,9 @@ use tower_http::set_header::SetResponseHeaderLayer;
 
 use crate::artwork::{self, ImageKind};
 use crate::auth::{self, Admin, CurrentUser, Viewer};
+use crate::details;
 use crate::library::{Console, Game};
 use crate::limits::Client;
-use crate::metadata;
 use std::collections::HashMap;
 
 use crate::state::{AppState, DiscGroup, Identity};
@@ -394,7 +394,7 @@ async fn catalog_details(
         Err(r) => return r,
     };
     let (title, tags) = crate::state::split_name(&name);
-    let details = metadata::details(&state, console, &title, &tags, None).await;
+    let details = details::details(&state.catalog(), state.igdb.as_ref(), console, &title, &tags, None).await;
     Json(serde_json::json!({ "name": name, "title": title, "tags": tags, "details": details })).into_response()
 }
 
@@ -605,7 +605,7 @@ struct GameListJson {
     #[serde(flatten)]
     game: GameJson,
     /// From the cache only: the list never waits for third parties.
-    details: Option<metadata::Details>,
+    details: Option<details::Details>,
     size: u64,
 }
 
@@ -615,7 +615,7 @@ async fn list_games(State(state): AppStateRef, _: CurrentUser) -> Json<Vec<GameL
     let mut out = Vec::with_capacity(lib.games.len());
     for g in &lib.games {
         let game = game_json(&state, g, &groups).await;
-        let details = metadata::cached_details(&state, g.console, &game.identity.title, g.overrides.as_ref()).await;
+        let details = details::cached(&state.catalog(), g.console, &game.identity.title, g.overrides.as_ref()).await;
         out.push(GameListJson {
             game,
             details,
@@ -635,10 +635,10 @@ struct GameDetailJson {
     /// The CUE sheet; absent for single-file images.
     cue: Option<String>,
     /// The image files, checked against Redump.
-    files: Vec<crate::state::FileCheck>,
+    files: Vec<texel_library::verify::FileCheck>,
     /// How many tracks the matching Redump entry has.
     redump_tracks: Option<usize>,
-    details: Option<metadata::Details>,
+    details: Option<details::Details>,
     /// The BIOS the game was last started with, or its save states use.
     last_bios: Option<String>,
     /// The memory cards the game was last played with (ids), in its slots.
@@ -660,8 +660,9 @@ async fn game_detail(State(state): AppStateRef, viewer: Viewer, Path(id): Path<S
         return not_found("game");
     };
     let game = game_json(&state, g, &state.disc_groups().await).await;
-    let details = metadata::details(
-        &state,
+    let details = details::details(
+        &state.catalog(),
+        state.igdb.as_ref(),
         g.console,
         &game.identity.title,
         &game.identity.tags,

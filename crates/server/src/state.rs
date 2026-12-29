@@ -7,17 +7,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::Context;
-use serde::Serialize;
 use tokio::sync::{Mutex, RwLock};
 
 use crate::Config;
 use crate::dat::{self, AllDats};
+use crate::details::Igdb;
 use crate::library::{Console, Game, Library};
-use crate::metadata::Igdb;
 pub use crate::names::{DiscGroup, DiscRef, Identity, Sbi, split_name};
 use crate::verify::HashCache;
+use texel_library::verify::{FileCheck, file_checks};
 use texel_library::{Catalog, names};
-pub use texel_library::{cache_key, write_atomic};
 
 pub struct AppState {
     pub config: Config,
@@ -225,38 +224,14 @@ impl AppState {
         })
     }
 
-    /// Each image file of a game, checked against the matching Redump
-    /// track (by position: CUE sheets list tracks in Redump's order).
+    /// Each image file of a game, checked against Redump (`verify`).
     pub async fn file_checks(&self, game: &Game, redump_name: Option<&str>) -> Vec<FileCheck> {
         let all = self.dats.read().await.clone();
         let dats = all.get(game.console);
         let hashes = self.hashes.read().await;
-        let bins: Vec<_> = redump_name
-            .and_then(|n| dats.game(n))
-            .map(|g| g.bins().collect())
-            .unwrap_or_default();
-        game.files
-            .iter()
-            .enumerate()
-            .map(|(i, f)| {
-                let sha1 = hashes.get(&f.rel, f.size, f.mtime).map(str::to_owned);
-                let expected = bins.get(i);
-                FileCheck {
-                    name: f.name.clone(),
-                    size: f.size,
-                    version: f.version(),
-                    matches: match (&sha1, expected) {
-                        (Some(h), Some(e)) => Some(*h == e.sha1 && f.size == e.size),
-                        (None, Some(e)) if f.size != e.size => Some(false),
-                        (Some(_), None) if !dats.games.is_empty() => Some(false),
-                        _ => None,
-                    },
-                    sha1,
-                    redump_name: expected.map(|e| e.name.clone()),
-                    redump_sha1: expected.map(|e| e.sha1.clone()),
-                }
-            })
-            .collect()
+        file_checks(dats, game, redump_name, |f| {
+            hashes.get(&f.rel, f.size, f.mtime).map(str::to_owned)
+        })
     }
 
     /// The description of a known-good BIOS dump and who vouches for it,
@@ -264,23 +239,6 @@ impl AppState {
     pub async fn bios_model(&self, console: Console, sha1: &str) -> (Option<(String, &'static str)>, bool) {
         names::bios_model(self.dats.read().await.get(console), sha1)
     }
-}
-
-/// An image file checked against Redump.
-#[derive(Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FileCheck {
-    pub name: String,
-    pub size: u64,
-    /// Changes with the file (see `GameFile::version`).
-    pub version: String,
-    /// `None` until hashed.
-    pub sha1: Option<String>,
-    /// The Redump track at the same position.
-    pub redump_name: Option<String>,
-    pub redump_sha1: Option<String>,
-    /// `None` when unknown (not hashed yet, or no Redump entry).
-    pub matches: Option<bool>,
 }
 
 /// Builds the seek indexes of the zipped images the last scan found without

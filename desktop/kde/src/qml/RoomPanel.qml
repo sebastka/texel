@@ -18,6 +18,20 @@ ColumnLayout {
 
     spacing: Kirigami.Units.largeSpacing
 
+    /// A member's direct connection, after their round trip.
+    function direct(d: var): string {
+        switch (d?.state) {
+        case "direct":
+            return i18nc("A connection to someone", "direct");
+        case "relayed":
+            return i18nc("A connection to someone", "direct, relayed");
+        case "connecting":
+            return d.why ? i18nc("%1: why", "no direct path: %1", d.why) : i18n("connecting directly…");
+        case "failed":
+            return d.why ? i18nc("%1: why", "no direct path: %1", d.why) : i18n("no direct path");
+        }
+        return "";
+    }
     /// "ABCDEF", as people read it.
     function shown(code: string): string {
         return code.slice(0, 3) + "-" + code.slice(3);
@@ -104,6 +118,21 @@ ColumnLayout {
                 text: [row.member.name, row.member.id === panel.room.me ? i18n("you") : "", row.member.id === panel.room.host ? i18n("host") : ""].filter(Boolean).join(" · ")
             }
             Controls.Label {
+                readonly property var link: row.member.direct ?? null
+                Layout.fillWidth: true
+                Layout.maximumWidth: implicitWidth + 1
+                elide: Text.ElideRight
+                opacity: 0.7
+                font: Kirigami.Theme.smallFont
+                text: panel.direct(link)
+                HoverHandler {
+                    id: way
+                    enabled: !!parent.link
+                }
+                Controls.ToolTip.text: link?.state === "direct" ? i18n("Your buttons go straight to them.") : link?.state === "relayed" ? i18n("Your buttons go to them through the server's relay.") : [text, i18n("Your buttons reach them through the server meanwhile. The direct connection is tried again now and then.")].join("\n")
+                Controls.ToolTip.visible: way.hovered
+            }
+            Controls.Label {
                 opacity: 0.7
                 text: !row.inGame ? i18n("not in the game") : typeof row.member.rtt === "number" ? i18nc("milliseconds", "%1 ms", Math.round(row.member.rtt)) : ""
             }
@@ -156,6 +185,14 @@ ColumnLayout {
             checked: !!panel.room.datagrams
             onToggled: Backend.call("roomSettings", {datagrams: checked})
             Controls.ToolTip.text: i18n("Buttons also go in packets of their own: a lost one does not hold the game back.")
+            Controls.ToolTip.visible: hovered
+        }
+        Controls.CheckBox {
+            text: panel.room.directAvailable === false ? i18nc("@option:check", "Direct connections (this server offers none)") : i18nc("@option:check", "Direct connections")
+            enabled: panel.host && !!panel.room.directAvailable
+            checked: !!panel.room.direct
+            onToggled: Backend.call("roomSettings", {direct: checked})
+            Controls.ToolTip.text: i18n("Buttons also go straight to the other players, through a relay when no direct path reaches them: quicker when they are nearer to each other than to the server. They see each other's addresses.")
             Controls.ToolTip.visible: hovered
         }
     }

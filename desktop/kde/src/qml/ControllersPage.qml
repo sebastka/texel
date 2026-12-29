@@ -17,6 +17,9 @@ FormCard.FormCardPage {
     /// What chose it was let go of: the next press is the answer.
     property bool released: false
 
+    /// The drawing's, which has small print.
+    readonly property real wide: Kirigami.Units.gridUnit * 42
+
     title: i18nc("@title", "Controllers")
 
     function refresh(): void {
@@ -79,76 +82,12 @@ FormCard.FormCardPage {
         }
     }
 
-    Kirigami.PlaceholderMessage {
-        Layout.fillWidth: true
-        Layout.margins: Kirigami.Units.gridUnit * 2
-        visible: page.controllers.length === 0
-        icon.name: "input-gamepad"
-        text: i18n("No controller")
-        explanation: i18n("Plug one in or pair it: it plays at once. Several play as many players.")
-    }
-
-    Repeater {
-        model: page.controllers
-        delegate: ColumnLayout {
-            id: controller
-            required property var modelData
-            Layout.fillWidth: true
-            spacing: 0
-            FormCard.FormHeader {
-                title: controller.modelData.name
-            }
-            FormCard.FormCard {
-                FormCard.FormTextDelegate {
-                    text: controller.modelData.port === null ? i18n("Not playing: both ports are taken") : i18n("Plays on port %1", controller.modelData.port + 1)
-                }
-                FormCard.FormDelegateSeparator {}
-                Repeater {
-                    model: controller.modelData.buttons
-                    delegate: FormCard.FormButtonDelegate {
-                        required property var modelData
-                        required property int index
-                        readonly property bool waiting: page.waitingButton === index && page.waitingKind === controller.modelData.kind
-                        text: modelData.button
-                        description: waiting ? i18n("Press a button on the controller…") : modelData.name
-                        onClicked: {
-                            page.waitingKind = controller.modelData.kind;
-                            page.waitingButton = waiting ? -1 : index;
-                        }
-                    }
-                }
-                FormCard.FormDelegateSeparator {}
-                FormCard.FormButtonDelegate {
-                    text: i18nc("@action:button", "Back to the Usual Buttons")
-                    icon.name: "edit-undo-symbolic"
-                    onClicked: page.map(controller.modelData.kind, null)
-                }
-            }
-        }
-    }
-
     FormCard.FormHeader {
-        title: i18nc("@title:group", "Controllers in Menus")
-    }
-    FormCard.FormCard {
-        FormCard.FormTextDelegate {
-            text: i18n("The game's menu")
-            description: i18n("The Guide button (PS, Xbox, Home), or Select and Start held for a second")
-        }
-        FormCard.FormTextDelegate {
-            text: i18n("Move, choose, go back")
-            description: i18n("Directions or the left stick, the bottom button, the right one")
-        }
-        FormCard.FormTextDelegate {
-            text: i18n("Another page or tab")
-            description: "L1, R1"
-        }
-    }
-
-    FormCard.FormHeader {
+        maximumWidth: page.wide
         title: i18nc("@title:group", "Keyboard and Mouse (Port 1)")
     }
     FormCard.FormCard {
+        maximumWidth: page.wide
         FormCard.FormSwitchDelegate {
             text: i18n("The mouse is the right stick")
             description: i18n("It turns the camera in most 3D games. The menu (Esc) gives it back.")
@@ -178,15 +117,19 @@ FormCard.FormCardPage {
             }
         }
         FormCard.FormDelegateSeparator {}
+        ControllerDiagram {
+            Layout.fillWidth: true
+            Layout.margins: Kirigami.Units.largeSpacing
+            analog: !digital.checked
+            mouse: !!page.settings.mouse
+        }
+        FormCard.FormCheckDelegate {
+            id: digital
+            text: i18n("As in games that do not use the sticks")
+        }
+        FormCard.FormDelegateSeparator {}
         Repeater {
             model: [
-                [i18n("Left stick (or directions, in games without)"), "W A S D"],
-                [i18n("Directions"), i18n("The arrows")],
-                [i18n("L3, R3 (sticks pressed)"), "C, V"],
-                [i18n("With the mouse: R1, L1, R3"), i18n("Left, right, middle click")],
-                ["△ □ ✕ ○", "I J K L"],
-                ["L1 R1, L2 R2", i18n("Q E, 1 3")],
-                ["Start, Select", i18n("Enter, Backspace")],
                 [i18n("Menu (pauses the game)"), "Esc"],
                 [i18n("Full screen"), "F11"],
                 [i18n("Save state, load it"), "F5, F9"],
@@ -197,6 +140,89 @@ FormCard.FormCardPage {
                 text: modelData[0]
                 description: modelData[1]
             }
+        }
+    }
+
+    Kirigami.PlaceholderMessage {
+        Layout.fillWidth: true
+        Layout.margins: Kirigami.Units.gridUnit * 2
+        visible: page.controllers.length === 0
+        icon.name: "input-gamepad"
+        text: i18n("No controller")
+        explanation: i18n("Plug one in or pair it: it plays at once, by its buttons' places. Several play as many players.")
+    }
+
+    Repeater {
+        model: page.controllers
+        delegate: ColumnLayout {
+            id: controller
+            required property var modelData
+            Layout.fillWidth: true
+            spacing: 0
+            FormCard.FormHeader {
+                maximumWidth: page.wide
+                title: controller.modelData.name
+            }
+            FormCard.FormCard {
+                maximumWidth: page.wide
+                FormCard.FormTextDelegate {
+                    text: controller.modelData.port === null ? i18n("Not playing: both ports are taken") : i18n("Plays on port %1", controller.modelData.port + 1)
+                }
+                FormCard.FormButtonDelegate {
+                    id: buttons
+                    property bool open: false
+                    text: i18nc("@action:button", "Change the Buttons")
+                    description: i18n("Each is played by the one in its place, unless you say otherwise")
+                    icon.name: open ? "arrow-up-symbolic" : "arrow-down-symbolic"
+                    trailingLogo.visible: false
+                    onClicked: {
+                        open = !open;
+                        page.waitingButton = -1;
+                    }
+                }
+                FormCard.FormDelegateSeparator {}
+                Repeater {
+                    model: buttons.open ? controller.modelData.buttons : []
+                    delegate: FormCard.FormButtonDelegate {
+                        required property var modelData
+                        required property int index
+                        readonly property bool waiting: page.waitingButton === index && page.waitingKind === controller.modelData.kind
+                        text: modelData.button
+                        description: waiting ? i18n("Press a button on the controller…") : modelData.name
+                        onClicked: {
+                            page.waitingKind = controller.modelData.kind;
+                            page.waitingButton = waiting ? -1 : index;
+                        }
+                    }
+                }
+                FormCard.FormDelegateSeparator {}
+                FormCard.FormButtonDelegate {
+                    visible: buttons.open
+                    text: i18nc("@action:button", "Back to the Usual Buttons")
+                    icon.name: "edit-undo-symbolic"
+                    onClicked: page.map(controller.modelData.kind, null)
+                }
+            }
+        }
+    }
+
+    FormCard.FormHeader {
+        maximumWidth: page.wide
+        title: i18nc("@title:group", "Controllers in Menus")
+    }
+    FormCard.FormCard {
+        maximumWidth: page.wide
+        FormCard.FormTextDelegate {
+            text: i18n("The game's menu")
+            description: i18n("The Guide button (PS, Xbox, Home), or Select and Start held for a second")
+        }
+        FormCard.FormTextDelegate {
+            text: i18n("Move, choose, go back")
+            description: i18n("Directions or the left stick, the bottom button, the right one")
+        }
+        FormCard.FormTextDelegate {
+            text: i18n("Another page or tab")
+            description: "L1, R1"
         }
     }
 }

@@ -23,6 +23,8 @@ class Backend : public QObject
     Q_PROPERTY(bool scanning READ scanning NOTIFY scanningChanged)
     /// The room this is in; empty when in none.
     Q_PROPERTY(QVariantMap room READ room NOTIFY roomChanged)
+    /// The dumps being checked: {id, done, total, left}; empty: none.
+    Q_PROPERTY(QVariantMap checking READ checking NOTIFY checkingChanged)
     /// Why the application cannot work at all; empty when it does.
     Q_PROPERTY(QString failure READ failure CONSTANT)
 
@@ -35,6 +37,7 @@ public:
     GameModel *games() { return &m_games; }
     bool scanning() const { return m_scanning; }
     QVariantMap room() const { return m_room; }
+    QVariantMap checking() const { return m_checking; }
     QString failure() const { return m_failure; }
     texel_app *app() const { return m_app; }
 
@@ -57,6 +60,8 @@ public:
     /// To the clipboard.
     Q_INVOKABLE void copy(const QString &text) const;
     Q_INVOKABLE QString date(double seconds) const;
+    /// A day ("1997-12-23"), as people here write it.
+    Q_INVOKABLE QString day(const QString &iso) const;
     Q_INVOKABLE QString size(double bytes) const;
 
 Q_SIGNALS:
@@ -64,6 +69,7 @@ Q_SIGNALS:
     void problem(const QString &text);
     void scanningChanged();
     void roomChanged();
+    void checkingChanged();
 
 private:
     static void heard(void *self, const char *json);
@@ -75,6 +81,7 @@ private:
     GameModel m_games;
     bool m_scanning = false;
     QVariantMap m_room;
+    QVariantMap m_checking;
     /// One at a time, in order.
     QThreadPool m_asking;
 };
