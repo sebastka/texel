@@ -40,7 +40,7 @@ import { showBuild } from "./build";
 import { h, type Child } from "./dom";
 import { gamepadChip } from "./gamepad-ui";
 import { hasMouse, SPEEDS } from "./mouse";
-import { Player, chosenMicrophones, isSingStar, microphoneDevices, type MicrophoneChoice } from "./player";
+import { Player, chosenMicrophones, isSingStar, loadFlag, microphoneDevices, saveFlag, type MicrophoneChoice } from "./player";
 import type { NetStatus, Slots } from "./protocol";
 import { cardSlots, parseSlots, slotsParam } from "./card-slots";
 import { reportChip } from "./diagnostics";
@@ -625,6 +625,7 @@ function localItem(d: LocalDisc, entry: CatalogDetails | null): LocalItem {
     disc: null,
     discs: [],
     missingDiscs: [],
+    netYaroze: false,
     details: entry?.details ?? null,
     size: d.size,
     local: d,
@@ -689,6 +690,13 @@ const FILTERS: { key: FilterKey; label: string }[] = [
 const UNKNOWN = "";
 const filters: Record<Console, Partial<Record<FilterKey, string>>> = { ps1: {}, ps2: {} };
 
+// Net Yaroze games (hobbyists' small games, by the hundred) are listed when
+// asked only: they would bury the others.
+const NET_YAROZE_KEY = "texel.netYaroze";
+let withNetYaroze = loadFlag(NET_YAROZE_KEY, false);
+/** The games listed, whatever the search and the filters. */
+const listedOf = (c: Console) => gamesOf(c).filter((g) => withNetYaroze || !g.netYaroze);
+
 /** A game's values for a filter (none: unknown). */
 function filterValues(g: GameListItem, key: FilterKey): string[] {
   const d = g.details;
@@ -726,7 +734,9 @@ function renderGames(platform: Console = shownConsole) {
   const filterBar = h("div.filters", { role: "group", "aria-label": "Filters" });
   // Discs from this computer, with the library's games.
   let locals: LocalItem[] = [];
-  const all = () => [...locals, ...gamesOf(platform)];
+  const all = () => [...locals, ...listedOf(platform)];
+  const tabs = () => consoleTabs("games", platform, me ? (c) => listedOf(c).length : null);
+  let shownTabs = tabs();
   const addError = h("p.error", { hidden: true, role: "alert" });
   const add =
     me || visitorsAllowed
@@ -735,6 +745,25 @@ function renderGames(platform: Console = shownConsole) {
           addError.hidden = false;
         })
       : null;
+  const yaroze = gamesOf(platform).filter((g) => g.netYaroze).length;
+  const netYaroze = h(
+    "label.filter-check",
+    { title: "Games made by hobbyists with Sony's Net Yaroze kit" },
+    h("input", {
+      type: "checkbox",
+      checked: withNetYaroze,
+      onchange: (e: Event) => {
+        withNetYaroze = (e.target as HTMLInputElement).checked;
+        saveFlag(NET_YAROZE_KEY, withNetYaroze);
+        fill();
+        const now = tabs();
+        shownTabs.replaceWith(now);
+        shownTabs = now;
+      },
+    }),
+    `Net Yaroze (${yaroze})`,
+  );
+  if (yaroze) filterBar.append(netYaroze);
   // The filters' choices: the values of the games the search and the other
   // filters let through, with how many games have each.
   const fillFilters = (searched: GameListItem[]) => {
@@ -785,7 +814,10 @@ function renderGames(platform: Console = shownConsole) {
       },
       "Clear filters",
     );
-    filterBar.replaceChildren(...selects, clear);
+    // (The box is not taken out and put back: it would lose the focus.)
+    for (const c of [...filterBar.children]) if (c !== netYaroze) c.remove();
+    filterBar.prepend(...selects);
+    filterBar.append(clear);
   };
   const fill = () => {
     const needle = searchText.trim().toLowerCase();
@@ -803,7 +835,7 @@ function renderGames(platform: Console = shownConsole) {
       const none = me
         ? `No games in the library's ${platform}/games/ directory, nor from this computer.`
         : "No disc from this computer yet: add one. It stays on your computer; the browser reads it as the game runs.";
-      tbody.replaceChildren(h("tr", {}, h("td.empty", { colSpan: 7 }, total ? "No game matches the search and filters." : none)));
+      tbody.replaceChildren(h("tr", {}, h("td.empty", { colSpan: 7 }, total || yaroze ? "No game matches the search and filters." : none)));
       return;
     }
     tbody.replaceChildren(...shown.map(gameRow));
@@ -896,7 +928,7 @@ function renderGames(platform: Console = shownConsole) {
         h("h1", {}, "Games"),
         count,
       ),
-      consoleTabs("games", platform, me ? (c) => gamesOf(c).length : null),
+      shownTabs,
       filterBar,
       platform === "ps2"
         ? h("p.muted.small.console-note", {}, "The PlayStation 2 emulator is in progress: many games do not get far yet.")

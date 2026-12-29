@@ -169,6 +169,8 @@ pub struct Game {
     pub overrides: Option<crate::overrides::Overrides>,
     /// Why that file was not used, when it is wrong.
     pub overrides_error: Option<String>,
+    /// In a directory of Net Yaroze games: lists leave it out unless asked.
+    pub net_yaroze: bool,
 }
 
 impl Game {
@@ -262,6 +264,17 @@ fn rel_path(kind: &str, dir: &Path, path: &Path) -> String {
     format!("{kind}/{inner}")
 }
 
+/// Is a game in a directory named after the Net Yaroze (`net-yaroze`, `Net
+/// Yaroze Games`...), its library's own directory included?
+fn in_net_yaroze(dir: &Path, rel: &str) -> bool {
+    let named = |name: &std::ffi::OsStr| {
+        let name: String = name.to_string_lossy().chars().filter(|c| c.is_alphanumeric()).collect();
+        name.to_lowercase().starts_with("netyaroze")
+    };
+    let inside = Path::new(rel).parent().into_iter().flat_map(Path::iter);
+    dir.file_name().into_iter().chain(inside).any(named)
+}
+
 fn mtime(meta: &std::fs::Metadata) -> u64 {
     meta.modified()
         .ok()
@@ -299,7 +312,8 @@ pub fn scan(roots: &[Root], index_dir: &Path, dats: &crate::dat::AllDats) -> Lib
         }
         let first_game = lib.games.len();
         for dir in &root.games {
-            for g in scan_games(root.console, dir, index_dir, dats.get(root.console)) {
+            for mut g in scan_games(root.console, dir, index_dir, dats.get(root.console)) {
+                g.net_yaroze = in_net_yaroze(dir, &g.rel);
                 let place = g.files.first().map(|f| f.path.clone()).unwrap_or_default();
                 match games_seen.entry(g.id.clone()) {
                     std::collections::hash_map::Entry::Occupied(first) => tracing::warn!(
@@ -1043,6 +1057,7 @@ fn refused_game(console: Console, rel: String, why: String) -> Game {
         sbi: None,
         overrides: None,
         overrides_error: None,
+        net_yaroze: false,
         files: Vec::new(),
     }
 }
@@ -1060,6 +1075,7 @@ fn make_game(console: Console, rel: String, cue: Option<String>, layout: Layout,
         sbi: None,
         overrides: None,
         overrides_error: None,
+        net_yaroze: false,
         files,
     };
     if game.files.len() != layout.files.len() {
@@ -1093,6 +1109,22 @@ fn make_game(console: Console, rel: String, cue: Option<String>, layout: Layout,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn net_yaroze_games_are_told_by_their_directory() {
+        for (dir, rel, is) in [
+            ("/ps1/net-yaroze", "games/Terra Incognita.exe", true),
+            ("/ps1/Net Yaroze Games/", "games/Down.exe", true),
+            ("/ps1/games", "games/Net_Yaroze/Down.exe", true),
+            ("/ps1/games", "games/homebrew/net yaroze/Down/game.iso", true),
+            ("/ps1/games", "games/Tekken 3/disc.cue", false),
+            // A file's name says nothing, nor what holds the library.
+            ("/ps1/games", "games/Net Yaroze.exe", false),
+            ("/net-yaroze/games", "games/Down.exe", false),
+        ] {
+            assert_eq!(in_net_yaroze(Path::new(dir), rel), is, "{dir} {rel}");
+        }
+    }
 
     #[test]
     fn directories_merge_the_first_kept() {

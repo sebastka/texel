@@ -584,6 +584,8 @@ struct GameJson {
     /// The numbers of its other discs that Redump lists, not in the
     /// library.
     missing_discs: Vec<u32>,
+    /// The list leaves it out unless asked.
+    net_yaroze: bool,
 }
 
 async fn game_json(state: &AppState, g: &Game, groups: &HashMap<String, DiscGroup>) -> GameJson {
@@ -596,6 +598,7 @@ async fn game_json(state: &AppState, g: &Game, groups: &HashMap<String, DiscGrou
         error: g.error.clone(),
         discs: groups.get(&g.id).map(|gr| gr.discs.clone()).unwrap_or_default(),
         missing_discs: groups.get(&g.id).map(|gr| gr.missing.clone()).unwrap_or_default(),
+        net_yaroze: g.net_yaroze,
     }
 }
 

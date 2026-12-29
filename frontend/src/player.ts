@@ -45,7 +45,7 @@ const WIDESCREEN_KEY = "texel.widescreen";
 const WEBGPU_KEY = "texel.webgpu";
 
 /** A remembered on/off setting (`fallback` when none, or no storage). */
-function loadFlag(key: string, fallback: boolean): boolean {
+export function loadFlag(key: string, fallback: boolean): boolean {
   try {
     const v = localStorage.getItem(key);
     return v === null ? fallback : v === "1";
@@ -54,7 +54,7 @@ function loadFlag(key: string, fallback: boolean): boolean {
   }
 }
 
-function saveFlag(key: string, on: boolean) {
+export function saveFlag(key: string, on: boolean) {
   try {
     localStorage.setItem(key, on ? "1" : "0");
   } catch {

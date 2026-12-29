@@ -77,6 +77,8 @@ pub struct Entry {
     /// Its id on the server signed in to, when it is there: its save states
     /// there can be used.
     pub server: Option<String>,
+    /// The list leaves it out unless asked.
+    pub net_yaroze: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -242,6 +244,7 @@ impl Entry {
             played: None,
             here: false,
             server: None,
+            net_yaroze: false,
         }
     }
 }
@@ -421,6 +424,7 @@ impl Known {
             played: None,
             here: true,
             server: None,
+            net_yaroze: g.net_yaroze,
         }
     }
 
@@ -468,6 +472,7 @@ impl Known {
                 played: None,
                 here: false,
                 server: Some(g.id.clone()),
+                net_yaroze: g.net_yaroze,
             });
         }
         for b in &remote.bioses {

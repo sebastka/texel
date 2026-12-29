@@ -249,6 +249,7 @@ impl System {
         for (i, &b) in data.iter().take(size as usize).enumerate() {
             self.bus.store8(dest.wrapping_add(i as u32), b);
         }
+        self.cpu.enable_gte();
         self.cpu.set_reg_now(28, gp);
         if sp_base != 0 {
             self.cpu.set_reg_now(29, sp_base.wrapping_add(sp_off));
@@ -308,6 +309,7 @@ impl System {
                 if let Some(exe) = self.exe.take() {
                     self.start_exe(&exe);
                 } else if self.skips_shell() {
+                    self.cpu.enable_gte();
                     self.cpu.jump(self.cpu.regs[31]);
                 }
             }
@@ -845,6 +847,21 @@ mod tests {
         let mut rom = vec![0; BIOS_SIZE];
         rom[0x78..0x80].copy_from_slice(b"OpenBIOS");
         rom
+    }
+
+    /// Some programs use the GTE without turning it on: the shell, skipped
+    /// for them, leaves it on.
+    #[test]
+    fn programs_find_the_gte_on() {
+        let mut exe = vec![0; 0x800 + 0x800];
+        exe[..8].copy_from_slice(b"PS-X EXE");
+        for (at, v) in [(0x10, 0x8001_0000u32), (0x18, 0x8001_0000), (0x1c, 0x800)] {
+            exe[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        let mut system = System::new(&fake_bios()).unwrap();
+        assert!(!system.cpu.gte_on());
+        system.start_exe(&exe);
+        assert!(system.cpu.gte_on());
     }
 
     #[test]

@@ -356,6 +356,17 @@ impl Cpu {
         self.delay_slot = false;
     }
 
+    /// Turns the GTE on (COP2 usable), as the BIOS's shell leaves it: some
+    /// programs use it without turning it on themselves.
+    pub(crate) fn enable_gte(&mut self) {
+        self.sr |= 1 << 30;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn gte_on(&self) -> bool {
+        self.sr & (1 << 30) != 0
+    }
+
     fn set_reg(&mut self, i: usize, v: u32) {
         if i != 0 {
             self.regs[i] = v;

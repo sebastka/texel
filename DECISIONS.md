@@ -2382,3 +2382,12 @@ D240's counts, for the server's games in the app too: its plays help browsers, a
 | Crash Bandicoot 3 | 1.2 s | 0.4 s | 0 s |
 | CTR | 4.6 s | 2.7 s | 0 s |
 | Jak and Daxter | 7.7 s | 4.8 s | 0.1 s |
+
+## D266. Net Yaroze games are listed when asked; programs find the GTE on
+
+Net Yaroze games come by the hundred, most of them small: they buried a library's other games.
+
+- **A box among the filters**, "Net Yaroze (N)", on the website and in the desktop app; not ticked at first, and remembered (by the browser, in the app's settings). Without it these games are in no list, count or filter's choices. It is there only when the console has such games. A tab of their own was the other idea: they are PlayStation games like the others, and a search should be able to cover both.
+- **Told by their directory's name** (it starts with Net Yaroze, whatever the case and the separators; the library's own directory counts, what holds it does not). The files say nothing sure: many programs carry Sony's library without being Net Yaroze games, and collections on a disc look like any disc.
+- **The GTE is on when a program starts.** The BIOS's shell leaves it on; it is skipped for programs (D261), and two games that use the GTE without turning it on (Hipower Battlers, Ai no Yosei Tomomi-chan) stopped at once.
+- **Some programs need files from their disc**, the kit's sound bank above all (`\DATA\SOUND\STD0.VB`): alone they are silent, or crash. They have to be made into a small disc image with those files.

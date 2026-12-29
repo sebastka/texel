@@ -70,6 +70,9 @@ class GameModel : public QSortFilterProxyModel
     /// What the console's games must have: "year", "genre", "developer",
     /// "publisher", "region", "dump" → a value (empty: unknown).
     Q_PROPERTY(QVariantMap filters READ filters NOTIFY filterChanged)
+    /// Net Yaroze games are listed too: hundreds of small ones, which would
+    /// bury the others.
+    Q_PROPERTY(bool netYaroze MEMBER m_netYaroze WRITE setNetYaroze NOTIFY filterChanged)
     /// "title", "year", "genre", "developer", "region", "dump", "played".
     Q_PROPERTY(QString order MEMBER m_order WRITE setOrder NOTIFY orderChanged)
     Q_PROPERTY(bool descending MEMBER m_descending WRITE setDescending NOTIFY orderChanged)
@@ -82,13 +85,16 @@ public:
 
     void setText(const QString &text);
     void setConsole(const QString &console);
+    void setNetYaroze(bool listed);
     void setOrder(const QString &order);
     void setDescending(bool descending);
     QVariantMap filters() const { return m_filters[m_console]; }
     int total() const { return m_list.rowCount(); }
     int count() const { return rowCount(); }
-    /// A console's games.
+    /// A console's games, those of the Net Yaroze when they are listed.
     Q_INVOKABLE int countOf(const QString &console) const;
+    /// A console's Net Yaroze games.
+    Q_INVOKABLE int netYarozeOf(const QString &console) const;
     /// Has the games a value for a filter; undefined: any.
     Q_INVOKABLE void filter(const QString &key, const QVariant &value);
     Q_INVOKABLE void clearFilters();
@@ -124,6 +130,7 @@ private:
     GameList m_list;
     QString m_text;
     QString m_console;
+    bool m_netYaroze = false;
     /// By console.
     QHash<QString, QVariantMap> m_filters;
     QString m_order;

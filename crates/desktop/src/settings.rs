@@ -18,6 +18,8 @@ pub struct Settings {
     pub online: bool,
     /// The games as covers, not as a table.
     pub covers: bool,
+    /// Net Yaroze games are listed too.
+    pub net_yaroze: bool,
     pub volume: f32,
     pub smooth: bool,
     /// The PlayStation's resolution, times its own.
@@ -46,6 +48,7 @@ impl Default for Settings {
             bioses: Vec::new(),
             online: true,
             covers: false,
+            net_yaroze: false,
             volume: 1.0,
             smooth: true,
             scale: 3,

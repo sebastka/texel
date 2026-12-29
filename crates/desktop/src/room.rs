@@ -1149,6 +1149,7 @@ mod tests {
             sbi: None,
             overrides: None,
             overrides_error: None,
+            net_yaroze: false,
         };
         // (local-disc.ts's `hashDisc`.)
         let whole = [b"1500000;", &data[..]].concat();

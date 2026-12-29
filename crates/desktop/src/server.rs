@@ -62,6 +62,9 @@ pub(crate) struct RemoteGame {
     pub verified: Option<bool>,
     #[serde(default)]
     pub missing_discs: Vec<u32>,
+    /// (Servers before D266 do not say.)
+    #[serde(default)]
+    pub net_yaroze: bool,
     #[serde(default)]
     pub details: Option<Details>,
 }

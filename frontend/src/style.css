@@ -1743,6 +1743,16 @@ main.join {
   margin: -4px 0 16px;
 }
 
+.filter-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px;
+  font-size: 13px;
+  color: var(--muted);
+  cursor: pointer;
+}
+
 .filter {
   max-width: 14rem;
   padding: 4px 10px;

@@ -192,7 +192,18 @@ int GameModel::countOf(const QString &console) const
 {
     int n = 0;
     for (int row = 0; row < m_list.rowCount(); ++row) {
-        n += m_list.game(row)[u"console"_s] == console;
+        const QVariantMap &g = m_list.game(row);
+        n += g[u"console"_s] == console && (m_netYaroze || !g[u"netYaroze"_s].toBool());
+    }
+    return n;
+}
+
+int GameModel::netYarozeOf(const QString &console) const
+{
+    int n = 0;
+    for (int row = 0; row < m_list.rowCount(); ++row) {
+        const QVariantMap &g = m_list.game(row);
+        n += g[u"console"_s] == console && g[u"netYaroze"_s].toBool();
     }
     return n;
 }
@@ -218,6 +229,14 @@ void GameModel::setConsole(const QString &console)
         m_console = console;
         refilter();
         Q_EMIT consoleChanged();
+    }
+}
+
+void GameModel::setNetYaroze(bool listed)
+{
+    if (m_netYaroze != listed) {
+        m_netYaroze = listed;
+        refilter();
     }
 }
 
@@ -298,7 +317,7 @@ QVariantList GameModel::choices(const QString &key) const
 bool GameModel::passes(int row, const QString &but) const
 {
     const QVariantMap &g = m_list.game(row);
-    if (g[u"console"_s] != m_console) {
+    if (g[u"console"_s] != m_console || (!m_netYaroze && g[u"netYaroze"_s].toBool())) {
         return false;
     }
     const QVariantMap wanted = filters();

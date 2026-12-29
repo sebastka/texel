@@ -84,7 +84,11 @@ Kirigami.ScrollablePage {
         // When games were played changed.
         Backend.refreshGames();
     }
-    Component.onCompleted: covers = !!Backend.call("settings")?.covers
+    Component.onCompleted: {
+        const settings = Backend.call("settings");
+        covers = !!settings?.covers;
+        games.netYaroze = !!settings?.netYaroze;
+    }
 
     FolderDialog {
         id: folder
@@ -163,6 +167,7 @@ Kirigami.ScrollablePage {
             Layout.fillWidth: true
             counts: {
                 page.games.total;
+                page.games.netYaroze;
                 return [page.games.countOf("ps1"), page.games.countOf("ps2")];
             }
         }
@@ -224,6 +229,23 @@ Kirigami.ScrollablePage {
                 currentIndex: page.orders.findIndex(o => o.id === page.games.order)
                 Accessible.name: i18n("Sort by")
                 onActivated: i => page.games.order = page.orders[i].id
+            }
+            Controls.CheckBox {
+                readonly property int found: {
+                    page.games.total;
+                    return page.games.netYarozeOf(page.games.console);
+                }
+                visible: found > 0
+                height: Kirigami.Units.gridUnit * 1.8
+                text: i18nc("@option:check Net Yaroze: a name; %1: how many games", "Net Yaroze (%1)", found)
+                checked: page.games.netYaroze
+                onToggled: {
+                    page.games.netYaroze = checked;
+                    Backend.call("change", {settings: {netYaroze: checked}});
+                }
+                Controls.ToolTip.text: i18nc("@info:tooltip", "Games made by hobbyists with Sony's Net Yaroze kit")
+                Controls.ToolTip.visible: hovered
+                Controls.ToolTip.delay: Kirigami.Units.toolTipDelay
             }
             Controls.ToolButton {
                 visible: page.filtered
@@ -332,7 +354,8 @@ Kirigami.ScrollablePage {
             anchors.centerIn: parent
             width: parent.width - Kirigami.Units.gridUnit * 4
             readonly property bool none: page.games.total === 0
-            readonly property bool narrowed: page.filtered || page.games.text.length > 0
+            // (Games of the Net Yaroze only, not listed: their box says so.)
+            readonly property bool narrowed: page.filtered || page.games.netYarozeOf(page.games.console) > 0 || page.games.text.length > 0
             visible: !(Backend.scanning && none) && page.games.count === 0
             icon.name: narrowed && !none ? "edit-find" : "applications-games"
             text: none ? i18n("No games yet") : narrowed ? i18n("No game matches") : i18n("No games of this console")
