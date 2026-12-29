@@ -700,7 +700,7 @@ The VUs stall an instruction that reads a VF register before the instruction wri
 Every page's footer says which commit the app was built from, linked to it on GitHub, and "with local changes" when the tree had uncommitted ones: to tell which build a browser runs.
 
 - **At build time** (`scripts/build-env.sh`, run by `pnpm run build`): Vite's environment gets the commit (`TEXEL_COMMIT`, else git's HEAD), whether the tree had changes, and the repository (`TEXEL_REPOSITORY`, else the project's). No Node types in the project: the script passes them, not the Vite config.
-- **The image** is built without `.git`: its web stage takes `TEXEL_COMMIT` and `TEXEL_REPOSITORY` as build arguments, which CI and the release workflow set from the run.
+- **The image** is built without `.git`: its web stage takes `TEXEL_COMMIT` and `TEXEL_REPOSITORY` as build arguments, which CI sets from the run.
 
 ## D88. Fewer, longer compiled blocks
 
@@ -1717,7 +1717,7 @@ An image build took 11 to 13 minutes on GitHub's runners, twice for each push to
 
 - **Dependencies in a layer of their own.** cargo-chef reduces the workspace to its manifests (`recipe.json`) and builds the dependencies with the same profiles, targets and flags as the real builds; that layer changes only with a manifest or Cargo.lock. The last step deletes its target directory, so the layer each commit adds holds only the binary and the wasm. The dependency layer is 1.74 GB (exported when it changes, imported by each build).
 - **wasm-bindgen-cli** is installed in a layer keyed by its version alone (a stage reads it from Cargo.lock), not by every Cargo.lock change.
-- **One build per master commit.** Release runs when CI completes on a push to this repository's master (`workflow_run`, checked to be a successful push from this repository: a fork's pull request from its own "master" also matches the branch filter), building the commit CI tested from CI's cached layers; `edge` and `sha-<commit>` are set by hand, as the event's context names master's latest commit. Version tags are still built on push. So `edge` is published only once CI has passed.
+- **One build per master commit.** Release runs when CI completes on a push to this repository's master (`workflow_run`, checked to be a successful push from this repository: a fork's pull request from its own "master" also matches the branch filter), building the commit CI tested from CI's cached layers; `edge` and `sha-<commit>` are set by hand, as the event's context names master's latest commit. Version tags are still built on push. So `edge` is published only once CI has passed. (Since D256, one workflow does both, without `workflow_run`.)
 - **Checks.** Locally with podman: a clean build (442 s on a 32-core machine), then a build after a change in the server crate, which took every layer up to the dependencies from the cache and compiled only the workspace's crates (221 s, mostly the server's link). The runners' gain shows on the next pushes. cargo-chef's version is kept up to date by Renovate (a custom manager for the Dockerfile's `ARG`).
 
 ## D202. Netplay: the input delay from real round trips, and frames let go by that take a frame's time
@@ -2280,3 +2280,12 @@ The app shows a server's games beside the computer's, and shares its memory card
 - **Discs are read as they are played**, in the server's blocks, eight ahead, and kept (40 GB, the oldest go first).
 - **Cards are written here before they are sent**, and kept until the server has them: a server out of reach loses nothing. A card open in two places at once keeps the last one's saves, as in two browsers.
 - **States are the same file in both**: a state saved in the app is loaded in the browser, and the other way round (checked with a PlayStation 2 game).
+
+## D256. One workflow: checks, then the image
+
+Release was a workflow of its own, started by CI's end (D201). It had to check whose CI run had ended, and find out which commit it was about. It is now the last job of `ci.yaml`, which needs all the others.
+
+- **When it runs**: on master, and for version tags (`v*`), never for a pull request or the merge queue. A tag's image, built at once before, now waits for the checks too.
+- **The right to publish images** is that job's alone.
+- **yamllint's version** is in `.github/yamllint/requirements.in`, with everything it installs pinned by hash in `requirements.txt` beside it; Renovate updates both, as any Python project's. The version was in the workflow, found by an expression of ours.
+- **yamllint's own defaults** for the start of documents (`---`, required) and for truthy values.

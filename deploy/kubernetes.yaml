@@ -28,6 +28,7 @@
 # allows TCP and UDP on one IP). Without them, leave them out: netplay goes
 # over the WebSocket only.
 # Netplay rooms live in the server's memory: keep a single replica.
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:

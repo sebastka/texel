@@ -27,6 +27,9 @@
     schedule: ["* 0-5 * * *"],
   },
   nix: { enabled: true },
+  // yamllint, as CI runs it: requirements.in, and the hashes with it.
+  "pip-compile": { managerFilePatterns: ["/^\\.github/yamllint/requirements\\.txt$/"] },
+  pip_requirements: { enabled: false },
   vulnerabilityAlerts: {
     labels: ["security"],
     schedule: ["at any time"],
@@ -117,13 +120,6 @@
       matchStrings: ["ARG CARGO_CHEF_VERSION=(?<currentValue>[\\d.]+)"],
       depNameTemplate: "cargo-chef",
       datasourceTemplate: "crate",
-    },
-    {
-      description: "yamllint version run by CI through pipx.",
-      customType: "regex",
-      managerFilePatterns: ["/^\\.github/workflows/.+\\.yaml$/"],
-      matchStrings: ["pipx run (?<depName>yamllint)==(?<currentValue>[\\d.]+)"],
-      datasourceTemplate: "pypi",
     },
   ],
 }
