@@ -50,8 +50,8 @@ pub struct ZipEntry {
     pub crc: u32,
 }
 
-/// What a zip holds: its disc images (name, entry), its CUE sheets (name,
-/// text), its SBI files (name, the entry's full name), and the images it
+/// What a zip holds: its disc images (name, entry; without any, its
+/// PlayStation programs), its CUE sheets (name, text), its SBI files (name, the entry's full name), and the images it
 /// compresses in a way not read here (name, the method). Names are without
 /// the directories inside the zip.
 #[derive(Default)]
@@ -66,6 +66,7 @@ pub struct Listing {
 pub fn list<R: Read + Seek>(source: R) -> anyhow::Result<Listing> {
     let mut archive = ::zip::ZipArchive::new(source).context("reading the zip")?;
     let mut listing = Listing::default();
+    let mut programs = Vec::new();
     for i in 0..archive.len() {
         let (full, name, method, data_start, compressed, size, crc) = {
             let f = archive.by_index_raw(i)?;
@@ -97,15 +98,26 @@ pub fn list<R: Read + Seek>(source: R) -> anyhow::Result<Listing> {
                 listing.cues.push((name, text));
             }
             "sbi" => listing.sbis.push((name, full)),
-            "iso" | "bin" | "img" => {
+            "iso" | "bin" | "img" | "exe" => {
                 let deflated = match method {
                     ::zip::CompressionMethod::Stored => false,
                     ::zip::CompressionMethod::Deflated => true,
                     other => {
-                        listing.unsupported.push((name, format!("{other:?}")));
+                        // (What kind of program cannot be told.)
+                        if ext != "exe" {
+                            listing.unsupported.push((name, format!("{other:?}")));
+                        }
                         continue;
                     }
                 };
+                if ext == "exe" {
+                    // The PlayStation's only, not a tool for Windows.
+                    let mut start = Vec::new();
+                    archive.by_index(i)?.take(8).read_to_end(&mut start)?;
+                    if start != b"PS-X EXE" {
+                        continue;
+                    }
+                }
                 let entry = ZipEntry {
                     position: i,
                     data_start,
@@ -114,10 +126,18 @@ pub fn list<R: Read + Seek>(source: R) -> anyhow::Result<Listing> {
                     deflated,
                     crc,
                 };
-                listing.images.push((name, entry));
+                if ext == "exe" {
+                    programs.push((name, entry));
+                } else {
+                    listing.images.push((name, entry));
+                }
             }
             _ => {}
         }
+    }
+    // Next to a disc, a program is a part of it.
+    if listing.images.is_empty() {
+        listing.images = programs;
     }
     Ok(listing)
 }
@@ -661,5 +681,18 @@ mod tests {
         h.read(stored, 5000, &mut buf).unwrap();
         assert!(buf[..] == small[5000..6000]);
         assert!(h.read(stored, 99_500, &mut buf).is_err());
+    }
+
+    #[test]
+    fn zipped_programs() {
+        let names = |files: &[(&str, &[u8], bool)]| -> Vec<String> {
+            let listing = list(Bytes::new(zip_bytes(files))).unwrap();
+            listing.images.into_iter().map(|(n, _)| n).collect()
+        };
+        let game: (&str, &[u8], bool) = ("Game/PSX.EXE", b"PS-X EXE and more", true);
+        let windows: (&str, &[u8], bool) = ("tool.exe", b"MZ", false);
+        assert_eq!(names(&[windows, game]), ["PSX.EXE"]);
+        // A disc's own.
+        assert_eq!(names(&[game, ("disc.iso", &[0; 4096], true)]), ["disc.iso"]);
     }
 }

@@ -160,6 +160,7 @@ export function verifyExplanation(g: GameDetail): string {
         "fine; the tracks below show where it differs."
       );
     case "unidentified":
+      if (g.files.every((f) => /\.exe$/i.test(f.name))) return "This is a program (homebrew, or a Net Yaroze game), not a disc: Redump lists discs only.";
       return (
         "No Redump entry matches this disc's serial, track sizes or checksums. It may be a homebrew or unreleased " +
         "disc, a modified image, or a dump in an unusual layout. It may still play fine."

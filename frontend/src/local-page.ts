@@ -172,7 +172,7 @@ export function addDiscButton(shell: Pick<LocalShell, "play">, fail: (e: unknown
   const button = h(
     "button.ghost",
     {
-      title: "A CUE sheet with its BIN files, an ISO, a CHD, a PBP or a zip. It stays on your computer: the browser reads it as the game runs.",
+      title: "A CUE sheet with its BIN files, an ISO, a CHD, a PBP, a zip, or a PlayStation program (EXE: homebrew, Net Yaroze games). It stays on your computer: the browser reads it as the game runs.",
       onclick: () => {
         void (async () => {
           const chosen = await chooseFiles();

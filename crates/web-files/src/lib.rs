@@ -202,7 +202,7 @@ impl DiscArchive {
                 let discs = zip_discs(&listing);
                 let Some((cue, images)) = discs.get(disc as usize) else {
                     return Err(JsError::new(if listing.unsupported.is_empty() {
-                        "no disc image in the zip (a CUE sheet with its BIN files, or an ISO)"
+                        "no disc image in the zip (a CUE sheet with its BIN files, or an ISO), nor a PlayStation program"
                     } else {
                         "the zip compresses its disc image in a way Texel does not read (only stored or deflated)"
                     }));

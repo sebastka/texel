@@ -177,8 +177,10 @@ impl Game {
         let path = Path::new(&self.rel);
         let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or(&self.rel);
         // `games/SLES-00049/disc.cue`: the directory is more telling.
-        if matches!(stem.to_ascii_lowercase().as_str(), "disc" | "game" | "image")
-            && let Some(dir) = path.parent().and_then(Path::file_name).and_then(|d| d.to_str())
+        if matches!(
+            stem.to_ascii_lowercase().as_str(),
+            "disc" | "game" | "image" | "psx" | "main"
+        ) && let Some(dir) = path.parent().and_then(Path::file_name).and_then(|d| d.to_str())
         {
             return dir.to_owned();
         }
@@ -788,9 +790,9 @@ fn games_among(
     }
     for path in files
         .iter()
-        .filter(|p| matches!(extension(p).as_str(), "iso" | "bin" | "img"))
+        .filter(|p| matches!(extension(p).as_str(), "iso" | "bin" | "img" | "exe"))
     {
-        if used.contains(path) {
+        if used.contains(path) || extension(path) == "exe" && !(console == Console::Ps1 && is_program(path)) {
             continue;
         }
         let Ok(meta) = path.metadata() else { continue };
@@ -983,6 +985,12 @@ fn games_among(
     games
 }
 
+/// Whether a file is a PlayStation program (Windows' are `.exe` too).
+fn is_program(path: &Path) -> bool {
+    let mut start = [0; 8];
+    File::open(path).is_ok_and(|mut f| f.read_exact(&mut start).is_ok()) && texel_disc::is_program(&start)
+}
+
 /// Reads a game's files for the disc layer, plain or virtual.
 struct Files<'a> {
     files: &'a [GameFile],
@@ -1147,6 +1155,58 @@ mod tests {
         assert_eq!(g.rel, "games/Store Game.pbp");
         assert!(g.files.is_empty());
         assert_eq!(g.error.as_deref(), Some(images::STORE_PBP));
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// PlayStation programs are games, loose or zipped; Windows' are not,
+    /// nor are any in the PS2's library.
+    #[test]
+    fn programs_are_games() {
+        use std::io::Write;
+        let base = std::env::temp_dir().join(format!("texel-programs-{}", std::process::id()));
+        let games = base.join("games");
+        std::fs::create_dir_all(games.join("Some Yaroze Game")).unwrap();
+        let program = |to: u32| {
+            let mut exe = vec![0u8; 5000];
+            exe[..8].copy_from_slice(b"PS-X EXE");
+            exe[0x18..0x1c].copy_from_slice(&to.to_le_bytes());
+            exe[0x1c..0x20].copy_from_slice(&2048u32.to_le_bytes());
+            exe
+        };
+        std::fs::write(games.join("Some Yaroze Game/psx.exe"), program(0x8001_0000)).unwrap();
+        std::fs::write(games.join("Too High.EXE"), program(0x801f_ff00)).unwrap();
+        std::fs::write(games.join("setup.exe"), [b"MZ".as_slice(), &[0; 5000]].concat()).unwrap();
+        let mut zip = zip::ZipWriter::new(File::create(games.join("Zipped Game.zip")).unwrap());
+        zip.start_file("main.exe", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(&program(0x8001_0000)).unwrap();
+        zip.finish().unwrap();
+        let scanned = |console| {
+            let root = Root {
+                console,
+                bios: Vec::new(),
+                games: vec![games.clone()],
+            };
+            let mut lib = scan(&[root], &base.join("index"), &crate::dat::AllDats::default());
+            lib.games.sort_by(|a, b| a.rel.cmp(&b.rel));
+            lib.games
+        };
+        let found = scanned(Console::Ps1);
+        let listed: Vec<(String, bool)> = found.iter().map(|g| (g.fallback_title(), g.error.is_none())).collect();
+        assert_eq!(
+            listed,
+            [
+                ("Some Yaroze Game".to_owned(), true),
+                ("Too High".to_owned(), false),
+                ("Zipped Game".to_owned(), true)
+            ]
+        );
+        assert!(found[1].error.as_deref().unwrap().contains("does not fit"));
+        assert!(
+            !scanned(Console::Ps2)
+                .iter()
+                .any(|g| g.rel.to_lowercase().ends_with(".exe"))
+        );
         std::fs::remove_dir_all(&base).unwrap();
     }
 

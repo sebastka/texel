@@ -9,11 +9,11 @@ Point the server at your BIOS images and disc images: it identifies and verifies
 
 - **PlayStation**: commercial games run at full speed, with FMVs, CD audio and reverb; upscaling (to 4×, on the GPU through WebGPU), precise geometry without wobbling polygons, widescreen; cheats and patches (draw distance, 60 fps) from DuckStation's database; DualShock with rumble, keyboard or gamepads.
 - **PlayStation 2**: in progress. Retail BIOSes boot, and many games reach their menus or play (Jak and Daxter, GTA San Andreas's intro, Grooverider…), some slowly; others stop early. Movies, sound, memory cards and save states work.
-- **Library**: CUE/BIN, ISO, CHD, PBP, and zips of these, read without unpacking; games verified against Redump in the background; box art, screenshots and descriptions (libretro-thumbnails, Wikipedia, Wikidata, optionally IGDB).
+- **Library**: CUE/BIN, ISO, CHD, PBP, PlayStation programs (EXE: homebrew, Net Yaroze games), and zips of these, read without unpacking; games verified against Redump in the background; box art, screenshots and descriptions (libretro-thumbnails, Wikipedia, Wikidata, optionally IGDB).
 - **Saves**: memory cards and save states per user, in a database, with screenshots; cards are managed (renamed, copied, their saves moved between cards) in the web app.
 - **Netplay**: rooms of up to 8 people with a chat; two play on the console's two controllers, the others watch, everyone runs the game in step.
 - **On the desktop**: an app for KDE Plasma, with its own library of folders and your server's together (see [The desktop app](#the-desktop-app)).
-- **Without an account** (optional, off by default): visitors play disc images (CUE/BIN, ISO, CHD, PBP, zips) from their own computer with the open-source BIOSes or their own BIOS files, their memory cards and save states kept in their browser, and open rooms where everyone uses their own copy.
+- **Without an account** (optional, off by default): visitors play disc images (CUE/BIN, ISO, CHD, PBP, EXE, zips) from their own computer with the open-source BIOSes or their own BIOS files, their memory cards and save states kept in their browser, and open rooms where everyone uses their own copy.
 
 BIOS images and games are copyrighted: bring your own, and never commit them. Only signed-in users see the library.
 
@@ -36,15 +36,17 @@ library/
 │       │   └── disc.yaml           # where to find the game's details, if the lookup fails
 │       ├── Some Game.iso           # a single ISO or BIN
 │       ├── A Zipped Game.zip       # an ISO, or a CUE sheet and its BINs, zipped
+│       ├── Some Homebrew.exe       # a PlayStation program: homebrew, a Net Yaroze game
 │       └── A PSP Conversion.pbp    # PS1 games converted for the PSP (PlayStation Store copies are listed, not played)
 └── ps2/
     ├── bios/                       # PS2 BIOS images (and DVD player, arcade and MechaCon firmware, listed only)
-    └── games/                      # the same formats (PBP aside)
+    └── games/                      # the same formats (PBP and EXE aside)
 ```
 
 - **Several directories**: each variable takes several, separated by `:`, merged as if they were one (to keep games on several volumes, say). A game's saves follow it from one directory to another: they are kept by its path inside its directory.
 - **BIOS images** are identified by their content, wherever they are. A game needs a BIOS of its region; the server also downloads the open-source BIOSes (OpenBIOS for the PS1, OpenPS2BIOS for the PS2), so games start without a console's BIOS (with less compatibility). [docs/ps1-bios.md](docs/ps1-bios.md) says which PlayStation BIOS to use.
 - **Games** are identified by the serial on their disc or by their tracks, and grouped by Redump's names (multi-disc games show as one, and the player changes discs). Zipped images are read in place: a deflated one is indexed once, in the background (a few seconds per GB; the index, about 1% of its size, is kept in the state directory). Deflate64 zips are not read.
+- **Homebrew and Net Yaroze games**: a PlayStation program (a file starting with `PS-X EXE`) is played as a disc made up around it, with any BIOS, OpenBIOS included. The magazines' cover discs with Net Yaroze games are discs like any other. A Net Yaroze game as its author built it, loaded from a PC next to Sony's library, has to be made into one program first ([Yarexe](https://github.com/gwald/Yarexe) does). Texel comes with no games: nearly all of these are still their authors', and those made into one program contain Sony's library.
 - **LibCrypt**: some European PS1 discs need their subchannel data, which images do not keep: the server downloads Redump's SBI files and gives each disc its own once it is identified. An SBI file next to an image, named like it, comes first.
 - **Game details**: when the lookup finds the wrong game or nothing (a title several games share), a YAML file next to the image, named like it (`disc.chd` → `disc.yaml`), or named after the game's serial anywhere in its console's game directories (`SLES-01893.yaml`), says where to look. Every key is optional:
 
@@ -169,7 +171,7 @@ A game's page has its Play button, with the memory cards to use (the game's last
 
 **Playing together**: Play together, in the header, opens a room; friends join with its code (Join) or its link, signed in or not (then the room's code only lets them load its game). The game the host starts is the room's: everyone's browser runs it in step. Two people play, on the console's two controllers, handed out by the host (several people on one controller share it); the others watch. The host may hide each player's half of the screen from the other. While others are in the room, resets, save states and disc changes are off. When the host leaves, the first member with an account takes over.
 
-**Discs from the computer**: Games has "Add a disc from this computer…", for users and visitors: a CUE sheet with its BIN files (and its SBI file), an ISO, a CHD, a PBP or a zip. It stays on the computer, read as the game runs; a zip is indexed the first time it is opened. The disc is listed with the library's games, marked "On this computer", and gets the same page: its cover, screenshots, description and details, cheat and patch codes and Redump's LibCrypt data, from the server's catalog by its serial. A user's discs save to their memory cards and save states on the server, under the serial (shared with a library copy of the same game). The BIOS is the open-source one, a file of the player's own (BIOS page, "From this computer"; kept in the browser, never sent), or for users one of the library.
+**Discs from the computer**: Games has "Add a disc from this computer…", for users and visitors: a CUE sheet with its BIN files (and its SBI file), an ISO, a CHD, a PBP, a zip, or a PlayStation program (EXE). It stays on the computer, read as the game runs; a zip is indexed the first time it is opened. The disc is listed with the library's games, marked "On this computer", and gets the same page: its cover, screenshots, description and details, cheat and patch codes and Redump's LibCrypt data, from the server's catalog by its serial. A user's discs save to their memory cards and save states on the server, under the serial (shared with a library copy of the same game). The BIOS is the open-source one, a file of the player's own (BIOS page, "From this computer"; kept in the browser, never sent), or for users one of the library.
 
 **Without an account**: with Visitors on (Admin, Settings tab; off by default), the sign-in page offers "Play without an account". Visitors get the same Games, BIOS and Memory cards pages, with only their own discs, BIOS files and cards: memory cards are created, imported and exported there, and their saves are listed, copied, moved and deleted; cards and save states stay in the browser. A user's Memory cards page lists the cards left in that browser, with "Copy to my account". Visitors open rooms too: everyone chooses their copy of the disc, checked to be the same tracks (a CHD, PBP or zip of the same CUE/BIN will do).
 
@@ -200,7 +202,7 @@ nix profile add "$(cat "$file.storepath")"
 
 The website's footer links to it from the computers it is made for. The app's About page names its version and commit. `edge` is master's last commit to pass CI, as for the image; a version is under its tag (`v1.2.3`). GitHub attests that this repository's CI made the files: `gh attestation verify <file> --repo sebastka/texel`. A NixOS configuration building the app reuses what was imported only with the same nixpkgs as `flake.lock`.
 
-It works by itself: choose the folders with your games and your BIOS images in Settings. The files can be what the server takes (CUE/BIN, ISO, CHD, PBP, zips). Memory cards are files, which can be imported and exported.
+It works by itself: choose the folders with your games and your BIOS images in Settings. The files can be what the server takes (CUE/BIN, ISO, CHD, PBP, EXE, zips). Memory cards are files, which can be imported and exported.
 
 It can also sign in to a Texel server (Settings, Texel Server): your browser opens, and asks whether to let the application in. The server's games are then listed with yours, and are read as they are played; its memory cards and your save states there can be used from both, so a game saved in the application goes on in the browser, and the other way round.
 

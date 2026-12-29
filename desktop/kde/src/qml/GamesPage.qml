@@ -98,7 +98,7 @@ Kirigami.ScrollablePage {
             visible: !Backend.scanning && Backend.games.count === 0
             icon.name: Backend.games.total > 0 ? "edit-find" : "applications-games"
             text: Backend.games.total > 0 ? i18n("No game matches") : i18n("No games yet")
-            explanation: Backend.games.total > 0 ? "" : i18n("Choose a folder with your PlayStation and PlayStation 2 discs: CUE/BIN, ISO, CHD, PBP or zip files.")
+            explanation: Backend.games.total > 0 ? "" : i18n("Choose a folder with your PlayStation and PlayStation 2 discs: CUE/BIN, ISO, CHD, PBP or zip files, or PlayStation programs (EXE).")
             helpfulAction: Kirigami.Action {
                 enabled: Backend.games.total === 0
                 text: i18nc("@action:button", "Add a Folder…")

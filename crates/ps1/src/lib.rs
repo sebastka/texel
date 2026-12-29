@@ -224,6 +224,18 @@ impl System {
         Ok(())
     }
 
+    /// Whether the BIOS (the only caller from ROM) starts its shell with a
+    /// program in the drive rather than a disc. The shell shows the logo and
+    /// stops at discs without Sony's licence text (Japan's BIOSes, the
+    /// PSone's), which programs are without: skipped, the BIOS goes on to set
+    /// its drive up and to load the program, as it does after the shell.
+    /// (Compiled code comes here too: the shell's first block, run once a
+    /// boot, is never compiled.)
+    fn skips_shell(&self) -> bool {
+        (0x1fc0_0000..0x1fc8_0000).contains(&(self.cpu.regs[31] & 0x1fff_ffff))
+            && self.bus.cdrom.disc.as_ref().is_some_and(|d| d.layout.is_program())
+    }
+
     fn start_exe(&mut self, exe: &[u8]) {
         let word = |o: usize| u32::from_le_bytes([exe[o], exe[o + 1], exe[o + 2], exe[o + 3]]);
         let (pc, gp, dest, size) = (word(0x10), word(0x14), word(0x18), word(0x1c));
@@ -287,10 +299,12 @@ impl System {
                 budget = budget.saturating_sub(self.bus.pending);
                 self.bus.sync();
             }
-            if self.cpu.pc == SHELL_ENTRY
-                && let Some(exe) = self.exe.take()
-            {
-                self.start_exe(&exe);
+            if self.cpu.pc == SHELL_ENTRY {
+                if let Some(exe) = self.exe.take() {
+                    self.start_exe(&exe);
+                } else if self.skips_shell() {
+                    self.cpu.jump(self.cpu.regs[31]);
+                }
             }
         }
         if !self.cheats.is_empty() {

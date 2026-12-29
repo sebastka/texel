@@ -99,7 +99,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut system = System::new(&bios)?;
     println!("BIOS: {:?}", system.bios_info());
     if let Some(path) = args.get(2).filter(|p| !p.is_empty()).map(PathBuf::from) {
-        if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")) {
+        // A program: loaded in memory, or (AS_DISC=1) as players get it.
+        let program = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe"));
+        if program && std::env::var_os("AS_DISC").is_none() {
             system.sideload_exe(std::fs::read(&path)?)?;
         } else {
             let mut disc = open_disc(&path)?;

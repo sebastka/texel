@@ -1,6 +1,6 @@
 // Discs from the player's computer: choosing their files (a CUE sheet with
-// its BIN files, a single ISO/BIN/IMG, or a compressed image: CHD, PBP,
-// zip; an SBI file with them for LibCrypt), checking them, identifying the
+// its BIN files, a single ISO/BIN/IMG, a PlayStation program (EXE), or a
+// compressed image: CHD, PBP, zip; an SBI file with them for LibCrypt), checking them, identifying the
 // disc (its SYSTEM.CNF, read by the PlayStation's module in a worker:
 // reading a file synchronously is a worker's privilege) and hashing it: the
 // key of its save states, and what a room's members compare to know they
@@ -38,10 +38,10 @@ export type Progress = (done: number) => void;
 /** Bytes hashed at each end of each file. */
 const HASHED = 1 << 20;
 
-const IMAGE = /\.(bin|iso|img)$/i;
+const IMAGE = /\.(bin|iso|img|exe)$/i;
 const ARCHIVE = /\.(chd|pbp|zip)$/i;
 const UNREAD = /\.(7z|rar|ecm|cso|gz|xz|zst|ape|mds|mdf|nrg|ccd)$/i;
-const ACCEPT = [".cue", ".bin", ".iso", ".img", ".chd", ".pbp", ".zip", ".sbi"];
+const ACCEPT = [".cue", ".bin", ".iso", ".img", ".chd", ".pbp", ".zip", ".exe", ".sbi"];
 
 interface PickerWindow {
   showOpenFilePicker?: (options: object) => Promise<FileSystemFileHandle[]>;
@@ -125,7 +125,7 @@ export async function openArchive(
 export async function assemble(chosen: File[], handles?: FileSystemFileHandle[], progress?: Progress): Promise<DiscFiles> {
   const unread = chosen.find((f) => UNREAD.test(f.name));
   if (unread) {
-    throw new Error(`${unread.name}: Texel reads CUE/BIN, ISO, CHD, PBP and zip files. Convert it to one of those (CHD keeps it small).`);
+    throw new Error(`${unread.name}: Texel reads CUE/BIN, ISO, CHD, PBP, zip and PlayStation EXE files. Convert it to one of those (CHD keeps it small).`);
   }
   const handleOf = (f: File) => handles?.[chosen.indexOf(f)];
   const archives = chosen.filter((f) => ARCHIVE.test(f.name));
@@ -162,7 +162,7 @@ export async function assemble(chosen: File[], handles?: FileSystemFileHandle[],
     throw new Error(
       images.length
         ? "Several images without their CUE sheet: choose the CUE sheet with them."
-        : "Choose a CUE sheet with its BIN files, an ISO, or a CHD, PBP or zip file.",
+        : "Choose a CUE sheet with its BIN files, an ISO, a CHD, PBP or zip file, or a PlayStation program (EXE).",
     );
   }
   const image = images[0]!;

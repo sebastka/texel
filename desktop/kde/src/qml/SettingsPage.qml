@@ -90,7 +90,7 @@ FormCard.FormCardPage {
     Folders {
         list: "games"
         heading: i18nc("@title:group", "Game Folders")
-        explanation: i18n("Discs of both consoles: CUE/BIN, ISO, CHD, PBP or zip files, in any subfolders")
+        explanation: i18n("Discs of both consoles: CUE/BIN, ISO, CHD, PBP or zip files, or PlayStation programs (EXE), in any subfolders")
     }
     Folders {
         list: "bioses"

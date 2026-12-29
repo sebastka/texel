@@ -10,11 +10,13 @@
 mod cue;
 mod iso9660;
 mod msf;
+mod program;
 mod sbi;
 
 pub use cue::{CueError, parse_cue};
 pub use iso9660::{IsoError, SystemCnf, build_hash, find_file, read_system_cnf, serial_from_boot_path};
 pub use msf::Msf;
+pub use program::{check_program, is_program};
 pub use sbi::{SbiError, SubQ, Subchannel};
 
 /// Size of a raw CD sector, as stored in BIN files.
@@ -37,6 +39,9 @@ pub enum TrackMode {
     Mode1Cooked,
     /// `MODE2/2336`: everything but the sync pattern and the header.
     Mode2Cooked,
+    /// A PlayStation program of `size` bytes: the disc is made up around it
+    /// (see program.rs).
+    Program { size: u32 },
 }
 
 impl TrackMode {
@@ -44,7 +49,7 @@ impl TrackMode {
     pub fn stored_size(self) -> u64 {
         match self {
             Self::Audio | Self::Mode1Raw | Self::Mode2Raw => 2352,
-            Self::Mode1Cooked => 2048,
+            Self::Mode1Cooked | Self::Program { .. } => 2048,
             Self::Mode2Cooked => 2336,
         }
     }
@@ -87,8 +92,16 @@ pub struct Layout {
 impl Layout {
     /// A single-track data disc made from a plain ISO (2048-byte sectors) or
     /// a raw image without a CUE sheet (2352-byte sectors), detected by the
-    /// file size.
+    /// file size; or made up around a PlayStation program (`.exe`).
     pub fn single_file(name: &str, size: u64) -> Option<Self> {
+        let program = program::is_named(name).then(|| program::sectors(size));
+        if let Some(sectors) = program {
+            return Some(Self::one_track(
+                name,
+                TrackMode::Program { size: size as u32 },
+                sectors?,
+            ));
+        }
         // A size that is a multiple of both (301056 bytes) is taken as an ISO.
         let mode = if size.is_multiple_of(2048) {
             TrackMode::Mode1Cooked
@@ -98,7 +111,16 @@ impl Layout {
             return None;
         };
         let sectors = u32::try_from(size / mode.stored_size()).ok()?;
-        Some(Self {
+        Some(Self::one_track(name, mode, sectors))
+    }
+
+    /// Whether the disc is made up around a program.
+    pub fn is_program(&self) -> bool {
+        matches!(self.tracks.first(), Some(t) if matches!(t.mode, TrackMode::Program { .. }))
+    }
+
+    fn one_track(name: &str, mode: TrackMode, sectors: u32) -> Self {
+        Self {
             files: vec![name.to_owned()],
             tracks: vec![Track {
                 number: 1,
@@ -110,7 +132,7 @@ impl Layout {
                 end: sectors,
                 file_offset: 0,
             }],
-        })
+        }
     }
 
     /// One past the last sector of the disc, where the lead-out starts.
@@ -253,14 +275,18 @@ impl<R: FileReader> Disc<R> {
             TrackMode::Audio | TrackMode::Mode1Raw | TrackMode::Mode2Raw => {
                 self.reader.read_at(track.file, offset, out)?;
             }
-            TrackMode::Mode1Cooked => {
+            TrackMode::Mode1Cooked | TrackMode::Program { .. } => {
                 // Presented as Mode 2 Form 1, which is what PlayStation
                 // software expects: the data then sits at offset 24.
                 out.fill(0);
                 write_header(out, lba, 2);
                 out[16..24].copy_from_slice(&[0, 0, 0x08, 0, 0, 0, 0x08, 0]);
-                self.reader
-                    .read_at(track.file, offset, &mut out[24..24 + DATA_SECTOR_SIZE])?;
+                let data = &mut out[24..24 + DATA_SECTOR_SIZE];
+                if let TrackMode::Program { size } = track.mode {
+                    program::read(&mut self.reader, track.file, size, lba, data)?;
+                } else {
+                    self.reader.read_at(track.file, offset, data)?;
+                }
             }
             TrackMode::Mode2Cooked => {
                 write_header(out, lba, 2);

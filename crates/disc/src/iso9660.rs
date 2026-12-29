@@ -1,12 +1,14 @@
 //! Just enough ISO 9660 to read SYSTEM.CNF and identify a disc.
 
-use crate::{DATA_SECTOR_SIZE, Disc, FileReader, ReadError};
+use crate::{DATA_SECTOR_SIZE, Disc, FileReader, ReadError, check_program};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum IsoError {
     Read(ReadError),
     NotIso9660,
     NotFound(String),
+    /// A program (`TrackMode::Program`) the console could not run: why.
+    Program(&'static str),
 }
 
 impl std::fmt::Display for IsoError {
@@ -15,6 +17,7 @@ impl std::fmt::Display for IsoError {
             Self::Read(e) => e.fmt(f),
             Self::NotIso9660 => f.write_str("no ISO 9660 primary volume descriptor"),
             Self::NotFound(p) => write!(f, "{p} not found"),
+            Self::Program(why) => f.write_str(why),
         }
     }
 }
@@ -135,7 +138,12 @@ pub fn read_system_cnf<R: FileReader>(disc: &mut Disc<R>) -> Result<SystemCnf, I
             }
         }
         Err(IsoError::NotFound(_)) => {
-            find_file(disc, "PSX.EXE")?;
+            let (lba, _) = find_file(disc, "PSX.EXE")?;
+            if disc.layout.is_program() {
+                let mut header = [0u8; DATA_SECTOR_SIZE];
+                disc.read_data(lba, &mut header)?;
+                check_program(&header).map_err(IsoError::Program)?;
+            }
             ("cdrom:\\PSX.EXE;1".to_owned(), false)
         }
         Err(e) => return Err(e),
