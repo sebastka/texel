@@ -122,6 +122,10 @@ impl<R: FileReader> FileReader for Kept<R> {
         }
         Ok(())
     }
+
+    fn jumped(&mut self, from_start: bool) {
+        self.reader.jumped(from_start);
+    }
 }
 
 #[cfg(test)]

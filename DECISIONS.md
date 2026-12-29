@@ -2365,3 +2365,20 @@ Games, BIOS images and memory cards were bare lists in the app. They now have th
 - **One list of notes on the PlayStation's BIOSes** (`crates/library/src/bios-notes.json`), read by the website's build and by the library. The other words shared by the desktop apps to come are in `words.rs`.
 - **Dumps are checked when asked**, one game or all, not in the background as on the server: it reads whole discs, on someone's own computer. The checksums are kept, by file, size and date. A game checked may get another name: several versions of a disc share a serial, and only the content tells them apart.
 - **The drawing is an SVG** made in QML with the theme's colours, from the website's shapes: Qt draws it as it is.
+
+## D265. The desktop app learns from earlier plays what a game reads next, and teaches it
+
+D240's counts, for the server's games in the app too: its plays help browsers, and theirs help it. It had only asked for the 8 blocks after the last ones read, so each jump on the disc stopped the game for a round trip.
+
+- **The website's rules** (`crates/desktop/src/reads.rs`): the 12 likeliest blocks to follow, down to one chance in ten, then a few in order, or up to 8 where nothing is known. The server is told every 20 s, and when the game ends, what was read after what: blocks already kept on the computer count too, since the order is what is learnt.
+- **Blocks next to each other are asked for together**, up to 4, and each can be used as soon as it is there. At most 8 are on their way at once: the game's own reads share the line.
+- **The console says when it jumps** (`FileReader::jumped`): after a loaded state, nothing is counted between the last block and the next; after a reset, the disc starts again.
+- **Older servers**, which do not learn, are told nothing; without an answer in 5 s the game starts all the same.
+- **Measured** without a window, 90 ms each way, 45 s from the start with the same buttons, nothing kept on the computer. Time the games were stopped, before; at the app's first play; at its third:
+
+| Game | Before | First | Third |
+| --- | --- | --- | --- |
+| Tekken 3 (the server knew it from browsers) | 3.9 s | 0.4 s | 0.6 s |
+| Crash Bandicoot 3 | 1.2 s | 0.4 s | 0 s |
+| CTR | 4.6 s | 2.7 s | 0 s |
+| Jak and Daxter | 7.7 s | 4.8 s | 0.1 s |

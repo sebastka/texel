@@ -154,11 +154,20 @@ impl Layout {
 pub trait FileReader {
     /// Fills `buf` from `offset` in file `file`. Short files are an error.
     fn read_at(&mut self, file: usize, offset: u64, buf: &mut [u8]) -> Result<(), ReadError>;
+
+    /// What is read next does not follow from what was read last: the
+    /// console starts again (`from_start`), or goes on from a loaded state.
+    /// For readers that learn what follows what.
+    fn jumped(&mut self, _from_start: bool) {}
 }
 
 impl<T: FileReader + ?Sized> FileReader for Box<T> {
     fn read_at(&mut self, file: usize, offset: u64, buf: &mut [u8]) -> Result<(), ReadError> {
         (**self).read_at(file, offset, buf)
+    }
+
+    fn jumped(&mut self, from_start: bool) {
+        (**self).jumped(from_start);
     }
 }
 
@@ -303,6 +312,11 @@ impl<R: FileReader> Disc<R> {
         let start = if raw[15] == 1 { 16 } else { 24 };
         out.copy_from_slice(&raw[start..start + DATA_SECTOR_SIZE]);
         Ok(())
+    }
+
+    /// See [`FileReader::jumped`].
+    pub fn jumped(&mut self, from_start: bool) {
+        self.reader.jumped(from_start);
     }
 
     /// The same disc, read through what `f` makes of its reader.

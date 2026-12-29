@@ -207,7 +207,7 @@ It works by itself: choose the folders with your games and your BIOS images in S
 
 Games, BIOS images and memory cards are listed as on the website, with descriptions, filters and tabs by console. A game's page can check its discs against Redump's list, which reads them whole once; the Games page's menu can check them all.
 
-It can also sign in to a Texel server (Settings, Texel Server): your browser opens, and asks whether to let the application in. The server's games are then listed with yours, and are read as they are played; its memory cards and your save states there can be used from both, so a game saved in the application goes on in the browser, and the other way round.
+It can also sign in to a Texel server (Settings, Texel Server): your browser opens, and asks whether to let the application in. The server's games are then listed with yours, and are read as they are played, the likely next parts ahead of time, as earlier plays showed them; its memory cards and your save states there can be used from both, so a game saved in the application goes on in the browser, and the other way round.
 
 - **Keyboard** and gamepads as in the web app. Esc pauses, with the menu: save states, cheats, disc, picture and sound. F5 saves a state and F9 loads it, F11 is full screen, Tab held is fast-forward. The mouse can be the right stick here too (in Controllers, or the pause menu's settings): the game has it while it runs, and Esc gives it back.
 - **Zipped discs** are read whole once, the first time they are played.

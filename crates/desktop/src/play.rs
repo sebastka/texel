@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, bail};
 use sha2::Digest;
@@ -14,6 +14,7 @@ use texel_library::{names, scan, zipimage};
 use texel_player::{self as player, Codes, Line, Player};
 
 use crate::library::why_not;
+use crate::reads::Learnt;
 use crate::room::{self, CodeSet, Identity, Room, RoomGame};
 use crate::server::{self, SLOTS_FROM};
 use crate::stream::Stream;
@@ -53,18 +54,26 @@ impl App {
     /// A disc of the server's.
     fn remote_disc(&self, id: &str) -> anyhow::Result<player::Disc> {
         let link = self.need_link()?;
-        let (d, sbi) = self.runtime.block_on(async {
-            let d: server::RemoteFiles = link.json(&format!("games/{id}")).await?;
+        let (d, sbi, learnt) = self.runtime.block_on(async {
+            let (d, reads) = (format!("games/{id}"), format!("games/{id}/reads"));
+            // (Older servers do not learn; the game does not wait long.)
+            let learnt = tokio::time::timeout(Duration::from_secs(5), link.json::<Learnt>(&reads));
+            let (d, learnt) = tokio::join!(link.json::<server::RemoteFiles>(&d), learnt);
+            let d = d?;
+            let learnt = learnt.map_err(anyhow::Error::from).flatten();
+            if let Err(e) = &learnt {
+                tracing::info!(error = format!("{e:#}"), "what the game reads next is not known");
+            }
             let sbi = if d.sbi {
                 Some(link.bytes(&format!("games/{id}/sbi")).await?)
             } else {
                 None
             };
-            anyhow::Ok((d, sbi))
+            anyhow::Ok((d, sbi, learnt.ok()))
         })?;
         let files: Vec<(String, u64)> = d.files.iter().map(|f| (f.name.clone(), f.size)).collect();
         let discs = self.places.cache.join("server/discs");
-        let stream = Stream::open(link, self.runtime.handle().clone(), &discs, id, &d.files)?;
+        let stream = Stream::open(link, self.runtime.handle().clone(), &discs, id, &d.files, learnt)?;
         player::disc::open(d.cue.as_deref(), &files, stream, sbi.as_deref())
     }
 

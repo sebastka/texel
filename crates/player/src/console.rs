@@ -248,12 +248,25 @@ impl Machine {
                 draw_elsewhere(p, video);
                 compile_ps2(p)
             }
+        }?;
+        let disc = match self {
+            Self::Ps1(s) => s.disc_mut(),
+            Self::Ps2(p) => p.bus.iop.cdvd.disc.as_mut().map(|d| &mut d.medium),
+        };
+        if let Some(d) = disc {
+            d.jumped(false);
         }
+        Ok(())
     }
 
     fn reset(&mut self, bios: &[u8], video: &Handle) -> Result<(), String> {
         match self {
-            Self::Ps1(s) => s.reset(),
+            Self::Ps1(s) => {
+                s.reset();
+                if let Some(d) = s.disc_mut() {
+                    d.jumped(true);
+                }
+            }
             Self::Ps2(p) => {
                 p.settle();
                 let disc = p.bus.iop.cdvd.disc.take();
@@ -263,7 +276,8 @@ impl Machine {
                 video.send(Draw::Clear);
                 draw_elsewhere(p, video);
                 compile_ps2(p)?;
-                if let Some(d) = disc {
+                if let Some(mut d) = disc {
+                    d.medium.jumped(true);
                     p.insert_disc(d.medium, true)?;
                 }
             }

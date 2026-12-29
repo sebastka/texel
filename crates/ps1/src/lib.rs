@@ -205,6 +205,11 @@ impl System {
         self.bus.cdrom.insert_disc(disc);
     }
 
+    /// The disc in the drive.
+    pub fn disc_mut(&mut self) -> Option<&mut DiscImage> {
+        self.bus.cdrom.disc.as_mut()
+    }
+
     /// Opens the CD drive's lid, to change discs: wait a moment (games poll
     /// for it), then [`System::insert_disc`].
     pub fn open_lid(&mut self) {

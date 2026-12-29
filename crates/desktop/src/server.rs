@@ -23,6 +23,7 @@ use texel_library::details::Details;
 use texel_library::scan::Console;
 use texel_library::verify::FileCheck;
 
+use crate::reads::Told;
 use crate::{App, Event, StateSlot, lock};
 
 /// What sets the server's things apart from those here, before their ids.
@@ -217,6 +218,11 @@ impl std::fmt::Display for Refused {
 
 impl std::error::Error for Refused {}
 
+/// Whether the server would answer the same if asked again.
+pub(crate) fn refused(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<Refused>().is_some_and(|r| r.0.is_client_error())
+}
+
 impl Link {
     pub fn url(&self) -> &str {
         &self.url
@@ -250,6 +256,17 @@ impl Link {
 
     pub async fn json<T: DeserializeOwned>(&self, path: &str) -> anyhow::Result<T> {
         Ok(self.send(Method::GET, path, None).await?.json().await?)
+    }
+
+    /// An answer to read as it comes.
+    pub async fn open(&self, path: &str) -> anyhow::Result<reqwest::Response> {
+        self.send(Method::GET, path, None).await
+    }
+
+    /// Tells what a game read of its disc.
+    pub async fn tell_reads(&self, game: &str, told: &Told) -> anyhow::Result<()> {
+        let body = serde_json::to_value(told)?;
+        self.change(Method::POST, &format!("games/{game}/reads"), &body).await
     }
 
     pub async fn bytes(&self, path: &str) -> anyhow::Result<Vec<u8>> {

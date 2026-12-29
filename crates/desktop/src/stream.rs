@@ -1,8 +1,8 @@
 //! The server's discs, read over the network a block at a time as the game
-//! asks, the next ones ahead of it, and kept on this computer: what was
+//! asks, the likely next ones ahead of it (`reads.rs`), and kept on this computer: what was
 //! read once is not asked for again.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -14,10 +14,16 @@ use texel_disc::{FileReader, ReadError};
 use texel_player::disc::CHUNK;
 
 use crate::lock;
-use crate::server::{Link, RemoteFile, plain};
+use crate::reads::{self, Block, Learnt, Reads};
+use crate::server::{self, Link, RemoteFile, plain};
 
-/// Blocks asked for ahead, in one request.
-const AHEAD: u64 = 8;
+/// Had ahead at once: requests, blocks in all, and blocks in one request.
+/// The game's own reads share the line with them.
+const REQUESTS: u32 = 4;
+const UNDER_WAY: u64 = 8;
+const TOGETHER: u64 = 4;
+/// How often the server is told what was read.
+const TELL_EVERY: Duration = Duration::from_secs(20);
 /// A read waits this long for a server that does not answer.
 const PATIENCE: Duration = Duration::from_secs(60);
 /// Discs kept: the oldest go past this.
@@ -104,6 +110,17 @@ struct Shared {
     /// File and block being asked for.
     coming: Mutex<HashSet<(usize, u64)>>,
     came: Condvar,
+    plan: Mutex<Plan>,
+    reads: Mutex<Reads>,
+}
+
+/// Blocks to have ahead.
+#[derive(Default)]
+struct Plan {
+    queue: VecDeque<Block>,
+    /// Under way.
+    requests: u32,
+    blocks: u64,
 }
 
 impl Shared {
@@ -111,19 +128,9 @@ impl Shared {
         lock(&self.files[file]).has(block)
     }
 
-    /// Asks for `n` blocks, already in `coming`, and keeps them.
+    /// Asks for `n` blocks, already in `coming`, and keeps each as it comes.
     async fn fetch(&self, file: usize, block: u64, n: u64) -> anyhow::Result<()> {
-        let path = format!(
-            "games/{}/files/{file}/blocks/{block}?v={}&n={n}",
-            self.game, self.versions[file]
-        );
-        let bytes = self.link.bytes(&path).await;
-        let done = bytes.and_then(|b| {
-            let mut f = lock(&self.files[file]);
-            let expected = (n * CHUNK).min(f.size.saturating_sub(block * CHUNK));
-            anyhow::ensure!(b.len() as u64 == expected, "a block came short");
-            f.put(block, &b).context("keeping a disc's blocks")
-        });
+        let done = self.receive(file, block, n).await;
         let mut coming = lock(&self.coming);
         for b in block..block + n {
             coming.remove(&(file, b));
@@ -131,30 +138,114 @@ impl Shared {
         self.came.notify_all();
         done
     }
+
+    async fn receive(&self, file: usize, block: u64, n: u64) -> anyhow::Result<()> {
+        let path = format!(
+            "games/{}/files/{file}/blocks/{block}?v={}&n={n}",
+            self.game, self.versions[file]
+        );
+        let size = lock(&self.files[file]).size;
+        let mut answer = self.link.open(&path).await?;
+        let mut bytes = Vec::with_capacity(CHUNK as usize);
+        let mut next = block;
+        while next < block + n {
+            let expected = CHUNK.min(size.saturating_sub(next * CHUNK)) as usize;
+            while bytes.len() < expected {
+                let part = answer.chunk().await.map_err(reqwest::Error::without_url)?;
+                bytes.extend_from_slice(&part.context("a block came short")?);
+            }
+            lock(&self.files[file])
+                .put(next, &bytes[..expected])
+                .context("keeping a disc's blocks")?;
+            bytes.drain(..expected);
+            lock(&self.coming).remove(&(file, next));
+            self.came.notify_all();
+            next += 1;
+        }
+        Ok(())
+    }
+
+    /// Asks for the next blocks of the plan, those not here nor coming.
+    fn pump(self: &Arc<Self>, runtime: &tokio::runtime::Handle) {
+        let mut plan = lock(&self.plan);
+        while plan.requests < REQUESTS && plan.blocks < UNDER_WAY {
+            let Some(b) = plan.queue.pop_front() else {
+                return;
+            };
+            let (file, first) = reads::place(b);
+            // (Blocks past the end count as here.)
+            if file >= self.files.len() || self.has(file, first) {
+                continue;
+            }
+            let mut coming = lock(&self.coming);
+            if !coming.insert((file, first)) {
+                continue;
+            }
+            // Those after it, in the same request.
+            let mut n = 1;
+            while n < TOGETHER && plan.blocks + n < UNDER_WAY {
+                let Some(at) = plan.queue.iter().position(|q| *q == b + n as u32) else {
+                    break;
+                };
+                if self.has(file, first + n) || !coming.insert((file, first + n)) {
+                    break;
+                }
+                plan.queue.remove(at);
+                n += 1;
+            }
+            drop(coming);
+            plan.requests += 1;
+            plan.blocks += n;
+            let (s, on) = (self.clone(), runtime.clone());
+            runtime.spawn(async move {
+                if let Err(e) = s.fetch(file, first, n).await {
+                    // The game asks for it when it needs it.
+                    tracing::debug!(error = format!("{e:#}"), "reading ahead failed");
+                }
+                let mut plan = lock(&s.plan);
+                plan.requests -= 1;
+                plan.blocks -= n;
+                drop(plan);
+                s.pump(&on);
+            });
+        }
+    }
+
+    /// Tells the server what the game read, since last told.
+    async fn tell(&self) {
+        let Some(told) = lock(&self.reads).tell() else {
+            return;
+        };
+        if let Err(e) = self.link.tell_reads(&self.game, &told).await {
+            tracing::debug!(error = format!("{e:#}"), "telling what the game read failed");
+            if server::refused(&e) {
+                lock(&self.reads).stop_telling();
+            }
+        }
+    }
 }
 
 pub(crate) struct Stream {
     shared: Arc<Shared>,
     runtime: tokio::runtime::Handle,
-    /// The last block read, by file.
-    last: Vec<Option<u64>>,
 }
 
 impl Stream {
+    /// `learnt`: what the server knows of the disc's reads, if it learns.
     pub fn open(
         link: Arc<Link>,
         runtime: tokio::runtime::Handle,
         discs: &Path,
         game: &str,
         files: &[RemoteFile],
+        learnt: Option<Learnt>,
     ) -> anyhow::Result<Self> {
         let dir = discs.join(plain(game));
         std::fs::create_dir_all(&dir)?;
         // Used now: the last to go.
         let _ = File::open(&dir).and_then(|d| d.set_modified(SystemTime::now()));
         make_room(discs, &dir, KEPT);
-        Ok(Self {
-            last: vec![None; files.len()],
+        let stream = Self {
             shared: Arc::new(Shared {
                 link,
                 game: game.to_owned(),
@@ -166,33 +257,29 @@ impl Stream {
                     .collect::<anyhow::Result<_>>()?,
                 coming: Mutex::default(),
                 came: Condvar::new(),
+                plan: Mutex::default(),
+                reads: Mutex::new(Reads::new(learnt)),
             }),
             runtime,
-        })
-    }
-
-    /// Asks for the blocks after `block`, those not here nor coming.
-    fn look_ahead(&self, file: usize, block: u64) {
-        let s = &self.shared;
-        let count = lock(&s.files[file]).have.len() as u64;
-        let mut coming = lock(&s.coming);
-        let missing = |b: &u64| !s.has(file, *b) && !coming.contains(&(file, *b));
-        let Some(first) = (block + 1..count.min(block + 1 + AHEAD)).find(missing) else {
-            return;
         };
-        // Half the way there at least, not a block at each read.
-        if first > block + AHEAD / 2 {
-            return;
-        }
-        let n = (first..count.min(first + AHEAD)).take_while(missing).count() as u64;
-        coming.extend((first..first + n).map(|b| (file, b)));
-        drop(coming);
-        let s = s.clone();
-        self.runtime.spawn(async move {
-            if let Err(e) = s.fetch(file, first, n).await {
-                tracing::debug!(error = format!("{e:#}"), "reading ahead failed");
+        let shared = Arc::downgrade(&stream.shared);
+        stream.runtime.spawn(async move {
+            loop {
+                tokio::time::sleep(TELL_EVERY).await;
+                let Some(s) = shared.upgrade() else { return };
+                s.tell().await;
             }
         });
+        stream.look_ahead();
+        Ok(stream)
+    }
+
+    /// Asks for the blocks likely to come next, rather than those expected
+    /// before.
+    fn look_ahead(&self) {
+        let next = lock(&self.shared.reads).plan();
+        lock(&self.shared.plan).queue = next.into();
+        self.shared.pump(&self.runtime);
     }
 
     fn need(&self, file: usize, block: u64) -> anyhow::Result<()> {
@@ -222,10 +309,19 @@ impl Stream {
     }
 }
 
+impl Drop for Stream {
+    /// What is left to tell, on its way while the application runs on.
+    fn drop(&mut self) {
+        let s = self.shared.clone();
+        lock(&s.plan).queue.clear();
+        self.runtime.spawn(async move { s.tell().await });
+    }
+}
+
 impl FileReader for Stream {
-    /// (The player reads whole blocks.)
+    /// (The player reads whole blocks, and keeps the last ones.)
     fn read_at(&mut self, file: usize, offset: u64, buf: &mut [u8]) -> Result<(), ReadError> {
-        if file >= self.last.len() {
+        if file >= self.shared.files.len() {
             return Err(ReadError::Io(format!("no file {file}")));
         }
         if buf.is_empty() {
@@ -233,18 +329,29 @@ impl FileReader for Stream {
         }
         let blocks = offset / CHUNK..=(offset + buf.len() as u64 - 1) / CHUNK;
         for b in blocks {
-            // Read in order: more will follow.
-            if self.last[file].is_some_and(|l| l == b || l + 1 == b) {
-                self.look_ahead(file, b);
-            }
+            let asked = Instant::now();
             self.need(file, b).map_err(|e| ReadError::Io(format!("{e:#}")))?;
-            self.last[file] = Some(b);
+            let waited = asked.elapsed();
+            if waited > Duration::from_millis(1) {
+                tracing::debug!(
+                    ms = waited.as_millis() as u64,
+                    file,
+                    block = b,
+                    "the game waited for the server"
+                );
+            }
+            lock(&self.shared.reads).read(reads::block(file, b));
+            self.look_ahead();
         }
         let mut f = lock(&self.shared.files[file]);
         f.data
             .seek(SeekFrom::Start(offset))
             .and_then(|_| f.data.read_exact(buf))
             .map_err(|e| ReadError::Io(e.to_string()))
+    }
+
+    fn jumped(&mut self, from_start: bool) {
+        lock(&self.shared.reads).jumped(from_start);
     }
 }
 

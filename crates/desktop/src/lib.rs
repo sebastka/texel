@@ -10,6 +10,7 @@ mod about;
 mod library;
 mod peers;
 mod play;
+mod reads;
 mod room;
 mod saves;
 mod server;

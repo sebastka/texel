@@ -1,8 +1,9 @@
 //! What games read of their discs, learnt from earlier plays: which block
 //! comes after which. Far from the server, a block read only once the game
-//! wants it stops the game for a round trip; players' browsers fetch the
-//! ones that will likely follow ahead of time (`disc-reader.ts`), and tell
-//! which did. Kept per game and version of its files, without who played.
+//! wants it stops the game for a round trip; players' browsers and desktop
+//! apps fetch the ones that will likely follow ahead of time
+//! (`disc-reader.ts`, the desktop's `reads.rs`), and tell which did. Kept
+//! per game and version of its files, without who played.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -28,7 +29,7 @@ type Block = u32;
 const FILE_SHIFT: u32 = 20;
 /// What the first block read comes after: the disc put in.
 const START: Block = u32::MAX;
-/// Pairs taken at once, at most (browsers tell every 20 s: far fewer).
+/// Pairs taken at once, at most (players tell every 20 s: far fewer).
 const MAX_PAIRS: usize = 2000;
 /// Pairs kept of a game: past it, those seen once go. A whole DVD read in
 /// order is 34,000.
