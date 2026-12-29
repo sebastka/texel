@@ -94,7 +94,12 @@ let
         postConfigure = "zstd -dc ${dependencies}/target.tar.zst | tar -x";
         # Its own TLS library, inside: a static library carries none along.
         preBuild = "unset AWS_LC_SYS_USE_SYSTEM";
-        preCheck = "unset AWS_LC_SYS_USE_SYSTEM";
+        # The tests are not optimised across crates, as what is installed is:
+        # linking them took longer than all the rest.
+        preCheck = ''
+          unset AWS_LC_SYS_USE_SYSTEM
+          export CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+        '';
         buildInputs = [ sdl3 ];
         # The HTTP client wants certificates, even in tests that use none.
         nativeCheckInputs = [ cacert ];
