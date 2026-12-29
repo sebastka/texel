@@ -2323,3 +2323,9 @@ CI publishes the desktop app already built, for x86_64 and aarch64: what `nix bu
 - **The dependencies are compiled apart** (`dependencies` in `nix/desktop.nix`: the library's derivation with empty crates), and CI keeps the result until a manifest, Cargo.lock, the toolchain or nixpkgs changes. The library then compiles only our crates, twice (built, tested). Only what is installed is optimised across crates, not the tests. On four cores: 295 s before, 177 with the dependencies kept, 55 with the lighter tests too.
 - **Only master saves caches**, of GitHub's 10 GB: a pull request's could only be read by itself. The checks' builds are without debugging information, to keep less.
 - **Both architectures are built and tested for every change**, each on its own kind of machine. Games go the same way on both: four PlayStation 2 games run two seconds from a state, compiled, gave the same hashes of the machine on x86-64 and on (emulated) ARM.
+
+## D260. The website points to the desktop app; the app says its commit
+
+- **The footer** names the desktop app to browsers on Linux, x86-64 or ARM64, and links to the `edge` release's page, which has both architectures and how to install them: a closure alone, downloaded, would be of no use. Other systems see nothing until there is an app for them. Chromium's user agent says x86_64 on any Linux, so its client hints (`userAgentData`) are asked; Firefox's user agent is believed. Android and ChromeOS, which call themselves Linux, are left out.
+- **The About page** shows "0.1.0 (1e48ee7)", and says when the build had local changes. The flake gives the commit to the package's C++ part alone: a new commit does not build the emulators again. Built by hand, CMake asks git, again after each commit.
+- **Downloaded discs** (D240) are listed one by one on the account page: the game, how much of its disc is there, since when. One in use in another tab cannot be removed, and says so.

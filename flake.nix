@@ -36,6 +36,7 @@
       packages = forAllSystems (pkgs: {
         texel-desktop = pkgs.callPackage ./nix/desktop.nix {
           rustToolchain = pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
+          commit = self.shortRev or self.dirtyShortRev or "";
         };
       });
 

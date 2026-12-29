@@ -36,6 +36,6 @@ if(TARGET texel_cargo)
     add_dependencies(texel-desktop texel_cargo)
 endif()
 
-target_compile_definitions(texel-desktop PRIVATE TEXEL_VERSION="${PROJECT_VERSION}")
+target_compile_definitions(texel-desktop PRIVATE TEXEL_VERSION="${PROJECT_VERSION}" TEXEL_COMMIT="${TEXEL_BUILD}")
 
 install(TARGETS texel-desktop ${KDE_INSTALL_TARGETS_DEFAULT_ARGS})

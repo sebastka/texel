@@ -17,6 +17,21 @@
 
 using namespace Qt::StringLiterals;
 
+/// The version, and the commit it was built from.
+static QString version()
+{
+    QString commit = QStringLiteral(TEXEL_COMMIT);
+    if (commit.isEmpty()) {
+        return QStringLiteral(TEXEL_VERSION);
+    }
+    const bool changed = commit.endsWith("-dirty"_L1);
+    if (changed) {
+        commit.chop(6);
+        return i18nc("version (commit)", "%1 (%2, with local changes)", QStringLiteral(TEXEL_VERSION), commit);
+    }
+    return i18nc("version (commit)", "%1 (%2)", QStringLiteral(TEXEL_VERSION), commit);
+}
+
 int main(int argc, char *argv[])
 {
     KIconTheme::initTheme();
@@ -28,7 +43,7 @@ int main(int argc, char *argv[])
 
     KAboutData about(u"texel"_s,
                      u"Texel"_s,
-                     QStringLiteral(TEXEL_VERSION),
+                     version(),
                      i18n("Play your PlayStation and PlayStation 2 games"),
                      KAboutLicense::MIT,
                      i18n("© 2026 Sebastian Karlsen"));

@@ -7,6 +7,18 @@ if(NOT TEXEL_VERSION)
 endif()
 project(texel-desktop VERSION ${TEXEL_VERSION} LANGUAGES CXX)
 
+# The commit built, for the About page: given (packages), or git's, looked
+# at again after each commit.
+set(TEXEL_COMMIT "" CACHE STRING "The commit built, when git cannot tell (packages)")
+set(TEXEL_BUILD "${TEXEL_COMMIT}")
+if(NOT TEXEL_BUILD)
+    execute_process(COMMAND git describe --always --dirty --abbrev=7 --exclude=*
+        WORKING_DIRECTORY ${TEXEL_ROOT} OUTPUT_VARIABLE TEXEL_BUILD OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+    if(EXISTS ${TEXEL_ROOT}/.git/logs/HEAD)
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${TEXEL_ROOT}/.git/logs/HEAD)
+    endif()
+endif()
+
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(QT_MIN_VERSION 6.10)

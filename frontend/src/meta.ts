@@ -1,7 +1,7 @@
 // Turning metadata into words: tags, languages, regions, BIOS descriptions
 // and what verification means.
 
-import { gameRegion, type Bios, type Game, type GameDetail } from "./api";
+import { gameRegion, type Bios, type Console, type Game, type GameDetail } from "./api";
 
 const LANGUAGES: Record<string, string> = {
   En: "English",
@@ -36,6 +36,11 @@ const REGION_NAMES: Record<Bios["region"], string> = {
   "NTSC-Asia": "Asia (NTSC)",
   "NTSC-China": "China (NTSC)",
 };
+
+export const CONSOLES: { id: Console; name: string }[] = [
+  { id: "ps1", name: "PlayStation" },
+  { id: "ps2", name: "PlayStation 2" },
+];
 
 /** Notes on Redump tags other than regions and languages. */
 const TAG_NOTES: Record<string, string> = {

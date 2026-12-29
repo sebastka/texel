@@ -79,22 +79,37 @@ export async function removeDiscs(gameId?: string) {
   }
 }
 
-/** The games kept, and the space they take. */
-export async function keptDiscs(): Promise<{ games: number; bytes: number }> {
-  let games = 0;
-  let bytes = 0;
-  const walk = async (dir: FileSystemDirectoryHandle) => {
+/** What is kept of a game's disc. */
+export interface KeptDisc {
+  gameId: string;
+  bytes: number;
+  /** When its last part was written (milliseconds since 1970). */
+  at: number;
+}
+
+/** The games kept, the largest first. */
+export async function keptDiscs(): Promise<KeptDisc[]> {
+  const discs: KeptDisc[] = [];
+  const walk = async (dir: FileSystemDirectoryHandle, disc: KeptDisc) => {
     for await (const entry of dir.values()) {
-      if (entry.kind === "directory") await walk(entry as FileSystemDirectoryHandle);
-      else bytes += (await (entry as FileSystemFileHandle).getFile()).size;
+      if (entry.kind === "directory") await walk(entry as FileSystemDirectoryHandle, disc);
+      else {
+        const file = await (entry as FileSystemFileHandle).getFile();
+        disc.bytes += file.size;
+        disc.at = Math.max(disc.at, file.lastModified);
+      }
     }
   };
   try {
     const all = await (await navigator.storage.getDirectory()).getDirectoryHandle(FOLDER);
-    for await (const _ of all.keys()) games++;
-    await walk(all);
+    for await (const [gameId, dir] of all.entries()) {
+      const disc = { gameId, bytes: 0, at: 0 };
+      discs.push(disc);
+      // (One being removed in another tab: what was seen of it.)
+      await walk(dir as FileSystemDirectoryHandle, disc).catch(() => undefined);
+    }
   } catch {
     // None, or no such storage here (private windows).
   }
-  return { games, bytes };
+  return discs.sort((a, b) => b.bytes - a.bytes);
 }

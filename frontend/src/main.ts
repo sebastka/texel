@@ -10,6 +10,7 @@ import { renderCards } from "./cards";
 import { codesPanel } from "./codes";
 import type { CodeSet } from "./protocol";
 import {
+  CONSOLES,
   REDUMP_EXPLAINED,
   VERIFY_LABELS,
   biosDate,
@@ -306,11 +307,6 @@ function external(href: string, text: string) {
 
 /** The console tab last shown, for the header's links. */
 let shownConsole: Console = "ps1";
-
-const CONSOLES: { id: Console; name: string }[] = [
-  { id: "ps1", name: "PlayStation" },
-  { id: "ps2", name: "PlayStation 2" },
-];
 
 const parseConsole = (s: string | undefined): Console => (s === "ps1" || s === "ps2" ? s : shownConsole);
 

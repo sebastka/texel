@@ -14,6 +14,8 @@
   cacert,
   zstd,
   kdePackages,
+  # The commit built, for its About page ("-dirty": with changes).
+  commit ? "",
 }:
 
 let
@@ -157,6 +159,7 @@ stdenv.mkDerivation {
   cmakeFlags = [
     (lib.cmakeFeature "TEXEL_LIBRARY" "${library}/lib/libtexel_app.a")
     (lib.cmakeFeature "TEXEL_VERSION" version)
+    (lib.cmakeFeature "TEXEL_COMMIT" commit)
   ];
   # wgpu loads the Vulkan loader at run time: the drivers come from the
   # system (hardware.graphics).

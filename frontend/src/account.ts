@@ -8,8 +8,9 @@ import { h } from "./dom";
 import type { Shell } from "./main";
 import { routeNames, type RouteResult, testConnections, verdict } from "./connection-test";
 import { recordTest } from "./diagnostics";
-import { keptDiscs, removeDiscs } from "./disc-store";
+import { type KeptDisc, keptDiscs, removeDiscs } from "./disc-store";
 import { sizeText } from "./local-disc";
+import { CONSOLES, shownTitle } from "./meta";
 import { setWebgpuAllowed, webgpuAllowed } from "./player";
 import { applyTheme, THEMES, themeOf } from "./theme";
 
@@ -289,7 +290,7 @@ export function renderAccount(shell: Shell) {
       h("dd", {}, me.oidc ? "the sign-in provider" : (me.email ?? "an e-mail address")),
     ),
   ];
-  parts.push(appearance(shell, error), browserSettings(), connectionTest());
+  parts.push(appearance(shell, error), browserSettings(shell), connectionTest());
   if (me.oidc) {
     parts.push(h("p.muted", {}, "Your name and password are your sign-in provider's: change them there."));
   } else {
@@ -384,7 +385,7 @@ function appearance(shell: Shell, error: { show: (text: string) => void }): Node
 }
 
 /** Settings of this browser (kept in it: they depend on the device). */
-function browserSettings(): Node {
+function browserSettings(shell: Shell): Node {
   const has = "gpu" in navigator;
   const box = h("input.switch", {
     type: "checkbox",
@@ -399,11 +400,15 @@ function browserSettings(): Node {
   // The discs downloaded in the player, for their games.
   const kept = h("span.muted.small", {}, "…");
   const remove = h("button.ghost", { hidden: true }, "Remove all") as HTMLButtonElement;
+  const list = h("div.admin-features.kept-discs", { hidden: true });
   const showKept = async () => {
-    const { games, bytes } = await keptDiscs();
-    remove.hidden = games === 0;
-    kept.textContent = games
-      ? `${games === 1 ? "One disc" : `${games} discs`} kept in this browser: ${sizeText(bytes)}.`
+    const [discs, space] = await Promise.all([keptDiscs(), navigator.storage?.estimate?.().catch(() => null)]);
+    const bytes = discs.reduce((sum, d) => sum + d.bytes, 0);
+    const free = space?.quota !== undefined ? ` It allows ${sizeText(Math.max(0, space.quota - (space.usage ?? 0)))} more.` : "";
+    remove.hidden = list.hidden = discs.length === 0;
+    list.replaceChildren(...discs.map((d) => keptDisc(shell, d, showKept)));
+    kept.textContent = discs.length
+      ? `${discs.length === 1 ? "One disc" : `${discs.length} discs`} kept in this browser: ${sizeText(bytes)}.${free}`
       : "None. While playing, the Download disc button keeps a game's whole disc in this browser, so that it never waits for the server.";
   };
   remove.onclick = () => {
@@ -422,7 +427,39 @@ function browserSettings(): Node {
       {},
       h("label.admin-feature", {}, h("span.admin-feature-text", {}, h("strong", {}, "Draw with WebGPU"), h("span.muted.small", {}, about)), box),
       h("div.admin-feature", {}, h("span.admin-feature-text", {}, h("strong", {}, "Downloaded discs"), kept), remove),
+      list,
     ),
+  );
+}
+
+/** A downloaded disc: its game, how much of it is here, since when, and a
+ * button to remove it; `changed` once it is. */
+function keptDisc(shell: Shell, disc: KeptDisc, changed: () => Promise<void>): Node {
+  const game = shell.games().find((g) => g.id === disc.gameId);
+  const name = game ? `${shownTitle(game.title)}${game.discs.length && game.disc ? ` (disc ${game.disc})` : ""}` : "A game no longer in the library";
+  const whole = !!game && disc.bytes >= game.size;
+  const about = [
+    game && CONSOLES.find((c) => c.id === game.console)?.name,
+    !game ? sizeText(disc.bytes) : whole ? `whole disc, ${sizeText(game.size)}` : `${sizeText(disc.bytes)} of ${sizeText(game.size)}: the rest comes when you play it`,
+    disc.at > 0 && `downloaded ${new Date(disc.at).toLocaleDateString(undefined, { dateStyle: "medium" })}`,
+  ].filter(Boolean);
+  const line = h("span.muted.small", { role: "status" }, about.join(" · "));
+  const remove = h("button.ghost", { "aria-label": `Remove ${name}` }, "Remove") as HTMLButtonElement;
+  remove.onclick = () => {
+    if (!confirm(`Remove ${game ? `the downloaded disc of ${name}` : "this disc"} from this browser?${game ? " The game stays on the server." : ""}`)) return;
+    remove.disabled = true;
+    void removeDiscs(disc.gameId)
+      .then(changed)
+      .catch(() => {
+        line.textContent = "It could not be removed: the game may be running in another tab.";
+        remove.disabled = false;
+      });
+  };
+  return h(
+    "div.admin-feature",
+    {},
+    h("span.admin-feature-text", {}, game ? h("a", { href: `#/game/${encodeURIComponent(game.id)}` }, name) : h("strong", {}, name), line),
+    remove,
   );
 }
 
