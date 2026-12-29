@@ -4,6 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde::Serialize;
 use texel_library::artwork::{self, ImageKind};
@@ -13,6 +14,7 @@ use texel_library::details::Details;
 use texel_library::names::{self, DiscGroup, Identity};
 use texel_library::overrides::Overrides;
 use texel_library::scan::{self, Bios, Console, Firmware, Game, Library, Root};
+use texel_library::seen::Seen;
 use texel_library::words::{self, BiosFacts, Dump, Tags};
 use texel_library::{codes, openbios};
 
@@ -218,6 +220,20 @@ impl Entry {
         {
             self.about = about(Some(d));
             self.details = Some(d.clone());
+        }
+    }
+
+    /// A console without a disc: its memory cards are chosen as a game's.
+    pub fn console(console: Console) -> Self {
+        Self {
+            title: console.name().to_owned(),
+            ..Self::of_room(
+                console,
+                match console {
+                    Console::Ps1 => "console-ps1",
+                    Console::Ps2 => "console-ps2",
+                },
+            )
         }
     }
 
@@ -508,6 +524,10 @@ impl Known {
         self.remote.bioses.iter().any(|b| b.id == id)
     }
 
+    pub fn bios(&self, id: &str) -> Option<&BiosEntry> {
+        self.bioses.iter().find(|b| b.id == id)
+    }
+
     pub fn entries(&self) -> &[Entry] {
         &self.entries
     }
@@ -523,12 +543,12 @@ impl Known {
             console: b.console,
             version: b.version.clone(),
             date: b.date.clone(),
-            region: b.region.to_owned(),
+            region: b.region.to_string(),
             // (No list of checksums can vouch for one built from source.)
             verified: (loaded && !b.open_source()).then_some(model.is_some()),
             verified_by: model.as_ref().map(|(_, by)| (*by).to_owned()),
             model: model.map(|(m, _)| m),
-            variant: b.variant.map(str::to_owned),
+            variant: b.variant.as_deref().map(str::to_owned),
             file: b.file.clone(),
             sha1: b.sha1.clone(),
             commit: b.commit.clone(),
@@ -658,17 +678,19 @@ impl App {
     pub fn rescan(self: &Arc<Self>) {
         let app = self.clone();
         self.runtime.spawn(async move {
-            app.tell(Event::Scanning { on: true });
+            app.scanning(true, (0, 0));
             let catalog = app.catalog();
             let dats = Arc::new(dat::load(&catalog.dat_dir()).await);
-            // What is here at once, then with the server's.
-            let mut remote = Arc::new(Remote::default());
+            // What is here at once (what was downloaded of the server's
+            // too), then with the server's.
+            let mut remote = Arc::new(app.kept_remote().unwrap_or_default());
             app.scan_with(dats.clone(), remote.clone()).await;
             app.fetch_details();
             if let Some(r) = app.list_remote().await {
                 remote = Arc::new(r);
                 app.scan_with(dats, remote.clone()).await;
                 app.fetch_details();
+                app.resume_downloads();
             }
             if catalog.online {
                 let mut changed = dat::refresh(&catalog.http, &catalog.dat_dir(), false).await;
@@ -680,15 +702,21 @@ impl App {
                     app.fetch_details();
                 }
             }
-            app.tell(Event::Scanning { on: false });
+            app.scanning(false, (0, 0));
         });
+    }
+
+    fn scanning(&self, on: bool, (read, all): (usize, usize)) {
+        self.tell(Event::Scanning { on, read, all });
     }
 
     async fn scan_with(self: &Arc<Self>, dats: Arc<AllDats>, remote: Arc<Remote>) {
         let catalog = self.catalog();
         let settings = self.settings();
         let hashes = lock(&self.checks).hashes.clone();
-        let known = tokio::task::spawn_blocking(move || {
+        let seen = Arc::new(Seen::load(&catalog.cache.join("seen.json")));
+        let watched = seen.clone();
+        let mut known = tokio::task::spawn_blocking(move || {
             let open = catalog.cache.join("openbios");
             // Any directory may hold both consoles' games.
             let roots = [(Console::Ps1, "ps1"), (Console::Ps2, "ps2")].map(|(console, sub)| {
@@ -703,7 +731,7 @@ impl App {
                     games: settings.games.clone(),
                 }
             });
-            let mut library = scan::scan(&roots, &catalog.cache.join("zip-index"), &dats);
+            let mut library = scan::scan(&roots, &catalog.cache.join("zip-index"), &dats, &seen);
             library.games.retain(|g| !g.other_console);
             // Unreadable by either: listed once.
             let mut seen = HashSet::new();
@@ -713,8 +741,14 @@ impl App {
             });
             let codes = Arc::new(CodeDb::load(&catalog));
             Known::new(Arc::new(library), dats, codes, remote, &hashes)
-        })
-        .await;
+        });
+        // (A look at what was seen before takes a moment: nothing to say.)
+        let known = loop {
+            match tokio::time::timeout(Duration::from_secs(1), &mut known).await {
+                Ok(k) => break k,
+                Err(_) => self.scanning(true, watched.progress()),
+            }
+        };
         match known {
             Ok(k) => {
                 self.read_details(&k).await;
@@ -914,7 +948,7 @@ mod tests {
             s.online = false;
             s.games.push(dir.path().to_owned());
         });
-        while !matches!(from.recv().unwrap(), Event::Scanning { on: false }) {}
+        while !matches!(from.recv().unwrap(), Event::Scanning { on: false, .. }) {}
         let games = app.games();
         assert_eq!(games.len(), 1, "{games:?}");
         assert_eq!(games[0].title, "Some Game");

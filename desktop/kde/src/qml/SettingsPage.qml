@@ -12,12 +12,23 @@ FormCard.FormCardPage {
 
     property var settings: ({games: [], bioses: []})
     property var server: ({})
+    property var downloads: []
 
     title: i18nc("@title", "Settings")
 
     function refresh(): void {
         settings = Backend.call("settings") ?? settings;
         server = Backend.call("server") ?? {};
+        downloads = Backend.call("downloads") ?? [];
+    }
+    function removeDownloads(ids: var): void {
+        for (const id of ids) {
+            Backend.ask("removeDownload", {id: id}, (ok, error) => {
+                if (error) {
+                    applicationWindow().showPassiveNotification(error, "long");
+                }
+            });
+        }
     }
     function change(settings: var): void {
         Backend.call("change", {settings: settings});
@@ -42,6 +53,13 @@ FormCard.FormCardPage {
         function onEvent(name: string, data: var): void {
             if (name === "server") {
                 page.server = Backend.call("server") ?? {};
+            } else if (name === "download") {
+                const now = page.downloads.findIndex(d => d.id === data.id);
+                if (now >= 0 && data.now) {
+                    page.downloads = page.downloads.map((d, i) => i === now ? data.now : d);
+                } else {
+                    page.downloads = Backend.call("downloads") ?? [];
+                }
             }
         }
     }
@@ -135,6 +153,48 @@ FormCard.FormCardPage {
             text: i18nc("@action:button", "Sign Out")
             icon.name: "system-log-out-symbolic"
             onClicked: Backend.call("disconnect")
+        }
+    }
+
+    FormCard.FormHeader {
+        visible: downloaded.visible
+        title: i18nc("@title:group", "Downloaded Games")
+    }
+    FormCard.FormCard {
+        id: downloaded
+        visible: page.downloads.length > 0
+        Repeater {
+            // (By number: the buttons stay, with the keyboard, as it goes on.)
+            model: page.downloads.length
+            delegate: DownloadCard {
+                required property int index
+                download: page.downloads[index] ?? null
+                named: true
+                onWanted: Backend.call("download", {id: download.id})
+                onStopped: Backend.call("stopDownload", {id: download.id})
+                onRemoved: page.removeDownloads([download.id])
+            }
+        }
+        FormCard.FormButtonDelegate {
+            text: i18nc("@action:button", "Remove All…")
+            description: i18nc("%1: a size", "%1 on this computer", Backend.size(page.downloads.reduce((n, d) => n + d.have, 0)))
+            icon.name: "edit-delete-symbolic"
+            trailingLogo.visible: false
+            onClicked: removeAll.open()
+        }
+    }
+    Kirigami.PromptDialog {
+        id: removeAll
+        title: i18nc("@title:window", "Remove the Downloaded Games")
+        subtitle: i18n("They stay on the server, and can be downloaded again. Your saves are not touched.")
+        standardButtons: Kirigami.Dialog.Cancel
+        customFooterActions: Kirigami.Action {
+            text: i18nc("@action:button", "Remove All")
+            icon.name: "edit-delete-symbolic"
+            onTriggered: {
+                removeAll.close();
+                page.removeDownloads(page.downloads.map(d => d.id));
+            }
         }
     }
 

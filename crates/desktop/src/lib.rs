@@ -7,7 +7,9 @@
 //! takes time ends with an `Event`, from other threads.
 
 mod about;
+mod diagnostics;
 mod library;
+mod offline;
 mod peers;
 mod play;
 mod reads;
@@ -27,6 +29,7 @@ pub use texel_player as player;
 
 pub use about::{About, Checking, Source};
 pub use library::{BiosEntry, Code, CodeList, Entry, FirmwareEntry, shown_title};
+pub use offline::{Download, DownloadStage};
 pub use peers::{PeerState, PeerStatus};
 pub use play::{Options, Playing};
 pub use room::RoomStatus;
@@ -43,8 +46,9 @@ pub const SLOTS: u8 = 4;
 pub enum Event {
     /// The library was looked through: its lists are new.
     Library,
-    /// It is being looked through (or no longer).
-    Scanning { on: bool },
+    /// It is being looked through (or no longer); while discs are read for
+    /// the first time: how many were, of how many.
+    Scanning { on: bool, read: usize, all: usize },
     /// A game's cover was found.
     Cover { id: String, path: PathBuf },
     /// More is known of a game (`App::game`).
@@ -62,6 +66,10 @@ pub enum Event {
     Server,
     /// A game's zipped disc was read, and can be played.
     Prepared { id: String, error: Option<String> },
+    /// How a game's download goes (none: removed).
+    Download { id: String, now: Option<Download> },
+    /// How games run is told to the server, or no longer.
+    Recorded { on: bool },
     /// Something of the room changed (`App::room_status`).
     Room,
     /// The room's host started a game, which this member is to follow
@@ -134,6 +142,13 @@ pub struct App {
     sending: tokio::sync::Mutex<()>,
     /// Held while a zipped disc is read for the first time.
     zips: Mutex<()>,
+    /// The server's discs open now, and those being downloaded.
+    discs: stream::Discs,
+    downloads: Mutex<offline::Queue>,
+    /// The server's cards whose saves go to another one, made when both
+    /// were changed (`server::App::send_cards`).
+    moved: Mutex<std::collections::HashMap<String, String>>,
+    recording: Mutex<diagnostics::Recording>,
     runtime: Background,
     tell: Box<dyn Fn(Event) + Send + Sync>,
 }
@@ -177,6 +192,10 @@ impl App {
             running: Mutex::default(),
             sending: tokio::sync::Mutex::default(),
             zips: Mutex::default(),
+            discs: Mutex::default(),
+            downloads: Mutex::default(),
+            moved: Mutex::default(),
+            recording: Mutex::default(),
             runtime: Background(Some(runtime)),
             tell: Box::new(tell),
         });
@@ -224,6 +243,7 @@ impl App {
 
     fn problem(&self, text: String) {
         tracing::warn!("{text}");
+        self.record_log("warning", "app", &text);
         self.tell(Event::Problem { text });
     }
 }

@@ -21,6 +21,10 @@ class Backend : public QObject
     Q_PROPERTY(GameModel *games READ games CONSTANT)
     /// The library's directories are being looked through.
     Q_PROPERTY(bool scanning READ scanning NOTIFY scanningChanged)
+    /// Discs read for the first time meanwhile: {read, all}.
+    Q_PROPERTY(QVariantMap reading READ reading NOTIFY scanningChanged)
+    /// How games run is told to the server's administrator.
+    Q_PROPERTY(bool recorded READ recorded NOTIFY recordedChanged)
     /// The room this is in; empty when in none.
     Q_PROPERTY(QVariantMap room READ room NOTIFY roomChanged)
     /// The dumps being checked: {id, done, total, left}; empty: none.
@@ -36,6 +40,8 @@ public:
 
     GameModel *games() { return &m_games; }
     bool scanning() const { return m_scanning; }
+    QVariantMap reading() const { return m_reading; }
+    bool recorded() const { return m_recorded; }
     QVariantMap room() const { return m_room; }
     QVariantMap checking() const { return m_checking; }
     QString failure() const { return m_failure; }
@@ -68,6 +74,7 @@ Q_SIGNALS:
     void event(const QString &name, const QVariantMap &data);
     void problem(const QString &text);
     void scanningChanged();
+    void recordedChanged();
     void roomChanged();
     void checkingChanged();
 
@@ -80,6 +87,8 @@ private:
     QString m_failure;
     GameModel m_games;
     bool m_scanning = false;
+    QVariantMap m_reading;
+    bool m_recorded = false;
     QVariantMap m_room;
     QVariantMap m_checking;
     /// One at a time, in order.

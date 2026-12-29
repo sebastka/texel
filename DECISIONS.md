@@ -2399,3 +2399,31 @@ Many games have no cover, title screen or screenshot, and a page asks for a scre
 - **204 No Content**, for the library's games and for discs on the player's computer, an unknown serial included. An `<img>` fails on it as on a 404, so the website shows its own fallback, with nothing red in the browser's console. A placeholder picture would have been taken for the real one. A list of which pictures exist would mean looking them all up beforehand.
 - **What does not exist at all is still a 404**: a game's id that is not in the library, a kind of picture there is not.
 - **The desktop app keeps only pictures** (PNG): before, it kept whatever a successful answer held. Versions older than this one keep the empty answer; the next version ignores those files, and asks again.
+
+## D268. What each file was found to be is remembered between starts
+
+The library read every disc's headers again at each start: minutes on a network share.
+
+- **`seen.json` in the cache** (`crates/library/src/seen.rs`), for the server and the desktop app: what each file was found to be, by path, with its size and date. A file is read again when either changes. It is saved every 10 s during a long look, so that one interrupted goes on from there.
+- **Measured** on 226 games on a network share: 272 s the first time, 12 ms the second.
+- **The app counts** the files read and those to read while it looks.
+
+## D269. The desktop app downloads the server's games, and plays them without the server
+
+- **A disc is whole or it is not listed.** The blocks are those a played game keeps; a download asks for the missing ones, one disc at a time, and gives way to a game being played. With them come what the game needs: its BIOS, cheat codes, cover and the server's memory cards it is played with. Downloaded discs do not count in the 40 GB kept for the others, and stay until removed.
+- **While the server does not answer**, only the games downloaded whole are listed, from the server's last answers. Signing out forgets those lists.
+- **A server's memory card written meanwhile** is sent when the server is back. If the card changed there too, neither is lost: the server's stays as it is, and this computer's becomes a new card, "NAME (computer)". Merging them was the other idea: two saves of one name cannot be merged, and a wrong guess loses hours of play.
+- **The server's save states** are not there without it.
+
+## D270. The desktop app starts the console alone, and sends diagnostics
+
+- **"Start the Console…"** on the BIOS page, as on the website, with a choice of memory cards that is remembered for each console. Not while in a room.
+- **Diagnostics**, when the server's administrator turned them on: rooms, and the server's games played alone, with the website's kinds of entries, so that the Diagnostics tab shows both side by side. "Report a Problem…" is in the pause menu while something is recorded. A game that is only on this computer is never recorded. The app does not measure the time of each frame.
+
+## D271. A server's game has the memory cards it had on the website
+
+The app put its own first card in every game's first slot. A game saved on the website seemed to have lost its saves, though the Memory Cards page listed them.
+
+- **In order**: the cards chosen in the app for this game; the app's first card, if it has saves of this game; the cards the game was last played with on the server; the app's first card. The second is for those who already saved in the app: their saves do not disappear in turn.
+- **Saves of a game** are told by its serial, which their names carry. A game that names them otherwise gets the server's cards.
+- **The other way too**: a game played in the app with the server's cards has them next time on the website.

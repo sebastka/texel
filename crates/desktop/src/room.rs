@@ -25,6 +25,7 @@ use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
 
+use crate::diagnostics::SUM_EVERY;
 use crate::peers::{Hooks, PeerStatus, Peers};
 use crate::server::Link;
 use crate::{App, Event, lock};
@@ -307,12 +308,20 @@ struct After {
     /// About one of them, from a member.
     rtc: Option<(u8, Value)>,
     ice: Option<Value>,
+    /// The key of what is recorded here.
+    recorded: Option<String>,
     end: Option<String>,
 }
 
 impl Room {
     fn send(&self, v: &Value) {
         let _ = self.to.send(Do::Send(Message::text(v.to_string())));
+    }
+
+    fn record(&self, kind: &'static str, data: Value) {
+        if let Some(app) = self.app.upgrade() {
+            app.record(kind, data);
+        }
     }
 
     fn changed(&self) {
@@ -354,7 +363,7 @@ impl Room {
         }
         let peers = peers.get_or_insert_with(|| {
             let signals = Arc::downgrade(self);
-            let (receives, changes) = (signals.clone(), signals.clone());
+            let (receives, changes, records) = (signals.clone(), signals.clone(), signals.clone());
             let hooks = Hooks {
                 signal: Box::new(move |v| {
                     if let Some(r) = signals.upgrade() {
@@ -364,6 +373,11 @@ impl Room {
                 receive: Box::new(move |data| {
                     if let Some(r) = receives.upgrade() {
                         lock(&r.inner).tell_game(In::Binary(data, Instant::now()));
+                    }
+                }),
+                record: Box::new(move |kind, data| {
+                    if let Some(r) = records.upgrade() {
+                        r.record(kind, data);
                     }
                 }),
                 changed: Box::new(move || {
@@ -405,7 +419,13 @@ impl Room {
     fn join(self: &Arc<Self>, inner: &Inner, line: &Line) {
         let room = self.clone();
         line.join(inner.seats(), move |o| match o {
-            Out::Text(v) => room.send(&v),
+            Out::Text(v) => {
+                if v["type"] == "resync" {
+                    let kind = if v["reason"] == "drift" { "desync" } else { "behind" };
+                    room.record(kind, json!({"asked": v["to"]}));
+                }
+                room.send(&v);
+            }
             Out::Binary(b) => {
                 let _ = room.to.send(Do::Send(Message::binary(b)));
             }
@@ -431,6 +451,10 @@ impl Room {
             if status.stage != Stage::Ended {
                 inner.status.ports.clone_from(&status.ports);
                 inner.assigned = status.assigned;
+            }
+            if let Some(app) = self.app.upgrade() {
+                let me = inner.status.members.iter().find(|m| m.id == inner.status.me);
+                app.record_net(&status, me.and_then(|m| m.rtt));
             }
             inner.status.game = Some(status);
         }
@@ -544,7 +568,8 @@ impl Room {
                 s.ports = [vec![s.host], Vec::new()];
                 inner.epoch = msg["epoch"].as_u64().unwrap_or(0) as u32;
                 inner.playing = game();
-                if msg["diagnostics"].is_string() {
+                if let Some(key) = msg["diagnostics"].as_str() {
+                    after.recorded = Some(key.to_owned());
                     inner.notice(
                         "The server's administrator has it record how well games run in rooms: speed, connections \
                          (addresses shortened). Not the chat, nor any login. Kept 14 days."
@@ -726,6 +751,7 @@ impl Room {
                     opened = Some(Instant::now());
                     *lock(&self.datagrams) = Some(c.clone());
                     show(Way::On);
+                    self.record("datagrams-open", json!({"failures": failures}));
                     while let Ok(d) = c.receive_datagram().await {
                         lock(&self.inner).tell_game(In::Binary(d.payload().to_vec(), Instant::now()));
                     }
@@ -747,6 +773,10 @@ impl Room {
             if opened.is_some_and(|t| t.elapsed() >= DATAGRAMS_LASTED) {
                 failures = 0;
             }
+            // (The first of a row is told, not each try after it.)
+            if failures == 0 {
+                self.record("datagrams-failed", json!({"opened": opened.is_some()}));
+            }
             let wait = DATAGRAMS_AFTER[failures.min(DATAGRAMS_AFTER.len() - 1)];
             failures += 1;
             tokio::time::sleep(Duration::from_secs(wait)).await;
@@ -762,6 +792,25 @@ impl Room {
         Ok(Endpoint::client(config)?
             .connect(format!("https://{host}:{port}{path}"))
             .await?)
+    }
+
+    /// Recorded: the connection as it is.
+    fn sum_up(&self) {
+        let direct: Vec<Value> = lock(&self.peers).as_ref().map_or_else(Vec::new, |p| {
+            let each = p.status().into_iter();
+            each.map(|(to, s)| json!({"to": to, "state": s.state})).collect()
+        });
+        let data = {
+            let inner = lock(&self.inner);
+            let me = inner.status.members.iter().find(|m| m.id == inner.status.me);
+            json!({
+                "rtt": me.and_then(|m| m.rtt).map(f64::round),
+                "rttWorst": inner.rtts.iter().copied().reduce(f64::max).map(f64::round),
+                "datagrams": inner.status.datagrams_way,
+                "direct": direct,
+            })
+        };
+        self.record("connection", data);
     }
 
     fn close_datagrams(&self) {
@@ -786,7 +835,12 @@ impl Room {
         let room = self.clone();
         let pings = tokio::spawn(async move {
             let mut even = false;
+            let mut summed = Instant::now();
             loop {
+                if summed.elapsed() >= SUM_EVERY {
+                    summed = Instant::now();
+                    room.sum_up();
+                }
                 room.send(&json!({"type": "ping", "t": now_ms()}));
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 let mine = {
@@ -814,7 +868,10 @@ impl Room {
             match msg {
                 Some(Ok(Message::Text(t))) => {
                     let quiet = t.starts_with(r#"{"t":"#) || t.contains(r#""type":"pong""#);
-                    let after = self.text(&t);
+                    let mut after = self.text(&t);
+                    if let (Some(key), Some(app)) = (after.recorded.take(), self.app.upgrade()) {
+                        app.record_room(Some((self.link.clone(), key)));
+                    }
                     for v in &after.send {
                         self.send(v);
                     }
@@ -860,7 +917,15 @@ impl Room {
                 Some(Ok(Message::Close(_)) | Err(_)) | None if self.leaving.load(Ordering::Relaxed) => {
                     break String::new();
                 }
-                Some(Ok(Message::Close(_)) | Err(_)) | None => break "The connection to the room was lost.".into(),
+                gone @ (Some(Ok(Message::Close(_)) | Err(_)) | None) => {
+                    let (code, reason) = match gone {
+                        Some(Ok(Message::Close(Some(f)))) => (Some(u16::from(f.code)), f.reason.to_string()),
+                        Some(Err(e)) => (None, e.to_string()),
+                        _ => (None, String::new()),
+                    };
+                    self.record("room-lost", json!({"code": code, "reason": reason}));
+                    break "The connection to the room was lost.".into();
+                }
                 Some(Ok(_)) => {}
             }
         };
@@ -875,6 +940,9 @@ impl Room {
         }
         self.close_datagrams();
         self.close_peers();
+        if let Some(app) = self.app.upgrade() {
+            app.record_room(None);
+        }
         let _ = tokio::time::timeout(Duration::from_secs(2), sending).await;
         why
     }

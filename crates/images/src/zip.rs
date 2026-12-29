@@ -25,6 +25,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, bail, ensure};
 use libz_rs_sys as z;
+use serde::{Deserialize, Serialize};
 
 /// Output between two resume points.
 const SPAN: u64 = 4 << 20;
@@ -35,7 +36,7 @@ const CHUNK: usize = 64 * 1024;
 const MAGIC: &[u8; 8] = b"TXZIDX01";
 
 /// A disc image inside a zip.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ZipEntry {
     /// Its place among the zip's entries.
     pub position: usize,

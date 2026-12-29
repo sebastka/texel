@@ -18,6 +18,8 @@ ecm_add_qml_module(texel-desktop
         qml/ConsoleTabs.qml
         qml/Badge.qml
         qml/DumpBadge.qml
+        qml/DownloadCard.qml
+        qml/ReportDialog.qml
         qml/GamePage.qml
         qml/PlayWindow.qml
         qml/PauseMenu.qml

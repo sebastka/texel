@@ -5,7 +5,8 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, bail};
+use anyhow::{Context, bail, ensure};
+use serde_json::json;
 use sha2::Digest;
 use texel_library::codes::GameCodes;
 use texel_library::images::Virtual;
@@ -17,7 +18,7 @@ use crate::library::why_not;
 use crate::reads::Learnt;
 use crate::room::{self, CodeSet, Identity, Room, RoomGame};
 use crate::server::{self, SLOTS_FROM};
-use crate::stream::Stream;
+use crate::stream::{Stream, Waits};
 use crate::{App, Entry, Event, lock};
 
 /// How to start a game.
@@ -32,6 +33,8 @@ pub struct Playing {
     app: Arc<App>,
     pub entry: Entry,
     pub player: Player,
+    /// The memory cards in it, by slot: its own while it runs.
+    pub cards: [String; 2],
     /// The BIOS's id: states need it.
     bios: String,
     codes: GameCodes,
@@ -42,42 +45,55 @@ pub struct Playing {
 }
 
 impl App {
-    /// A game's memory cards, by slot (empty: none).
+    /// A game's memory cards, by slot (empty: none): those chosen here, else
+    /// those it was last played with on the server's website, unless its
+    /// saves are on the first one here; else that one.
     pub fn cards_of(&self, e: &Entry) -> [String; 2] {
         if let Some(c) = self.settings().own.get(&e.key).and_then(|o| o.cards.clone()) {
             return c;
         }
         let first = self.card_names(e.console).into_iter().next().unwrap_or_default();
+        if let Some(there) = self.last_cards(e)
+            && !self.has_saves(e, &first)
+        {
+            return there;
+        }
         [first, String::new()]
     }
 
     /// A disc of the server's.
-    fn remote_disc(&self, id: &str) -> anyhow::Result<player::Disc> {
+    fn remote_disc(self: &Arc<Self>, id: &str) -> anyhow::Result<player::Disc> {
         let link = self.need_link()?;
-        let (d, sbi, learnt) = self.runtime.block_on(async {
-            let (d, reads) = (format!("games/{id}"), format!("games/{id}/reads"));
-            // (Older servers do not learn; the game does not wait long.)
-            let learnt = tokio::time::timeout(Duration::from_secs(5), link.json::<Learnt>(&reads));
-            let (d, learnt) = tokio::join!(link.json::<server::RemoteFiles>(&d), learnt);
-            let d = d?;
-            let learnt = learnt.map_err(anyhow::Error::from).flatten();
+        let (disc, d, sbi, learnt) = self.runtime.block_on(async {
+            let reads = format!("games/{id}/reads");
+            // (Older servers do not learn; the game does not wait long, nor
+            // for a server that did not answer.)
+            let learnt = async {
+                anyhow::ensure!(self.server_answers(), "the server does not answer");
+                tokio::time::timeout(Duration::from_secs(4), link.json::<Learnt>(&reads)).await?
+            };
+            let (disc, learnt) = tokio::join!(self.open_disc(id), learnt);
+            let (disc, d, sbi) = disc?;
             if let Err(e) = &learnt {
                 tracing::info!(error = format!("{e:#}"), "what the game reads next is not known");
             }
-            let sbi = if d.sbi {
-                Some(link.bytes(&format!("games/{id}/sbi")).await?)
-            } else {
-                None
-            };
-            anyhow::Ok((d, sbi, learnt.ok()))
+            anyhow::Ok((disc, d, sbi, learnt.ok()))
         })?;
         let files: Vec<(String, u64)> = d.files.iter().map(|f| (f.name.clone(), f.size)).collect();
-        let discs = self.places.cache.join("server/discs");
-        let stream = Stream::open(link, self.runtime.handle().clone(), &discs, id, &d.files, learnt)?;
+        let app = Arc::downgrade(self);
+        let waits: Waits = Box::new(move |came| {
+            if let Some(app) = app.upgrade() {
+                match came {
+                    None => app.record("disc-wait", json!({"why": "the server does not answer"})),
+                    Some(t) => app.record("disc-back", json!({"seconds": t.as_secs()})),
+                }
+            }
+        });
+        let stream = Stream::open(disc, self.runtime.handle().clone(), &self.disc_dir(id), learnt, waits);
         player::disc::open(d.cue.as_deref(), &files, stream, sbi.as_deref())
     }
 
-    fn disc(&self, id: &str) -> anyhow::Result<player::Disc> {
+    fn disc(self: &Arc<Self>, id: &str) -> anyhow::Result<player::Disc> {
         if let Some(id) = server::id_of(id) {
             return self.remote_disc(id);
         }
@@ -253,7 +269,9 @@ impl App {
         {
             disc = format!("{}{there}", server::PREFIX);
         }
+        self.runtime.block_on(self.ask_last_cards(&entry));
         let names = self.cards_of(&entry);
+        self.tell_cards(&entry, &names);
         let image = |name: &String| -> anyhow::Result<Option<Vec<u8>>> {
             if name.is_empty() {
                 return Ok(None);
@@ -267,7 +285,7 @@ impl App {
         let playing = self.start(
             Start {
                 bios: bios.id.clone(),
-                disc,
+                disc: Some(disc),
                 names,
                 cards,
                 state,
@@ -365,7 +383,7 @@ impl App {
             Start {
                 entry,
                 bios,
-                disc,
+                disc: Some(disc),
                 names: Default::default(),
                 // Blank until the host's come.
                 cards: [Some(Vec::new()), Some(Vec::new())],
@@ -378,6 +396,43 @@ impl App {
         Ok(playing)
     }
 
+    /// Starts a console without a disc, to its own menus. Blocking: a
+    /// moment.
+    pub fn start_console(
+        self: &Arc<Self>,
+        bios: &str,
+        events: impl Fn(player::Event) + Send + Sync + 'static,
+    ) -> anyhow::Result<Playing> {
+        ensure!(
+            self.room().is_none(),
+            "leave the room first: a console without a disc is started alone"
+        );
+        let known = self.known();
+        let bios = known.bios(bios).context("the BIOS is no longer in the library")?;
+        let entry = Entry::console(bios.console);
+        let names = self.cards_of(&entry);
+        ensure!(
+            names[0] != names[1] || names[0].is_empty(),
+            "the same memory card is in both slots"
+        );
+        let image = |name: &String| -> anyhow::Result<Option<Vec<u8>>> {
+            (!name.is_empty()).then(|| self.card(entry.console, name)).transpose()
+        };
+        let cards = [image(&names[0])?, image(&names[1])?];
+        self.start(
+            Start {
+                bios: bios.id.clone(),
+                disc: None,
+                names,
+                cards,
+                state: None,
+                shared: None,
+                entry,
+            },
+            events,
+        )
+    }
+
     fn start(
         self: &Arc<Self>,
         s: Start,
@@ -388,12 +443,27 @@ impl App {
         let game = player::Game {
             console: s.entry.console,
             bios: self.read_bios(&s.bios)?,
-            disc: Some(self.disc(&s.disc)?),
+            disc: s.disc.as_deref().map(|d| self.disc(d)).transpose()?,
             cards: s.cards,
             state: s.state,
             microphones: s.entry.console == Console::Ps2 && s.entry.title.to_lowercase().contains("singstar"),
             settings: self.player_settings(&s.entry, codes, wide, in_room),
         };
+        let of_server = s.disc.as_deref().is_some_and(|d| server::id_of(d).is_some());
+        self.record_game(
+            json!({
+                "title": s.entry.title,
+                "console": s.entry.console,
+                "bios": s.bios,
+                "disc": match &s.disc {
+                    None => "none",
+                    Some(_) if of_server => "from the server",
+                    Some(_) => "from the computer",
+                },
+            }),
+            of_server,
+        );
+        let cards = s.names.clone();
         let (app, console, names) = (self.clone(), s.entry.console, s.names);
         let player = Player::start(game, move |e| match e {
             // (A room's guest has the host's cards: not kept.)
@@ -408,12 +478,20 @@ impl App {
                     r.heard(status);
                 }
             }
-            e => events(e),
+            e => {
+                match &e {
+                    player::Event::Started { renderer } => app.record_started(renderer),
+                    player::Event::Speed { fps, size, .. } => app.record_speed(*fps, *size),
+                    player::Event::Failed(why) => app.record_log("error", "game", why),
+                    _ => {}
+                }
+                events(e);
+            }
         });
         *lock(&self.running) = Some(Running {
             line: player.line(),
             title: s.entry.title.clone(),
-            disc: s.disc.clone(),
+            disc: s.disc.clone().unwrap_or_default(),
             bios: s.bios.clone(),
             codes: (Codes::default(), false),
             shared: None,
@@ -425,6 +503,7 @@ impl App {
             } else {
                 self.file_codes(&s.entry.id)
             },
+            cards,
             bios: s.bios,
             shared: s.shared,
             entry: s.entry,
@@ -486,6 +565,8 @@ impl App {
         };
         let running = lock(&self.running)
             .as_ref()
+            // (Not a console without a disc.)
+            .filter(|r| !r.disc.is_empty())
             .map(|r| (r.disc.clone(), r.bios.clone(), r.title.clone(), r.codes.clone()));
         let Some((disc, bios, title, codes)) = running else {
             return;
@@ -524,8 +605,8 @@ impl App {
 struct Start {
     entry: Entry,
     bios: String,
-    /// The disc's id, here or on the server.
-    disc: String,
+    /// The disc's id, here or on the server (None: the console alone).
+    disc: Option<String>,
     /// The memory cards to keep, and all their images.
     names: [String; 2],
     cards: [Option<Vec<u8>>; 2],
@@ -548,6 +629,7 @@ pub(crate) struct Running {
 impl Drop for Playing {
     fn drop(&mut self) {
         *lock(&self.app.running) = None;
+        self.app.record_game_end();
         // The others stop too, or do not wait for this one.
         if let Some(r) = self.app.room() {
             r.detach();

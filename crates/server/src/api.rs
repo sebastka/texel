@@ -1,5 +1,6 @@
 //! HTTP routes: the JSON API, file downloads and the web app.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -258,7 +259,7 @@ struct BiosJson {
     sha1: String,
     version: Option<String>,
     date: Option<String>,
-    region: &'static str,
+    region: Cow<'static, str>,
     /// Redump's description, e.g. "SCPH-1002/DTL-H1002 (Version 2.0 05/10/95 E)",
     /// when the image is a known-good dump.
     model: Option<String>,
@@ -268,7 +269,7 @@ struct BiosJson {
     /// does not cover.
     verified_by: Option<&'static str>,
     /// What a non-console BIOS comes from, e.g. "PSP firmware 6.60".
-    variant: Option<&'static str>,
+    variant: Option<Cow<'static, str>>,
     /// For OpenBIOS: the PCSX-Redux commit it was built from.
     commit: Option<String>,
 }
@@ -318,7 +319,7 @@ async fn bios_json<'a>(state: &AppState, list: impl Iterator<Item = &'a crate::l
             verified: checked.then_some(model.is_some()),
             verified_by: model.as_ref().map(|(_, by)| *by),
             model: model.map(|(m, _)| m),
-            variant: b.variant,
+            variant: b.variant.clone(),
             commit: b.commit.clone(),
             id: b.id.clone(),
             console: b.console,
@@ -326,7 +327,7 @@ async fn bios_json<'a>(state: &AppState, list: impl Iterator<Item = &'a crate::l
             sha1: b.sha1.clone(),
             version: b.version.clone(),
             date: b.date.clone(),
-            region: b.region,
+            region: b.region.clone(),
         });
     }
     out

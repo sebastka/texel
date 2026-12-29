@@ -1358,8 +1358,8 @@ mod tests {
             sha1: String::new(),
             version: None,
             date: None,
-            region: "",
-            variant,
+            region: "".into(),
+            variant: variant.map(Into::into),
             commit: None,
         }
     }

@@ -3853,6 +3853,7 @@ dependencies = [
  "chd",
  "flate2",
  "libz-rs-sys",
+ "serde",
  "zip",
 ]
 

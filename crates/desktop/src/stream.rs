@@ -2,11 +2,12 @@
 //! asks, the likely next ones ahead of it (`reads.rs`), and kept on this computer: what was
 //! read once is not asked for again.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::Context;
@@ -26,8 +27,56 @@ const TOGETHER: u64 = 4;
 const TELL_EVERY: Duration = Duration::from_secs(20);
 /// A read waits this long for a server that does not answer.
 const PATIENCE: Duration = Duration::from_secs(60);
-/// Discs kept: the oldest go past this.
+/// A read that takes longer is worth telling.
+const LONG: Duration = Duration::from_secs(3);
+/// Discs kept: the oldest go past this. (Those downloaded do not count.)
 const KEPT: u64 = 40 << 30;
+/// In a disc's directory, when it is downloaded: it stays until removed.
+pub(crate) const KEEP: &str = "keep.json";
+
+/// Games being played from the server, and reads of theirs that wait now:
+/// downloads let them pass.
+pub(crate) static PLAYING: AtomicUsize = AtomicUsize::new(0);
+pub(crate) static WAITING: AtomicUsize = AtomicUsize::new(0);
+
+/// Counts one, for as long as it is held.
+struct Counted(&'static AtomicUsize);
+
+impl Counted {
+    fn new(n: &'static AtomicUsize) -> Self {
+        n.fetch_add(1, Ordering::Relaxed);
+        Self(n)
+    }
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// A file's name in its disc's directory, without its extension.
+fn block_file(index: usize, f: &RemoteFile) -> String {
+    format!("{index}-{}", plain(&f.version))
+}
+
+/// What a directory has of a disc's files, and all there is, in bytes.
+pub(crate) fn on_disk(dir: &Path, files: &[RemoteFile]) -> (u64, u64) {
+    let have = files.iter().enumerate().map(|(i, f)| {
+        let map = std::fs::read(dir.join(format!("{}.map", block_file(i, f)))).unwrap_or_default();
+        bytes_here(&map, f.size)
+    });
+    (have.sum(), files.iter().map(|f| f.size).sum())
+}
+
+fn bytes_here(map: &[u8], size: u64) -> u64 {
+    let blocks = map.iter().filter(|b| **b != 0).count() as u64;
+    if blocks >= size.div_ceil(CHUNK) {
+        size
+    } else {
+        blocks * CHUNK
+    }
+}
 
 /// A file of a disc: its blocks here.
 struct Blocks {
@@ -42,7 +91,7 @@ struct Blocks {
 
 impl Blocks {
     fn open(dir: &Path, index: usize, f: &RemoteFile) -> anyhow::Result<Self> {
-        let name = format!("{index}-{}", plain(&f.version));
+        let name = block_file(index, f);
         let data = File::options()
             .read(true)
             .write(true)
@@ -85,6 +134,10 @@ impl Blocks {
 
     /// The map says a block is here only once it is on the disk.
     fn write_map(&mut self) -> std::io::Result<()> {
+        // (Removed meanwhile.)
+        if !self.map.parent().is_some_and(Path::is_dir) {
+            return Ok(());
+        }
         self.data.sync_data()?;
         crate::write(&self.map, &self.have)?;
         self.news = 0;
@@ -102,7 +155,9 @@ impl Drop for Blocks {
     }
 }
 
-struct Shared {
+/// A disc of the server's: one for all who read it, the game and the
+/// download.
+pub(crate) struct Disc {
     link: Arc<Link>,
     game: String,
     versions: Vec<String>,
@@ -110,6 +165,14 @@ struct Shared {
     /// File and block being asked for.
     coming: Mutex<HashSet<(usize, u64)>>,
     came: Condvar,
+}
+
+/// The discs open now, by game.
+pub(crate) type Discs = Mutex<HashMap<String, Weak<Disc>>>;
+
+/// What a game reads of a disc.
+struct Shared {
+    disc: Arc<Disc>,
     plan: Mutex<Plan>,
     reads: Mutex<Reads>,
 }
@@ -123,13 +186,84 @@ struct Plan {
     blocks: u64,
 }
 
-impl Shared {
+impl Disc {
+    /// The disc, its files as the server has them now.
+    pub fn open(
+        discs: &Discs,
+        link: Arc<Link>,
+        dir: &Path,
+        game: &str,
+        files: &[RemoteFile],
+    ) -> anyhow::Result<Arc<Self>> {
+        let versions: Vec<String> = files.iter().map(|f| f.version.clone()).collect();
+        let mut discs = lock(discs);
+        if let Some(d) = discs.get(game).and_then(Weak::upgrade)
+            && d.versions == versions
+        {
+            return Ok(d);
+        }
+        std::fs::create_dir_all(dir)?;
+        // Other versions' blocks are of no use.
+        let names: HashSet<String> = files.iter().enumerate().map(|(i, f)| block_file(i, f)).collect();
+        for f in std::fs::read_dir(dir)?.flatten().map(|e| e.path()) {
+            let blocks = f.extension().is_some_and(|e| e == "data" || e == "map");
+            if blocks && !f.file_stem().is_some_and(|s| names.contains(&*s.to_string_lossy())) {
+                let _ = std::fs::remove_file(f);
+            }
+        }
+        let disc = Arc::new(Self {
+            link,
+            game: game.to_owned(),
+            versions,
+            files: files
+                .iter()
+                .enumerate()
+                .map(|(i, f)| Blocks::open(dir, i, f).map(Mutex::new))
+                .collect::<anyhow::Result<_>>()?,
+            coming: Mutex::default(),
+            came: Condvar::new(),
+        });
+        discs.retain(|_, d| d.strong_count() > 0);
+        discs.insert(game.to_owned(), Arc::downgrade(&disc));
+        Ok(disc)
+    }
+
+    /// What is here of it, and all there is, in bytes.
+    pub fn progress(&self) -> (u64, u64) {
+        self.files.iter().fold((0, 0), |(have, all), f| {
+            let f = lock(f);
+            (have + bytes_here(&f.have, f.size), all + f.size)
+        })
+    }
+
+    /// The next blocks not here nor coming, `most` at once at most: they
+    /// are to be fetched. `from`: a file and a block to look from, moved on.
+    pub fn claim(&self, from: &mut (usize, u64), most: u64) -> Option<(usize, u64, u64)> {
+        while let Some(f) = self.files.get(from.0) {
+            // (In this order, as everywhere.)
+            let mut coming = lock(&self.coming);
+            let f = lock(f);
+            let blocks = f.have.len() as u64;
+            let wanting = |b: u64, coming: &HashSet<_>| !f.has(b) && !coming.contains(&(from.0, b));
+            if let Some(first) = (from.1..blocks).find(|b| wanting(*b, &coming)) {
+                let n = (first..blocks.min(first + most))
+                    .take_while(|b| wanting(*b, &coming))
+                    .count() as u64;
+                coming.extend((first..first + n).map(|b| (from.0, b)));
+                from.1 = first + n;
+                return Some((from.0, first, n));
+            }
+            *from = (from.0 + 1, 0);
+        }
+        None
+    }
+
     fn has(&self, file: usize, block: u64) -> bool {
         lock(&self.files[file]).has(block)
     }
 
     /// Asks for `n` blocks, already in `coming`, and keeps each as it comes.
-    async fn fetch(&self, file: usize, block: u64, n: u64) -> anyhow::Result<()> {
+    pub async fn fetch(&self, file: usize, block: u64, n: u64) -> anyhow::Result<()> {
         let done = self.receive(file, block, n).await;
         let mut coming = lock(&self.coming);
         for b in block..block + n {
@@ -164,7 +298,9 @@ impl Shared {
         }
         Ok(())
     }
+}
 
+impl Shared {
     /// Asks for the next blocks of the plan, those not here nor coming.
     fn pump(self: &Arc<Self>, runtime: &tokio::runtime::Handle) {
         let mut plan = lock(&self.plan);
@@ -174,10 +310,10 @@ impl Shared {
             };
             let (file, first) = reads::place(b);
             // (Blocks past the end count as here.)
-            if file >= self.files.len() || self.has(file, first) {
+            if file >= self.disc.files.len() || self.disc.has(file, first) {
                 continue;
             }
-            let mut coming = lock(&self.coming);
+            let mut coming = lock(&self.disc.coming);
             if !coming.insert((file, first)) {
                 continue;
             }
@@ -187,7 +323,7 @@ impl Shared {
                 let Some(at) = plan.queue.iter().position(|q| *q == b + n as u32) else {
                     break;
                 };
-                if self.has(file, first + n) || !coming.insert((file, first + n)) {
+                if self.disc.has(file, first + n) || !coming.insert((file, first + n)) {
                     break;
                 }
                 plan.queue.remove(at);
@@ -198,7 +334,7 @@ impl Shared {
             plan.blocks += n;
             let (s, on) = (self.clone(), runtime.clone());
             runtime.spawn(async move {
-                if let Err(e) = s.fetch(file, first, n).await {
+                if let Err(e) = s.disc.fetch(file, first, n).await {
                     // The game asks for it when it needs it.
                     tracing::debug!(error = format!("{e:#}"), "reading ahead failed");
                 }
@@ -216,7 +352,7 @@ impl Shared {
         let Some(told) = lock(&self.reads).tell() else {
             return;
         };
-        if let Err(e) = self.link.tell_reads(&self.game, &told).await {
+        if let Err(e) = self.disc.link.tell_reads(&self.disc.game, &told).await {
             tracing::debug!(error = format!("{e:#}"), "telling what the game read failed");
             if server::refused(&e) {
                 lock(&self.reads).stop_telling();
@@ -225,42 +361,39 @@ impl Shared {
     }
 }
 
+pub(crate) type Waits = Box<dyn Fn(Option<Duration>) + Send + Sync>;
+
 pub(crate) struct Stream {
     shared: Arc<Shared>,
     runtime: tokio::runtime::Handle,
+    /// Told when a read waits long, and once it came: after how long.
+    waits: Waits,
+    _playing: Counted,
 }
 
 impl Stream {
     /// `learnt`: what the server knows of the disc's reads, if it learns.
     pub fn open(
-        link: Arc<Link>,
+        disc: Arc<Disc>,
         runtime: tokio::runtime::Handle,
-        discs: &Path,
-        game: &str,
-        files: &[RemoteFile],
+        dir: &Path,
         learnt: Option<Learnt>,
-    ) -> anyhow::Result<Self> {
-        let dir = discs.join(plain(game));
-        std::fs::create_dir_all(&dir)?;
+        waits: Waits,
+    ) -> Self {
         // Used now: the last to go.
-        let _ = File::open(&dir).and_then(|d| d.set_modified(SystemTime::now()));
-        make_room(discs, &dir, KEPT);
+        let _ = File::open(dir).and_then(|d| d.set_modified(SystemTime::now()));
+        if let Some(discs) = dir.parent() {
+            make_room(discs, dir, KEPT);
+        }
         let stream = Self {
             shared: Arc::new(Shared {
-                link,
-                game: game.to_owned(),
-                versions: files.iter().map(|f| f.version.clone()).collect(),
-                files: files
-                    .iter()
-                    .enumerate()
-                    .map(|(i, f)| Blocks::open(&dir, i, f).map(Mutex::new))
-                    .collect::<anyhow::Result<_>>()?,
-                coming: Mutex::default(),
-                came: Condvar::new(),
+                disc,
                 plan: Mutex::default(),
                 reads: Mutex::new(Reads::new(learnt)),
             }),
             runtime,
+            waits,
+            _playing: Counted::new(&PLAYING),
         };
         let shared = Arc::downgrade(&stream.shared);
         stream.runtime.spawn(async move {
@@ -271,7 +404,7 @@ impl Stream {
             }
         });
         stream.look_ahead();
-        Ok(stream)
+        stream
     }
 
     /// Asks for the blocks likely to come next, rather than those expected
@@ -283,10 +416,30 @@ impl Stream {
     }
 
     fn need(&self, file: usize, block: u64) -> anyhow::Result<()> {
-        let s = &self.shared;
+        if self.shared.disc.has(file, block) {
+            return Ok(());
+        }
+        let (asked, mut told) = (Instant::now(), false);
+        let came = self.wait_for(file, block, || {
+            if !told && asked.elapsed() > LONG {
+                told = true;
+                (self.waits)(None);
+            }
+        });
+        if told && came.is_ok() {
+            (self.waits)(Some(asked.elapsed()));
+        }
+        came
+    }
+
+    /// `still`: called now and then meanwhile.
+    fn wait_for(&self, file: usize, block: u64, mut still: impl FnMut()) -> anyhow::Result<()> {
+        let s = &self.shared.disc;
+        let _waiting = Counted::new(&WAITING);
         let until = Instant::now() + PATIENCE;
         let mut pause = Duration::from_millis(250);
         loop {
+            still();
             let mut coming = lock(&s.coming);
             if s.has(file, block) {
                 return Ok(());
@@ -321,7 +474,7 @@ impl Drop for Stream {
 impl FileReader for Stream {
     /// (The player reads whole blocks, and keeps the last ones.)
     fn read_at(&mut self, file: usize, offset: u64, buf: &mut [u8]) -> Result<(), ReadError> {
-        if file >= self.shared.files.len() {
+        if file >= self.shared.disc.files.len() {
             return Err(ReadError::Io(format!("no file {file}")));
         }
         if buf.is_empty() {
@@ -343,7 +496,7 @@ impl FileReader for Stream {
             lock(&self.shared.reads).read(reads::block(file, b));
             self.look_ahead();
         }
-        let mut f = lock(&self.shared.files[file]);
+        let mut f = lock(&self.shared.disc.files[file]);
         f.data
             .seek(SeekFrom::Start(offset))
             .and_then(|_| f.data.read_exact(buf))
@@ -362,6 +515,7 @@ fn make_room(discs: &Path, used: &Path, most: u64) {
         .into_iter()
         .flatten()
         .flatten()
+        .filter(|e| !e.path().join(KEEP).exists())
         .filter_map(|e| {
             let blocks: usize = std::fs::read_dir(e.path())
                 .ok()?
@@ -431,6 +585,10 @@ mod tests {
         let (old, used, new) = (dir("old", 300), dir("used", 200), dir("new", 100));
         make_room(discs.path(), &used, 4 * CHUNK);
         assert!(!old.exists() && used.exists() && new.exists());
+        std::fs::write(new.join(KEEP), "{}").unwrap();
+        make_room(discs.path(), &used, 0);
+        assert!(used.exists() && new.exists());
+        std::fs::remove_file(new.join(KEEP)).unwrap();
         make_room(discs.path(), &used, 0);
         assert!(used.exists() && !new.exists());
     }

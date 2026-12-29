@@ -154,8 +154,7 @@ impl App {
             .ok_or_else(|| anyhow::anyhow!("the game is no longer in the library"))?;
         let redump = entry.serial.clone().unwrap_or_else(|| entry.sort.clone());
         if let Some(remote) = server::id_of(id) {
-            let link = self.need_link()?;
-            let d: RemoteDetail = self.runtime.block_on(link.json(&format!("games/{remote}")))?;
+            let d: RemoteDetail = serde_json::from_slice(&self.runtime.block_on(self.disc_facts(remote))?)?;
             let explained = entry.dump.explained(
                 entry.name.as_deref(),
                 d.files.len(),

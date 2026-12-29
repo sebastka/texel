@@ -9,6 +9,7 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 
 use anyhow::bail;
+use serde::{Deserialize, Serialize};
 pub use texel_images::Refused;
 #[cfg(test)]
 pub use texel_images::STORE_PBP;
@@ -18,7 +19,7 @@ pub use texel_images::pbp::PbpDisc;
 use texel_images::pbp::PbpReader;
 
 /// A track (CHD), disc (PBP) or zipped image presented as a file.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Virtual {
     Chd(ChdTrack),
     Pbp(PbpDisc),
@@ -36,6 +37,7 @@ impl Virtual {
 }
 
 /// An image container, opened: its virtual files and its CUE sheet.
+#[derive(Serialize, Deserialize)]
 pub struct Opened {
     pub files: Vec<(String, Virtual)>,
     pub cue: String,

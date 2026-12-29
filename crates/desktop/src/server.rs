@@ -5,10 +5,11 @@
 //! page, listens on this computer for its answer, and gets a session of
 //! its own, which is worth nothing without a secret that never left it.
 
+use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail, ensure};
@@ -24,7 +25,7 @@ use texel_library::scan::Console;
 use texel_library::verify::FileCheck;
 
 use crate::reads::Told;
-use crate::{App, Event, StateSlot, lock};
+use crate::{App, Entry, Event, StateSlot, lock};
 
 /// What sets the server's things apart from those here, before their ids.
 pub(crate) const PREFIX: &str = "server:";
@@ -184,6 +185,9 @@ pub(crate) struct Link {
     token: String,
 }
 
+/// What the games were last played with, by their ids (`App::listed`).
+const LAST_CARDS: &str = "last-cards";
+
 /// How things are with the server.
 #[derive(Clone, Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -199,7 +203,7 @@ pub struct ServerStatus {
 
 #[derive(Default)]
 pub(crate) struct ServerState {
-    link: Option<Arc<Link>>,
+    pub(crate) link: Option<Arc<Link>>,
     status: ServerStatus,
     /// The sign-in under way: an older one stops.
     asking: Option<tokio::task::JoinHandle<()>>,
@@ -226,7 +230,23 @@ pub(crate) fn refused(e: &anyhow::Error) -> bool {
     e.downcast_ref::<Refused>().is_some_and(|r| r.0.is_client_error())
 }
 
+/// The status a request was refused with (None: it had no answer).
+pub(crate) fn status_of(e: &anyhow::Error) -> Option<u16> {
+    e.downcast_ref::<Refused>().map(|r| r.0.as_u16())
+}
+
 impl Link {
+    /// To no server, for tests.
+    #[cfg(test)]
+    pub fn nowhere() -> Self {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        Self {
+            http: reqwest::Client::new(),
+            url: "http://127.0.0.1:1".into(),
+            token: String::new(),
+        }
+    }
+
     pub fn url(&self) -> &str {
         &self.url
     }
@@ -264,6 +284,11 @@ impl Link {
     /// An answer to read as it comes.
     pub async fn open(&self, path: &str) -> anyhow::Result<reqwest::Response> {
         self.send(Method::GET, path, None).await
+    }
+
+    pub async fn post(&self, path: &str, body: &serde_json::Value) -> anyhow::Result<reqwest::Response> {
+        let body = Some(("application/json", body.to_string().into_bytes()));
+        self.send(Method::POST, path, body).await
     }
 
     /// Tells what a game read of its disc.
@@ -504,6 +529,7 @@ impl App {
             s.link.take()
         };
         let _ = std::fs::remove_file(self.session_file());
+        self.forget_listed();
         self.tell(Event::Server);
         if let Some(link) = link {
             self.runtime.spawn(async move {
@@ -520,17 +546,20 @@ impl App {
         let link = self.link()?;
         let listed = async {
             let me: Me = link.json("me").await?;
-            let (games, bioses) = tokio::try_join!(link.json("games"), link.json("bios"))?;
+            let (games, bioses) = tokio::try_join!(link.bytes("games"), link.bytes("bios"))?;
             // (Only listed: a server without it is as good.)
             let firmware = link.json("firmware").await.unwrap_or_default();
-            anyhow::Ok((
-                me,
-                Remote {
-                    games,
-                    bioses,
-                    firmware,
-                },
-            ))
+            let remote = Remote {
+                games: serde_json::from_slice(&games)?,
+                bioses: serde_json::from_slice(&bioses)?,
+                firmware,
+            };
+            self.keep_listed("games", &games);
+            self.keep_listed("bios", &bioses);
+            if let Ok(cards) = link.bytes("cards").await {
+                self.keep_listed("cards", &cards);
+            }
+            anyhow::Ok((me, remote))
         }
         .await;
         match listed {
@@ -576,15 +605,34 @@ impl App {
         Some(path)
     }
 
+    /// A game's codes; those kept with its download when the server does not
+    /// answer.
     pub(crate) fn remote_codes(&self, id: &str) -> anyhow::Result<GameCodes> {
-        let link = self.need_link()?;
-        self.runtime.block_on(link.json(&format!("games/{id}/codes")))
+        let kept = self.kept_codes(id);
+        let asked = if kept.is_some() && !self.server_answers() {
+            Err(anyhow::anyhow!("the server does not answer"))
+        } else {
+            let link = self.need_link()?;
+            self.runtime.block_on(link.bytes(&format!("games/{id}/codes")))
+        };
+        let codes = match asked {
+            Ok(codes) => {
+                self.keep_codes(id, &codes);
+                codes
+            }
+            Err(e) => kept.ok_or(e)?,
+        };
+        Ok(serde_json::from_slice(&codes)?)
+    }
+
+    pub(crate) fn bios_file(&self, id: &str) -> PathBuf {
+        self.places.cache.join("server/bios").join(plain(id))
     }
 
     /// The BIOS of this id: 16 digits of its SHA-1.
     pub(crate) fn remote_bios(&self, id: &str) -> anyhow::Result<Vec<u8>> {
         let good = |rom: &[u8]| hex::encode(sha1::Sha1::digest(rom)).starts_with(id);
-        let path = self.places.cache.join("server/bios").join(plain(id));
+        let path = self.bios_file(id);
         if let Ok(rom) = std::fs::read(&path)
             && good(&rom)
         {
@@ -675,9 +723,99 @@ impl App {
         let Some(link) = self.link() else {
             return Ok(Vec::new());
         };
-        let mut cards: Vec<RemoteCard> = self.runtime.block_on(link.json("cards"))?;
+        let asked = if self.server_answers() {
+            self.runtime.block_on(link.bytes("cards"))
+        } else {
+            Err(anyhow::anyhow!("the server does not answer"))
+        };
+        let mut cards: Vec<RemoteCard> = match asked {
+            Ok(cards) => {
+                self.keep_listed("cards", &cards);
+                serde_json::from_slice(&cards)?
+            }
+            // Those that are here too.
+            Err(e) => {
+                let mut kept: Vec<RemoteCard> = self.listed("cards").ok_or(e)?;
+                kept.retain(|c| self.kept_card(&c.id.to_string()).is_file());
+                kept
+            }
+        };
         cards.retain(|c| c.console == console);
         Ok(cards)
+    }
+
+    /// The memory cards a game was last played with on the server, as last
+    /// asked: they are its cards here too.
+    pub(crate) fn last_cards(&self, e: &Entry) -> Option<[String; 2]> {
+        let id = e.server.as_ref()?;
+        self.link()?;
+        let all: HashMap<String, [Option<u64>; 2]> = self.listed(LAST_CARDS)?;
+        let cards = all.get(id).filter(|c| c.iter().any(Option::is_some))?;
+        Some(cards.map(|c| c.map(|c| format!("{PREFIX}{c}")).unwrap_or_default()))
+    }
+
+    /// Asks the server for them; whether they are others than before.
+    pub(crate) async fn ask_last_cards(&self, e: &Entry) -> bool {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Last {
+            last_cards: [Option<u64>; 2],
+        }
+        let (Some(id), Some(link)) = (&e.server, self.link().filter(|_| self.server_answers())) else {
+            return false;
+        };
+        let path = format!("games/{id}/last");
+        // (A game does not wait long for it.)
+        match tokio::time::timeout(Duration::from_secs(5), link.json::<Last>(&path)).await {
+            Ok(Ok(last)) => self.keep_last_cards(id, last.last_cards),
+            Ok(Err(e)) => {
+                tracing::warn!(error = format!("{e:#}"), "asking which memory cards a game has failed");
+                false
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn keep_last_cards(&self, id: &str, cards: [Option<u64>; 2]) -> bool {
+        // (One at a time: it is read, changed and written.)
+        static ONE: Mutex<()> = Mutex::new(());
+        let _one = lock(&ONE);
+        let mut all: HashMap<String, [Option<u64>; 2]> = self.listed(LAST_CARDS).unwrap_or_default();
+        let new = all.insert(id.to_owned(), cards) != Some(cards);
+        if new && let Ok(json) = serde_json::to_vec(&all) {
+            self.keep_listed(LAST_CARDS, &json);
+        }
+        new
+    }
+
+    /// A game's page is shown: asks for its cards in the background;
+    /// `Event::Game` tells when they are others.
+    pub fn look_up_cards(self: &Arc<Self>, e: &Entry) {
+        let (app, e) = (self.clone(), e.clone());
+        self.runtime.spawn(async move {
+            if app.ask_last_cards(&e).await {
+                app.tell(Event::Game { id: e.id });
+            }
+        });
+    }
+
+    /// A game is played with these cards: the server's website puts them in
+    /// its slots too, when they are all there.
+    pub(crate) fn tell_cards(&self, e: &Entry, names: &[String; 2]) {
+        let (Some(id), Some(link)) = (e.server.clone(), self.link().filter(|_| self.server_answers())) else {
+            return;
+        };
+        let cards = names.each_ref().map(|n| id_of(n).and_then(|n| n.parse::<u64>().ok()));
+        let there = names.iter().zip(&cards).all(|(n, c)| n.is_empty() || c.is_some());
+        if !there || cards == [None, None] || !self.keep_last_cards(&id, cards) {
+            return;
+        }
+        self.runtime.spawn(async move {
+            let body = serde_json::json!({"cards": cards});
+            if let Err(e) = link.change(Method::PUT, &format!("games/{id}/cards"), &body).await {
+                tracing::warn!(error = format!("{e:#}"), "telling which memory cards a game has failed");
+            }
+        });
     }
 
     /// Changes not on the server yet: written here first, so that a save
@@ -694,13 +832,45 @@ impl App {
             if let Ok(image) = std::fs::read(self.unsent().join(plain(id))) {
                 return Ok(image);
             }
-            link.bytes(&format!("cards/{id}/data")).await
+            let kept = self.kept_card(id);
+            let asked = if self.server_answers() || !kept.is_file() {
+                link.bytes(&format!("cards/{id}/data")).await
+            } else {
+                Err(anyhow::anyhow!("the server does not answer"))
+            };
+            match asked {
+                Ok(image) => {
+                    crate::write(&kept, &image)?;
+                    // (A game being played goes on with the new one.)
+                    if lock(&self.running).is_none() {
+                        lock(&self.moved).remove(id);
+                    }
+                    Ok(image)
+                }
+                Err(e) => {
+                    let image = std::fs::read(&kept).map_err(|_| e)?;
+                    self.card_left(id);
+                    Ok(image)
+                }
+            }
         })
+    }
+
+    /// A card as the server last had it, as far as is known here.
+    fn kept_card(&self, id: &str) -> PathBuf {
+        self.places.data.join("server-cards").join(plain(id))
+    }
+
+    /// The server was away while this card was used: it may have changed
+    /// there since.
+    fn card_left(&self, id: &str) {
+        let _ = crate::write(&self.kept_card(id).with_extension("left"), b"");
     }
 
     /// Keeps a card's new image, and sends it in the background.
     pub(crate) fn put_server_card(self: &Arc<Self>, id: &str, image: &[u8]) -> anyhow::Result<()> {
         ensure!(id.bytes().all(|b| b.is_ascii_digit()), "not a card of the server's");
+        let id = lock(&self.moved).get(id).cloned().unwrap_or_else(|| id.to_owned());
         crate::write(&self.unsent().join(id), image)?;
         let app = self.clone();
         self.runtime.spawn(async move {
@@ -728,7 +898,7 @@ impl App {
                 continue;
             };
             let Ok(image) = std::fs::read(&path) else { continue };
-            match link.put(&format!("cards/{id}/data"), image.clone()).await {
+            match self.send_card(link, id, &image).await {
                 // Unless it changed meanwhile: another sender comes.
                 Ok(()) => {
                     if std::fs::read(&path).is_ok_and(|now| now == image) {
@@ -736,15 +906,64 @@ impl App {
                     }
                 }
                 // (The others may still go: this one may be refused.)
-                Err(e) if !told => {
-                    told = true;
-                    self.problem(format!(
-                        "A memory card is not on the server yet, and is kept here until it is: {e:#}"
-                    ));
+                Err(e) => {
+                    self.card_left(id);
+                    if !told {
+                        told = true;
+                        self.problem(format!(
+                            "A memory card is not on the server yet, and is kept here until it is: {e:#}"
+                        ));
+                    }
                 }
-                Err(_) => {}
             }
         }
+    }
+
+    /// Sends a card's image. When the server was away and the card changed
+    /// there since: to a new card, so that both stay.
+    async fn send_card(&self, link: &Link, id: &str, image: &[u8]) -> anyhow::Result<()> {
+        let kept = self.kept_card(id);
+        let left = kept.with_extension("left");
+        if left.exists()
+            && let Ok(base) = std::fs::read(&kept)
+        {
+            let theirs = link.bytes(&format!("cards/{id}/data")).await?;
+            if theirs != base && theirs != image {
+                return self.send_apart(link, id, image, &theirs).await;
+            }
+        }
+        link.put(&format!("cards/{id}/data"), image.to_vec()).await?;
+        crate::write(&kept, image)?;
+        let _ = std::fs::remove_file(left);
+        Ok(())
+    }
+
+    async fn send_apart(&self, link: &Link, id: &str, image: &[u8], theirs: &[u8]) -> anyhow::Result<()> {
+        let cards: Vec<RemoteCard> = link.json("cards").await?;
+        let card = cards.iter().find(|c| c.id.to_string() == id);
+        let card = card.context("the card is no longer on the server")?;
+        let on = computer();
+        let name: String = card.name.chars().take(35).collect();
+        let name = if on.is_empty() {
+            format!("{name} (played offline)")
+        } else {
+            format!("{name} ({})", on.chars().take(20).collect::<String>())
+        };
+        let body = serde_json::json!({"console": card.console, "name": name});
+        let new: RemoteCard = link.post("cards", &body).await?.json().await?;
+        let there = new.id.to_string();
+        link.put(&format!("cards/{there}/data"), image.to_vec()).await?;
+        crate::write(&self.kept_card(&there), image)?;
+        crate::write(&self.kept_card(id), theirs)?;
+        let _ = std::fs::remove_file(self.kept_card(id).with_extension("left"));
+        // A game that still plays with it saves to the new one.
+        lock(&self.moved).insert(id.to_owned(), there);
+        self.problem(format!(
+            "The memory card {} changed on the server while it was out of reach. Your saves made here are on a new \
+             card there: {name}.",
+            card.name
+        ));
+        Ok(())
     }
 
     pub(crate) fn change_server_card(&self, id: Option<&str>, change: &CardChange<'_>) -> anyhow::Result<()> {

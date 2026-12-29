@@ -47,6 +47,11 @@ Kirigami.ApplicationWindow {
         begin({gameId: id, gameTitle: title}, state);
     }
 
+    /// Starts a console without a disc.
+    function startConsole(biosId: string, console: string): void {
+        begin({gameId: "", biosId: biosId, system: console, gameTitle: console === "ps2" ? "PlayStation 2" : "PlayStation"}, 0);
+    }
+
     /// Plays the room's game, which its host started.
     function follow(title: string): void {
         begin({gameId: "", gameTitle: title, guest: true}, 0);

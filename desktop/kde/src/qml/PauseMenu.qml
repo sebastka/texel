@@ -18,7 +18,7 @@ FocusScope {
     readonly property bool together: player.together
     /// The tabs there are. In a room, the others would not follow a state
     /// loaded or a cheat.
-    readonly property var places: together ? [2, 3] : [0, 1, 2, 3]
+    readonly property var places: player.biosId ? [2] : together ? [2, 3] : [0, 1, 2, 3]
     readonly property int place: places[tabs.currentIndex] ?? places[0]
 
     Kirigami.Theme.inherit: false
@@ -111,6 +111,15 @@ FocusScope {
                 }
                 Item {
                     Layout.fillWidth: true
+                }
+                Controls.Button {
+                    visible: Backend.recorded
+                    text: i18nc("@action:button", "Report a Problem…")
+                    display: menu.together ? Controls.AbstractButton.IconOnly : Controls.AbstractButton.TextBesideIcon
+                    icon.name: "tools-report-bug-symbolic"
+                    Controls.ToolTip.text: text
+                    Controls.ToolTip.visible: hovered && menu.together
+                    onClicked: report.open()
                 }
                 Controls.Button {
                     visible: !menu.together
@@ -247,6 +256,8 @@ FocusScope {
                         Controls.ComboBox {
                             readonly property var shapes: ["4:3", "16:9", "fill"]
                             Kirigami.FormData.label: i18nc("@label:listbox", "Picture:")
+                            // (Kept with a game.)
+                            visible: !!menu.player.gameId
                             model: ["4:3", "16:9", i18nc("@item:inlistbox A picture's shape", "The whole window")]
                             currentIndex: Math.max(0, shapes.indexOf(menu.own.shape ?? (menu.own.widescreen ? "16:9" : "4:3")))
                             onActivated: i => menu.changeGame({shape: shapes[i]})
@@ -257,7 +268,7 @@ FocusScope {
                             onToggled: menu.change({smooth: checked})
                         }
                         Controls.CheckBox {
-                            visible: menu.game.console === "ps1" && !menu.together
+                            visible: menu.game.console === "ps1" && !menu.together && !!menu.player.gameId
                             text: i18nc("@option:check", "Widescreen 3D")
                             checked: !!menu.own.widescreen
                             onToggled: menu.changeGame({widescreen: checked, shape: checked ? "16:9" : "4:3"})
@@ -327,6 +338,11 @@ FocusScope {
                 }
             }
         }
+    }
+
+    ReportDialog {
+        id: report
+        onSent: menu.player.say(i18n("Sent: thank you"))
     }
 
     Kirigami.PromptDialog {

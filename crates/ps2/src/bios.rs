@@ -114,7 +114,7 @@ pub fn identify(rom: &[u8]) -> Option<BiosInfo> {
 /// The size of a MechaCon firmware dump (256 KiB of flash, 16 KiB more).
 pub const MECHACON_SIZE: usize = 272 * 1024;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum FirmwareKind {
     /// The console's DVD video player (`rom1`).
     DvdPlayer,

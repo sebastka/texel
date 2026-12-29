@@ -22,6 +22,8 @@ FormCard.FormCardPage {
     /// All that is known of it (null: not read yet), and its pictures.
     property var about: null
     property var shots: ({})
+    /// Its download, of the server's (null: none).
+    property var download: null
     readonly property var details: about?.details ?? game.details ?? null
     readonly property var game: info.game ?? {}
     readonly property var own: info.settings ?? {}
@@ -30,6 +32,7 @@ FormCard.FormCardPage {
         const now = Backend.call("game", {id: gameId}) ?? {};
         set("bioses", (Backend.call("bioses") ?? []).filter(b => b.console === now.game?.console));
         info = now;
+        download = now.download ?? null;
         const here = now.states ?? [];
         set("states", here.concat(gamePage.states.filter(s => s.slot > 100)));
         if (!now.game) {
@@ -63,6 +66,15 @@ FormCard.FormCardPage {
         refresh();
     }
 
+    function removeDownload(): void {
+        // (Its last blocks may be coming.)
+        Backend.ask("removeDownload", {id: gameId}, (ok, error) => {
+            if (error) {
+                applicationWindow().showPassiveNotification(error, "long");
+            }
+        });
+    }
+
     function play(state: int): void {
         applicationWindow().play(gameId, title, state);
     }
@@ -79,6 +91,8 @@ FormCard.FormCardPage {
         function onEvent(name: string, data: var): void {
             if (name === "library" || ((name === "cover" || name === "game") && data.id === gamePage.gameId)) {
                 gamePage.refresh();
+            } else if (name === "download" && data.id === gamePage.gameId) {
+                gamePage.download = data.now ?? null;
             } else if (name === "shot" && data.id === gamePage.gameId) {
                 gamePage.shots = Object.assign({}, gamePage.shots, {[data.kind]: Backend.url(data.path)});
             }
@@ -288,6 +302,21 @@ FormCard.FormCardPage {
     }
 
     FormCard.FormHeader {
+        visible: offline.visible
+        title: i18nc("@title:group", "On This Computer")
+    }
+    FormCard.FormCard {
+        id: offline
+        visible: gamePage.game.here === false && !gamePage.game.error
+        DownloadCard {
+            download: gamePage.download
+            onWanted: Backend.call("download", {id: gamePage.gameId})
+            onStopped: Backend.call("stopDownload", {id: gamePage.gameId})
+            onRemoved: gamePage.removeDownload()
+        }
+    }
+
+    FormCard.FormHeader {
         title: i18nc("@title:group", "Memory Cards")
     }
     FormCard.FormCard {
@@ -449,7 +478,7 @@ FormCard.FormCardPage {
     FormCard.FormCard {
         FormCard.FormTextDelegate {
             text: i18np("One disc", "%1 discs", (gamePage.game.discs ?? []).length)
-            description: [gamePage.about ? Backend.size(gamePage.about.files.reduce((n, f) => n + f.size, 0)) : "", gamePage.about?.path ?? "", gamePage.game.here === false ? i18n("On the server: read as it is played, and kept here") : ""].filter(Boolean).join(" · ")
+            description: [gamePage.about ? Backend.size(gamePage.about.files.reduce((n, f) => n + f.size, 0)) : "", gamePage.about?.path ?? "", gamePage.game.here === false ? gamePage.download?.stage === "whole" ? i18n("On the server, and downloaded") : i18n("On the server: read as it is played, and kept here for a while") : ""].filter(Boolean).join(" · ")
         }
         FormCard.FormButtonDelegate {
             visible: gamePage.game.here !== false

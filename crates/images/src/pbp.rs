@@ -4,6 +4,7 @@
 use std::io::{Read, Seek, SeekFrom};
 
 use anyhow::ensure;
+use serde::{Deserialize, Serialize};
 
 use crate::{Opened, msf};
 
@@ -11,7 +12,7 @@ use crate::{Opened, msf};
 const PBP_BLOCK_SECTORS: u32 = 16;
 const PBP_BLOCK: u32 = PBP_BLOCK_SECTORS * 2352;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PbpDisc {
     /// Offset of the disc's PSISOIMG header in the file.
     pub base: u64,

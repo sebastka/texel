@@ -3,6 +3,7 @@
 use std::io::{Read, Seek, SeekFrom};
 
 use anyhow::{Context, bail, ensure};
+use serde::{Deserialize, Serialize};
 
 use crate::{Opened, msf};
 
@@ -17,7 +18,7 @@ const DVD: u32 = u32::from_be_bytes(*b"DVD ");
 /// Bytes per CHD DVD unit: one 2048-byte sector, nothing else.
 const DVD_SECTOR: u32 = 2048;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChdTrack {
     pub number: u8,
     /// First frame of the track in the CHD.

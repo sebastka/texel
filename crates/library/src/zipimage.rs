@@ -10,11 +10,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::Context;
+use serde::{Deserialize, Serialize};
 use texel_images::zip::{SeekIndex, ZipReader};
 
 /// A disc image inside a zip, and where its seek index is kept (deflated
 /// ones; built later, `ensure_index`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ZipEntry {
     pub entry: texel_images::zip::ZipEntry,
     pub index: Option<PathBuf>,
@@ -30,6 +31,7 @@ impl std::ops::Deref for ZipEntry {
 /// What a zip holds: its disc images (name, entry), its CUE sheets (name,
 /// text), and its SBI files (name, the entry's full name). Names are
 /// without the directories inside the zip.
+#[derive(Serialize, Deserialize)]
 pub struct Listing {
     pub images: Vec<(String, ZipEntry)>,
     pub cues: Vec<(String, String)>,

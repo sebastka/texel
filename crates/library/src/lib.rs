@@ -15,6 +15,7 @@ pub mod openbios;
 pub mod overrides;
 pub mod pagecache;
 pub mod scan;
+pub mod seen;
 pub mod verify;
 pub mod words;
 pub mod zipimage;

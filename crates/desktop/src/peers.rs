@@ -121,6 +121,8 @@ pub(crate) struct Hooks {
     pub receive: Box<dyn Fn(Vec<u8>) + Send + Sync>,
     /// How a connection is changed.
     pub changed: Box<dyn Fn() + Send + Sync>,
+    /// What is recorded for the server's administrator.
+    pub record: Box<dyn Fn(&'static str, Value) + Send + Sync>,
 }
 
 /// A member's connection: its task lasts as long as they are in the room.
@@ -486,6 +488,8 @@ async fn run(
         early: Vec::new(),
         relayed_there: false,
         opened: None,
+        started: Instant::now(),
+        offers,
     };
     let end = match attempt.go(offers, first, heard, &mut told).await {
         Ok(end) => end,
@@ -494,6 +498,14 @@ async fn run(
             attempt.failed(Some(Why::Error))
         }
     };
+    if let End::Failed { why, theirs, open_for } = &end {
+        let kind = if open_for.is_some() {
+            "direct-lost"
+        } else {
+            "direct-failed"
+        };
+        attempt.record(kind, json!({"why": why, "theirs": theirs}));
+    }
     if let Some(p) = peers.upgrade() {
         p.show(id, |l| l.out = None);
     }
@@ -519,12 +531,31 @@ struct Attempt<'a> {
     /// It goes through a relay, the other side says.
     relayed_there: bool,
     opened: Option<Instant>,
+    started: Instant,
+    offers: bool,
 }
 
 impl Attempt<'_> {
     fn say(&self, more: Value) {
         if let Some(p) = self.peers.upgrade() {
             p.say(self.id, self.attempt, more);
+        }
+    }
+
+    fn record(&self, kind: &'static str, more: Value) {
+        let mut v = json!({
+            "to": self.id,
+            "attempt": self.attempt,
+            "offers": self.offers,
+            "ms": self.started.elapsed().as_millis() as u64,
+            "mine": {"srflx": self.mine.srflx, "relay": self.mine.relay},
+            "errors": self.errors.iter().map(|code| json!({"code": code})).collect::<Vec<_>>(),
+        });
+        if let (Some(v), Value::Object(more)) = (v.as_object_mut(), more) {
+            v.extend(more);
+        }
+        if let Some(p) = self.peers.upgrade() {
+            (p.hooks.record)(kind, v);
         }
     }
 
@@ -660,6 +691,11 @@ impl Attempt<'_> {
             ?there,
             "a direct connection is open"
         );
+        let word = |k: Option<RTCIceCandidateType>| k.map(|k| k.to_string());
+        self.record(
+            "direct-open",
+            json!({"route": {"local": word(here), "remote": word(there)}}),
+        );
         let (out, mut data) = unbounded_channel();
         let channel = self.channel.clone();
         tokio::spawn(async move {
@@ -750,6 +786,7 @@ mod tests {
                     let _ = got.send((me, d));
                 }),
                 changed: Box::new(|| {}),
+                record: Box::new(|_, _| {}),
             };
             Peers::new(me, ice, hooks, tokio::runtime::Handle::current())
         });

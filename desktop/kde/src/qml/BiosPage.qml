@@ -61,6 +61,75 @@ Kirigami.ScrollablePage {
         }
     }
 
+    /// The memory cards a console is started with.
+    Kirigami.Dialog {
+        id: start
+
+        property string biosId
+        property string biosName
+        /// Memory cards: {id, name}; the first, none.
+        property var choices: []
+        property var cards: ["", ""]
+
+        function ask(id: string, name: string): void {
+            biosId = id;
+            biosName = name;
+            cards = Backend.call("consoleCards", {console: page.system}) ?? ["", ""];
+            const none = {id: "", name: i18nc("@item:inlistbox No memory card", "None")};
+            choices = [none];
+            Backend.ask("cardChoices", {console: page.system}, (ok, error) => {
+                start.choices = [none, ...(ok ?? [])];
+            });
+            open();
+        }
+
+        title: i18nc("@title:window", "Start the Console")
+        preferredWidth: Kirigami.Units.gridUnit * 24
+        maximumWidth: Kirigami.Units.gridUnit * 26
+        padding: Kirigami.Units.largeSpacing
+        standardButtons: Kirigami.Dialog.Cancel
+        customFooterActions: Kirigami.Action {
+            text: i18nc("@action:button Start the console", "Start")
+            icon.name: "media-playback-start-symbolic"
+            onTriggered: {
+                start.close();
+                applicationWindow().startConsole(start.biosId, page.system);
+            }
+        }
+
+        ColumnLayout {
+            spacing: Kirigami.Units.largeSpacing
+            Controls.Label {
+                Layout.fillWidth: true
+                wrapMode: Text.Wrap
+                textFormat: Text.PlainText
+                text: page.system === "ps2" ? i18nc("%1: a BIOS's name", "Starts %1 without a disc, to its browser: it shows and manages the saves on the memory cards.", start.biosName) : i18nc("%1: a BIOS's name", "Starts %1 without a disc, to its menu: its memory card manager and CD player.", start.biosName)
+            }
+            Kirigami.FormLayout {
+                Layout.fillWidth: true
+                Repeater {
+                    model: 2
+                    delegate: Controls.ComboBox {
+                        required property int index
+                        Kirigami.FormData.label: index === 0 ? i18n("Slot 1:") : i18n("Slot 2:")
+                        model: start.choices.map(c => c.id.startsWith("server:") ? i18nc("%1: a memory card", "%1 (on the server)", c.name) : c.name)
+                        currentIndex: Math.max(0, start.choices.findIndex(c => c.id === start.cards[index]))
+                        onActivated: i => {
+                            const cards = [...start.cards];
+                            const id = start.choices[i].id;
+                            // A card is in one slot at a time.
+                            if (id && cards[1 - index] === id) {
+                                cards[1 - index] = "";
+                            }
+                            cards[index] = id;
+                            start.cards = Backend.call("consoleCards", {console: page.system, cards: cards}) ?? cards;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// A BIOS, or other firmware.
     component Firmware: Kirigami.AbstractCard {
         id: item
@@ -81,6 +150,8 @@ Kirigami.ScrollablePage {
         property int games: -1
         property string commit
         property string commitUrl
+        /// It can start a console by itself.
+        property string starts
 
         Layout.fillWidth: true
         contentItem: GridLayout {
@@ -151,6 +222,13 @@ Kirigami.ScrollablePage {
                 Flow {
                     Layout.fillWidth: true
                     spacing: Kirigami.Units.smallSpacing
+                    Controls.ToolButton {
+                        visible: item.starts.length > 0
+                        text: i18nc("@action:button", "Start the Console…")
+                        icon.name: "media-playback-start-symbolic"
+                        font: Kirigami.Theme.smallFont
+                        onClicked: start.ask(item.starts, item.name)
+                    }
                     Controls.ToolButton {
                         visible: item.sha1.length > 0
                         text: "SHA-1 " + item.sha1.slice(0, 12) + "…"
@@ -266,6 +344,7 @@ Kirigami.ScrollablePage {
                         games: modelData.games
                         commit: modelData.commit ?? ""
                         commitUrl: modelData.commitUrl ?? ""
+                        starts: modelData.kind === "Console" ? modelData.id : ""
                     }
                 }
             }

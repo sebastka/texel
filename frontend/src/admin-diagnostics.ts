@@ -93,11 +93,13 @@ function side(d: DiagDetail, s: DiagDetail["sides"][number]): HTMLElement {
     const seconds = games.reduce((n, g) => n + (num(g.seconds) ?? 0), 0);
     const fps = games.reduce((n, g) => n + (num(g.fps) ?? 0) * (num(g.seconds) ?? 0), 0) / Math.max(1, seconds);
     const stalled = games.reduce((n, g) => n + (num(g.stalledMs) ?? 0), 0);
+    const worst = games.map((g) => num(g.frameMsWorst)).filter((x) => x !== null);
     const waited = new Set(games.flatMap((g) => (Array.isArray(g.waitingFor) ? (g.waitingFor as string[]) : [])));
     rows.push([
       "Speed",
-      `${Math.round(fps)} fps on average, ${Math.min(...games.map((g) => num(g.fpsLowest) ?? 0))} at the lowest; ` +
-        `slowest frame ${Math.max(...games.map((g) => num(g.frameMsWorst) ?? 0))} ms`,
+      `${Math.round(fps)} fps on average, ${Math.min(...games.map((g) => num(g.fpsLowest) ?? 0))} at the lowest` +
+        // (The desktop application does not say.)
+        (worst.length ? `; slowest frame ${Math.max(...worst)} ms` : ""),
     ]);
     if (d.kind === "room") {
       rows.push(["Waits", stalled ? `${lasted(stalled)} in all, for ${[...waited].join(", ") || "?"}` : "none"]);

@@ -15,6 +15,7 @@ use crate::details::Igdb;
 use crate::library::{Console, Game, Library};
 pub use crate::names::{DiscGroup, DiscRef, Identity, Sbi, split_name};
 use crate::verify::HashCache;
+use texel_library::seen::Seen;
 use texel_library::verify::{FileCheck, file_checks};
 use texel_library::{Catalog, names};
 
@@ -136,7 +137,9 @@ impl AppState {
         let index_dir = self.config.state.join("cache").join("zip-index");
         // Redump's CUE sheets, for BIN files without one.
         let dats = self.dats.read().await.clone();
-        match tokio::task::spawn_blocking(move || crate::library::scan(&roots, &index_dir, &dats)).await {
+        let seen = self.config.state.join("cache").join("seen.json");
+        let scan = move || crate::library::scan(&roots, &index_dir, &dats, &Seen::load(&seen));
+        match tokio::task::spawn_blocking(scan).await {
             Ok(lib) => {
                 let count = |c| {
                     (

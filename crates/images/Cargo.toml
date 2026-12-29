@@ -14,6 +14,7 @@ flate2 = { version = "1.2.0", default-features = false, features = ["zlib-rs"] }
 # zlib's interface to resume decompressing mid-stream (zipped images' seek
 # indexes): the same Rust implementation as flate2's.
 libz-rs-sys = { version = "0.6.10", default-features = false, features = ["std", "rust-allocator"] }
+serde = { version = "1.0.230", features = ["derive"] }
 zip = { version = "9.10.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [lints]

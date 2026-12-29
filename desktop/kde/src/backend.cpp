@@ -141,7 +141,11 @@ void Backend::handle(const QVariantMap &data)
         refreshGames();
     } else if (name == "scanning"_L1) {
         m_scanning = data[u"on"_s].toBool();
+        m_reading = data;
         Q_EMIT scanningChanged();
+    } else if (name == "recorded"_L1) {
+        m_recorded = data[u"on"_s].toBool();
+        Q_EMIT recordedChanged();
     } else if (name == "room"_L1 || name == "roomEnded"_L1) {
         m_room = answer(u"room"_s, {})[u"ok"_s].toMap();
         Q_EMIT roomChanged();

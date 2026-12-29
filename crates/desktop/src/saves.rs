@@ -10,7 +10,7 @@ use serde::Serialize;
 use texel_library::scan::Console;
 
 use crate::server::{self, CardChange, PREFIX};
-use crate::{App, SLOTS};
+use crate::{App, Entry, SLOTS};
 
 /// A memory card, and what is on it.
 #[derive(Debug, Serialize)]
@@ -147,6 +147,17 @@ impl App {
         let there = self.server_cards(console).unwrap_or_default();
         here.chain(there.into_iter().map(|c| (format!("{PREFIX}{}", c.id), c.name)))
             .collect()
+    }
+
+    /// Whether a card has saves of a game: their names start with its
+    /// serial, after two letters.
+    pub(crate) fn has_saves(&self, e: &Entry, card: &str) -> bool {
+        let Some(serial) = e.serial.as_deref().filter(|_| !card.is_empty()) else {
+            return false;
+        };
+        let image = self.card(e.console, card).ok();
+        let info = image.and_then(|i| texel_cards::list(e.console.into(), &i).ok());
+        info.is_some_and(|i| i.saves.iter().any(|s| s.id.contains(serial)))
     }
 
     /// A new card on the server.
@@ -362,6 +373,44 @@ mod tests {
             cache: dir.join("cache"),
         };
         App::new(places, |_| {}).unwrap()
+    }
+
+    #[test]
+    fn a_game_has_the_cards_it_had_on_the_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = app(dir.path());
+        let mut e = Entry::console(Console::Ps1);
+        e.serial = Some("SCES-02834".into());
+        let here = [FIRST_CARD.to_owned(), String::new()];
+        let there = ["server:7".to_owned(), String::new()];
+        a.keep_listed("last-cards", br#"{"game":[7,null],"none":[null,null]}"#);
+        // Not signed in, then only here, then never played there.
+        e.server = Some("game".into());
+        assert_eq!(a.cards_of(&e), here);
+        crate::lock(&a.server).link = Some(std::sync::Arc::new(server::Link::nowhere()));
+        for (id, cards) in [
+            (None, &here),
+            (Some("none"), &here),
+            (Some("other"), &here),
+            (Some("game"), &there),
+        ] {
+            e.server = id.map(str::to_owned);
+            assert_eq!(a.cards_of(&e), *cards, "{id:?}");
+        }
+        // The first card here has saves of another game, then of this one.
+        let path = a.card_path(Console::Ps1, FIRST_CARD).unwrap();
+        for (save, cards) in [("BESCES-01420X", &there), ("BESCES-02834X", &here)] {
+            let mut card = std::fs::read(&path).unwrap();
+            // (The first block's entry: in use, one block, named, its sum.)
+            card[128..256].fill(0);
+            card[128..132].copy_from_slice(&0x51u32.to_le_bytes());
+            card[132..136].copy_from_slice(&8192u32.to_le_bytes());
+            card[136..138].fill(0xff);
+            card[138..138 + save.len()].copy_from_slice(save.as_bytes());
+            card[255] = card[128..255].iter().fold(0, |a, b| a ^ b);
+            std::fs::write(&path, card).unwrap();
+            assert_eq!(a.cards_of(&e), *cards, "{save}");
+        }
     }
 
     #[test]

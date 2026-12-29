@@ -348,6 +348,7 @@ Kirigami.ScrollablePage {
             anchors.centerIn: parent
             visible: Backend.scanning && page.games.total === 0
             text: i18n("Looking through your folders…")
+            explanation: Backend.reading.all > 0 ? i18nc("%1, %2: numbers", "%1 of %2 discs read. This takes a while the first time only: what they are is remembered.", Backend.reading.read, Backend.reading.all) : ""
         }
 
         Kirigami.PlaceholderMessage {

@@ -1,14 +1,17 @@
 //! Scanning the library directory for BIOS images and games.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-use texel_disc::{Disc, FileReader, Layout, ReadError, parse_cue};
+use texel_disc::{Disc, FileReader, IsoError, Layout, ReadError, parse_cue};
 
 use crate::images::{self, Cache, Virtual};
+use crate::seen::Seen;
+use serde::{Deserialize, Serialize};
 use sha1::Digest;
 
 /// The console a game or a BIOS belongs to.
@@ -56,7 +59,7 @@ pub struct Root {
     pub games: Vec<PathBuf>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Bios {
     pub id: String,
     pub console: Console,
@@ -69,9 +72,9 @@ pub struct Bios {
     pub sha1: String,
     pub version: Option<String>,
     pub date: Option<String>,
-    pub region: &'static str,
+    pub region: Cow<'static, str>,
     /// What a non-console BIOS comes from, e.g. "PSP firmware 6.60".
-    pub variant: Option<&'static str>,
+    pub variant: Option<Cow<'static, str>>,
     /// For OpenBIOS: the PCSX-Redux commit it was built from, when known.
     pub commit: Option<String>,
 }
@@ -80,7 +83,7 @@ impl Bios {
     /// An open-source BIOS (OpenBIOS, OpenPS2BIOS: MIT, downloaded by the
     /// server from their public releases): what visitors may read.
     pub fn open_source(&self) -> bool {
-        matches!(self.variant, Some("OpenBIOS" | "OpenPS2BIOS"))
+        matches!(self.variant.as_deref(), Some("OpenBIOS" | "OpenPS2BIOS"))
     }
 }
 
@@ -201,7 +204,7 @@ pub struct Library {
 
 /// PS2 firmware found with the BIOSes: the DVD player, an arcade board's
 /// BIOS, the MechaCon's (`texel_ps2::bios::identify_firmware`).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Firmware {
     pub id: String,
     pub kind: texel_ps2::bios::FirmwareKind,
@@ -275,6 +278,11 @@ fn in_net_yaroze(dir: &Path, rel: &str) -> bool {
     dir.file_name().into_iter().chain(inside).any(named)
 }
 
+/// A file's size and date (as `GameFile::version`).
+fn stamp(meta: &std::fs::Metadata) -> String {
+    format!("{:x}-{:x}", mtime(meta), meta.len())
+}
+
 fn mtime(meta: &std::fs::Metadata) -> u64 {
     meta.modified()
         .ok()
@@ -291,14 +299,15 @@ fn mtime(meta: &std::fs::Metadata) -> u64 {
 /// path in two directories is taken from the first; a BIOS found twice
 /// (the same content) is listed once.
 /// `dats`: Redump's CUE sheets, for BIN files found without one.
-pub fn scan(roots: &[Root], index_dir: &Path, dats: &crate::dat::AllDats) -> Library {
+/// `seen`: what the files were found to be before.
+pub fn scan(roots: &[Root], index_dir: &Path, dats: &crate::dat::AllDats, seen: &Seen) -> Library {
     let mut lib = Library::default();
     let mut bios_seen = HashSet::new();
     let mut firmware_seen = HashSet::new();
     let mut games_seen: std::collections::HashMap<String, PathBuf> = std::collections::HashMap::new();
     for root in roots {
         for dir in &root.bios {
-            let (bios, firmware) = scan_bios(root.console, dir);
+            let (bios, firmware) = scan_bios(root.console, dir, seen);
             for b in bios {
                 if bios_seen.insert(b.id.clone()) {
                     lib.bios.push(b);
@@ -312,7 +321,7 @@ pub fn scan(roots: &[Root], index_dir: &Path, dats: &crate::dat::AllDats) -> Lib
         }
         let first_game = lib.games.len();
         for dir in &root.games {
-            for mut g in scan_games(root.console, dir, index_dir, dats.get(root.console)) {
+            for mut g in scan_games(root.console, dir, index_dir, dats.get(root.console), seen) {
                 g.net_yaroze = in_net_yaroze(dir, &g.rel);
                 let place = g.files.first().map(|f| f.path.clone()).unwrap_or_default();
                 match games_seen.entry(g.id.clone()) {
@@ -344,22 +353,46 @@ pub fn scan(roots: &[Root], index_dir: &Path, dats: &crate::dat::AllDats) -> Lib
     lib.bios.sort_by(|a, b| a.file.cmp(&b.file));
     lib.firmware.sort_by(|a, b| a.file.cmp(&b.file));
     lib.games.sort_by(|a, b| a.rel.cmp(&b.rel));
+    seen.save();
     lib
 }
 
 /// The BIOSes in `dir`, and (PS2) the other firmware there.
-fn scan_bios(console: Console, dir: &Path) -> (Vec<Bios>, Vec<Firmware>) {
+fn scan_bios(console: Console, dir: &Path, seen: &Seen) -> (Vec<Bios>, Vec<Firmware>) {
     if !dir.is_dir() {
         tracing::warn!(console = console.name(), dir = %dir.display(), "no BIOS directory");
         return (Vec::new(), Vec::new());
     }
-    if console == Console::Ps2 {
-        return scan_ps2_bios(dir);
-    }
     // Any layout of subdirectories (original/, psxonpsp/, openbios/...):
     // BIOSes are identified by their content.
+    let mut files = Vec::new();
+    walk(dir, &mut files, 0);
+    let (mut bios, mut firmware) = (Vec::new(), Vec::new());
+    for path in files {
+        let look = || match console {
+            Console::Ps1 => (ps1_bios_in(dir, &path), Vec::new()),
+            Console::Ps2 => ps2_bios_in(dir, &path),
+        };
+        // What SOURCE.md says next to a file may change without it.
+        let (b, f) = match path.metadata() {
+            Ok(m) if !path.with_file_name("SOURCE.md").is_file() => {
+                let key = format!("{} bios\n{}\n{}", console.name(), dir.display(), path.display());
+                let found: Result<_, std::convert::Infallible> = seen.or_find(&key, &stamp(&m), || Ok(look()));
+                let Ok(found) = found;
+                found
+            }
+            _ => look(),
+        };
+        bios.extend(b);
+        firmware.extend(f);
+    }
+    (bios, firmware)
+}
+
+/// The PlayStation's BIOSes in a file: itself, or in a zip.
+fn ps1_bios_in(dir: &Path, file: &Path) -> Vec<Bios> {
     let mut out = Vec::new();
-    for (path, entry, rom) in bios_candidates(dir, &[512 * 1024]) {
+    for (path, entry, rom) in bios_candidates(file, &[512 * 1024]) {
         let shown = shown_path(&path, entry.as_deref());
         let Some(info) = texel_ps1::bios::identify(&rom) else {
             tracing::warn!(file = %shown, "not a PlayStation BIOS, ignored");
@@ -386,20 +419,21 @@ fn scan_bios(console: Console, dir: &Path) -> (Vec<Bios>, Vec<Firmware>) {
             sha1,
             version: info.version,
             date: info.date,
-            region: info.region.as_str(),
-            variant: info.variant,
+            region: info.region.as_str().into(),
+            variant: info.variant.map(Cow::from),
             commit,
         });
     }
-    (out, Vec::new())
+    out
 }
 
-fn scan_ps2_bios(dir: &Path) -> (Vec<Bios>, Vec<Firmware>) {
+/// The PlayStation 2's BIOSes and other firmware in a file.
+fn ps2_bios_in(dir: &Path, file: &Path) -> (Vec<Bios>, Vec<Firmware>) {
     use texel_ps2::bios::{BIOS_SIZE, MECHACON_SIZE};
     let mut out = Vec::new();
     let mut firmware = Vec::new();
     let sizes = [BIOS_SIZE as u64, BIOS_SIZE as u64 / 2, MECHACON_SIZE as u64];
-    for (path, entry, rom) in bios_candidates(dir, &sizes) {
+    for (path, entry, rom) in bios_candidates(file, &sizes) {
         let Some(info) = texel_ps2::bios::identify(&rom) else {
             // The file's name: the MechaCon's firmware is known by it.
             let name = entry
@@ -440,31 +474,30 @@ fn scan_ps2_bios(dir: &Path) -> (Vec<Bios>, Vec<Firmware>) {
             sha1,
             version: Some(info.version),
             date: Some(info.date),
-            region: info.region.as_str(),
-            variant: open.is_some().then_some("OpenPS2BIOS"),
+            region: info.region.as_str().into(),
+            variant: open.is_some().then_some("OpenPS2BIOS".into()),
             commit: open.flatten(),
         });
     }
     (out, firmware)
 }
 
-/// The files under `dir` of one of `sizes` (bytes), and the entries of
-/// those sizes in its zips: (file, entry in the zip, content), read one at
+/// `file` if it is of one of `sizes` (bytes), or its entries of those sizes
+/// if it is a zip: (file, entry in the zip, content), read one at
 /// a time as the caller goes: a library's BIOSes (hundreds of 4 MiB PS2
 /// images in a Redump set) are never all in memory together. Unreadable
 /// zips are skipped.
-fn bios_candidates(dir: &Path, sizes: &[u64]) -> BiosCandidates {
-    let mut files = Vec::new();
-    walk(dir, &mut files, 0);
+fn bios_candidates(file: &Path, sizes: &[u64]) -> BiosCandidates {
     BiosCandidates {
-        files: files.into_iter(),
+        file: Some(file.to_owned()),
         sizes: sizes.to_vec(),
         zip: None,
     }
 }
 
 struct BiosCandidates {
-    files: std::vec::IntoIter<PathBuf>,
+    /// Not looked at yet.
+    file: Option<PathBuf>,
     sizes: Vec<u64>,
     /// The zip being read: its path, and the next entry.
     zip: Option<(PathBuf, zip::ZipArchive<std::fs::File>, usize)>,
@@ -491,7 +524,7 @@ impl Iterator for BiosCandidates {
                 self.zip = None;
                 continue;
             }
-            let path = self.files.next()?;
+            let path = self.file.take()?;
             if extension(&path) == "zip" {
                 match std::fs::File::open(&path)
                     .map_err(anyhow::Error::from)
@@ -679,14 +712,14 @@ fn resolve(dir: &Path, name: &str) -> Option<PathBuf> {
         .map(|e| e.path())
 }
 
-fn scan_games(console: Console, dir: &Path, index_dir: &Path, dats: &crate::dat::Dats) -> Vec<Game> {
+fn scan_games(console: Console, dir: &Path, index_dir: &Path, dats: &crate::dat::Dats, seen: &Seen) -> Vec<Game> {
     if !dir.is_dir() {
         tracing::warn!(console = console.name(), dir = %dir.display(), "no game directory");
         return Vec::new();
     }
     let mut files = Vec::new();
     walk(dir, &mut files, 0);
-    games_among(console, dir, &files, index_dir, dats)
+    games_among(console, dir, &files, index_dir, dats, seen)
 }
 
 /// The games of one image (a CUE sheet, a BIN file and its siblings, a
@@ -706,7 +739,7 @@ pub fn open_file(console: Console, path: &Path, index_dir: &Path, dats: &crate::
         );
         files.sort();
     }
-    let mut games = games_among(console, dir, &files, index_dir, dats.get(console));
+    let mut games = games_among(console, dir, &files, index_dir, dats.get(console), &Seen::default());
     games.retain(|g| g.files.is_empty() || extension(path) == "cue" || g.files.iter().any(|f| f.path == path));
     games
 }
@@ -718,11 +751,13 @@ fn games_among(
     files: &[PathBuf],
     index_dir: &Path,
     dats: &crate::dat::Dats,
+    seen: &Seen,
 ) -> Vec<Game> {
     let kind = format!("{}games", console.prefix());
     let kind = kind.as_str();
     let mut used: HashSet<PathBuf> = HashSet::new();
-    let mut games = Vec::new();
+    // With their layouts: the discs are read after, several at once.
+    let mut games: Vec<(Game, Option<Layout>)> = Vec::new();
     for cue in files.iter().filter(|p| extension(p) == "cue") {
         let Ok(text) = std::fs::read_to_string(cue) else {
             continue;
@@ -751,7 +786,7 @@ fn games_among(
                         })
                     })
                     .collect();
-                games.push(make_game(console, rel, Some(text), layout, game_files));
+                games.push((make_game(console, rel, Some(text), game_files), Some(layout)));
             }
             Err(e) => {
                 tracing::warn!(cue = %cue.display(), error = %e, "invalid CUE sheet, ignored");
@@ -796,7 +831,7 @@ fn games_among(
             match parse_cue(&m.cue, |n| sizes.get(n).copied()) {
                 Ok(layout) => {
                     let rel = game_files[0].rel.clone();
-                    games.push(make_game(console, rel, Some(m.cue), layout, game_files));
+                    games.push((make_game(console, rel, Some(m.cue), game_files), Some(layout)));
                 }
                 Err(e) => tracing::warn!(game = %m.name, error = %e, "Redump's CUE sheet does not fit, ignored"),
             }
@@ -826,23 +861,27 @@ fn games_among(
             mtime: mtime(&meta),
             virt: None,
         };
-        games.push(make_game(console, rel, None, layout, vec![file]));
+        games.push((make_game(console, rel, None, vec![file]), Some(layout)));
     }
     // Compressed containers: their tracks become virtual files.
     for path in files.iter().filter(|p| matches!(extension(p).as_str(), "chd" | "pbp")) {
         let Ok(meta) = path.metadata() else { continue };
         let rel = rel_path(kind, dir, path);
-        let opened = if extension(path) == "chd" {
-            images::open_chd(path).map(|o| vec![o])
-        } else {
-            images::open_pbp(path)
-        };
+        let opened = seen.or_find(&format!("image\n{}", path.display()), &stamp(&meta), || {
+            if extension(path) == "chd" {
+                images::open_chd(path).map(|o| vec![o])
+            } else {
+                images::open_pbp(path)
+            }
+        });
         let discs = match opened {
             Ok(d) => d,
             // Known, and not playable: listed, with why (its page says).
             Err(e) if e.downcast_ref::<images::Refused>().is_some() => {
                 tracing::info!(file = %path.display(), why = %e, "listed, not playable");
-                games.push(refused_game(console, rel, e.to_string()));
+                let mut game = make_game(console, rel, None, Vec::new());
+                game.error = Some(e.to_string());
+                games.push((game, None));
                 continue;
             }
             Err(e) => {
@@ -872,7 +911,7 @@ fn games_among(
             let sizes: std::collections::HashMap<String, u64> =
                 game_files.iter().map(|f| (f.name.clone(), f.size)).collect();
             match parse_cue(&disc.cue, |n| sizes.get(n).copied()) {
-                Ok(layout) => games.push(make_game(console, game_rel, Some(disc.cue), layout, game_files)),
+                Ok(layout) => games.push((make_game(console, game_rel, Some(disc.cue), game_files), Some(layout))),
                 Err(e) => tracing::warn!(file = %path.display(), error = %e, "bad generated CUE sheet"),
             }
         }
@@ -882,7 +921,8 @@ fn games_among(
     for path in files.iter().filter(|p| extension(p) == "zip") {
         let Ok(meta) = path.metadata() else { continue };
         let rel = rel_path(kind, dir, path);
-        let listing = match crate::zipimage::list(path, index_dir) {
+        let key = format!("zip\n{}\n{}", index_dir.display(), path.display());
+        let listing = match seen.or_find(&key, &stamp(&meta), || crate::zipimage::list(path, index_dir)) {
             Ok(l) => l,
             Err(e) => {
                 tracing::warn!(file = %path.display(), error = %e, "unreadable zip, ignored");
@@ -957,7 +997,7 @@ fn games_among(
         let multi = found.len() > 1;
         for (name, cue, layout, game_files) in found {
             let game_rel = if multi { format!("{rel}#{name}") } else { rel.clone() };
-            let mut game = make_game(console, game_rel, cue, layout, game_files);
+            let mut game = make_game(console, game_rel, cue, game_files);
             // Its own SBI file in the zip: named like its CUE sheet or
             // image, or the zip's only one when it holds one disc. One next
             // to the zip still comes first (below).
@@ -973,9 +1013,10 @@ fn games_among(
                     entry: entry.clone(),
                 });
             }
-            games.push(game);
+            games.push((game, Some(layout)));
         }
     }
+    let mut games = read_discs(games, seen);
     // A protected disc's subchannel data, named like its image:
     // `disc.chd` → `disc.sbi`, `Game (Europe).cue` → `Game (Europe).sbi`.
     for game in games.iter_mut().filter(|g| !g.rel.contains('#')) {
@@ -1042,28 +1083,9 @@ pub fn build_hash(game: &Game) -> anyhow::Result<String> {
     Ok(texel_disc::build_hash(&mut disc)?)
 }
 
-/// A file the library lists without playing it (`images::Refused`): no
-/// image files, the reason as its error.
-fn refused_game(console: Console, rel: String, why: String) -> Game {
+/// A game before its disc is read (`read_disc`).
+fn make_game(console: Console, rel: String, cue: Option<String>, files: Vec<GameFile>) -> Game {
     Game {
-        id: short_id(&rel),
-        console,
-        rel,
-        cue: None,
-        serial: None,
-        volume_id: None,
-        error: Some(why),
-        other_console: false,
-        sbi: None,
-        overrides: None,
-        overrides_error: None,
-        net_yaroze: false,
-        files: Vec::new(),
-    }
-}
-
-fn make_game(console: Console, rel: String, cue: Option<String>, layout: Layout, files: Vec<GameFile>) -> Game {
-    let mut game = Game {
         id: short_id(&rel),
         console,
         rel,
@@ -1077,33 +1099,99 @@ fn make_game(console: Console, rel: String, cue: Option<String>, layout: Layout,
         overrides_error: None,
         net_yaroze: false,
         files,
-    };
+    }
+}
+
+/// Discs read at once: most take milliseconds, but a zipped one may have to
+/// be decompressed a long way.
+const AT_ONCE: usize = 4;
+
+/// Reads the discs of the games with a layout.
+fn read_discs(games: Vec<(Game, Option<Layout>)>, seen: &Seen) -> Vec<Game> {
+    let (mut games, layouts): (Vec<Game>, Vec<Option<Layout>>) = games.into_iter().unzip();
+    seen.to_read(games.len());
+    let left = std::sync::Mutex::new(games.iter_mut().zip(layouts));
+    let next = || left.lock().ok().and_then(|mut l| l.next());
+    std::thread::scope(|s| {
+        for _ in 0..AT_ONCE {
+            s.spawn(|| {
+                while let Some((game, layout)) = next() {
+                    if let Some(l) = layout {
+                        read_disc(game, l, seen);
+                    }
+                    seen.one_read();
+                }
+            });
+        }
+    });
+    games
+}
+
+/// What a disc says of itself.
+#[derive(Serialize, Deserialize)]
+struct Inside {
+    serial: Option<String>,
+    volume_id: Option<String>,
+    console: Option<Console>,
+    /// Why it is no console's disc.
+    error: Option<String>,
+}
+
+/// Reads whose a game's disc is, and its serial.
+fn read_disc(game: &mut Game, layout: Layout, seen: &Seen) {
     if game.files.len() != layout.files.len() {
         game.error = Some("some image files are missing".into());
-        return game;
+        return;
     }
-    let files = game.files.clone();
-    let mut disc = Disc::new(
-        layout,
-        Files {
-            files: &files,
-            // Reading SYSTEM.CNF: zipped images are not indexed for that.
-            cache: Cache::scanning(),
-        },
-    );
-    match texel_disc::read_system_cnf(&mut disc) {
-        Ok(cnf) => {
-            game.serial = cnf.serial;
-            game.volume_id = Some(cnf.volume_id).filter(|v| !v.is_empty());
-            let found = if cnf.ps2 { Console::Ps2 } else { Console::Ps1 };
-            if found != console {
+    let mut key = String::from("disc");
+    let mut stamp = String::new();
+    for f in &game.files {
+        key.extend(["\n", &f.path.to_string_lossy(), "#", &f.name]);
+        stamp.extend([&f.version(), "\n"]);
+    }
+    // (The sheet says where the data is.)
+    stamp += &short_id(game.cue.as_deref().unwrap_or_default());
+    let read = || {
+        let mut disc = Disc::new(
+            layout,
+            Files {
+                files: &game.files,
+                // Reading SYSTEM.CNF: zipped images are not indexed for that.
+                cache: Cache::scanning(),
+            },
+        );
+        match texel_disc::read_system_cnf(&mut disc) {
+            Ok(cnf) => Ok(Inside {
+                serial: cnf.serial,
+                volume_id: Some(cnf.volume_id).filter(|v| !v.is_empty()),
+                console: Some(if cnf.ps2 { Console::Ps2 } else { Console::Ps1 }),
+                error: None,
+            }),
+            // It may be read next time.
+            Err(e @ IsoError::Read(ReadError::Io(_))) => Err(e.to_string()),
+            Err(e) => Ok(Inside {
+                serial: None,
+                volume_id: None,
+                console: None,
+                error: Some(e.to_string()),
+            }),
+        }
+    };
+    let (own, error) = (game.console, |e: String| {
+        format!("not a {} disc: {e}", game.console.name())
+    });
+    match seen.or_find(&key, &stamp, read) {
+        Err(e) => game.error = Some(error(e)),
+        Ok(Inside { error: Some(e), .. }) => game.error = Some(error(e)),
+        Ok(inside) => {
+            game.serial = inside.serial;
+            game.volume_id = inside.volume_id;
+            if let Some(found) = inside.console.filter(|c| *c != own) {
                 game.other_console = true;
-                game.error = Some(format!("a {} disc, in the {} library", found.name(), console.name()));
+                game.error = Some(format!("a {} disc, in the {} library", found.name(), own.name()));
             }
         }
-        Err(e) => game.error = Some(format!("not a {} disc: {e}", console.name())),
     }
-    game
 }
 
 #[cfg(test)]
@@ -1140,7 +1228,12 @@ mod tests {
             bios: Vec::new(),
             games: vec![one.clone(), two.clone()],
         };
-        let lib = scan(&[root], &base.join("index"), &crate::dat::AllDats::default());
+        let lib = scan(
+            &[root],
+            &base.join("index"),
+            &crate::dat::AllDats::default(),
+            &Seen::default(),
+        );
         let mut found: Vec<(&str, &Path)> = lib
             .games
             .iter()
@@ -1181,7 +1274,12 @@ mod tests {
             bios: Vec::new(),
             games: vec![base.clone()],
         };
-        let lib = scan(&[root], &base.join("index"), &crate::dat::AllDats::default());
+        let lib = scan(
+            &[root],
+            &base.join("index"),
+            &crate::dat::AllDats::default(),
+            &Seen::default(),
+        );
         assert_eq!(lib.games.len(), 1);
         let g = &lib.games[0];
         assert_eq!(g.rel, "games/Store Game.pbp");
@@ -1219,7 +1317,12 @@ mod tests {
                 bios: Vec::new(),
                 games: vec![games.clone()],
             };
-            let mut lib = scan(&[root], &base.join("index"), &crate::dat::AllDats::default());
+            let mut lib = scan(
+                &[root],
+                &base.join("index"),
+                &crate::dat::AllDats::default(),
+                &Seen::default(),
+            );
             lib.games.sort_by(|a, b| a.rel.cmp(&b.rel));
             lib.games
         };
@@ -1274,7 +1377,12 @@ mod tests {
             bios: Vec::new(),
             games: vec![games.clone()],
         };
-        let lib = scan(&[root], &base.join("index"), &crate::dat::AllDats::default());
+        let lib = scan(
+            &[root],
+            &base.join("index"),
+            &crate::dat::AllDats::default(),
+            &Seen::default(),
+        );
         assert_eq!(lib.games.len(), 1);
         let own = lib.games[0].sbi.as_ref().expect("the zipped game's own SBI");
         assert!(matches!(own, SbiFile::Zipped { entry, .. } if entry == "Game (Europe).sbi"));
@@ -1318,7 +1426,7 @@ mod tests {
             bios: Vec::new(),
             games: vec![base.join("games")],
         };
-        let lib = scan(&[root], &base.join("index"), &dats);
+        let lib = scan(&[root], &base.join("index"), &dats, &Seen::default());
         // One game of two tracks, keyed by the first's path.
         assert_eq!(lib.games.len(), 1);
         let g = &lib.games[0];
@@ -1351,6 +1459,50 @@ mod tests {
     }
 
     #[test]
+    fn a_second_look_reads_only_what_changed() {
+        let dir = std::env::temp_dir().join(format!("texel-second-look-{}", std::process::id()));
+        let games = dir.join("games");
+        std::fs::create_dir_all(&games).unwrap();
+        // Not readable as a disc's: told from the file name only.
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(games.join("a.zip")).unwrap());
+        let how = zip::write::SimpleFileOptions::default();
+        std::io::Write::write_all(
+            &mut {
+                zip.start_file("a.iso", how).unwrap();
+                &mut zip
+            },
+            &vec![1; 40 * 2048],
+        )
+        .unwrap();
+        zip.finish().unwrap();
+        let look = || {
+            let seen = Seen::load(&dir.join("seen.json"));
+            let roots = [Console::Ps1, Console::Ps2].map(|console| Root {
+                console,
+                bios: vec![],
+                games: vec![games.clone()],
+            });
+            let lib = scan(&roots, &dir.join("index"), &Default::default(), &seen);
+            let told: Vec<_> = lib
+                .games
+                .iter()
+                .map(|g| (g.id.clone(), g.rel.clone(), g.error.clone()))
+                .collect();
+            (told, seen.progress())
+        };
+        let (first, _) = look();
+        assert!(!first.is_empty());
+        let kept = std::fs::read(dir.join("seen.json")).unwrap();
+        assert_eq!(look().0, first);
+        // Nothing new was found: nothing written.
+        assert_eq!(std::fs::read(dir.join("seen.json")).unwrap(), kept);
+        // Another file in its place is looked at again.
+        std::fs::write(games.join("a.zip"), b"not a zip").unwrap();
+        assert_ne!(look().0, first);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn zipped_bios_candidates() {
         use std::io::Write;
         let dir = std::env::temp_dir().join(format!("texel-zipbios-{}", std::process::id()));
@@ -1364,7 +1516,10 @@ mod tests {
         zip.start_file("readme.txt", deflated).unwrap();
         zip.write_all(b"not a BIOS").unwrap();
         zip.finish().unwrap();
-        let mut found: Vec<_> = bios_candidates(&dir, &[512 * 1024]).collect();
+        let mut found: Vec<_> = ["plain.bin", "sub/bios.zip"]
+            .iter()
+            .flat_map(|f| bios_candidates(&dir.join(f), &[512 * 1024]))
+            .collect();
         found.sort_by(|a, b| a.1.cmp(&b.1));
         assert_eq!(found.len(), 2);
         assert_eq!(found[0].1, None);
@@ -1379,7 +1534,7 @@ mod tests {
             sha1: String::new(),
             version: None,
             date: None,
-            region: "",
+            region: "".into(),
             variant: None,
             commit: None,
         };

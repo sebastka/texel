@@ -13,6 +13,9 @@ Kirigami.AbstractApplicationWindow {
     required property string gameTitle
     /// In a room, playing what its host started: nothing of it is kept.
     property bool guest: false
+    /// A console without a disc: its BIOS, and which one it is.
+    property string biosId
+    property string system
     /// Run in step with a room: it does not stop for one of them.
     readonly property bool together: running && !!Backend.room.game
     /// The keyboard and the controllers are the game's.
@@ -60,7 +63,7 @@ Kirigami.AbstractApplicationWindow {
             show();
         }
         first = state;
-        if (guest) {
+        if (guest || biosId) {
             play();
             return;
         }
@@ -72,7 +75,7 @@ Kirigami.AbstractApplicationWindow {
 
     function play(): void {
         starting = true;
-        const [call, args] = guest ? ["playRoom", {}] : ["play", first > 0 ? {id: gameId, state: first} : {id: gameId}];
+        const [call, args] = guest ? ["playRoom", {}] : biosId ? ["console", {bios: biosId}] : ["play", first > 0 ? {id: gameId, state: first} : {id: gameId}];
         Backend.ask(call, args, (ok, error) => {
             root.starting = false;
             if (root.closed) {
@@ -102,6 +105,7 @@ Kirigami.AbstractApplicationWindow {
     /// Reads the game's settings and save states again.
     function refresh(): void {
         if (!gameId) {
+            info = biosId ? {game: {console: system}} : info;
             return;
         }
         info = Backend.call("game", {id: gameId}) ?? {};
@@ -184,7 +188,10 @@ Kirigami.AbstractApplicationWindow {
         if (together) {
             say(i18n("Not while playing in a room"));
         }
-        return !together;
+        if (biosId) {
+            say(i18n("A console without a disc has no save states"));
+        }
+        return !together && !biosId;
     }
 
     function say(text: string): void {

@@ -17,7 +17,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use texel_desktop::player::netplay::Half;
 use texel_desktop::player::{self, Heap, Window, pads};
-use texel_desktop::{App, Console, GameSettings, Options, Places, Playing, Settings};
+use texel_desktop::{App, Console, Entry, GameSettings, Options, Places, Playing, Settings};
 
 /// The consoles live where their compiled code can reach them.
 #[global_allocator]
@@ -217,6 +217,32 @@ enum Request {
         id: String,
         state: Option<u8>,
     },
+    /// A console without a disc, with this BIOS.
+    Console {
+        bios: String,
+    },
+    /// The memory cards a console without a disc is started with; given
+    /// some: from now on.
+    ConsoleCards {
+        console: Console,
+        cards: Option<[String; 2]>,
+    },
+    /// Downloads a game of the server's, or goes on.
+    Download {
+        id: String,
+    },
+    StopDownload {
+        id: String,
+    },
+    /// Removes a downloaded game from this computer.
+    RemoveDownload {
+        id: String,
+    },
+    Downloads,
+    /// What went wrong, for the server's administrator.
+    Report {
+        text: String,
+    },
     Stop,
     Pause {
         on: bool,
@@ -288,6 +314,7 @@ impl Texel {
             Request::Games => serde_json::to_value(app.games()).map_err(|e| e.to_string()),
             Request::Game { id } => {
                 let e = app.game(&id).ok_or("the game is no longer in the library")?;
+                app.look_up_cards(&e);
                 let own = app.settings().own.get(&e.key).cloned().unwrap_or_default();
                 Ok(json!({
                     "game": e,
@@ -296,6 +323,7 @@ impl Texel {
                     "cards": app.cards_of(&e),
                     "states": app.states(&e.key),
                     "directory": app.directory(&id),
+                    "download": app.download_of(&id),
                 }))
             }
             Request::Entry { id } => to_json_opt(app.game(&id)),
@@ -447,6 +475,19 @@ impl Texel {
             }),
 
             Request::Play { id, state } => self.run(|app, events| app.play(&id, Options { state }, events)),
+            Request::Console { bios } => self.run(|app, events| app.start_console(&bios, events)),
+            Request::ConsoleCards { console, cards } => {
+                let e = Entry::console(console);
+                if let Some(cards) = cards {
+                    app.change(|s| s.own.entry(e.key.clone()).or_default().cards = Some(cards));
+                }
+                Ok(json!(app.cards_of(&e)))
+            }
+            Request::Download { id } => done(app.download(&id)),
+            Request::StopDownload { id } => done(app.stop_download(&id)),
+            Request::RemoveDownload { id } => done(app.remove_download(&id)),
+            Request::Downloads => serde_json::to_value(app.downloads()).map_err(|e| e.to_string()),
+            Request::Report { text } => done(app.report(&text)),
             Request::Stop => {
                 let playing = lock(&self.playing).take();
                 drop(playing);
@@ -519,7 +560,7 @@ impl Texel {
     /// A card in the console's slot is the game's: not changed under it.
     fn unused(&self, console: Console, name: &str) -> Result<(), String> {
         match &*lock(&self.playing) {
-            Some(p) if p.entry.console == console && self.app.cards_of(&p.entry).iter().any(|c| c == name) => {
+            Some(p) if p.entry.console == console && p.cards.iter().any(|c| c == name) => {
                 Err(format!("{} is being played with that card", p.entry.title))
             }
             _ => Ok(()),
