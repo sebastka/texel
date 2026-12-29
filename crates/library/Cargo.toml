@@ -1,0 +1,35 @@
+[package]
+name = "texel-library"
+description = "Finds BIOSes and games in directories, names them, and reads their images"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+texel-cards.workspace = true
+texel-disc.workspace = true
+texel-images.workspace = true
+texel-ps1.workspace = true
+texel-ps2.workspace = true
+anyhow = "1.0.105"
+flate2 = { version = "1.2.0", default-features = false, features = ["zlib-rs"] }
+hex = "0.4.3"
+quick-xml = "0.43.0"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "json", "http2"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde-saphyr = { version = "3.2.0", default-features = false, features = ["deserialize"] }
+serde_json = "1.0.157"
+sha1 = "0.11.0"
+sha2 = "0.11.3"
+tokio = { version = "1.55.1", features = ["fs", "rt"] }
+tracing = "0.1.45"
+zip = { version = "9.10.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+# posix_fadvise (pagecache.rs).
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2.192"
+
+[lints]
+workspace = true

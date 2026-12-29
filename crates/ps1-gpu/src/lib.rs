@@ -65,6 +65,12 @@ pub struct GpuRenderer {
     /// The adapter's name and backend (empty in browsers).
     pub adapter: String,
     output: Option<Output>,
+    /// The shape pictures are shown in (width over height), centred on the
+    /// surface; None: they fill it.
+    pub ratio: Option<f32>,
+    /// To show pictures elsewhere (`attach`).
+    #[cfg(not(target_arch = "wasm32"))]
+    kept: Option<(wgpu::Instance, wgpu::Adapter)>,
     /// The words and jobs buffers, kept from one submission to the next.
     inputs: std::cell::RefCell<Option<Inputs>>,
 }
@@ -127,6 +133,10 @@ impl GpuRenderer {
         let mut r = Self::with_device(device, queue, name);
         if let Some(surface) = surface {
             r.output = Some(Output::new(&r.device, surface, &adapter));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            r.kept = Some((instance.clone(), adapter));
         }
         Ok(r)
     }
@@ -216,6 +226,9 @@ impl GpuRenderer {
             primitives: 0,
             adapter,
             output: None,
+            ratio: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            kept: None,
             inputs: std::cell::RefCell::new(None),
         }
     }
@@ -565,7 +578,7 @@ impl GpuRenderer {
                 &self.screen,
                 picture,
                 (width, height),
-                (smooth, hidden),
+                (smooth, hidden, self.ratio),
             );
         }
     }
@@ -609,6 +622,29 @@ impl GpuRenderer {
         let s = u64::from(self.scale);
         let n = u64::from(VRAM_WIDTH * VRAM_HEIGHT) * s * s;
         self.read_back(&self.hires, n).into_iter().map(|v| v as u16).collect()
+    }
+
+    /// Shows pictures on `target` from now on (native: windows come and go).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn attach(&mut self, target: impl Into<wgpu::SurfaceTarget<'static>>) -> Result<(), String> {
+        self.detach();
+        let (instance, adapter) = self.kept.as_ref().ok_or("no GPU instance kept")?;
+        let surface = instance
+            .create_surface(target)
+            .map_err(|e| format!("no GPU surface: {e}"))?;
+        if surface.get_capabilities(adapter).formats.is_empty() {
+            return Err("the graphics card cannot show pictures in this window".into());
+        }
+        self.output = Some(Output::new(&self.device, surface, adapter));
+        Ok(())
+    }
+
+    /// Shows pictures nowhere, before the window goes.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn detach(&mut self) {
+        if self.output.take().is_some() {
+            let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        }
     }
 
     /// The displayed picture, as RGBA8888, and its size (native).
@@ -790,12 +826,20 @@ impl Output {
         } else {
             caps.alpha_modes[0]
         };
+        // Natively, a picture never waits for the display: the next one
+        // takes its place (`Mailbox`), where that is possible.
+        let present_mode =
+            if cfg!(not(target_arch = "wasm32")) && caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
+                wgpu::PresentMode::Mailbox
+            } else {
+                wgpu::PresentMode::Fifo
+            };
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
             width: 0,
             height: 0,
-            present_mode: wgpu::PresentMode::Fifo,
+            present_mode,
             desired_maximum_frame_latency: 1,
             alpha_mode,
             view_formats: Vec::new(),
@@ -875,7 +919,7 @@ impl Output {
         screen: &wgpu::Buffer,
         picture: (u32, u32),
         size: (u32, u32),
-        (smooth, hidden): (bool, u32),
+        (smooth, hidden, ratio): (bool, u32, Option<f32>),
     ) {
         let size = (size.0.max(1), size.1.max(1));
         if (self.config.width, self.config.height) != size {
@@ -935,6 +979,18 @@ impl Output {
             });
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &bind, &[]);
+            if let Some(ratio) = ratio {
+                let (w, h) = (size.0 as f32, size.1 as f32);
+                let (vw, vh) = ((h * ratio).min(w).round(), (w / ratio).min(h).round());
+                pass.set_viewport(
+                    ((w - vw) / 2.0).floor(),
+                    ((h - vh) / 2.0).floor(),
+                    vw.max(1.0),
+                    vh.max(1.0),
+                    0.0,
+                    1.0,
+                );
+            }
             pass.draw(0..3, 0..1);
         }
         queue.submit([encoder.finish()]);

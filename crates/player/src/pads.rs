@@ -1,0 +1,502 @@
+//! Controllers, through SDL, read in a thread of their own: which plays on
+//! which port, what is held on each, their buttons' places, their rumble.
+
+use std::collections::HashMap;
+use std::ffi::CStr;
+use std::sync::{Mutex, Once};
+use std::time::{Duration, Instant};
+
+#[allow(clippy::wildcard_imports)]
+use sdl3_sys::everything::*;
+
+use crate::lock;
+
+/// What is held on a controller: the buttons as the console's controller
+/// has them (1: pressed), its sticks (left x and y, right x and y; 128: at
+/// rest).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Pad {
+    pub buttons: u16,
+    pub axes: [u8; 4],
+}
+
+impl Default for Pad {
+    fn default() -> Self {
+        Self {
+            buttons: 0,
+            axes: [128; 4],
+        }
+    }
+}
+
+impl Pad {
+    /// Both at once: any button held on either, the stick pushed further.
+    #[must_use]
+    pub fn with(self, other: Self) -> Self {
+        let mut axes = self.axes;
+        for (a, b) in axes.iter_mut().zip(other.axes) {
+            if b.abs_diff(128) > a.abs_diff(128) {
+                *a = b;
+            }
+        }
+        Self {
+            buttons: self.buttons | other.buttons,
+            axes,
+        }
+    }
+}
+
+/// The console's buttons, in the order of their bits.
+pub const BUTTONS: [&str; 16] = [
+    "Select", "L3", "R3", "Start", "Up", "Right", "Down", "Left", "L2", "R2", "L1", "R1", "Triangle", "Circle",
+    "Cross", "Square",
+];
+
+/// What a button is played with: one of SDL's buttons (its number), or a
+/// trigger (`TRIGGER` plus 0 for the left one, 1 for the right).
+pub type Control = u8;
+pub const TRIGGER: Control = 100;
+
+/// A control for each of `BUTTONS`.
+pub type Mapping = [Control; 16];
+
+/// By the buttons' places: the console's controller, as if it were this
+/// one.
+pub fn usual() -> Mapping {
+    [
+        SDL_GAMEPAD_BUTTON_BACK,
+        SDL_GAMEPAD_BUTTON_LEFT_STICK,
+        SDL_GAMEPAD_BUTTON_RIGHT_STICK,
+        SDL_GAMEPAD_BUTTON_START,
+        SDL_GAMEPAD_BUTTON_DPAD_UP,
+        SDL_GAMEPAD_BUTTON_DPAD_RIGHT,
+        SDL_GAMEPAD_BUTTON_DPAD_DOWN,
+        SDL_GAMEPAD_BUTTON_DPAD_LEFT,
+        SDL_GAMEPAD_BUTTON_INVALID,
+        SDL_GAMEPAD_BUTTON_INVALID,
+        SDL_GAMEPAD_BUTTON_LEFT_SHOULDER,
+        SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER,
+        SDL_GAMEPAD_BUTTON_NORTH,
+        SDL_GAMEPAD_BUTTON_EAST,
+        SDL_GAMEPAD_BUTTON_SOUTH,
+        SDL_GAMEPAD_BUTTON_WEST,
+    ]
+    .map(|b| match b.0 {
+        // The triggers: L2 first.
+        -1 => TRIGGER,
+        n => n as Control,
+    })
+    .iter()
+    .enumerate()
+    .map(|(i, &c)| if i == 9 { TRIGGER + 1 } else { c })
+    .collect::<Vec<_>>()
+    .try_into()
+    .unwrap_or([0; 16])
+}
+
+/// A controller plugged in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Controller {
+    /// The same for every controller of its kind.
+    pub kind: String,
+    pub name: String,
+    /// The port it plays on.
+    pub port: Option<usize>,
+}
+
+/// What a controller has held: SDL's buttons as bits, the triggers, the
+/// sticks.
+#[derive(Clone, Copy, Default)]
+struct Held {
+    buttons: u32,
+    triggers: [i16; 2],
+    sticks: [i16; 4],
+}
+
+impl Held {
+    fn has(&self, c: Control) -> bool {
+        match c {
+            0..32 => self.buttons & (1 << c) != 0,
+            // As far as a hair trigger: the console's L2 and R2 are buttons.
+            TRIGGER.. => self.triggers.get(usize::from(c - TRIGGER)).is_some_and(|&t| t > 8000),
+            _ => false,
+        }
+    }
+
+    fn pad(&self, mapping: &Mapping) -> Pad {
+        let mut pad = Pad::default();
+        for (bit, &c) in mapping.iter().enumerate() {
+            pad.buttons |= u16::from(self.has(c)) << bit;
+        }
+        for (a, &s) in pad.axes.iter_mut().zip(&self.sticks) {
+            *a = stick(s);
+        }
+        pad
+    }
+}
+
+/// A stick's place, as the console's controller gives it; at rest within a
+/// twelfth of its way.
+fn stick(v: i16) -> u8 {
+    if v.unsigned_abs() < 2700 {
+        return 128;
+    }
+    ((i32::from(v) + 0x8000) >> 8) as u8
+}
+
+struct Plugged {
+    id: SDL_JoystickID,
+    gamepad: usize,
+    kind: String,
+    name: String,
+    held: Held,
+}
+
+#[derive(Default)]
+struct State {
+    plugged: Vec<Plugged>,
+    /// The kinds chosen for the ports; the others come in the order they
+    /// were plugged in.
+    chosen: [Option<String>; 2],
+    mappings: HashMap<String, Mapping>,
+    /// What the ports' controllers are to rumble: weak and strong motor.
+    rumble: [(u8, u8); 2],
+    /// Someone plays: read often.
+    playing: usize,
+}
+
+impl State {
+    fn on_port(&self) -> [Option<usize>; 2] {
+        let mut ports = [None; 2];
+        for (port, kind) in self.chosen.iter().enumerate() {
+            let taken = ports;
+            ports[port] = kind.as_ref().and_then(|k| {
+                (0..self.plugged.len()).find(|i| self.plugged[*i].kind == *k && !taken.contains(&Some(*i)))
+            });
+        }
+        for i in 0..self.plugged.len() {
+            if !ports.contains(&Some(i))
+                && let Some(free) = ports.iter_mut().find(|p| p.is_none())
+            {
+                *free = Some(i);
+            }
+        }
+        ports
+    }
+}
+
+static STATE: Mutex<Option<State>> = Mutex::new(None);
+
+fn with<T>(f: impl FnOnce(&mut State) -> T) -> T {
+    start();
+    f(lock(&STATE).get_or_insert_default())
+}
+
+/// The controllers plugged in.
+pub fn plugged() -> Vec<Controller> {
+    with(|s| {
+        let ports = s.on_port();
+        s.plugged
+            .iter()
+            .enumerate()
+            .map(|(i, p)| Controller {
+                kind: p.kind.clone(),
+                name: p.name.clone(),
+                port: ports.iter().position(|q| *q == Some(i)),
+            })
+            .collect()
+    })
+}
+
+/// Which kind of controller plays on each port (None: any).
+pub fn choose(ports: [Option<String>; 2]) {
+    with(|s| s.chosen = ports);
+}
+
+/// The buttons' places on a kind of controller (None: the usual ones).
+pub fn map(kind: &str, mapping: Option<Mapping>) {
+    with(|s| match mapping {
+        Some(m) => s.mappings.insert(kind.to_owned(), m),
+        None => s.mappings.remove(kind),
+    });
+}
+
+/// What is held on a port's controller.
+pub fn held(port: usize) -> Pad {
+    with(|s| {
+        let Some(p) = s.on_port().get(port).copied().flatten().map(|i| &s.plugged[i]) else {
+            return Pad::default();
+        };
+        let usual = usual();
+        p.held.pad(s.mappings.get(&p.kind).unwrap_or(&usual))
+    })
+}
+
+/// A control held now on a kind of controller, to choose a button's place.
+pub fn pressed(kind: &str) -> Option<Control> {
+    with(|s| {
+        let held = s.plugged.iter().find(|p| p.kind == kind)?.held;
+        (0..32).chain([TRIGGER, TRIGGER + 1]).find(|&c| held.has(c))
+    })
+}
+
+/// A control's name.
+pub fn name(c: Control) -> String {
+    const NAMES: [&str; 26] = [
+        "Bottom button",
+        "Right button",
+        "Left button",
+        "Top button",
+        "Back",
+        "Guide",
+        "Start",
+        "Left stick",
+        "Right stick",
+        "Left shoulder",
+        "Right shoulder",
+        "Up",
+        "Down",
+        "Left",
+        "Right",
+        "Extra button",
+        "Right paddle 1",
+        "Left paddle 1",
+        "Right paddle 2",
+        "Left paddle 2",
+        "Touchpad",
+        "Extra button 2",
+        "Extra button 3",
+        "Extra button 4",
+        "Extra button 5",
+        "Extra button 6",
+    ];
+    match c {
+        TRIGGER => "Left trigger".into(),
+        101 => "Right trigger".into(),
+        c => NAMES
+            .get(usize::from(c))
+            .map_or_else(|| format!("Button {c}"), |n| (*n).to_owned()),
+    }
+}
+
+pub(crate) fn rumble(port: usize, small: u8, large: u8) {
+    with(|s| {
+        if let Some(r) = s.rumble.get_mut(port) {
+            *r = (small, large);
+        }
+    });
+}
+
+/// While it lives, controllers are read often.
+pub(crate) struct Playing;
+
+impl Playing {
+    pub fn new() -> Self {
+        with(|s| s.playing += 1);
+        Self
+    }
+}
+
+impl Drop for Playing {
+    fn drop(&mut self) {
+        with(|s| {
+            s.playing = s.playing.saturating_sub(1);
+            s.rumble = Default::default();
+        });
+    }
+}
+
+/// Starts SDL, once: sound and controllers.
+#[allow(unsafe_code)]
+pub(crate) fn start_sdl() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        // SAFETY: constant strings; before anything else of SDL's runs.
+        unsafe {
+            // The application's signals are its own.
+            SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, c"1".as_ptr());
+            // SDL has no window here: it would take us for never focused.
+            SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, c"1".as_ptr());
+            SDL_SetAppMetadata(c"Texel".as_ptr(), std::ptr::null(), std::ptr::null());
+        }
+    });
+}
+
+fn start() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        start_sdl();
+        if let Err(e) = std::thread::Builder::new().name("controllers".into()).spawn(watch) {
+            tracing::warn!(error = %e, "no controllers");
+        }
+    });
+}
+
+/// SDL's last error.
+#[allow(unsafe_code)]
+pub(crate) fn sdl_error() -> String {
+    // SAFETY: a string of this thread's, copied at once.
+    unsafe { CStr::from_ptr(SDL_GetError()) }.to_string_lossy().into_owned()
+}
+
+#[allow(unsafe_code)]
+fn watch() {
+    // SAFETY: SDL's own thread-safe calls; the gamepads opened here are
+    // used in this thread only.
+    unsafe {
+        if !SDL_InitSubSystem(SDL_INIT_GAMEPAD) {
+            tracing::warn!(error = sdl_error(), "no controllers");
+            return;
+        }
+        let mut rumbling = [(0, 0); 2];
+        let mut rumbled = Instant::now();
+        loop {
+            SDL_UpdateGamepads();
+            let ids = gamepads();
+            let mut state = lock(&STATE);
+            let s = state.get_or_insert_default();
+            s.plugged.retain(|p| {
+                let here = ids.contains(&p.id);
+                if !here {
+                    SDL_CloseGamepad(p.gamepad as *mut SDL_Gamepad);
+                }
+                here
+            });
+            for id in ids {
+                if s.plugged.iter().any(|p| p.id == id) {
+                    continue;
+                }
+                let gamepad = SDL_OpenGamepad(id);
+                if gamepad.is_null() {
+                    continue;
+                }
+                let name = SDL_GetGamepadName(gamepad);
+                let guid = SDL_GetGamepadGUIDForID(id);
+                s.plugged.push(Plugged {
+                    id,
+                    gamepad: gamepad as usize,
+                    kind: guid.data.iter().map(|b| format!("{b:02x}")).collect(),
+                    name: if name.is_null() {
+                        "Controller".into()
+                    } else {
+                        CStr::from_ptr(name).to_string_lossy().into_owned()
+                    },
+                    held: Held::default(),
+                });
+            }
+            for p in &mut s.plugged {
+                let gamepad = p.gamepad as *mut SDL_Gamepad;
+                let axis = |a| SDL_GetGamepadAxis(gamepad, a);
+                p.held = Held {
+                    buttons: (0..26)
+                        .filter(|&b| SDL_GetGamepadButton(gamepad, SDL_GamepadButton(b)))
+                        .fold(0, |m, b| m | 1 << b),
+                    triggers: [
+                        axis(SDL_GAMEPAD_AXIS_LEFT_TRIGGER),
+                        axis(SDL_GAMEPAD_AXIS_RIGHT_TRIGGER),
+                    ],
+                    sticks: [
+                        axis(SDL_GAMEPAD_AXIS_LEFTX),
+                        axis(SDL_GAMEPAD_AXIS_LEFTY),
+                        axis(SDL_GAMEPAD_AXIS_RIGHTX),
+                        axis(SDL_GAMEPAD_AXIS_RIGHTY),
+                    ],
+                };
+            }
+            // Rumble lasts two seconds at most: asked again meanwhile.
+            let again = rumbled.elapsed() > Duration::from_secs(1);
+            if again {
+                rumbled = Instant::now();
+            }
+            let ports = s.on_port();
+            for port in 0..2 {
+                let want = s.rumble[port];
+                if (want != rumbling[port] || (again && want != (0, 0)))
+                    && let Some(i) = ports[port]
+                {
+                    let gamepad = s.plugged[i].gamepad as *mut SDL_Gamepad;
+                    let level = |v: u8| u16::from(v) * 257;
+                    SDL_RumbleGamepad(gamepad, level(want.1), level(want.0), 2000);
+                }
+                rumbling[port] = want;
+            }
+            let pause = if s.playing > 0 { 2 } else { 30 };
+            drop(state);
+            std::thread::sleep(Duration::from_millis(pause));
+        }
+    }
+}
+
+#[allow(unsafe_code)]
+fn gamepads() -> Vec<SDL_JoystickID> {
+    let mut n = 0;
+    // SAFETY: a list of `n`, ours to free.
+    unsafe {
+        let list = SDL_GetGamepads(&raw mut n);
+        if list.is_null() {
+            return Vec::new();
+        }
+        let ids = std::slice::from_raw_parts(list, usize::try_from(n).unwrap_or(0)).to_vec();
+        SDL_free(list.cast());
+        ids
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_usual_places() {
+        let m = usual();
+        let held = |buttons: u32, triggers| Held {
+            buttons,
+            triggers,
+            sticks: [0, 1000, i16::MAX, i16::MIN],
+        };
+        // The bottom button is Cross, the left trigger L2.
+        let pad = held(1, [20_000, 0]).pad(&m);
+        assert_eq!(pad.buttons, 1 << 14 | 1 << 8);
+        assert_eq!(pad.axes, [128, 128, 255, 0]);
+        assert_eq!(held(1 << 11, [0, 20_000]).pad(&m).buttons, 1 << 4 | 1 << 9);
+    }
+
+    #[test]
+    fn ports_go_to_those_chosen_then_in_order() {
+        let plugged = |id, kind: &str| Plugged {
+            id: SDL_JoystickID(id),
+            gamepad: 0,
+            kind: kind.into(),
+            name: String::new(),
+            held: Held::default(),
+        };
+        let mut s = State {
+            plugged: vec![plugged(1, "a"), plugged(2, "b"), plugged(3, "b")],
+            ..State::default()
+        };
+        assert_eq!(s.on_port(), [Some(0), Some(1)]);
+        s.chosen = [Some("b".into()), None];
+        assert_eq!(s.on_port(), [Some(1), Some(0)]);
+        s.chosen = [Some("b".into()), Some("b".into())];
+        assert_eq!(s.on_port(), [Some(1), Some(2)]);
+    }
+
+    #[test]
+    fn the_keyboard_adds_to_a_controller() {
+        let a = Pad {
+            buttons: 1,
+            axes: [128, 0, 130, 128],
+        };
+        let b = Pad {
+            buttons: 2,
+            axes: [255, 128, 128, 128],
+        };
+        assert_eq!(
+            a.with(b),
+            Pad {
+                buttons: 3,
+                axes: [255, 0, 130, 128]
+            }
+        );
+    }
+}

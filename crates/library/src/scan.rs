@@ -161,6 +161,8 @@ pub struct Game {
     pub volume_id: Option<String>,
     /// Why the disc could not be read, if it could not.
     pub error: Option<String>,
+    /// Another console's disc (an error too, in a console's own library).
+    pub other_console: bool,
     /// The SBI file of a disc protected by LibCrypt: its subchannel data.
     pub sbi: Option<SbiFile>,
     /// Pointers to the game's details, from its YAML file (see overrides.rs).
@@ -666,10 +668,43 @@ fn scan_games(console: Console, dir: &Path, index_dir: &Path, dats: &crate::dat:
         tracing::warn!(console = console.name(), dir = %dir.display(), "no game directory");
         return Vec::new();
     }
-    let kind = format!("{}games", console.prefix());
-    let kind = kind.as_str();
     let mut files = Vec::new();
     walk(dir, &mut files, 0);
+    games_among(console, dir, &files, index_dir, dats)
+}
+
+/// The games of one image (a CUE sheet, a BIN file and its siblings, a
+/// CHD, a zip...), in no library. Blocking.
+pub fn open_file(console: Console, path: &Path, index_dir: &Path, dats: &crate::dat::AllDats) -> Vec<Game> {
+    let dir = path.parent().unwrap_or(Path::new("/"));
+    let mut files = vec![path.to_owned()];
+    if extension(path) == "bin"
+        && let Ok(siblings) = std::fs::read_dir(dir)
+    {
+        // A disc's other tracks.
+        files.extend(
+            siblings
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p != path && extension(p) == "bin"),
+        );
+        files.sort();
+    }
+    let mut games = games_among(console, dir, &files, index_dir, dats.get(console));
+    games.retain(|g| g.files.is_empty() || extension(path) == "cue" || g.files.iter().any(|f| f.path == path));
+    games
+}
+
+/// The games `files`, in `dir`, make.
+fn games_among(
+    console: Console,
+    dir: &Path,
+    files: &[PathBuf],
+    index_dir: &Path,
+    dats: &crate::dat::Dats,
+) -> Vec<Game> {
+    let kind = format!("{}games", console.prefix());
+    let kind = kind.as_str();
     let mut used: HashSet<PathBuf> = HashSet::new();
     let mut games = Vec::new();
     for cue in files.iter().filter(|p| extension(p) == "cue") {
@@ -996,6 +1031,7 @@ fn refused_game(console: Console, rel: String, why: String) -> Game {
         serial: None,
         volume_id: None,
         error: Some(why),
+        other_console: false,
         sbi: None,
         overrides: None,
         overrides_error: None,
@@ -1012,6 +1048,7 @@ fn make_game(console: Console, rel: String, cue: Option<String>, layout: Layout,
         serial: None,
         volume_id: None,
         error: None,
+        other_console: false,
         sbi: None,
         overrides: None,
         overrides_error: None,
@@ -1036,6 +1073,7 @@ fn make_game(console: Console, rel: String, cue: Option<String>, layout: Layout,
             game.volume_id = Some(cnf.volume_id).filter(|v| !v.is_empty());
             let found = if cnf.ps2 { Console::Ps2 } else { Console::Ps1 };
             if found != console {
+                game.other_console = true;
                 game.error = Some(format!("a {} disc, in the {} library", found.name(), console.name()));
             }
         }

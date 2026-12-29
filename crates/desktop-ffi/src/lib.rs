@@ -1,0 +1,674 @@
+//! The desktop application for interfaces written in other languages
+//! (`include/texel.h`): requests and answers in JSON, events by a callback,
+//! and the window a game is shown in.
+
+mod keys;
+
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::num::{NonZeroU32, NonZeroUsize};
+use std::path::PathBuf;
+use std::ptr::NonNull;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
+
+use raw_window_handle::{
+    RawDisplayHandle, RawWindowHandle, WaylandDisplayHandle, WaylandWindowHandle, XcbDisplayHandle, XcbWindowHandle,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use texel_desktop::player::{self, Heap, Window, pads};
+use texel_desktop::{App, Console, GameSettings, Options, Places, Playing, Settings};
+
+/// The consoles live where their compiled code can reach them.
+#[global_allocator]
+static HEAP: Heap = Heap;
+
+/// The application, for its interface.
+pub struct Texel {
+    app: Arc<App>,
+    playing: Mutex<Option<Playing>>,
+    window: Mutex<Option<(Window, (u32, u32))>>,
+    keys: Mutex<keys::Keys>,
+    tell: Teller,
+}
+
+/// The interface's callback.
+#[derive(Clone)]
+struct Teller {
+    /// False once the interface has gone: work still ending says nothing.
+    open: Arc<RwLock<bool>>,
+    event: extern "C" fn(*mut c_void, *const c_char),
+    context: usize,
+}
+
+impl Teller {
+    fn tell(&self, v: &Value) {
+        let open = self.open.read().unwrap_or_else(PoisonError::into_inner);
+        if !*open {
+            return;
+        }
+        if let Ok(text) = CString::new(v.to_string()) {
+            (self.event)(self.context as *mut c_void, text.as_ptr());
+        }
+    }
+}
+
+/// What the interface asks, as JSON: `{"call": "games"}`,
+/// `{"call": "play", "id": "...", "state": 2}`...
+#[derive(Debug, Deserialize)]
+#[serde(tag = "call", rename_all = "camelCase", rename_all_fields = "camelCase")]
+enum Request {
+    Settings,
+    /// Some settings, as `Settings` has them: the others stay.
+    Change {
+        settings: serde_json::Map<String, Value>,
+    },
+    Rescan,
+    Games,
+    Game {
+        id: String,
+    },
+    Cover {
+        id: String,
+    },
+    Bioses,
+    /// A game's own settings: all of them.
+    ChangeGame {
+        id: String,
+        settings: GameSettings,
+    },
+    Codes {
+        id: String,
+    },
+    DeleteState {
+        id: String,
+        slot: u8,
+    },
+
+    /// Reads a game's zipped disc once, as playing needs: true if that is
+    /// to be waited for ("prepared" tells).
+    Prepare {
+        id: String,
+    },
+    /// The server's states of a game.
+    ServerStates {
+        id: String,
+    },
+    /// The cards a console's games can be played with.
+    CardChoices {
+        console: Console,
+    },
+
+    Server,
+    /// Signs in to a server: the page to open.
+    Connect {
+        url: String,
+    },
+    Disconnect,
+
+    Cards {
+        console: Console,
+    },
+    NewCard {
+        console: Console,
+        name: String,
+        /// On the server.
+        #[serde(default)]
+        server: bool,
+    },
+    RenameCard {
+        console: Console,
+        name: String,
+        new: String,
+    },
+    DeleteCard {
+        console: Console,
+        name: String,
+    },
+    ImportCard {
+        console: Console,
+        file: PathBuf,
+    },
+    ExportCard {
+        console: Console,
+        name: String,
+        file: PathBuf,
+    },
+    DeleteSave {
+        console: Console,
+        name: String,
+        save: String,
+    },
+    CopySave {
+        console: Console,
+        name: String,
+        save: String,
+        to: String,
+    },
+
+    Controllers,
+    /// A control held now on a kind of controller, and its name.
+    Pressed {
+        kind: String,
+    },
+
+    Play {
+        id: String,
+        state: Option<u8>,
+    },
+    Stop,
+    Pause {
+        on: bool,
+    },
+    Fast {
+        on: bool,
+    },
+    Reset,
+    Analog {
+        port: usize,
+    },
+    SaveState {
+        slot: u8,
+    },
+    LoadState {
+        slot: u8,
+    },
+    Disc {
+        id: String,
+    },
+    /// A code on, with its value; or off (no value).
+    Code {
+        id: String,
+        value: Option<u32>,
+    },
+    CodesOn,
+    /// The picture now, to this file (PNG).
+    Picture {
+        file: PathBuf,
+    },
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+type Answer = Result<Value, String>;
+
+fn done(r: Result<(), impl std::fmt::Display>) -> Answer {
+    // (With what caused it, when that is known.)
+    r.map(|()| Value::Null).map_err(|e| format!("{e:#}"))
+}
+
+impl Texel {
+    fn answer(&self, r: Request) -> Answer {
+        let app = &self.app;
+        let to_json = |v| serde_json::to_value(v).map_err(|e: serde_json::Error| e.to_string());
+        match r {
+            Request::Settings => to_json(app.settings()),
+            Request::Change { settings } => {
+                let mut all = serde_json::to_value(app.settings()).map_err(|e| e.to_string())?;
+                if let Some(all) = all.as_object_mut() {
+                    all.extend(settings);
+                }
+                let new: Settings = serde_json::from_value(all).map_err(|e| e.to_string())?;
+                app.change(|s| *s = new);
+                self.refresh();
+                Ok(Value::Null)
+            }
+            Request::Rescan => {
+                app.rescan();
+                Ok(Value::Null)
+            }
+            Request::Games => serde_json::to_value(app.games()).map_err(|e| e.to_string()),
+            Request::Game { id } => {
+                let e = app.game(&id).ok_or("the game is no longer in the library")?;
+                let own = app.settings().own.get(&e.key).cloned().unwrap_or_default();
+                Ok(json!({
+                    "game": e,
+                    "settings": own,
+                    "bios": app.bios_of(&id),
+                    "cards": app.cards_of(&e),
+                    "states": app.states(&e.key),
+                    "directory": app.directory(&id),
+                }))
+            }
+            Request::Cover { id } => {
+                app.cover(&id);
+                Ok(Value::Null)
+            }
+            Request::Bioses => serde_json::to_value(app.bioses()).map_err(|e| e.to_string()),
+            Request::ChangeGame { id, settings } => {
+                let e = app.game(&id).ok_or("the game is no longer in the library")?;
+                app.change(|s| {
+                    s.own.insert(e.key, settings);
+                });
+                self.refresh();
+                Ok(Value::Null)
+            }
+            Request::Codes { id } => serde_json::to_value(app.codes(&id)).map_err(|e| e.to_string()),
+            Request::DeleteState { id, slot } => done(app.delete_state(&id, slot)),
+            Request::Prepare { id } => app.prepare(&id).map(Value::Bool).map_err(|e| format!("{e:#}")),
+            Request::ServerStates { id } => app
+                .server_states(&id)
+                .map_err(|e| format!("{e:#}"))
+                .and_then(|s| serde_json::to_value(s).map_err(|e| e.to_string())),
+            Request::CardChoices { console } => Ok(app
+                .card_choices(console)
+                .into_iter()
+                .map(|(id, name)| json!({"id": id, "name": name}))
+                .collect()),
+
+            Request::Server => serde_json::to_value(app.server()).map_err(|e| e.to_string()),
+            Request::Connect { url } => app.connect(&url).map(Value::from).map_err(|e| format!("{e:#}")),
+            Request::Disconnect => {
+                app.disconnect();
+                Ok(Value::Null)
+            }
+
+            Request::Cards { console } => serde_json::to_value(app.cards(console)).map_err(|e| e.to_string()),
+            Request::NewCard { console, name, server } => done(if server {
+                app.new_server_card(console, &name)
+            } else {
+                app.new_card(console, &name)
+            }),
+            Request::RenameCard { console, name, new } => {
+                self.unused(console, &name)?;
+                done(app.rename_card(console, &name, &new))
+            }
+            Request::DeleteCard { console, name } => {
+                self.unused(console, &name)?;
+                done(app.delete_card(console, &name))
+            }
+            Request::ImportCard { console, file } => app
+                .import_card(console, &file)
+                .map(Value::from)
+                .map_err(|e| format!("{e:#}")),
+            Request::ExportCard { console, name, file } => done(app.export_card(console, &name, &file)),
+            Request::DeleteSave { console, name, save } => {
+                self.unused(console, &name)?;
+                done(app.delete_save(console, &name, &save))
+            }
+            Request::CopySave {
+                console,
+                name,
+                save,
+                to,
+            } => {
+                self.unused(console, &to)?;
+                done(app.copy_save(console, &name, &save, &to))
+            }
+
+            Request::Controllers => Ok(pads::plugged()
+                .into_iter()
+                .map(|c| {
+                    let map = app.settings().mappings.get(&c.kind).cloned();
+                    let map = map.unwrap_or_else(|| pads::usual().to_vec());
+                    json!({
+                        "kind": c.kind,
+                        "name": c.name,
+                        "port": c.port,
+                        "buttons": pads::BUTTONS.iter().zip(&map).map(|(b, &c)| json!({
+                            "button": b,
+                            "control": c,
+                            "name": pads::name(c),
+                        })).collect::<Vec<_>>(),
+                    })
+                })
+                .collect()),
+            Request::Pressed { kind } => Ok(match pads::pressed(&kind) {
+                Some(c) => json!({"control": c, "name": pads::name(c)}),
+                None => Value::Null,
+            }),
+
+            Request::Play { id, state } => self.play(&id, state),
+            Request::Stop => {
+                let playing = lock(&self.playing).take();
+                drop(playing);
+                lock(&self.keys).clear();
+                Ok(Value::Null)
+            }
+            Request::Pause { on } => self.with(|p| p.player.pause(on)),
+            Request::Fast { on } => self.with(|p| p.player.fast(on)),
+            Request::Reset => self.with(|p| p.player.reset()),
+            Request::Analog { port } => self.with(|p| p.player.press_analog(port)),
+            Request::SaveState { slot } => {
+                let tell = self.tell.clone();
+                self.with(|p| {
+                    p.save_state(slot, move |r| {
+                        tell.tell(&json!({"event": "stateSaved", "slot": slot, "error": r.err()}));
+                    });
+                })
+            }
+            Request::LoadState { slot } => {
+                let tell = self.tell.clone();
+                self.with(|p| {
+                    p.load_state(slot, move |r| {
+                        tell.tell(&json!({"event": "stateLoaded", "slot": slot, "error": r.err()}));
+                    });
+                })
+            }
+            Request::Disc { id } => {
+                let tell = self.tell.clone();
+                self.with(|p| {
+                    p.change_disc(&id, move |r| {
+                        tell.tell(&json!({"event": "discChanged", "error": r.err()}));
+                    });
+                })
+            }
+            Request::Code { id, value } => self.with(|p| p.code(&id, value)),
+            Request::CodesOn => {
+                let playing = lock(&self.playing);
+                Ok(json!(playing.as_ref().map(Playing::codes_on).unwrap_or_default()))
+            }
+            Request::Picture { file } => {
+                let tell = self.tell.clone();
+                self.with(|p| {
+                    p.player.picture(move |r| {
+                        let r = r.and_then(|png| std::fs::write(&file, png).map_err(|e| e.to_string()));
+                        tell.tell(&json!({"event": "picture", "file": file, "error": r.err()}));
+                    });
+                })
+            }
+        }
+    }
+
+    /// Does something with the game being played, if any.
+    fn with(&self, f: impl FnOnce(&Playing)) -> Answer {
+        match &*lock(&self.playing) {
+            Some(p) => {
+                f(p);
+                Ok(Value::Null)
+            }
+            None => Err("no game is running".into()),
+        }
+    }
+
+    /// The running game's settings, as they are now.
+    fn refresh(&self) {
+        if let Some(p) = &*lock(&self.playing) {
+            p.refresh();
+        }
+    }
+
+    /// A card in the console's slot is the game's: not changed under it.
+    fn unused(&self, console: Console, name: &str) -> Result<(), String> {
+        match &*lock(&self.playing) {
+            Some(p) if p.entry.console == console && self.app.cards_of(&p.entry).iter().any(|c| c == name) => {
+                Err(format!("{} is being played with that card", p.entry.title))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn play(&self, id: &str, state: Option<u8>) -> Answer {
+        let mut playing = lock(&self.playing);
+        // The one before stops first, its cards saved.
+        *playing = None;
+        lock(&self.keys).clear();
+        let tell = self.tell.clone();
+        let p = self
+            .app
+            .play(id, Options { state }, move |e| {
+                tell.tell(&match e {
+                    player::Event::Started { renderer } => json!({"event": "started", "renderer": renderer}),
+                    player::Event::Speed { fps, full, size } => {
+                        json!({"event": "speed", "fps": fps, "full": full, "width": size.0, "height": size.1})
+                    }
+                    player::Event::CodesRefused(list) => json!({"event": "codesRefused", "codes": list}),
+                    player::Event::Failed(why) => json!({"event": "failed", "error": why}),
+                    // (Saved by the application.)
+                    player::Event::Card { .. } => return,
+                });
+            })
+            .map_err(|e| format!("{e:#}"))?;
+        if let Some((w, size)) = *lock(&self.window) {
+            p.player.show(w, size);
+        }
+        *playing = Some(p);
+        Ok(Value::Null)
+    }
+}
+
+/// A string of the caller's; empty when it is none.
+///
+/// # Safety
+///
+/// `s` is null or a string.
+#[allow(unsafe_code)]
+unsafe fn text<'a>(s: *const c_char) -> std::borrow::Cow<'a, str> {
+    if s.is_null() {
+        return "".into();
+    }
+    // SAFETY: the caller's.
+    unsafe { CStr::from_ptr(s) }.to_string_lossy()
+}
+
+fn give(s: String) -> *mut c_char {
+    // (JSON has no zero byte.)
+    CString::new(s).unwrap_or_default().into_raw()
+}
+
+/// See `texel.h`.
+///
+/// # Safety
+///
+/// `event` can be called from any thread with `context` until
+/// `texel_close`; `error` is null or writable.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn texel_open(
+    event: extern "C" fn(*mut c_void, *const c_char),
+    context: *mut c_void,
+    error: *mut *mut c_char,
+) -> *mut Texel {
+    let filter = tracing_subscriber::EnvFilter::try_from_env("TEXEL_LOG")
+        .unwrap_or_else(|_| "info,wgpu_core=warn,wgpu_hal=warn,naga=warn".into());
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .try_init();
+    let tell = Teller {
+        open: Arc::new(RwLock::new(true)),
+        event,
+        context: context as usize,
+    };
+    let events = tell.clone();
+    let app = Places::usual().and_then(|places| {
+        App::new(places, move |e| {
+            if let Ok(v) = serde_json::to_value(e) {
+                events.tell(&v);
+            }
+        })
+    });
+    match app {
+        Ok(app) => Box::into_raw(Box::new(Texel {
+            app,
+            playing: Mutex::default(),
+            window: Mutex::default(),
+            keys: Mutex::default(),
+            tell,
+        })),
+        Err(e) => {
+            if !error.is_null() {
+                // SAFETY: the caller's.
+                unsafe { *error = give(format!("{e:#}")) };
+            }
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// See `texel.h`.
+///
+/// # Safety
+///
+/// `texel` is `texel_open`'s, not used after.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn texel_close(texel: *mut Texel) {
+    if !texel.is_null() {
+        // SAFETY: the caller's.
+        let texel = unsafe { Box::from_raw(texel) };
+        let tell = texel.tell.clone();
+        drop(texel);
+        *tell.open.write().unwrap_or_else(PoisonError::into_inner) = false;
+    }
+}
+
+/// See `texel.h`.
+///
+/// # Safety
+///
+/// `texel` is `texel_open`'s, `request` a string.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn texel_call(texel: *const Texel, request: *const c_char) -> *mut c_char {
+    // SAFETY: the caller's.
+    let (Some(texel), request) = (unsafe { (texel.as_ref(), text(request)) }) else {
+        return std::ptr::null_mut();
+    };
+    let answer = serde_json::from_str(&request)
+        .map_err(|e| format!("a bad request: {e}"))
+        .and_then(|r| texel.answer(r));
+    give(
+        match answer {
+            Ok(v) => json!({ "ok": v }),
+            Err(e) => json!({ "error": e }),
+        }
+        .to_string(),
+    )
+}
+
+/// See `texel.h`.
+///
+/// # Safety
+///
+/// `s` is null or a string given here, not used after.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn texel_free(s: *mut c_char) {
+    if !s.is_null() {
+        // SAFETY: the caller's.
+        drop(unsafe { CString::from_raw(s) });
+    }
+}
+
+/// See `texel.h`.
+///
+/// # Safety
+///
+/// `texel` is `texel_open`'s; the window and its display stay until
+/// `texel_hide` or `texel_close` returns.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn texel_show(
+    texel: *const Texel,
+    system: c_int,
+    display: *mut c_void,
+    window: usize,
+    width: u32,
+    height: u32,
+) {
+    // SAFETY: the caller's.
+    let Some(texel) = (unsafe { texel.as_ref() }) else {
+        return;
+    };
+    let handles: Option<(RawDisplayHandle, RawWindowHandle)> = match system {
+        0 => NonNull::new(display)
+            .zip(NonZeroUsize::new(window).and_then(|w| NonNull::new(w.get() as *mut c_void)))
+            .map(|(d, w)| (WaylandDisplayHandle::new(d).into(), WaylandWindowHandle::new(w).into())),
+        1 => u32::try_from(window).ok().and_then(NonZeroU32::new).map(|w| {
+            (
+                XcbDisplayHandle::new(NonNull::new(display), 0).into(),
+                XcbWindowHandle::new(w).into(),
+            )
+        }),
+        _ => None,
+    };
+    let Some((d, w)) = handles else {
+        tracing::error!(system, "an unknown window");
+        return;
+    };
+    // SAFETY: the caller's.
+    let w = unsafe { Window::new(d, w) };
+    let size = (width, height);
+    *lock(&texel.window) = Some((w, size));
+    if let Some(p) = &*lock(&texel.playing) {
+        p.player.show(w, size);
+    }
+}
+
+/// See `texel.h`.
+///
+/// # Safety
+///
+/// `texel` is `texel_open`'s.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn texel_resize(texel: *const Texel, width: u32, height: u32) {
+    // SAFETY: the caller's.
+    let Some(texel) = (unsafe { texel.as_ref() }) else {
+        return;
+    };
+    if let Some((_, size)) = &mut *lock(&texel.window) {
+        *size = (width, height);
+    }
+    if let Some(p) = &*lock(&texel.playing) {
+        p.player.resize((width, height));
+    }
+}
+
+/// See `texel.h`.
+///
+/// # Safety
+///
+/// `texel` is `texel_open`'s.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn texel_hide(texel: *const Texel) {
+    // SAFETY: the caller's.
+    let Some(texel) = (unsafe { texel.as_ref() }) else {
+        return;
+    };
+    *lock(&texel.window) = None;
+    if let Some(p) = &*lock(&texel.playing) {
+        p.player.hide();
+    }
+}
+
+/// See `texel.h`.
+///
+/// # Safety
+///
+/// `texel` is `texel_open`'s.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn texel_key(texel: *const Texel, code: u32, pressed: bool) -> bool {
+    // SAFETY: the caller's.
+    let Some(texel) = (unsafe { texel.as_ref() }) else {
+        return false;
+    };
+    let mut keys = lock(&texel.keys);
+    let taken = keys.key(code, pressed);
+    if taken && let Some(p) = &*lock(&texel.playing) {
+        p.player.keys(0, keys.pad());
+    }
+    taken
+}
+
+/// See `texel.h`.
+///
+/// # Safety
+///
+/// `texel` is `texel_open`'s.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn texel_keys_up(texel: *const Texel) {
+    // SAFETY: the caller's.
+    let Some(texel) = (unsafe { texel.as_ref() }) else {
+        return;
+    };
+    lock(&texel.keys).clear();
+    if let Some(p) = &*lock(&texel.playing) {
+        p.player.keys(0, pads::Pad::default());
+    }
+}

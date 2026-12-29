@@ -1,4 +1,5 @@
 # yamllint configuration: https://yamllint.readthedocs.io/
+---
 extends: default
 
 ignore-from-file: [.gitignore]

@@ -1,0 +1,48 @@
+cmake_minimum_required(VERSION 3.29)
+project(texel-desktop VERSION 0.1.0 LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 23)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(QT_MIN_VERSION 6.10)
+set(KF_MIN_VERSION 6.20)
+
+find_package(ECM ${KF_MIN_VERSION} REQUIRED NO_MODULE)
+set(CMAKE_MODULE_PATH ${ECM_MODULE_PATH})
+include(KDEInstallDirs)
+include(KDECMakeSettings)
+include(KDECompilerSettings NO_POLICY_SCOPE)
+include(ECMQmlModule)
+include(FeatureSummary)
+
+find_package(Qt6 ${QT_MIN_VERSION} REQUIRED COMPONENTS Core Gui GuiPrivate Qml Quick QuickControls2 Widgets)
+find_package(KF6 ${KF_MIN_VERSION} REQUIRED COMPONENTS CoreAddons Crash DBusAddons I18n IconThemes Kirigami WindowSystem)
+find_package(KF6KirigamiAddons 1.8 REQUIRED)
+find_package(PkgConfig REQUIRED)
+# What the emulators' library (Rust) links to.
+pkg_check_modules(SDL3 REQUIRED IMPORTED_TARGET sdl3)
+
+# The emulators and the library, built by Cargo: here, or before (packages).
+set(TEXEL_LIBRARY "" CACHE FILEPATH "libtexel_app.a, when Cargo built it already")
+set(TEXEL_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/../..)
+if(NOT TEXEL_LIBRARY)
+    set(TEXEL_TARGET ${CMAKE_CURRENT_BINARY_DIR}/cargo)
+    set(TEXEL_LIBRARY ${TEXEL_TARGET}/profiling/libtexel_app.a)
+    add_custom_target(texel_cargo
+        COMMAND cargo build --locked --profile profiling -p texel-desktop-ffi --target-dir ${TEXEL_TARGET}
+        WORKING_DIRECTORY ${TEXEL_ROOT}
+        BYPRODUCTS ${TEXEL_LIBRARY}
+        USES_TERMINAL)
+endif()
+add_library(texel_app STATIC IMPORTED)
+set_target_properties(texel_app PROPERTIES
+    IMPORTED_LOCATION ${TEXEL_LIBRARY}
+    INTERFACE_INCLUDE_DIRECTORIES ${TEXEL_ROOT}/crates/desktop-ffi/include)
+target_link_libraries(texel_app INTERFACE PkgConfig::SDL3 ${CMAKE_DL_LIBS} m)
+
+add_subdirectory(src)
+
+install(PROGRAMS io.github.sebastka.texel.desktop DESTINATION ${KDE_INSTALL_APPDIR})
+install(FILES io.github.sebastka.texel.metainfo.xml DESTINATION ${KDE_INSTALL_METAINFODIR})
+install(FILES io.github.sebastka.texel.svg DESTINATION ${KDE_INSTALL_FULL_ICONDIR}/hicolor/scalable/apps)
+
+feature_summary(WHAT ALL FATAL_ON_MISSING_REQUIRED_PACKAGES)

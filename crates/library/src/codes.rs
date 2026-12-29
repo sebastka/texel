@@ -9,13 +9,12 @@
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::PathBuf;
-use std::sync::Arc;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use texel_ps1::cheats::file::{self, FileCode};
 
-use crate::library::{Console, Game};
-use crate::state::{AppState, write_atomic};
+use crate::scan::{Console, Game};
+use crate::{Catalog, write_atomic};
 
 const URL: &str = "https://codeload.github.com/duckstation/chtdb/zip/refs/heads/master";
 
@@ -49,7 +48,7 @@ struct Entry {
 }
 
 /// A game's codes, for its player.
-#[derive(Serialize, Default)]
+#[derive(Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct GameCodes {
     /// Whether the database is here (downloaded with the DATs).
@@ -58,14 +57,14 @@ pub struct GameCodes {
     pub cheats: Vec<FileCode>,
 }
 
-fn dir(state: &AppState) -> PathBuf {
-    state.config.state.join("cache").join("codes")
+fn dir(catalog: &Catalog) -> PathBuf {
+    catalog.cache.join("codes")
 }
 
 impl CodeDb {
     /// The database in the cache, indexed (empty when there is none).
-    pub fn load(state: &AppState) -> Self {
-        let Ok(zip) = std::fs::read(dir(state).join("chtdb.zip")) else {
+    pub fn load(catalog: &Catalog) -> Self {
+        let Ok(zip) = std::fs::read(dir(catalog).join("chtdb.zip")) else {
             return Self::default();
         };
         match index(&zip) {
@@ -123,14 +122,14 @@ fn index(zip: &[u8]) -> anyhow::Result<HashMap<String, Vec<Entry>>> {
 
 /// Keeps the database in the cache up to date: downloaded when it is
 /// missing or its ETag changed (the copy we have will do when GitHub
-/// cannot be reached). Returns whether it changed.
-pub async fn refresh(state: &AppState) -> bool {
-    let d = dir(state);
+/// cannot be reached). Returns whether it changed: to load again.
+pub async fn refresh(catalog: &Catalog) -> bool {
+    let d = dir(catalog);
     let version_path = d.join("version");
     let have = tokio::fs::read_to_string(&version_path).await.ok();
     let zip_path = d.join("chtdb.zip");
     if have.is_some() && zip_path.is_file() {
-        let now = state
+        let now = catalog
             .http
             .head(URL)
             .send()
@@ -144,7 +143,7 @@ pub async fn refresh(state: &AppState) -> bool {
     }
     tracing::info!(url = URL, "downloading");
     let result = async {
-        let resp = state.http.get(URL).send().await?.error_for_status()?;
+        let resp = catalog.http.get(URL).send().await?.error_for_status()?;
         let etag = resp
             .headers()
             .get("etag")
@@ -160,11 +159,7 @@ pub async fn refresh(state: &AppState) -> bool {
     }
     .await;
     match result {
-        Ok(()) => {
-            let db = CodeDb::load(state);
-            *state.codes.write().await = Arc::new(db);
-            true
-        }
+        Ok(()) => true,
         Err(e) => {
             tracing::warn!(url = URL, error = %e, "download failed");
             false
@@ -174,13 +169,13 @@ pub async fn refresh(state: &AppState) -> bool {
 
 /// A game's codes: its serial's files, and of those for a build, the one
 /// whose hash is the disc's.
-pub async fn for_game(state: &AppState, game: &Game) -> GameCodes {
+pub async fn for_game(db: &CodeDb, game: &Game) -> GameCodes {
     let Some(serial) = game.serial.as_deref().filter(|_| game.console == Console::Ps1) else {
         return GameCodes::default();
     };
     let g = game.clone();
-    for_serial(state, serial, async move || {
-        tokio::task::spawn_blocking(move || crate::library::build_hash(&g))
+    for_serial(db, serial, async move || {
+        tokio::task::spawn_blocking(move || crate::scan::build_hash(&g))
             .await
             .ok()
             .and_then(|r| {
@@ -194,8 +189,7 @@ pub async fn for_game(state: &AppState, game: &Game) -> GameCodes {
 /// A PlayStation disc's codes from its serial: its serial's files, and of
 /// those for a build, the one whose hash is `build`'s (asked only when
 /// some file names a build: hashing reads the disc's executable).
-pub async fn for_serial(state: &AppState, serial: &str, build: impl AsyncFnOnce() -> Option<String>) -> GameCodes {
-    let db = state.codes.read().await.clone();
+pub async fn for_serial(db: &CodeDb, serial: &str, build: impl AsyncFnOnce() -> Option<String>) -> GameCodes {
     // Texel's own first, then the database's.
     let own = own_patches(serial);
     let mut out = GameCodes {

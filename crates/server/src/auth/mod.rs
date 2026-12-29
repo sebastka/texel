@@ -148,10 +148,25 @@ impl Auth {
         .expect("a valid cookie")
     }
 
+    /// The hash of the session a request is made with: a browser's cookie,
+    /// or an application's token (`allow_app`).
+    fn session_hash(&self, headers: &HeaderMap) -> Option<[u8; 32]> {
+        let bearer = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "));
+        match bearer {
+            Some(token) => {
+                let (code, verifier) = token.split_once('.')?;
+                Some(app_hash(code, &challenge(verifier)))
+            }
+            None => cookie(headers, self.session_cookie()).map(sha),
+        }
+    }
+
     /// The signed-in user of a request, and their session's hash.
     pub async fn user(&self, db: &crate::db::Db, headers: &HeaderMap) -> Option<(User, [u8; 32])> {
-        let token = cookie(headers, self.session_cookie())?;
-        let hash = sha(token);
+        let hash = self.session_hash(headers)?;
         if let Some((user, at)) = self.lock_cache().get(&hash)
             && at.elapsed() < CACHE_FOR
         {
@@ -249,6 +264,17 @@ fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
 
 fn sha(s: &str) -> [u8; 32] {
     Sha256::digest(s.as_bytes()).into()
+}
+
+/// What an application's secret is known by (PKCE's S256).
+fn challenge(verifier: &str) -> String {
+    URL_SAFE_NO_PAD.encode(sha(verifier))
+}
+
+/// The hash of an application's session. Never a cookie's: those are of
+/// random tokens, which have no such form.
+fn app_hash(code: &str, challenge: &str) -> [u8; 32] {
+    sha(&format!("app:{code}:{challenge}"))
 }
 
 fn random_bytes<const N: usize>() -> [u8; N] {
@@ -644,8 +670,8 @@ pub async fn register(State(state): State<Arc<AppState>>, Json(r): Json<Registra
 /// Signs out; with OpenID Connect, says where to sign out at the provider.
 pub async fn logout(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     let mut redirect = None;
-    if let Some(token) = cookie(&headers, state.auth.session_cookie()) {
-        match state.db.delete_session(&sha(token)).await {
+    if let Some(hash) = state.auth.session_hash(&headers) {
+        match state.db.delete_session(&hash).await {
             Ok(Some(id_token)) => {
                 if let Some(p) = &state.auth.oidc {
                     redirect = p
@@ -664,6 +690,40 @@ pub async fn logout(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
         state.auth.cookie(state.auth.session_cookie(), "", "/", 0),
     );
     resp
+}
+
+#[derive(Deserialize)]
+pub struct AppRequest {
+    /// The hash of the application's secret (`challenge`).
+    challenge: String,
+}
+
+/// Lets the desktop application in as the user, who agreed to it on the
+/// page it opened (`#/link/...`): a session of its own, as long as a
+/// browser's. The page hands the application the code given here; with it
+/// goes the secret only the application has (`Authorization: Bearer
+/// <code>.<secret>`), so that who sees the page's address has nothing.
+pub async fn allow_app(
+    State(state): State<Arc<AppState>>,
+    CurrentUser(user, _): CurrentUser,
+    Json(r): Json<AppRequest>,
+) -> Response {
+    if URL_SAFE_NO_PAD.decode(&r.challenge).map(|c| c.len()) != Ok(32) {
+        return error(StatusCode::BAD_REQUEST, "not a challenge");
+    }
+    let code = random_token();
+    let hash = app_hash(&code, &r.challenge);
+    match state
+        .db
+        .create_session(&hash, user.id, None, state.auth.session_days)
+        .await
+    {
+        Ok(()) => {
+            signed_in_now(&state, user.id, "app").await;
+            Json(json!({ "code": code })).into_response()
+        }
+        Err(e) => internal("letting the application in", &e),
+    }
 }
 
 #[derive(Deserialize)]
@@ -987,6 +1047,23 @@ mod tests {
             },
             test_client(),
         )
+    }
+
+    #[test]
+    fn an_application_needs_its_secret() {
+        let auth = auth(None);
+        // As the application makes it, and as the server keeps it.
+        let kept = app_hash("code", &challenge("secret"));
+        let with = |v: &'static str| auth.session_hash(&headers(&[("authorization", v)]));
+        assert_eq!(with("Bearer code.secret"), Some(kept));
+        // The code alone, or with what the page's address showed.
+        assert_eq!(with("Bearer code"), None);
+        assert_ne!(with("Bearer code.other"), Some(kept));
+        let shown: &'static str = Box::leak(format!("Bearer code.{}", challenge("secret")).into_boxed_str());
+        assert_ne!(with(shown), Some(kept));
+        // A cookie cannot be one.
+        let h = headers(&[("cookie", "texel_session=code.secret")]);
+        assert_ne!(auth.session_hash(&h), Some(kept));
     }
 
     #[test]

@@ -4,26 +4,18 @@
 mod activity;
 mod api;
 mod auth;
-mod codes;
-mod dat;
 mod db;
 mod diagnostics;
 mod ice;
-mod images;
 mod infobox;
-mod library;
 mod limits;
 mod metadata;
 mod netplay;
-mod openbios;
-mod overrides;
-mod pagecache;
 mod reads;
 mod settings;
 mod state;
 mod verify;
 mod webtransport;
-mod zipimage;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -32,6 +24,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 use clap::Parser;
+use texel_library::{artwork, codes, dat, images, names, openbios, overrides, pagecache, scan as library, zipimage};
 
 #[derive(Parser, Debug, Clone)]
 #[command(version, about)]
@@ -352,8 +345,8 @@ async fn main() -> anyhow::Result<()> {
     let state = Arc::new(state::AppState::new(config.clone(), db, hashes, settings)?);
     state.load_cached_dats().await;
     {
-        let s = state.clone();
-        let db = tokio::task::spawn_blocking(move || codes::CodeDb::load(&s)).await?;
+        let catalog = state.catalog();
+        let db = tokio::task::spawn_blocking(move || codes::CodeDb::load(&catalog)).await?;
         *state.codes.write().await = Arc::new(db);
     }
 
@@ -401,7 +394,7 @@ async fn background(state: Arc<state::AppState>) {
     // open-source BIOS a BIOS: scanned again.
     let mut again = state.config.fetch_metadata && state.refresh_dats(false).await;
     if state.config.fetch_metadata {
-        codes::refresh(&state).await;
+        state.refresh_codes().await;
     }
     if state.config.fetch_open_bios {
         again |= openbios::refresh(&state.http, &state.open_bios_dir()).await;
@@ -432,7 +425,7 @@ async fn background(state: Arc<state::AppState>) {
                 state.rescan().await;
             }
             if state.config.fetch_metadata {
-                codes::refresh(&state).await;
+                state.refresh_codes().await;
             }
             last_scan = tokio::time::Instant::now();
         }

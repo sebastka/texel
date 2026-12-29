@@ -50,7 +50,9 @@ export function renderSignIn(shell: Shell, failure?: string) {
         error.hide();
         submit.disabled = true;
         try {
-          shell.signedIn(await api.login(email.value, password.value));
+          // Back to the application's page, when it asked to sign in.
+          const back = location.hash.startsWith("#/link/") ? location.hash : undefined;
+          shell.signedIn(await api.login(email.value, password.value), back);
         } catch (err) {
           error.show(message(err));
           password.select();
@@ -103,6 +105,59 @@ export function renderSignIn(shell: Shell, failure?: string) {
     () => undefined,
   );
   if (!failure) email.focus();
+}
+
+/** `#/link/<port>/<challenge>/<state>/<computer>`: the desktop application
+ * opened this page to be let in; it listens on this computer's `port`. */
+export function renderLink(shell: Shell, [port = "", challenge = "", state = "", computer = ""]: string[]) {
+  const error = errorLine();
+  const to = Number(port);
+  const valid = Number.isInteger(to) && to >= 1024 && to <= 65535 && /^[\w-]{43}$/.test(challenge) && /^[\w-]{1,64}$/.test(state);
+  let name = "";
+  try {
+    name = decodeURIComponent(computer).slice(0, 64);
+  } catch {
+    // Only shown.
+  }
+  const answer = (q: Record<string, string>) => location.assign(`http://127.0.0.1:${to}/?${new URLSearchParams({ ...q, state })}`);
+  const allow = h(
+    "button.primary",
+    {
+      onclick: async () => {
+        allow.disabled = true;
+        error.hide();
+        try {
+          answer({ code: (await api.allowApp(challenge)).code });
+        } catch (e) {
+          error.show(message(e));
+          allow.disabled = false;
+        }
+      },
+    },
+    "Let it in",
+  );
+  shell.app.replaceChildren(
+    shell.header(null),
+    h(
+      "main.auth",
+      {},
+      h("h1", {}, "Texel on your computer"),
+      ...(valid
+        ? [
+            h(
+              "p",
+              {},
+              "The Texel application",
+              ...(name ? [" on ", h("b", {}, name)] : []),
+              ` asks to sign in as ${shell.me()?.name ?? "you"}: it will play this library's games, and read and change your memory cards and save states.`,
+            ),
+            h("p.muted", {}, "Let it in only if you just asked for it, in the application on this computer."),
+            error.el,
+            h("div.actions", {}, allow, h("button.ghost", { onclick: () => answer({ error: "refused" }) }, "Refuse")),
+          ]
+        : [h("p.error", { role: "alert" }, "This link is not one the application made: start again from its settings.")]),
+    ),
+  );
 }
 
 export function renderRegister(shell: Shell, initialToken: string) {

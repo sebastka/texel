@@ -12,6 +12,7 @@ Point the server at your BIOS images and disc images: it identifies and verifies
 - **Library**: CUE/BIN, ISO, CHD, PBP, and zips of these, read without unpacking; games verified against Redump in the background; box art, screenshots and descriptions (libretro-thumbnails, Wikipedia, Wikidata, optionally IGDB).
 - **Saves**: memory cards and save states per user, in a database, with screenshots; cards are managed (renamed, copied, their saves moved between cards) in the web app.
 - **Netplay**: rooms of up to 8 people with a chat; two play on the console's two controllers, the others watch, everyone runs the game in step.
+- **On the desktop**: an app for KDE Plasma, with its own library of folders and your server's together (see [The desktop app](#the-desktop-app)).
 - **Without an account** (optional, off by default): visitors play disc images (CUE/BIN, ISO, CHD, PBP, zips) from their own computer with the open-source BIOSes or their own BIOS files, their memory cards and save states kept in their browser, and open rooms where everyone uses their own copy.
 
 BIOS images and games are copyrighted: bring your own, and never commit them. Only signed-in users see the library.
@@ -175,6 +176,21 @@ A game's page has its Play button, with the memory cards to use (the game's last
 Each room's host chooses three netplay settings in the room bar, all on at first: **rollback**, which hides the input delay in PlayStation games (each player runs ahead on the others' last inputs and goes back a few frames when one differs; changed during a game, its session starts again, the others taking the host's state), **inputs as datagrams** (WebTransport over UDP, where the server is set up with `TEXEL_WEBTRANSPORT_*`), so that a lost packet no longer holds the game back, and **direct connections** (WebRTC data channels between players, where the server has STUN or TURN servers, `TEXEL_STUN_URLS` and `TEXEL_TURN_*`), so that inputs go straight to the other players, through a TURN relay when no direct path reaches them. Rooms opened by visitors offer direct connections, and visitors get TURN logins, only while an administrator allows it (Admin, Settings tab).
 
 **When a direct connection does not open**, the room says why beside the player's name (the relay refused the login, this network or a VPN blocks it...), and it is tried again for as long as both are in the room; so is the datagram session. With a VPN that leads to the server but not to the relay, Firefox gets no direct connection (it asks the relay from the VPN's address), while Chromium does: let the site go around the VPN, by giving its clients the public address. The account page's **Playing together** section tests each way from one's own browser and network, without a room.
+
+## The desktop app
+
+A native application for KDE Plasma, on Linux: the same emulators, without a browser. It needs a graphics card with Vulkan. Rooms are not in it yet.
+
+```sh
+nix run github:sebastka/texel#texel-desktop
+```
+
+It works by itself: choose the folders with your games and your BIOS images in Settings. The files can be what the server takes (CUE/BIN, ISO, CHD, PBP, zips). Memory cards are files, which can be imported and exported.
+
+It can also sign in to a Texel server (Settings, Texel Server): your browser opens, and asks whether to let the application in. The server's games are then listed with yours, and are read as they are played; its memory cards and your save states there can be used from both, so a game saved in the application goes on in the browser, and the other way round.
+
+- **Keyboard** and gamepads as in the web app. Esc pauses, with the menu: save states, cheats, disc, picture and sound. F5 saves a state and F9 loads it, F11 is full screen, Tab held is fast-forward.
+- **Zipped discs** are read whole once, the first time they are played.
 
 ## Diagnostics
 

@@ -1,0 +1,30 @@
+[package]
+name = "texel-player"
+description = "Plays PlayStation and PlayStation 2 games natively: the emulators, compiled code, pictures on the graphics card, sound and controllers; no interface of its own"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+texel-disc.workspace = true
+texel-library.workspace = true
+texel-native-jit.workspace = true
+texel-ps1.workspace = true
+texel-ps1-gpu.workspace = true
+texel-ps2.workspace = true
+texel-ps2-gpu.workspace = true
+anyhow = "1.0.105"
+flate2 = { version = "1.2.0", default-features = false, features = ["zlib-rs"] }
+png = "0.18.1"
+pollster = "1.0.3"
+raw-window-handle = "0.6.2"
+sdl3-sys = { version = "0.7.4", features = ["use-pkg-config"] }
+tracing = "0.1.45"
+
+[dev-dependencies]
+tracing-subscriber = { version = "0.3.24", default-features = false, features = ["std", "fmt", "env-filter"] }
+
+[lints]
+workspace = true

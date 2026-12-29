@@ -1153,7 +1153,12 @@ impl Vu {
             vf_mask: self.vf_mask,
             flag_ready: self.flag_ready,
             pending_p: (self.pending_p.on != 0).then_some((self.pending_p.value, self.pending_p.at)),
-            vi_before: (self.vi_before.reg, self.vi_before.value),
+            // (Of a program that goes on: a new one starts without, and what
+            // the last left depends on how it ran.)
+            vi_before: match self.paused {
+                Some(_) => (self.vi_before.reg, self.vi_before.value),
+                None => (0, 0),
+            },
         }
     }
 
@@ -1544,7 +1549,7 @@ impl Vu {
         self.slot_of.unwrap_or(self.pc).wrapping_add(1)
     }
 
-    fn is_vu0(&self) -> bool {
+    pub(crate) fn is_vu0(&self) -> bool {
         self.index == 0
     }
 

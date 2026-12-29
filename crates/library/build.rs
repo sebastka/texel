@@ -1,7 +1,7 @@
 //! Texel's own cheat and patch codes (`patches/`, a file per game, in
 //! DuckStation's format): each file names the serials it is for in a
-//! `; Serials: SLES-02993, SLES-12993` line; they are built into the server
-//! (see `codes.rs`), with no list to keep.
+//! `; Serials: SLES-02993, SLES-12993` line; they are built in (see
+//! `codes.rs`), with no list to keep.
 
 use std::fmt::Write;
 

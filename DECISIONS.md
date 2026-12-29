@@ -2243,3 +2243,40 @@ Timing 83 scenes of the PS2 library (.reports/PS2-ROADMAP.md) left three under 5
 - **Guesses that measuring proved wrong**, for the next time: that SSX waited for the 4 MB copy, then for drawing sent too late (it waited for the browser to look); that True Crime's VU1 was interpreted, then that it had many versions of its microcode (it had two).
 - **Measured** in Chromium: True Crime 19 to 92 frames a second, Tony Hawk's Pro Skater 3 39 to 65, SSX 23 to 31, Tony Hawk's Pro Skater 4 50 to 59; in Firefox, 12 to 63, 34 to 90, 13 to 30, and SSX 3 28 to 42.
 - **Checks.** The state after 120 frames, GS memory with it, is the same to the bit before and after in those three, Jak II and Kya. New tests: a wait gone on with after an interrupt (and not when the handler changed its memory or its code); small readbacks; a channel changed in place page by page, against software; two versions of a program alternating.
+
+## D252. The library is a crate of its own
+
+The desktop app needs what the server knew: scanning directories, reading zips, identifying games against Redump, their covers and cheat codes, the open-source BIOSes. All of it moved from `crates/server` to `crates/library`, without HTTP or a database; the server keeps what is about users. What each needs in its own way (when to index zips, where files are served from) stays with it.
+
+- **Zips' seek indexes.** The server builds them all in the background, as before. A computer of someone's own does not read its whole library unasked: a zip is indexed when its game's page is opened, and Play waits for it, saying so.
+- **Save icons were cut** (found while showing them in the app, and true of the web app): a PlayStation 2 icon's shapes can weigh more than one in all, so the model reached past the frame taken around each shape alone. The frame is now taken around the model as its animation has it.
+
+## D253. Natively, the same compilers, through Cranelift
+
+The cores' compilers write WebAssembly, for the browser. Three ways to run natively: a second code generator for each (four compilers, twice), interpreting (far too slow for the PlayStation 2), or translating the modules. `crates/native-jit` translates them with Cranelift.
+
+- **What is played is what the web app plays**: one compiler to improve, one to test. Compiled and interpreted, nine PlayStation 2 games end in the same state, to the bit.
+- **Only what our modules use** is translated, not WebAssembly at large; no runtime such as Wasmtime around it, whose calls in and out would cost at every block.
+- **32-bit addresses, as in the browser**: the process's allocator hands out memory from a 4 GiB window reserved at the start, so an address in the modules is an offset in it.
+- **Cranelift's optimisations are off**: they took longer than they saved; the modules are optimised already.
+- **A hypervisor instead** (running the MIPS code as it is) was considered: there is no MIPS processor in a PC to do it.
+
+## D254. The desktop app: one Rust library, each system's own interface
+
+- **Native interfaces, not the web app in a window**: Kirigami for KDE Plasma first, Windows 11's and macOS's own later.
+- **A C interface between them, in JSON** (`crates/desktop-ffi`), rather than Rust bindings to Qt: a Swift or C# interface can use the same. The few calls a second make JSON's cost nothing.
+- **The picture in a child window**, given to wgpu, rather than drawn through Qt's scene graph: no copy between two graphics contexts, no wait for the interface's frames. Wayland then has no way to draw Qt's items over it: the pause menu hides it, and shows a still.
+- **SDL 3 for sound and controllers**: the widest list of known controllers, and the same on every system.
+- **Everything from nixpkgs**: Qt, KDE Frameworks, SDL and Rust are what `flake.lock` has, updated with it. CI builds the package.
+- **Rooms later.** They need the browser's netplay done again in Rust.
+
+## D255. The desktop app signs in through the browser
+
+The app shows a server's games beside the computer's, and shares its memory cards and save states.
+
+- **Signing in** works whichever way the server has (OpenID Connect or a password), without the app seeing a password: it opens `#/link/…` on the server in the browser, where the user, signed in there, lets it in. The answer comes back to a port the app listens on, on the computer itself only.
+- **What comes back is not enough to sign in** (as OAuth's PKCE has it): the page makes the session with the hash of a secret only the app has, and the code it sends back works with that secret alone. Nothing is added to the database: the session's row holds the hash of the two together.
+- **Then an ordinary session**, sent as `Authorization: Bearer`; signing out ends it on the server. It is kept in a file only its user can read.
+- **Discs are read as they are played**, in the server's blocks, eight ahead, and kept (40 GB, the oldest go first).
+- **Cards are written here before they are sent**, and kept until the server has them: a server out of reach loses nothing. A card open in two places at once keeps the last one's saves, as in two browsers.
+- **States are the same file in both**: a state saved in the app is loaded in the browser, and the other way round (checked with a PlayStation 2 game).

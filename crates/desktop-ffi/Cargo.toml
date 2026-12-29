@@ -1,0 +1,27 @@
+[package]
+name = "texel-desktop-ffi"
+description = "The desktop application for interfaces written in other languages: a few C functions, and JSON"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+name = "texel_app"
+doctest = false
+crate-type = ["staticlib", "lib"]
+
+[dependencies]
+texel-desktop.workspace = true
+raw-window-handle = "0.6.2"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", default-features = false, features = ["std", "fmt", "ansi", "env-filter"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[lints]
+workspace = true

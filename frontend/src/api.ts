@@ -409,6 +409,8 @@ export const api = {
   invite: (token: string) => json<Invite>(`/api/auth/invites/${encodeURIComponent(token)}`),
   register: (r: { token: string; email?: string; name?: string; password: string }) =>
     send<User>("POST", "/api/auth/register", r),
+  /** Lets the desktop application in, by its secret's hash. */
+  allowApp: (challenge: string) => send<{ code: string }>("POST", "/api/auth/app", { challenge }),
   logout: () => send<{ redirect: string | null }>("POST", "/api/auth/logout"),
   updateMe: (u: { name?: string; password?: string; currentPassword?: string; theme?: Theme }) => send<User>("PATCH", "/api/me", u),
   users: () => json<UserRow[]>("/api/admin/users"),

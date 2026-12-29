@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Texel
+GenericName=PlayStation Emulator
+Comment=Play your PlayStation and PlayStation 2 games
+Exec=texel-desktop
+Icon=io.github.sebastka.texel
+Terminal=false
+Categories=Qt;KDE;Game;Emulator;
+Keywords=PlayStation;PS1;PS2;PSX;Emulator;
+StartupNotify=true
+DBusActivatable=false
+SingleMainWindow=true

@@ -27,6 +27,8 @@ const HOT: u32 = 2;
 /// another to the same addresses, every frame: Jak and Daxter more than
 /// a dozen).
 const VERSIONS: usize = 64;
+/// `Program::generation` of one not checked against micro memory yet.
+const UNCHECKED: u64 = u64::MAX;
 /// Times a paused program goes on without coming to a block compiled,
 /// before one is compiled where it is.
 const LOST: u32 = 16;
@@ -37,6 +39,18 @@ pub trait VuBackend {
     /// Compiles `module` (which exports its function as "block") and
     /// returns a handle to it, or `None` if that failed.
     fn install(&mut self, module: &[u8]) -> Option<u32>;
+
+    /// As `install`, but in the background, when this backend can: the
+    /// module's number, which `installed` gives back with its handle. None:
+    /// it cannot.
+    fn install_later(&mut self, _module: &[u8]) -> Option<u32> {
+        None
+    }
+
+    /// `install_later`'s modules compiled since the last call.
+    fn installed(&mut self) -> Vec<(u32, Option<u32>)> {
+        Vec::new()
+    }
 
     /// Function `func` will not be called again.
     fn release(&mut self, func: u32);
@@ -104,6 +118,16 @@ impl Program {
 /// stopped it for the interpreter, which ran the rest, 2.5% of VU1's time).
 const ENTRIES: usize = 64;
 
+/// A program compiling in the background (`VuBackend::install_later`): the
+/// interpreter runs it meanwhile, or the version it replaces.
+struct Coming {
+    number: u32,
+    start: u32,
+    /// Its function: that of the version it replaces, if any.
+    program: Program,
+    replaces: bool,
+}
+
 #[derive(Default)]
 struct Start {
     runs: u32,
@@ -134,6 +158,7 @@ pub struct VuJit {
     exact: (bool, bool),
     /// See `LOST`.
     lost: u32,
+    coming: Vec<Coming>,
     pub stats: Stats,
 }
 
@@ -144,8 +169,54 @@ impl VuJit {
             starts: Vec::new(),
             exact: (false, false),
             lost: 0,
+            coming: Vec::new(),
             stats: Stats::default(),
         }
+    }
+
+    /// Puts the programs compiled in the background in place.
+    fn arrived(&mut self) {
+        for (number, func) in self.backend.installed() {
+            let Some(k) = self.coming.iter().position(|c| c.number == number) else {
+                // Another game's.
+                if let Some(func) = func {
+                    self.backend.release(func);
+                }
+                continue;
+            };
+            let Coming {
+                start,
+                mut program,
+                replaces,
+                ..
+            } = self.coming.swap_remove(k);
+            let Some(func) = func else {
+                self.stats.failed += 1;
+                continue;
+            };
+            let old = std::mem::replace(&mut program.func, func);
+            let programs = &mut start_at(&mut self.starts, start).programs;
+            if replaces && let Some(p) = programs.iter_mut().find(|p| p.func == old) {
+                *p = program;
+                self.stats.compiled += 1;
+                self.backend.release(old);
+            } else {
+                self.insert(start, program);
+            }
+        }
+    }
+
+    /// Adds a version of the program from `start`, compiled, in the place
+    /// of the one least recently run when there are many.
+    fn insert(&mut self, start: u32, program: Program) {
+        self.stats.compiled += 1;
+        let start = start_at(&mut self.starts, start);
+        if start.programs.len() >= VERSIONS
+            && let Some(old) = start.programs.pop()
+        {
+            self.backend.release(old.func);
+        }
+        start.programs.insert(0, program);
     }
 
     /// The program from `pc` as micro memory has it now, if it is compiled:
@@ -158,7 +229,11 @@ impl VuJit {
                     self.backend.release(p.func);
                 }
             }
+            self.coming.clear();
             self.exact = (vu.exact_adds, vu.exact_divider);
+        }
+        if !self.coming.is_empty() {
+            self.arrived();
         }
         let generation = vu.micro_gen;
         let Some(start) = self.starts.get_mut(pc as usize) else {
@@ -242,7 +317,11 @@ impl VuJit {
             return Ran::Stopped;
         }
         let p = &programs[0];
-        if !p.starts.contains(&at) && p.entries.len() < ENTRIES {
+        if !p.starts.contains(&at)
+            && p.entries.len() < ENTRIES
+            // (Not while its next version compiles.)
+            && !self.coming.iter().any(|c| c.replaces && c.program.func == p.func)
+        {
             let mut entries = p.entries.clone();
             entries.push(at);
             let qwords = (vu.data.len() / 16) as u32;
@@ -254,21 +333,31 @@ impl VuJit {
                 [self.backend.helper_index(), self.backend.quotient_index()],
                 self.exact.0,
                 self.exact.1,
-            ) && let Some(func) = self.backend.install(&c.module)
-            {
-                self.stats.compiled += 1;
-                let old = std::mem::replace(
-                    &mut programs[0],
-                    Program {
-                        func,
-                        words: c.words,
-                        pcs: pcs(&c.starts),
-                        starts: c.starts,
-                        entries,
-                        generation: vu.micro_gen,
-                    },
-                );
-                self.backend.release(old.func);
+            ) {
+                let mut program = Program {
+                    func: programs[0].func,
+                    words: c.words,
+                    pcs: pcs(&c.starts),
+                    starts: c.starts,
+                    entries,
+                    generation: vu.micro_gen,
+                };
+                if !vu.is_vu0()
+                    && let Some(number) = self.backend.install_later(&c.module)
+                {
+                    program.generation = UNCHECKED;
+                    self.coming.push(Coming {
+                        number,
+                        start,
+                        program,
+                        replaces: true,
+                    });
+                } else if let Some(func) = self.backend.install(&c.module) {
+                    self.stats.compiled += 1;
+                    let old = std::mem::replace(&mut program.func, func);
+                    programs[0] = program;
+                    self.backend.release(old);
+                }
             }
         }
         Ran::Stopped
@@ -296,6 +385,13 @@ impl VuJit {
 
     /// Compiles the program at `pc`: whether it could.
     fn compile(&mut self, pc: u32, vu: &Vu) -> bool {
+        if self
+            .coming
+            .iter()
+            .any(|c| c.start == pc && !c.replaces && c.program.is_in(&vu.micro))
+        {
+            return false;
+        }
         let qwords = (vu.data.len() / 16) as u32;
         let Some(c) = compile(
             &vu.micro,
@@ -309,28 +405,33 @@ impl VuJit {
             self.stats.failed += 1;
             return false;
         };
+        let mut program = Program {
+            func: 0,
+            words: c.words,
+            pcs: pcs(&c.starts),
+            starts: c.starts,
+            entries: Vec::new(),
+            generation: vu.micro_gen,
+        };
+        // (VU0's at once: where it pauses depends on what is compiled.)
+        if !vu.is_vu0()
+            && let Some(number) = self.backend.install_later(&c.module)
+        {
+            program.generation = UNCHECKED;
+            self.coming.push(Coming {
+                number,
+                start: pc,
+                program,
+                replaces: false,
+            });
+            return false;
+        }
         let Some(func) = self.backend.install(&c.module) else {
             self.stats.failed += 1;
             return false;
         };
-        self.stats.compiled += 1;
-        let start = start_at(&mut self.starts, pc);
-        if start.programs.len() >= VERSIONS
-            && let Some(old) = start.programs.pop()
-        {
-            self.backend.release(old.func);
-        }
-        start.programs.insert(
-            0,
-            Program {
-                func,
-                words: c.words,
-                pcs: pcs(&c.starts),
-                starts: c.starts,
-                entries: Vec::new(),
-                generation: vu.micro_gen,
-            },
-        );
+        program.func = func;
+        self.insert(pc, program);
         true
     }
 }

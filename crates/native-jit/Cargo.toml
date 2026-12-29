@@ -1,0 +1,26 @@
+[package]
+name = "texel-native-jit"
+description = "The consoles' compiled code, run natively"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+texel-ps1.workspace = true
+texel-ps2.workspace = true
+# Machine code from the WebAssembly the compilers make.
+cranelift-codegen = { version = "0.139.1", default-features = false, features = ["std", "unwind", "host-arch"] }
+cranelift-frontend = "0.139.1"
+cranelift-native = "0.139.1"
+wasmparser = "=0.264.0"
+# The heap in the 32-bit window (see `window`).
+dlmalloc = "0.2.14"
+libc = "0.2.192"
+
+[dev-dependencies]
+texel-disc.workspace = true
+
+[lints]
+workspace = true

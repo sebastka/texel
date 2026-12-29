@@ -598,12 +598,20 @@ pub struct Thread {
 #[cfg(not(target_arch = "wasm32"))]
 impl Thread {
     pub fn spawn() -> Self {
+        Self::spawn_with(|_| {})
+    }
+
+    /// As `spawn`, `set_up` seeing the engine first, on its thread (to
+    /// give its VU a compiler).
+    pub fn spawn_with(set_up: impl FnOnce(&mut Vu1Engine) + Send + 'static) -> Self {
         let (to, batches) = std::sync::mpsc::channel::<Vec<u8>>();
         let (records, from) = std::sync::mpsc::channel();
         std::thread::Builder::new()
             .name("vu1".into())
             .spawn(move || {
-                let mut engine = Vu1Engine::default();
+                // (On the heap: natively compiled code reaches nothing else.)
+                let mut engine = Box::<Vu1Engine>::default();
+                set_up(&mut engine);
                 for batch in batches {
                     if records.send(engine.process(&batch)).is_err() {
                         break;

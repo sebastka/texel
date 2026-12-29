@@ -21,6 +21,8 @@ const MAX_VERTICES: usize = 30_000;
 const MAX_SHAPES: usize = 64;
 /// Key frames of an animation, in all.
 const MAX_KEYS: usize = 4096;
+/// Places read to frame a model.
+const MAX_FRAMING: usize = 2_000_000;
 const MAX_WORK: usize = 200 * DRAWN * DRAWN;
 
 /// Where `icon.sys` has things.
@@ -296,7 +298,7 @@ pub fn picture(icon_sys: &[u8], icon: &[u8]) -> Option<String> {
 fn draw(icon_sys: &[u8], model: &Model) -> Option<Vec<u8>> {
     let lights = Lights::new(icon_sys)?;
     // Models have Y down, and face -Z.
-    let (centre, half) = framing(&model.places);
+    let (centre, half) = framing(model);
     let middle = DRAWN as f32 / 2.0;
     let screen = |v: &Vertex| {
         [
@@ -377,14 +379,33 @@ fn draw(icon_sys: &[u8], model: &Model) -> Option<Vec<u8>> {
 
 /// What the picture shows of a model: around its axis (it turns on it), the
 /// height at the middle, and how far from there it reaches each way. All of
-/// it, turned any way, in any shape, with a margin.
-fn framing(places: &[[i16; 3]]) -> (f32, f32) {
+/// it, turned any way, as its animation has it at each of its keys (weights
+/// can add up to more than one shape), with a margin.
+fn framing(model: &Model) -> (f32, f32) {
+    let count = model.vertices.len();
+    let mut times: Vec<f32> = model.animation.keys.iter().flatten().map(|k| k[0]).collect();
+    times.retain(|t| (0.0..=model.animation.length).contains(t));
+    times.push(0.0);
+    times.sort_by(f32::total_cmp);
+    times.dedup();
+    let most = (MAX_FRAMING / model.places.len().max(1)).max(1);
     let (mut top, mut bottom, mut radius) = (f32::MAX, f32::MIN, 0f32);
-    for p in places {
-        let [x, y, z] = p.map(|c| f32::from(c) / 4096.0);
-        top = top.min(y);
-        bottom = bottom.max(y);
-        radius = radius.max(x.hypot(z));
+    let mut at = vec![[0f32; 3]; count];
+    for time in times.iter().step_by(times.len().div_ceil(most)) {
+        at.fill([0.0; 3]);
+        let weights = model.animation.weights(*time);
+        for (shape, weight) in weights.iter().enumerate().filter(|(_, w)| **w != 0.0) {
+            for (sum, place) in at.iter_mut().zip(&model.places[shape * count..]) {
+                for (sum, c) in sum.iter_mut().zip(place) {
+                    *sum += weight * f32::from(*c) / 4096.0;
+                }
+            }
+        }
+        for [x, y, z] in &at {
+            top = top.min(*y);
+            bottom = bottom.max(*y);
+            radius = radius.max(x.hypot(*z));
+        }
     }
     let half = radius.max((bottom - top) / 2.0).max(0.01);
     ((top + bottom) / 2.0, half / 0.9)
@@ -401,7 +422,7 @@ pub fn model(icon_sys: &[u8], icon: &[u8]) -> Option<Vec<u8>> {
     for n in counts.into_iter().chain(a.keys.iter().map(Vec::len)) {
         out.extend((n as u32).to_le_bytes());
     }
-    let (centre, half) = framing(&model.places);
+    let (centre, half) = framing(&model);
     let mut floats = vec![a.length, a.speed, centre, half];
     for (x, y) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
         floats.extend(background(icon_sys, x, y)?);

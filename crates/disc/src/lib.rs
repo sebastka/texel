@@ -279,6 +279,15 @@ impl<R: FileReader> Disc<R> {
         Ok(())
     }
 
+    /// The same disc, read through what `f` makes of its reader.
+    pub fn map_reader<S>(self, f: impl FnOnce(R) -> S) -> Disc<S> {
+        Disc {
+            layout: self.layout,
+            reader: f(self.reader),
+            subchannel: self.subchannel,
+        }
+    }
+
     pub fn reader_mut(&mut self) -> &mut R {
         &mut self.reader
     }

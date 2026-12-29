@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<component type="desktop-application">
+  <id>io.github.sebastka.texel</id>
+  <name>Texel</name>
+  <summary>Play your PlayStation and PlayStation 2 games</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <developer id="io.github.sebastka">
+    <name>Sebastian Karlsen</name>
+  </developer>
+  <description>
+    <p>Texel plays the PlayStation and PlayStation 2 discs in your folders, with their covers, at higher resolutions than the consoles had.</p>
+    <ul>
+      <li>Save states, memory cards, cheats and patches</li>
+      <li>Controllers, or the keyboard</li>
+      <li>Disc images as they are: CUE/BIN, ISO, CHD, PBP, and zip files</li>
+    </ul>
+  </description>
+  <url type="homepage">https://github.com/sebastka/texel</url>
+  <launchable type="desktop-id">io.github.sebastka.texel.desktop</launchable>
+  <provides>
+    <binary>texel-desktop</binary>
+  </provides>
+  <content_rating type="oars-1.1"/>
+</component>

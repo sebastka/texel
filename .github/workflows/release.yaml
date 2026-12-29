@@ -1,3 +1,4 @@
+---
 name: Release
 
 # master's image once CI has passed on it: built from CI's cached layers,

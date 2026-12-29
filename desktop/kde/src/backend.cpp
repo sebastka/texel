@@ -1,0 +1,167 @@
+#include "backend.h"
+
+#include <KFormat>
+#include <KLocalizedString>
+
+#include <QBuffer>
+#include <QCoreApplication>
+#include <QDir>
+#include <QImage>
+#include <QJSEngine>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QLocale>
+#include <QLoggingCategory>
+#include <QPointer>
+#include <QStandardPaths>
+#include <QTemporaryDir>
+
+#include <texel.h>
+
+using namespace Qt::StringLiterals;
+
+Q_LOGGING_CATEGORY(BACKEND, "texel.backend", QtInfoMsg)
+
+namespace
+{
+QPointer<Backend> s_self;
+}
+
+Backend::Backend()
+    : m_games(this)
+{
+    s_self = this;
+    m_asking.setMaxThreadCount(1);
+    char *error = nullptr;
+    m_app = texel_open(&Backend::heard, this, &error);
+    if (!m_app) {
+        m_failure = QString::fromUtf8(error);
+        texel_free(error);
+        return;
+    }
+    // Each game's cover is looked for once it is seen.
+    connect(&m_games, &GameModel::coverWanted, this, [this](const QString &id) {
+        answer(u"cover"_s, {{u"id"_s, id}});
+    });
+    call(u"rescan"_s);
+}
+
+Backend::~Backend()
+{
+    m_asking.clear();
+    m_asking.waitForDone();
+    texel_close(m_app);
+}
+
+Backend *Backend::self()
+{
+    return s_self;
+}
+
+QVariantMap Backend::answer(const QString &name, const QVariantMap &arguments) const
+{
+    if (!m_app) {
+        return {{u"error"_s, m_failure}};
+    }
+    QVariantMap request = arguments;
+    request[u"call"_s] = name;
+    const QByteArray json = QJsonDocument(QJsonObject::fromVariantMap(request)).toJson(QJsonDocument::Compact);
+    char *text = texel_call(m_app, json.constData());
+    const QVariantMap answer = QJsonDocument::fromJson(text).object().toVariantMap();
+    texel_free(text);
+    return answer;
+}
+
+QVariant Backend::call(const QString &name, const QVariantMap &arguments)
+{
+    const QVariantMap a = answer(name, arguments);
+    if (a.contains(u"error"_s)) {
+        Q_EMIT problem(a[u"error"_s].toString());
+        return {};
+    }
+    return a[u"ok"_s];
+}
+
+void Backend::ask(const QString &name, const QVariantMap &arguments, const QJSValue &done)
+{
+    m_asking.start([this, name, arguments, done] {
+        const QVariantMap a = answer(name, arguments);
+        // Back to this thread, where JavaScript runs.
+        QMetaObject::invokeMethod(this, [this, a, done] {
+            if (done.isCallable()) {
+                QJSEngine *engine = qjsEngine(this);
+                done.call({engine->toScriptValue(a[u"ok"_s]), engine->toScriptValue(a[u"error"_s])});
+            }
+        });
+    });
+}
+
+void Backend::heard(void *self, const char *json)
+{
+    // From any of the library's threads.
+    auto *backend = static_cast<Backend *>(self);
+    const QVariantMap event = QJsonDocument::fromJson(json).object().toVariantMap();
+    QMetaObject::invokeMethod(backend, [backend, event] {
+        backend->handle(event);
+    }, Qt::QueuedConnection);
+}
+
+void Backend::handle(const QVariantMap &data)
+{
+    const QString name = data[u"event"_s].toString();
+    qCDebug(BACKEND) << name << data;
+    if (name == "library"_L1) {
+        refreshGames();
+    } else if (name == "scanning"_L1) {
+        m_scanning = data[u"on"_s].toBool();
+        Q_EMIT scanningChanged();
+    } else if (name == "cover"_L1) {
+        m_games.setCover(data[u"id"_s].toString(), data[u"path"_s].toString());
+    } else if (name == "problem"_L1) {
+        Q_EMIT problem(data[u"text"_s].toString());
+    }
+    Q_EMIT event(name, data);
+}
+
+void Backend::refreshGames()
+{
+    m_games.set(answer(u"games"_s, {})[u"ok"_s].toList());
+}
+
+QString Backend::icon(const QString &rgba) const
+{
+    const QByteArray pixels = QByteArray::fromBase64(rgba.toLatin1());
+    if (pixels.size() != 16 * 16 * 4) {
+        return {};
+    }
+    const QImage image(reinterpret_cast<const uchar *>(pixels.constData()), 16, 16, QImage::Format_RGBA8888);
+    QByteArray png;
+    QBuffer buffer(&png);
+    buffer.open(QIODevice::WriteOnly);
+    image.save(&buffer, "PNG");
+    return "data:image/png;base64,"_L1 + QString::fromLatin1(png.toBase64());
+}
+
+QString Backend::temporary(const QString &name) const
+{
+    static const QTemporaryDir dir;
+    return dir.filePath(name);
+}
+
+QString Backend::slot(int slot) const
+{
+    // The server's come after those here.
+    return slot > 100 ? i18nc("a save state's", "Server slot %1", slot - 100) : i18nc("a save state's", "Slot %1", slot);
+}
+
+QString Backend::date(double seconds) const
+{
+    return KFormat().formatRelativeDateTime(QDateTime::fromSecsSinceEpoch(qint64(seconds)), QLocale::ShortFormat);
+}
+
+QString Backend::size(double bytes) const
+{
+    return KFormat().formatByteSize(bytes);
+}
+
+#include "moc_backend.cpp"

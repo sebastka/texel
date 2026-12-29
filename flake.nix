@@ -33,7 +33,31 @@
         );
     in
     {
+      packages = forAllSystems (pkgs: {
+        texel-desktop = pkgs.callPackage ./nix/desktop.nix {
+          rustToolchain = pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
+        };
+      });
+
       devShells = forAllSystems (pkgs: {
+        # The desktop application's: `cmake -S desktop/kde -B ...`.
+        desktop = pkgs.mkShell {
+          inputsFrom = [ self.packages.${pkgs.stdenv.hostPlatform.system}.texel-desktop ];
+          packages = [
+            (pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml)
+            pkgs.kdePackages.qttools
+          ];
+          # Where Qt finds plugins and QML modules, as the package's wrapper
+          # says it: `--prefix VARIABLE : PATH`.
+          shellHook = ''
+            set -- "''${qtWrapperArgs[@]}"
+            while [ $# -ge 4 ]; do
+              export "$2=$4''${!2:+$3''${!2}}"
+              shift 4
+            done
+          '';
+          LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath [ pkgs.vulkan-loader ];
+        };
         default = pkgs.mkShell {
           packages = with pkgs; [
             # Toolchain and targets come from rust-toolchain.toml.
@@ -70,6 +94,9 @@
             nixfmt
             # Inspecting the GPU wgpu runs on (crates/ps2-gpu).
             vulkan-tools
+            # The player's sound and controllers (crates/player).
+            pkg-config
+            sdl3
           ];
           # wgpu loads the Vulkan loader at run time (crates/ps2-gpu): the
           # drivers themselves come from the system (hardware.graphics).

@@ -1,3 +1,4 @@
+---
 name: CI
 
 'on':
@@ -30,6 +31,20 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo clippy --locked -p texel-web --target wasm32-unknown-unknown -- -D warnings
       - run: cargo test --locked
+
+  # The desktop app: Qt, KDE Frameworks and SDL as nixpkgs has them. The
+  # package's build runs its crates' tests.
+  desktop:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+      - run: >-
+          nix develop .#desktop -c cargo clippy --locked --all-targets
+          -p texel-player -p texel-desktop -p texel-desktop-ffi -- -D warnings
+      - run: nix build .#texel-desktop --no-link --print-build-logs
 
   yamllint:
     runs-on: ubuntu-latest

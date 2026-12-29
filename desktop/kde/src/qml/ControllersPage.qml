@@ -1,0 +1,136 @@
+import QtQuick
+import QtQuick.Controls as Controls
+import QtQuick.Layouts
+import org.kde.kirigami as Kirigami
+import org.kde.kirigamiaddons.formcard as FormCard
+
+import io.github.sebastka.texel
+
+FormCard.FormCardPage {
+    id: page
+
+    property var controllers: []
+    /// The controller, and its button, waiting for a press.
+    property string waitingKind
+    property int waitingButton: -1
+
+    title: i18nc("@title", "Controllers")
+
+    function refresh(): void {
+        const now = Backend.call("controllers") ?? [];
+        if (JSON.stringify(now) !== JSON.stringify(controllers)) {
+            controllers = now;
+        }
+    }
+    function map(kind: string, controls: var): void {
+        const mappings = Object.assign({}, Backend.call("settings").mappings);
+        if (controls) {
+            mappings[kind] = controls;
+        } else {
+            delete mappings[kind];
+        }
+        Backend.call("change", {settings: {mappings: mappings}});
+        refresh();
+    }
+    Component.onCompleted: refresh()
+
+    // Controllers come and go.
+    Timer {
+        interval: 1000
+        repeat: true
+        running: page.waitingButton < 0
+        onTriggered: page.refresh()
+    }
+    Timer {
+        interval: 30
+        repeat: true
+        running: page.waitingButton >= 0
+        onTriggered: {
+            const pressed = Backend.call("pressed", {kind: page.waitingKind});
+            if (!pressed) {
+                return;
+            }
+            const c = page.controllers.find(c => c.kind === page.waitingKind);
+            const controls = c.buttons.map(b => b.control);
+            // The button that had it gets this one's.
+            const other = controls.indexOf(pressed.control);
+            if (other >= 0) {
+                controls[other] = controls[page.waitingButton];
+            }
+            controls[page.waitingButton] = pressed.control;
+            page.waitingButton = -1;
+            page.map(page.waitingKind, controls);
+        }
+    }
+
+    Kirigami.PlaceholderMessage {
+        Layout.fillWidth: true
+        Layout.margins: Kirigami.Units.gridUnit * 2
+        visible: page.controllers.length === 0
+        icon.name: "input-gamepad"
+        text: i18n("No controller")
+        explanation: i18n("Plug one in or pair it: it plays at once. Several play as many players.")
+    }
+
+    Repeater {
+        model: page.controllers
+        delegate: ColumnLayout {
+            id: controller
+            required property var modelData
+            Layout.fillWidth: true
+            spacing: 0
+            FormCard.FormHeader {
+                title: controller.modelData.name
+            }
+            FormCard.FormCard {
+                FormCard.FormTextDelegate {
+                    text: controller.modelData.port === null ? i18n("Not playing: both ports are taken") : i18n("Plays on port %1", controller.modelData.port + 1)
+                }
+                FormCard.FormDelegateSeparator {}
+                Repeater {
+                    model: controller.modelData.buttons
+                    delegate: FormCard.FormButtonDelegate {
+                        required property var modelData
+                        required property int index
+                        readonly property bool waiting: page.waitingButton === index && page.waitingKind === controller.modelData.kind
+                        text: modelData.button
+                        description: waiting ? i18n("Press a button on the controller…") : modelData.name
+                        onClicked: {
+                            page.waitingKind = controller.modelData.kind;
+                            page.waitingButton = waiting ? -1 : index;
+                        }
+                    }
+                }
+                FormCard.FormDelegateSeparator {}
+                FormCard.FormButtonDelegate {
+                    text: i18nc("@action:button", "Back to the Usual Buttons")
+                    icon.name: "edit-undo-symbolic"
+                    onClicked: page.map(controller.modelData.kind, null)
+                }
+            }
+        }
+    }
+
+    FormCard.FormHeader {
+        title: i18nc("@title:group", "Keyboard (Port 1)")
+    }
+    FormCard.FormCard {
+        Repeater {
+            model: [
+                [i18n("Directions"), i18n("W A S D, or the arrows")],
+                ["△ □ ✕ ○", "I J K L"],
+                ["L1 R1, L2 R2", i18n("Q E, 1 3")],
+                ["Start, Select", i18n("Enter, Backspace")],
+                [i18n("Menu (pauses the game)"), "Esc"],
+                [i18n("Full screen"), "F11"],
+                [i18n("Save state, load it"), "F5, F9"],
+                [i18n("Faster, while held"), "Tab"]
+            ]
+            delegate: FormCard.FormTextDelegate {
+                required property var modelData
+                text: modelData[0]
+                description: modelData[1]
+            }
+        }
+    }
+}

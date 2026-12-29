@@ -34,7 +34,7 @@ flowchart LR
   meta -- internet --> sources[Redump, libretro,<br>Wikipedia, Wikidata, IGDB]
 ```
 
-The emulators run entirely in the browser: the server serves the web app, the BIOS images and the discs' sectors (on demand), keeps each user's memory cards and save states, and relays netplay rooms' input. It never runs a console.
+The emulators run entirely in the browser, or in the desktop app: the server serves the web app, the BIOS images and the discs' sectors (on demand), keeps each user's memory cards and save states, and relays netplay rooms' input. It never runs a console.
 
 ## Repository
 
@@ -50,7 +50,13 @@ The emulators run entirely in the browser: the server serves the web app, the BI
 | `crates/web`, `crates/web-ps2` | The WebAssembly bindings of each emulator: two modules, the PS2's loaded only for the PS2 |
 | `crates/web-files` | A third WebAssembly module, loaded only for compressed discs and memory cards from the player's computer (D194) |
 | `crates/web-disc` | Disc images in the browser, for both modules: sectors fetched from the server on demand, through the worker |
+| `crates/library` | The library, for the server and the desktop app: directories scanned, games identified and verified against Redump, artwork found, cheat codes, the open-source BIOSes (D252) |
 | `crates/server` | The server |
+| `crates/native-jit` | What the browser does for the cores' compilers, natively: their WebAssembly modules translated to machine code with Cranelift, and the memory they run in (D253) |
+| `crates/player` | A console played natively: its thread, its picture (wgpu), sound and controllers (SDL 3), without an interface (D254) |
+| `crates/desktop` | The desktop app without its interface: settings, library, memory cards, save states, the Texel server it is signed in to (D254, D255) |
+| `crates/desktop-ffi` | The same as a C library (`include/texel.h`), for each system's own interface |
+| `desktop/kde` | The interface for KDE Plasma: Qt Quick and Kirigami |
 | `frontend` | The web app (TypeScript, Vite), and Node.js scripts that check the cores' compilers |
 | `deploy` | An example Kubernetes deployment |
 | `docs` | Reference notes (the PlayStation's BIOS versions) |
@@ -98,6 +104,16 @@ The player runs a console in workers:
 
 Controllers come from the keyboard and the Gamepad API (`input.ts`, `gamepad.ts`), with a set-up for pads the browser does not know (`gamepad-ui.ts`). In a room, everyone runs the game in step: input is delayed by a few frames, measured from the round trips; every 120 frames the machines' checksums are compared, and a member who differs gets the state of the one with the controls (D16, D46).
 
+## The desktop app
+
+One Rust library (`crates/desktop-ffi`) does everything but the interface, which is each system's own; KDE Plasma's is the first (`desktop/kde`, D254). They talk through a small C interface: requests and answers in JSON (`texel_call`), events the other way, and a window to show pictures in (`texel_show`: Wayland or X11).
+
+- **Threads.** The interface's; the console's, which also plays its sound; the drawing thread, which presents to the window with Vulkan; the compilers', in the background; and a few for downloads. Nothing waits for the interface.
+- **The cores' compilers are the browser's.** They write WebAssembly modules; `crates/native-jit` translates them with Cranelift and links them into a table. Compiled code reaches the console's memory at 32-bit addresses, as in the browser: the process's heap is a 4 GiB window reserved at the start (D253).
+- **The window.** A game has its own, its picture in a child window (`GameView`) the library draws in. The pause menu is drawn over a still of the picture, the child window hidden.
+- **Files**, in the XDG directories: `texel/settings.json` in the configuration, memory cards (`cards/ps1/*.mcd`, `cards/ps2/*.ps2`), save states and the server session in the data; names, covers, codes, zips' seek indexes and the server's disc blocks in the cache. Cards and states are the formats the web app has.
+- **Signed in to a server** (D255), its games, BIOSes, cards and states are listed with the computer's. Its discs are read as they are played, in blocks kept in the cache (40 GB at most). A card is written here before it is sent, and kept until it is.
+
 ## The PlayStation core
 
 `crates/ps1` boots the BIOS shell and commercial games at full speed, with FMVs, CD audio, XA audio and reverb.
@@ -141,7 +157,18 @@ Determinism matters throughout: save states, netplay and the compilers' checks (
 
 ## Development
 
-`nix develop` gives the toolchain: Rust (with the wasm32 target), wasm-bindgen, binaryen, Node.js, pnpm, chdman, and (on Linux) the Vulkan loader. CI runs `cargo fmt --check`, `cargo clippy -D warnings` (natively and for wasm32), `cargo test`, `yamllint --strict`, the web app's build and type check, and a smoke test of the container image.
+`nix develop` gives the toolchain: Rust (with the wasm32 target), wasm-bindgen, binaryen, Node.js, pnpm, chdman, and (on Linux) the Vulkan loader. CI runs `cargo fmt --check`, `cargo clippy -D warnings` (natively and for wasm32), `cargo test`, `yamllint --strict`, the web app's build and type check, a smoke test of the container image, and the desktop app's package.
+
+The crates that need SDL 3 (`player`, `desktop`, `desktop-ffi`) are left out of plain `cargo` commands. `nix develop .#desktop` has what they and the interface are built with:
+
+```sh
+nix develop .#desktop
+cargo test --workspace
+cmake -S desktop/kde -B target/kde -G Ninja && cmake --build target/kde
+target/kde/bin/texel-desktop
+```
+
+`TEXEL_LOG` sets what the library logs (`debug`), `QT_LOGGING_RULES="texel.*.debug=true"` what the interface does.
 
 Running the server and the web app locally is described in the README (Building from source). With the server on port 8080, `pnpm dev` (in `frontend`) serves the web app with Vite, proxying `/api`.
 

@@ -17,6 +17,7 @@ texel-ps2.workspace = true
 texel-disc.workspace = true
 texel-cards.workspace = true
 texel-images.workspace = true
+texel-library.workspace = true
 anyhow = "1.0.105"
 argon2 = { version = "0.6.0", default-features = false, features = ["alloc", "password-hash"] }
 base64 = "0.23.1"

@@ -2,7 +2,7 @@ import "./style.css";
 // After style.css: its themes override it.
 import type { DiscKept } from "./disc-reader";
 import { applyTheme, cachedTheme, modeToggle, themeOf } from "./theme";
-import { renderAccount, renderRegister, renderSignIn } from "./account";
+import { renderAccount, renderLink, renderRegister, renderSignIn } from "./account";
 import { accountMenu } from "./account-menu";
 import { parseAdminTab, renderAdmin } from "./admin";
 import { api, gameRegion, image, type Bios, type Console, type Firmware, type Game, type GameDetail, type GameListItem, type SaveState, type User } from "./api";
@@ -2907,6 +2907,11 @@ function route() {
     stopPlayer();
     if (me) location.hash = `#/games/${shownConsole}`;
     else renderSignIn(shell, id ? decodeURIComponent(id) : undefined);
+    return;
+  }
+  if (view === "link") {
+    stopPlayer();
+    renderLink(shell, location.hash.split("/").slice(2));
     return;
   }
   if (view === "cards") {

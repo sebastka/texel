@@ -1,5 +1,5 @@
-//! The open-source BIOSes, downloaded into the server's cache when a newer
-//! one is published: OpenBIOS (PS1, from PCSX-Redux, MIT) and OpenPS2BIOS
+//! The open-source BIOSes, downloaded into the cache when a newer one
+//! is published: OpenBIOS (PS1, from PCSX-Redux, MIT) and OpenPS2BIOS
 //! (PS2, MIT). With them, games start without a BIOS dumped from a console.
 //!
 //! Each goes in a directory of its own with a `SOURCE.md` naming where it
@@ -14,7 +14,7 @@ use anyhow::{Context, bail, ensure};
 use serde_json::Value;
 use sha1::Digest;
 
-use crate::state::write_atomic;
+use crate::write_atomic;
 
 /// OpenBIOS has no release of its own: every PCSX-Redux build ships it.
 /// Its Windows build is a plain zip (the Linux one, an AppImage).

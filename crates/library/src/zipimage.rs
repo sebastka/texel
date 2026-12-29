@@ -61,7 +61,7 @@ pub fn list(path: &Path, index_dir: &Path) -> anyhow::Result<Listing> {
                     entry.position,
                     entry.crc
                 );
-                index_dir.join(format!("{}.idx", crate::state::cache_key(&key)))
+                index_dir.join(format!("{}.idx", crate::cache_key(&key)))
             });
             (name, ZipEntry { entry, index })
         })

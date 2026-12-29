@@ -15,10 +15,11 @@ use tower::ServiceExt;
 use tower_http::services::{ServeDir, ServeFile};
 use tower_http::set_header::SetResponseHeaderLayer;
 
+use crate::artwork::{self, ImageKind};
 use crate::auth::{self, Admin, CurrentUser, Viewer};
 use crate::library::{Console, Game};
 use crate::limits::Client;
-use crate::metadata::{self, ImageKind};
+use crate::metadata;
 use std::collections::HashMap;
 
 use crate::state::{AppState, DiscGroup, Identity};
@@ -57,6 +58,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/auth/register", post(auth::register))
         .route("/auth/invites/{token}", get(auth::invite))
         .route("/auth/logout", post(auth::logout))
+        .route("/auth/app", post(auth::allow_app).layer(DefaultBodyLimit::max(1024)))
         .route("/me", get(auth::me).patch(auth::update_me))
         .route("/users/{id}/avatar", get(auth::user_avatar))
         .route("/admin/users", get(auth::list_users))
@@ -412,7 +414,16 @@ async fn catalog_image(
         Ok(found) => found,
         Err(r) => return r,
     };
-    match metadata::image(&state, console, &name, None, kind).await {
+    match artwork::image(
+        &state.catalog(),
+        &state.dats.read().await.clone(),
+        console,
+        &name,
+        None,
+        kind,
+    )
+    .await
+    {
         Some(path) => serve_path(path, req, "image/png").await,
         None => not_found("image"),
     }
@@ -443,7 +454,8 @@ async fn catalog_codes(
     let build = q
         .build
         .filter(|b| b.len() == 16 && b.bytes().all(|c| c.is_ascii_hexdigit()));
-    Json(crate::codes::for_serial(&state, &serial, async move || build).await).into_response()
+    Json(crate::codes::for_serial(&state.codes.read().await.clone(), &serial, async move || build).await)
+        .into_response()
 }
 
 /// A PlayStation serial's LibCrypt subchannel data (Redump's), for discs
@@ -712,7 +724,7 @@ async fn game_codes(State(state): AppStateRef, viewer: Viewer, Path(id): Path<St
     let Some(game) = lib.game(&id) else {
         return not_found("game");
     };
-    Json(crate::codes::for_game(&state, game).await).into_response()
+    Json(crate::codes::for_game(&state.codes.read().await.clone(), game).await).into_response()
 }
 
 /// The SBI file of a protected disc, for the emulator.
@@ -949,7 +961,16 @@ async fn game_image(
     let Some(name) = state.identify(g).await.name.or_else(|| pinned.clone()) else {
         return not_found("image");
     };
-    match metadata::image(&state, g.console, &name, pinned.as_deref(), kind).await {
+    match artwork::image(
+        &state.catalog(),
+        &state.dats.read().await.clone(),
+        g.console,
+        &name,
+        pinned.as_deref(),
+        kind,
+    )
+    .await
+    {
         Some(path) => serve_path(path, req, "image/png").await,
         None => not_found("image"),
     }
@@ -1236,7 +1257,7 @@ async fn rescan(State(state): AppStateRef, _: Admin) -> StatusCode {
             if s.refresh_dats(false).await {
                 s.rescan().await;
             }
-            crate::codes::refresh(&s).await;
+            s.refresh_codes().await;
         });
     }
     StatusCode::NO_CONTENT

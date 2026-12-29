@@ -4,10 +4,12 @@
 
 use std::collections::HashMap;
 use std::io::Read;
+use std::path::Path;
 
 use anyhow::Context;
 
-use crate::library::Console;
+use crate::scan::Console;
+use crate::write_atomic;
 
 /// Where a console's files come from, and the files they are cached in.
 pub struct Sources {
@@ -539,6 +541,168 @@ fn parse_block(tokens: &[Token], mut i: usize) -> (Vec<(String, Value)>, usize) 
         }
     }
     (out, i)
+}
+
+/// The DATs in `dir`, as downloaded (`refresh`).
+pub async fn load(dir: &Path) -> AllDats {
+    AllDats {
+        ps1: load_console(dir, Console::Ps1).await,
+        ps2: load_console(dir, Console::Ps2).await,
+    }
+}
+
+async fn load_console(dir: &Path, console: Console) -> Dats {
+    let src = sources(console);
+    let read = |name: &str| {
+        let path = dir.join(name);
+        async move { tokio::fs::read_to_string(path).await.ok() }
+    };
+    let (games, serials, bios) = (
+        read(src.games_file).await,
+        read(src.serials_file).await,
+        read(src.bios_file).await,
+    );
+    let sbi = match src.sbi {
+        Some((_, file)) => tokio::fs::read(dir.join(file)).await.ok(),
+        None => None,
+    };
+    let cues = tokio::fs::read(dir.join(src.cues_file)).await.ok();
+    let dats = tokio::task::spawn_blocking(move || {
+        let games = games.map(|x| parse_xml(&x)).transpose().unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "invalid cached Redump DAT");
+            None
+        });
+        // XML; redump.org's were clrmamepro (a cache from before).
+        let bios = bios.map(|s| parse_xml(&s).unwrap_or_else(|_| parse_clrmamepro(&s)));
+        let mut dats = Dats::new(
+            games.unwrap_or_default(),
+            serials.map(|s| parse_clrmamepro(&s)).unwrap_or_default(),
+            bios.unwrap_or_default(),
+        );
+        if let Some(zip) = sbi {
+            match unzip_sbis(&zip) {
+                Ok(sbi) => dats.sbi = sbi,
+                Err(e) => tracing::warn!(error = %e, "invalid cached Redump SBI files"),
+            }
+        }
+        if let Some(zip) = cues {
+            match unzip_cues(&zip) {
+                Ok(cues) => dats.cues = cues,
+                Err(e) => tracing::warn!(error = %e, "invalid cached Redump CUE sheets"),
+            }
+        }
+        dats
+    })
+    .await
+    .unwrap_or_default();
+    tracing::info!(
+        console = console.name(),
+        games = dats.games.len(),
+        bios = dats.bios.len(),
+        sbi = dats.sbi.len(),
+        cues = dats.cues.len(),
+        "DATs loaded"
+    );
+    dats
+}
+
+/// Brings the cached Redump files (game and BIOS DATs, CUE sheets, SBI
+/// files) and libretro's DATs up to date. A
+/// file is downloaded only when it is missing or its published version
+/// changed: Redump names each file after its version (the download's
+/// file name), libretro's are told by their ETag; a HEAD request asks.
+/// `force`: download them all. Returns whether any changed.
+pub async fn refresh(http: &reqwest::Client, dir: &Path, force: bool) -> bool {
+    let versions_path = dir.join("versions.json");
+    let mut versions: HashMap<String, String> = tokio::fs::read(&versions_path)
+        .await
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    let unzip = |b: &[u8]| Ok(unzip_dat(b)?.into_bytes());
+    let as_is = |b: &[u8]| Ok(b.to_vec());
+    let mut changed = false;
+    for console in [Console::Ps1, Console::Ps2] {
+        let src = sources(console);
+        let mut files: Vec<(&str, &str, &Process)> = vec![
+            (src.games_file, src.games_url, &unzip),
+            (src.serials_file, src.serials_url, &as_is),
+            (src.bios_file, src.bios_url, &as_is),
+            (src.cues_file, src.cues_url, &as_is),
+        ];
+        if let Some((url, file)) = src.sbi {
+            files.push((file, url, &as_is));
+        }
+        for (file, url, process) in files {
+            let have = dir.join(file).is_file().then(|| versions.get(file)).flatten();
+            if !force && let Some(have) = have {
+                match published_version(http, url).await {
+                    Some(now) if &now == have => continue,
+                    Some(_) => {}
+                    // Unreachable: the copy we have will do.
+                    None => continue,
+                }
+            }
+            if let Some(version) = download(http, dir, file, url, process).await {
+                versions.insert(file.to_owned(), version);
+                changed = true;
+            }
+        }
+    }
+    if changed
+        && let Ok(json) = serde_json::to_vec_pretty(&versions)
+        && let Err(e) = write_atomic(&versions_path, &json).await
+    {
+        tracing::warn!(error = %e, "saving the DATs' versions failed");
+    }
+    changed
+}
+
+/// A download's version, from a HEAD request: the file name it is
+/// served as (Redump's carries its date), else its ETag.
+async fn published_version(http: &reqwest::Client, url: &str) -> Option<String> {
+    let resp = http.head(url).send().await.ok()?.error_for_status().ok()?;
+    version_of(resp.headers())
+}
+
+/// Downloads `url` into the DAT cache as `name`, through `process`:
+/// its version (see `published_version`), or None if it failed.
+async fn download(http: &reqwest::Client, dir: &Path, name: &str, url: &str, process: &Process) -> Option<String> {
+    tracing::info!(url, "downloading");
+    let result = async {
+        let resp = http.get(url).send().await?.error_for_status()?;
+        let version = version_of(resp.headers()).unwrap_or_default();
+        let bytes = resp.bytes().await?;
+        let data = process(&bytes)?;
+        write_atomic(&dir.join(name), &data).await?;
+        anyhow::Ok(version)
+    }
+    .await;
+    match result {
+        Ok(version) => Some(version),
+        Err(e) => {
+            tracing::warn!(url, error = %e, "download failed");
+            None
+        }
+    }
+}
+
+/// What a download goes through before it is cached (unzipped, or kept).
+type Process = dyn Fn(&[u8]) -> anyhow::Result<Vec<u8>> + Sync;
+
+/// A download's version: the file name it is served as, else its ETag.
+fn version_of(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    let disposition = headers
+        .get(reqwest::header::CONTENT_DISPOSITION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split("filename=").nth(1))
+        .map(|f| f.trim_matches('"').to_owned());
+    disposition.or_else(|| {
+        headers
+            .get(reqwest::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned)
+    })
 }
 
 #[cfg(test)]
