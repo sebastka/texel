@@ -564,10 +564,14 @@ impl App {
     pub(crate) async fn remote_image(&self, id: &str, kind: &str) -> Option<PathBuf> {
         let dir = if kind == "boxart" { "covers" } else { kind };
         let path = self.places.cache.join("server").join(dir).join(plain(id));
-        if path.is_file() {
+        if picture_kept(&path) {
             return Some(path);
         }
         let image = self.link()?.bytes(&format!("games/{id}/images/{kind}")).await.ok()?;
+        // Without one, the server answers with nothing (older ones: a 404).
+        if !is_picture(&image) {
+            return None;
+        }
         crate::write(&path, &image).ok()?;
         Some(path)
     }
@@ -768,6 +772,17 @@ pub(crate) fn plain(id: &str) -> String {
         .collect()
 }
 
+/// Whether an answer is a picture: the server's are PNG.
+fn is_picture(data: &[u8]) -> bool {
+    data.starts_with(b"\x89PNG")
+}
+
+/// Whether a picture is kept there. (Versions before D267 kept the server's
+/// empty answers too.)
+fn picture_kept(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0)
+}
+
 /// Writes a file only the user may read.
 fn write_private(path: &Path, data: &[u8]) -> anyhow::Result<()> {
     let _ = std::fs::remove_file(path);
@@ -800,6 +815,20 @@ mod tests {
         for bad in ["", "ftp://x", "https://a:b@example.com", "https://"] {
             assert!(clean_url(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn an_empty_answer_is_no_picture() {
+        assert!(is_picture(b"\x89PNG\r\n\x1a\n..."));
+        assert!(!is_picture(b""));
+        assert!(!is_picture(b"<!doctype html>"));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cover");
+        assert!(!picture_kept(&path));
+        std::fs::write(&path, b"").unwrap();
+        assert!(!picture_kept(&path), "kept by an older version");
+        std::fs::write(&path, b"\x89PNG").unwrap();
+        assert!(picture_kept(&path));
     }
 
     #[test]

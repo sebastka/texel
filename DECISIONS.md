@@ -2391,3 +2391,11 @@ Net Yaroze games come by the hundred, most of them small: they buried a library'
 - **Told by their directory's name** (it starts with Net Yaroze, whatever the case and the separators; the library's own directory counts, what holds it does not). The files say nothing sure: many programs carry Sony's library without being Net Yaroze games, and collections on a disc look like any disc.
 - **The GTE is on when a program starts.** The BIOS's shell leaves it on; it is skipped for programs (D261), and two games that use the GTE without turning it on (Hipower Battlers, Ai no Yosei Tomomi-chan) stopped at once.
 - **Some programs need files from their disc**, the kit's sound bank above all (`\DATA\SOUND\STD0.VB`): alone they are silent, or crash. They have to be made into a small disc image with those files.
+
+## D267. A missing picture is answered with nothing, not with a 404
+
+Many games have no cover, title screen or screenshot, and a page asks for a screenful of them at once. CrowdSec counts bursts of 404s as probing, and banned players for browsing the library.
+
+- **204 No Content**, for the library's games and for discs on the player's computer, an unknown serial included. An `<img>` fails on it as on a 404, so the website shows its own fallback, with nothing red in the browser's console. A placeholder picture would have been taken for the real one. A list of which pictures exist would mean looking them all up beforehand.
+- **What does not exist at all is still a 404**: a game's id that is not in the library, a kind of picture there is not.
+- **The desktop app keeps only pictures** (PNG): before, it kept whatever a successful answer held. Versions older than this one keep the empty answer; the next version ignores those files, and asks again.

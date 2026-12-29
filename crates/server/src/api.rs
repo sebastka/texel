@@ -231,6 +231,14 @@ fn not_found(what: &str) -> Response {
     (StatusCode::NOT_FOUND, format!("{what} not found")).into_response()
 }
 
+/// The answer for a picture that does not exist: a success without content,
+/// not a 404. Libraries have many games without pictures, asked for a
+/// screenful at a time, and what guards servers against scanners (CrowdSec)
+/// takes a burst of 404s for one. An `<img>` fails on it all the same.
+fn no_picture() -> Response {
+    (StatusCode::NO_CONTENT, [(header::CACHE_CONTROL, "no-cache")]).into_response()
+}
+
 async fn readyz(State(state): AppStateRef) -> Response {
     if !state.ready.load(Ordering::Relaxed) {
         (StatusCode::SERVICE_UNAVAILABLE, "scanning").into_response()
@@ -412,6 +420,8 @@ async fn catalog_image(
     };
     let (console, name) = match catalog_name(&state, &viewer, client, &console, &serial).await {
         Ok(found) => found,
+        // A serial nobody lists: homebrew, say.
+        Err(r) if r.status() == StatusCode::NOT_FOUND => return no_picture(),
         Err(r) => return r,
     };
     match artwork::image(
@@ -425,7 +435,7 @@ async fn catalog_image(
     .await
     {
         Some(path) => serve_path(path, req, "image/png").await,
-        None => not_found("image"),
+        None => no_picture(),
     }
 }
 
@@ -963,7 +973,7 @@ async fn game_image(
     // identification.
     let pinned = g.overrides.as_ref().and_then(|o| o.thumbnails_name());
     let Some(name) = state.identify(g).await.name.or_else(|| pinned.clone()) else {
-        return not_found("image");
+        return no_picture();
     };
     match artwork::image(
         &state.catalog(),
@@ -976,7 +986,7 @@ async fn game_image(
     .await
     {
         Some(path) => serve_path(path, req, "image/png").await,
-        None => not_found("image"),
+        None => no_picture(),
     }
 }
 
@@ -1851,6 +1861,13 @@ mod tests {
         assert_eq!(block_range(size, 3, 1), None);
         assert_eq!(block_range(2 * BLOCK, 2, 1), None);
         assert_eq!(block_range(size, u64::MAX, 1), None);
+    }
+
+    #[test]
+    fn a_missing_picture_is_no_error() {
+        let r = no_picture();
+        assert_eq!(r.status(), StatusCode::NO_CONTENT);
+        assert!(!r.headers().contains_key(header::CONTENT_TYPE));
     }
 
     #[test]

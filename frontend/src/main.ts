@@ -553,6 +553,7 @@ function cover(g: Game, kind: "boxart" | "title" | "snap" = "boxart", cls = "cov
   if (isLocal(g) && !g.serial) return fallback;
   const src = isLocal(g) ? api.catalogImage(g.console, g.serial!, kind) : image(g.id, kind);
   const img = h(`img.${cls}`, { src, alt: "", loading: "lazy", decoding: "async" });
+  // No picture: the server answers 204 (not 404), an error for an <img> too.
   img.addEventListener("error", () => img.replaceWith(fallback));
   return img;
 }

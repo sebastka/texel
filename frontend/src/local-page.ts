@@ -89,6 +89,7 @@ export function cardsOf(disc: LocalDisc, cards: LocalCard[]): [string | null, st
  * there is none. */
 export function coverImage(platform: Console, serial: string): HTMLElement {
   const img = h("img.local-cover", { src: api.catalogImage(platform, serial), alt: "", loading: "lazy" }) as HTMLImageElement;
+  // (No picture: a 204, an error for an <img> too.)
   img.onerror = () => img.remove();
   return img;
 }
