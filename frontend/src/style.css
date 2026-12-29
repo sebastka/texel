@@ -806,6 +806,33 @@ table.tracks td {
   font-size: 1.6rem;
 }
 
+.mouse-over {
+  position: absolute;
+  inset: auto 0 12px;
+  width: fit-content;
+  max-width: calc(100% - 24px);
+  margin: 0 auto;
+  padding: 4px 12px;
+  border-radius: 6px;
+  background: rgb(0 0 0 / 65%);
+  color: #fff;
+  font-size: 13px;
+  pointer-events: none;
+}
+
+.mouse-over[hidden],
+.mouse-speed[hidden] {
+  display: none;
+}
+
+.mouse-speed {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  font-size: 13px;
+}
+
 /* Above "Paused": the game goes on from neither before the server answers. */
 .waiting-over {
   z-index: 1;

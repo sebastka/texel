@@ -269,6 +269,23 @@ FocusScope {
                             currentIndex: (menu.settings.scale ?? 1) - 1
                             onActivated: i => menu.change({scale: i + 1})
                         }
+                        Controls.CheckBox {
+                            text: i18nc("@option:check", "The mouse is the right stick")
+                            checked: !!menu.settings.mouse
+                            onToggled: menu.change({mouse: checked})
+                        }
+                        Controls.Slider {
+                            Kirigami.FormData.label: i18nc("@label:slider", "Mouse speed:")
+                            visible: !!menu.settings.mouse
+                            from: 0.2
+                            to: 3
+                            value: menu.settings.mouseSpeed ?? 1
+                            onPressedChanged: {
+                                if (!pressed) {
+                                    menu.change({mouseSpeed: value});
+                                }
+                            }
+                        }
                         Controls.Button {
                             text: i18nc("@action:button The PlayStation controller's", "Press the Analog Button")
                             visible: menu.game.console === "ps1"

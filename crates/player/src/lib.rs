@@ -10,6 +10,7 @@
 
 mod console;
 pub mod disc;
+mod mouse;
 pub mod netplay;
 pub mod pads;
 mod sound;
@@ -131,6 +132,7 @@ pub struct Player {
     to: Sender<Do>,
     video: video::Handle,
     keys: Arc<Mutex<[pads::Pad; 2]>>,
+    mouse: Arc<Mutex<mouse::Mouse>>,
     console: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -142,11 +144,12 @@ impl Player {
         let (to, from) = channel();
         let video = video::Handle::spawn(game.console);
         let keys = Arc::<Mutex<[pads::Pad; 2]>>::default();
-        let (draw, inputs) = (video.clone(), keys.clone());
+        let mouse = Arc::<Mutex<mouse::Mouse>>::default();
+        let (draw, inputs, moves) = (video.clone(), keys.clone(), mouse.clone());
         let console = std::thread::Builder::new()
             .name("console".into())
             .spawn(move || {
-                if let Err(e) = console::run(game, &from, &draw, &inputs, &*events) {
+                if let Err(e) = console::run(game, &from, &draw, &inputs, &moves, &*events) {
                     tracing::error!(error = e, "the game stopped");
                     events(Event::Failed(e));
                 }
@@ -156,6 +159,7 @@ impl Player {
             to,
             video,
             keys,
+            mouse,
             console,
         }
     }
@@ -185,6 +189,16 @@ impl Player {
         if let Some(p) = lock(&self.keys).get_mut(port) {
             *p = pad;
         }
+    }
+
+    /// The mouse moved, in pixels: the first controller's right stick.
+    pub fn mouse_moved(&self, dx: f32, dy: f32) {
+        lock(&self.mouse).moved(dx, dy);
+    }
+
+    /// The mouse plays no more: the stick comes to rest.
+    pub fn mouse_rests(&self) {
+        lock(&self.mouse).rest();
     }
 
     pub fn pause(&self, on: bool) {

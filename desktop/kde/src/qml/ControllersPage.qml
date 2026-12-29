@@ -10,6 +10,7 @@ FormCard.FormCardPage {
     id: page
 
     property var controllers: []
+    property var settings: ({})
     /// The controller, and its button, waiting for a press.
     property string waitingKind
     property int waitingButton: -1
@@ -23,6 +24,10 @@ FormCard.FormCardPage {
         if (JSON.stringify(now) !== JSON.stringify(controllers)) {
             controllers = now;
         }
+    }
+    function change(settings: var): void {
+        Backend.call("change", {settings: settings});
+        page.settings = Backend.call("settings");
     }
     function map(kind: string, controls: var): void {
         const mappings = Object.assign({}, Backend.call("settings").mappings);
@@ -39,7 +44,10 @@ FormCard.FormCardPage {
         Pad.enabled = waitingButton < 0;
     }
     Component.onDestruction: Pad.enabled = true
-    Component.onCompleted: refresh()
+    Component.onCompleted: {
+        settings = Backend.call("settings");
+        refresh();
+    }
 
     // Controllers come and go.
     Timer {
@@ -138,12 +146,44 @@ FormCard.FormCardPage {
     }
 
     FormCard.FormHeader {
-        title: i18nc("@title:group", "Keyboard (Port 1)")
+        title: i18nc("@title:group", "Keyboard and Mouse (Port 1)")
     }
     FormCard.FormCard {
+        FormCard.FormSwitchDelegate {
+            text: i18n("The mouse is the right stick")
+            description: i18n("It turns the camera in most 3D games. The menu (Esc) gives it back.")
+            checked: !!page.settings.mouse
+            onToggled: page.change({mouse: checked})
+        }
+        FormCard.AbstractFormDelegate {
+            visible: !!page.settings.mouse
+            background: null
+            contentItem: RowLayout {
+                spacing: Kirigami.Units.gridUnit
+                Controls.Label {
+                    text: i18n("Mouse speed")
+                }
+                Controls.Slider {
+                    Layout.fillWidth: true
+                    from: 0.2
+                    to: 3
+                    value: page.settings.mouseSpeed ?? 1
+                    Accessible.name: i18n("Mouse speed")
+                    onPressedChanged: {
+                        if (!pressed) {
+                            page.change({mouseSpeed: value});
+                        }
+                    }
+                }
+            }
+        }
+        FormCard.FormDelegateSeparator {}
         Repeater {
             model: [
-                [i18n("Directions"), i18n("W A S D, or the arrows")],
+                [i18n("Left stick (or directions, in games without)"), "W A S D"],
+                [i18n("Directions"), i18n("The arrows")],
+                [i18n("L3, R3 (sticks pressed)"), "C, V"],
+                [i18n("With the mouse: R1, L1, R3"), i18n("Left, right, middle click")],
                 ["△ □ ✕ ○", "I J K L"],
                 ["L1 R1, L2 R2", i18n("Q E, 1 3")],
                 ["Start, Select", i18n("Enter, Backspace")],

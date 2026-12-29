@@ -1,9 +1,10 @@
-// The keyboard mapping, drawn: a PS1-style digital controller, or for the
-// PlayStation 2 its DualShock 2 (with its sticks and Analog button), with
-// a leader line from each button to its key. Built from KEYS, so it always
-// shows the actual bindings (both consoles read the same ones).
+// The keyboard mapping, drawn: a DualShock (with its sticks and Analog
+// button), or while a PlayStation game has no use for its sticks a digital
+// controller, with a leader line from each button to its key (and to the
+// mouse's buttons, while it plays). Built from KEYS, so it always shows the
+// actual bindings (both consoles read the same ones).
 
-import { Button, KEYS } from "./input";
+import { Button, KEYS, MOUSE_BUTTONS, STICK_KEYS } from "./input";
 
 const NS = "http://www.w3.org/2000/svg";
 
@@ -30,6 +31,9 @@ function keysFor(...buttons: number[]): string[] {
     .filter(([, b]) => buttons.includes(b))
     .map(([code]) => keyName(code));
 }
+
+/** What the mouse's buttons are called, by `MouseEvent.button`. */
+const CLICKS = ["Left click", "Middle click", "Right click"];
 
 interface Label {
   keys: string[];
@@ -72,42 +76,46 @@ function keycaps(label: Label): { group: SVGGElement; width: number } {
   return { group, width: total };
 }
 
-/** A direction cluster, if these four keys are bound to the D-pad. */
-function cluster(codes: [string, string, string, string]): [string, string, string, string] | null {
-  const dirs = [Button.Up, Button.Left, Button.Down, Button.Right];
-  return codes.every((c, i) => KEYS[c] === dirs[i]) ? (codes.map(keyName) as [string, string, string, string]) : null;
-}
+type Cluster = [string, string, string, string];
+const ARROWS = ["ArrowUp", "ArrowLeft", "ArrowDown", "ArrowRight"].map(keyName) as Cluster;
+const LEFT_HAND = STICK_KEYS.map(keyName) as Cluster;
 
-/** The controller drawn: the PlayStation's digital one, or the DualShock 2. */
-export type PadModel = "ps1" | "ps2";
-
-export function controlsDiagram(model: PadModel = "ps1"): SVGSVGElement {
-  const ps2 = model === "ps2";
-  const svg = el("svg", { viewBox: "0 0 720 322", class: "controls-diagram", role: "img" });
+/** The controls, drawn: `analog`: the game reads the sticks; `mouse`: the
+ * mouse plays too. */
+export function controlsDiagram({ analog, mouse }: { analog: boolean; mouse: boolean }): SVGSVGElement {
+  // (The mouse's buttons have longer names.)
+  const svg = el("svg", { viewBox: mouse ? "-22 0 790 322" : "0 0 720 322", class: "controls-diagram", role: "img" });
+  const held = (button: number) => [
+    ...keysFor(button),
+    ...(mouse ? CLICKS.filter((_, b) => MOUSE_BUTTONS[b] === button) : []),
+  ];
   const summary = (
     [
-      ["D-pad", keysFor(Button.Up, Button.Down, Button.Left, Button.Right)],
+      ["D-pad", analog ? ARROWS : [...LEFT_HAND, ...ARROWS]],
+      ["Left stick", analog ? LEFT_HAND : []],
+      ["Right stick", analog && mouse ? ["Mouse"] : []],
+      ["L3", analog ? held(Button.L3) : []],
+      ["R3", analog ? held(Button.R3) : []],
       ["Cross", keysFor(Button.Cross)],
       ["Circle", keysFor(Button.Circle)],
       ["Square", keysFor(Button.Square)],
       ["Triangle", keysFor(Button.Triangle)],
-      ["L1", keysFor(Button.L1)],
+      ["L1", held(Button.L1)],
       ["L2", keysFor(Button.L2)],
-      ["R1", keysFor(Button.R1)],
+      ["R1", held(Button.R1)],
       ["R2", keysFor(Button.R2)],
       ["Start", keysFor(Button.Start)],
       ["Select", keysFor(Button.Select)],
     ] as const
   )
+    .filter(([, k]) => k.length > 0)
     .map(([b, k]) => `${b}: ${k.join(" or ")}`)
     .join(", ");
   svg.append(
     el(
       "title",
       {},
-      ps2
-        ? `Keyboard controls, on a DualShock 2. ${summary}. The sticks, L3, R3 and the Analog button: gamepads only.`
-        : `Keyboard controls. ${summary}.`,
+      `${mouse ? "Keyboard and mouse" : "Keyboard"} controls. ${summary}.`,
     ),
   );
 
@@ -127,12 +135,12 @@ export function controlsDiagram(model: PadModel = "ps1"): SVGSVGElement {
     svg.append(el("text", { class: "pad-legend", x: x + 40, y: 79, "text-anchor": "middle" }, label));
   }
 
-  // Body, with its two grips; the DualShock 2's comes lower between them,
+  // Body, with its two grips; the DualShock's comes lower between them,
   // for its sticks.
   svg.append(
     el("path", {
       class: "pad-body",
-      d: ps2
+      d: analog
         ? "M 250 80 H 470 C 530 80 552 112 557 152 C 566 205 560 252 522 258 C 492 262 474 244 464 230 " +
           "C 454 218 424 220 360 220 C 296 220 266 218 256 230 C 246 244 228 262 198 258 " +
           "C 160 252 154 205 163 152 C 168 112 190 80 250 80 Z"
@@ -141,7 +149,7 @@ export function controlsDiagram(model: PadModel = "ps1"): SVGSVGElement {
           "C 160 252 154 205 163 152 C 168 112 190 80 250 80 Z",
     }),
   );
-  if (ps2) {
+  if (analog) {
     // The sticks (pressed in: L3 and R3), and the Analog button with its
     // light between them.
     for (const [x, label] of [
@@ -201,20 +209,29 @@ export function controlsDiagram(model: PadModel = "ps1"): SVGSVGElement {
 
   const labels: Label[] = [
     { keys: keysFor(Button.L2), caption: "L2", x: 150, y: 28, side: "left", path: [[150, 28], [190, 28], [212, 52]] },
-    { keys: keysFor(Button.L1), caption: "L1", x: 150, y: 64, side: "left", path: [[150, 64], [180, 64], [205, 75]] },
-    ...[
-      { codes: ["KeyW", "KeyA", "KeyS", "KeyD"] as [string, string, string, string], y: 122, path: [[150, 122], [223, 128]] as [number, number][] },
-      {
-        codes: ["ArrowUp", "ArrowLeft", "ArrowDown", "ArrowRight"] as [string, string, string, string],
-        y: 188,
-        path: [[150, 188], [190, 188], [223, 133]] as [number, number][],
-      },
-    ].flatMap(({ codes, y, path }) => {
-      const keys = cluster(codes);
-      return keys ? [{ keys, cluster: keys, caption: "D-pad", x: 150, y, side: "left" as const, path }] : [];
-    }),
+    { keys: held(Button.L1).reverse(), caption: "L1", x: 150, y: 64, side: "left", path: [[150, 64], [180, 64], [205, 75]] },
+    // The D-pad's keys; the left stick's below, or the D-pad's too.
+    { keys: ARROWS, cluster: ARROWS, caption: "D-pad", x: 150, y: 122, side: "left", path: [[150, 122], [223, 128]] },
+    {
+      keys: LEFT_HAND,
+      cluster: LEFT_HAND,
+      caption: analog ? "Left stick" : "D-pad",
+      x: 150,
+      y: 188,
+      side: "left",
+      path: analog ? [[150, 188], [281, 186]] : [[150, 188], [190, 188], [223, 133]],
+    },
+    ...(analog
+      ? [
+          { keys: held(Button.L3), caption: "L3 (stick pressed)", x: 150, y: 240, side: "left" as const, path: [[150, 240], [240, 240], [291, 199]] as [number, number][] },
+          { keys: held(Button.R3), caption: "R3", x: 590, y: 282, side: "right" as const, path: [[590, 282], [500, 282], [425, 200]] as [number, number][] },
+          ...(mouse
+            ? [{ keys: ["Mouse"], caption: "Right stick", x: 590, y: 249, side: "right" as const, path: [[590, 249], [500, 249], [437, 191]] as [number, number][] }]
+            : []),
+        ]
+      : []),
     { keys: keysFor(Button.R2), caption: "R2", x: 590, y: 40, side: "right", path: [[590, 40], [530, 40], [508, 52]] },
-    { keys: keysFor(Button.R1), caption: "R1", x: 590, y: 80, side: "right", path: [[590, 80], [515, 77]] },
+    { keys: held(Button.R1), caption: "R1", x: 590, y: 80, side: "right", path: [[590, 80], [515, 77]] },
     { keys: keysFor(Button.Triangle), caption: "Triangle", x: 590, y: 110, side: "right", path: [[590, 110], [520, 110], [486, 105]] },
     { keys: keysFor(Button.Circle), caption: "Circle", x: 590, y: 140, side: "right", path: [[590, 140], [530, 140], [511, 132]] },
     { keys: keysFor(Button.Cross), caption: "Cross", x: 590, y: 175, side: "right", path: [[590, 175], [520, 175], [484, 162]] },
@@ -225,8 +242,8 @@ export function controlsDiagram(model: PadModel = "ps1"): SVGSVGElement {
       x: 290,
       y: 288,
       side: "below",
-      // On the DualShock 2, between the sticks.
-      path: ps2 ? [[290, 276], [290, 258], [335, 242], [335, 136]] : [[290, 276], [290, 236], [335, 160], [335, 136]],
+      // On the DualShock, between the sticks.
+      path: analog ? [[290, 276], [290, 258], [335, 242], [335, 136]] : [[290, 276], [290, 236], [335, 160], [335, 136]],
     },
     {
       keys: keysFor(Button.Start),
@@ -234,7 +251,7 @@ export function controlsDiagram(model: PadModel = "ps1"): SVGSVGElement {
       x: 430,
       y: 288,
       side: "below",
-      path: ps2 ? [[430, 276], [430, 258], [385, 242], [385, 136]] : [[430, 276], [430, 236], [385, 160], [385, 136]],
+      path: analog ? [[430, 276], [430, 258], [385, 242], [385, 136]] : [[430, 276], [430, 236], [385, 160], [385, 136]],
     },
   ];
   for (const label of labels) {
@@ -253,4 +270,16 @@ export function controlsDiagram(model: PadModel = "ps1"): SVGSVGElement {
     svg.append(caption);
   }
   return svg;
+}
+
+/** The controls' drawing, kept to what plays now. */
+export function controlsView(analog: boolean) {
+  const view = document.createElement("div");
+  const now = { analog, mouse: false };
+  const show = (change: Partial<typeof now>) => {
+    Object.assign(now, change);
+    view.replaceChildren(controlsDiagram(now));
+  };
+  show({});
+  return { view, show };
 }

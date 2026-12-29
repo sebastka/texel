@@ -40,10 +40,12 @@ void texel_resize(texel_app *app, uint32_t width, uint32_t height);
 void texel_hide(texel_app *app);
 
 /* A key pressed or released, by its place on the keyboard (Linux's evdev
- * codes): whether the game takes it. */
+ * codes, the mouse's buttons too): whether the game takes it. */
 bool texel_key(texel_app *app, uint32_t code, bool pressed);
 /* No key is held any more (the window is no longer the active one). */
 void texel_keys_up(texel_app *app);
+/* The mouse moved, in pixels, while the game has it: the right stick. */
+void texel_mouse(texel_app *app, float dx, float dy);
 
 #ifdef __cplusplus
 }

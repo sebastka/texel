@@ -25,6 +25,27 @@ GameView::GameView(QWindow *parent)
         setCursor(Qt::BlankCursor);
     });
     qGuiApp->installEventFilter(this);
+    connect(this, &GameView::mouseChanged, this, &GameView::captureMouse);
+    connect(this, &GameView::playingChanged, this, &GameView::captureMouse);
+    connect(this, &QWindow::activeChanged, this, &GameView::captureMouse);
+    connect(&m_capture, &MouseCapture::changed, this, [this] {
+        qCDebug(VIEW) << "mouse" << m_capture.has();
+        if (m_capture.has()) {
+            m_pointer.stop();
+            setCursor(Qt::BlankCursor);
+        } else {
+            unsetCursor();
+            m_pointer.start();
+            if (auto *backend = Backend::self()) {
+                texel_keys_up(backend->app());
+            }
+        }
+    });
+    connect(&m_capture, &MouseCapture::moved, this, [this](qreal dx, qreal dy) {
+        if (auto *backend = Backend::self()) {
+            texel_mouse(backend->app(), float(dx * m_mouseSpeed), float(dy * m_mouseSpeed));
+        }
+    });
 }
 
 GameView::~GameView()
@@ -56,11 +77,13 @@ void GameView::give()
         return;
     }
     m_shown = true;
+    captureMouse();
     qCDebug(VIEW) << "given" << size;
 }
 
 void GameView::takeBack()
 {
+    m_capture.release();
     if (m_shown) {
         m_shown = false;
         qCDebug(VIEW) << "taken back";
@@ -103,14 +126,54 @@ void GameView::resizeEvent(QResizeEvent *)
     }
 }
 
-void GameView::mouseMoveEvent(QMouseEvent *)
+void GameView::captureMouse()
 {
+    if (m_mouse && m_playing && m_shown) {
+        m_capture.ask();
+    } else {
+        m_capture.release();
+    }
+}
+
+void GameView::mouseMoveEvent(QMouseEvent *e)
+{
+    if (m_capture.has()) {
+        m_capture.pointerAt(e->globalPosition().toPoint());
+        return;
+    }
+    // (A mouse plugged in since.)
+    captureMouse();
     unsetCursor();
     m_pointer.start();
 }
 
-void GameView::mouseDoubleClickEvent(QMouseEvent *)
+void GameView::mouseButton(QMouseEvent *e, bool pressed)
 {
+    if (!m_capture.has() || !Backend::self()) {
+        return;
+    }
+    // Linux's codes, from BTN_LEFT on.
+    const quint32 code = e->button() == Qt::LeftButton ? 0x110 : e->button() == Qt::RightButton ? 0x111 : e->button() == Qt::MiddleButton ? 0x112 : 0;
+    texel_key(Backend::self()->app(), code, pressed);
+}
+
+void GameView::mousePressEvent(QMouseEvent *e)
+{
+    mouseButton(e, true);
+}
+
+void GameView::mouseReleaseEvent(QMouseEvent *e)
+{
+    mouseButton(e, false);
+}
+
+void GameView::mouseDoubleClickEvent(QMouseEvent *e)
+{
+    if (m_capture.has()) {
+        // The second press, to the game.
+        mouseButton(e, true);
+        return;
+    }
     Q_EMIT fullScreenWanted();
 }
 
@@ -148,6 +211,12 @@ bool GameView::eventFilter(QObject *watched, QEvent *e)
         return ours() && key(static_cast<QKeyEvent *>(e));
     case QEvent::ApplicationStateChange:
         texel_keys_up(Backend::self()->app());
+        // (X11 does not take the mouse back by itself.)
+        if (qGuiApp->applicationState() == Qt::ApplicationActive) {
+            captureMouse();
+        } else {
+            m_capture.release();
+        }
         return false;
     default:
         return false;

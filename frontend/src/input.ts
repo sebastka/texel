@@ -1,22 +1,25 @@
-// Keyboard and gamepad input: controller button masks (1 = pressed) and
-// analog sticks.
+// Keyboard, mouse and gamepad input: controller button masks (1 = pressed)
+// and analog sticks.
 
 import { Button } from "./buttons";
 import { mappingFor, pressed, stick, CONTROLS } from "./gamepad";
+import type { Mouse } from "./mouse";
 import type { Axes } from "./protocol";
 
 export { Button };
 
 /**
+ * The left stick's keys: up, left, down, right. In digital mode, they are
+ * the D-pad's.
+ */
+export const STICK_KEYS = ["KeyW", "KeyA", "KeyS", "KeyD"] as const;
+
+/**
  * Keyboard layout, by `KeyboardEvent.code`. Split like the controller: the
- * left hand has the D-pad (WASD, or the arrow keys) and L1/L2, the right
- * hand the face buttons in their diamond (I J K L) and R1/R2.
+ * left hand has the left stick (WASD) and L1/L2, the right hand the face
+ * buttons in their diamond (I J K L) and R1/R2, or the D-pad (the arrows).
  */
 export const KEYS: Record<string, number> = {
-  KeyW: Button.Up,
-  KeyA: Button.Left,
-  KeyS: Button.Down,
-  KeyD: Button.Right,
   ArrowUp: Button.Up,
   ArrowDown: Button.Down,
   ArrowLeft: Button.Left,
@@ -29,10 +32,23 @@ export const KEYS: Record<string, number> = {
   KeyE: Button.R1,
   Digit1: Button.L2,
   Digit3: Button.R2,
+  KeyC: Button.L3,
+  KeyV: Button.R3,
   Enter: Button.Start,
   ShiftRight: Button.Select,
   Backspace: Button.Select,
 };
+
+/** The mouse's buttons, by `MouseEvent.button`, while the game has it. */
+export const MOUSE_BUTTONS: Record<number, number> = { 0: Button.R1, 1: Button.R3, 2: Button.L1 };
+
+/** Whether a key plays. */
+function plays(code: string): boolean {
+  return KEYS[code] !== undefined || (STICK_KEYS as readonly string[]).includes(code);
+}
+
+/** A stick's place (-1 to 1) as the controller gives it. */
+const byte = (v: number) => Math.max(0, Math.min(255, Math.round((v + 1) * 127.5)));
 
 /** The key goes to a field of the page, not to the game. */
 function typing(e: KeyboardEvent): boolean {
@@ -44,7 +60,7 @@ function typing(e: KeyboardEvent): boolean {
  * Not Escape (it leaves full screen), Tab, nor the function keys. */
 function resumes(e: KeyboardEvent): boolean {
   if (e.repeat || e.ctrlKey || e.metaKey || e.altKey || typing(e)) return false;
-  return e.key.length === 1 || KEYS[e.code] !== undefined;
+  return e.key.length === 1 || plays(e.code);
 }
 
 /** Enter or Space on a button or a link: it is pressed. */
@@ -53,7 +69,8 @@ function presses(e: KeyboardEvent): boolean {
 }
 
 export class Input {
-  private keys = 0;
+  /** The keys held, by `KeyboardEvent.code`. */
+  private readonly keys = new Set<string>();
   /** The game is paused, and a key may resume it. */
   paused: () => boolean = () => false;
   /** Called on a key press that resumes it. */
@@ -61,9 +78,8 @@ export class Input {
   /** The key that resumed the game, until released. */
   private resumedBy: string | null = null;
   private readonly onKey = (e: KeyboardEvent) => {
-    const bit = KEYS[e.code] ?? 0;
     // Released wherever the focus is now: the key would stay held.
-    if (e.type === "keyup") this.keys &= ~bit;
+    if (e.type === "keyup") this.keys.delete(e.code);
     if (e.type === "keydown" && resumes(e) && this.paused()) {
       // Only that: the game does not get it, nor its repeats. The page's
       // buttons (Resume, or the states') keep Enter and Space.
@@ -78,15 +94,15 @@ export class Input {
       else if (e.repeat) return e.preventDefault();
       else this.resumedBy = null;
     }
-    if (!bit || e.ctrlKey || e.metaKey || e.altKey || typing(e)) return;
+    if (!plays(e.code) || e.ctrlKey || e.metaKey || e.altKey || typing(e)) return;
     e.preventDefault();
-    if (e.type === "keydown") this.keys |= bit;
+    if (e.type === "keydown") this.keys.add(e.code);
   };
   private readonly onBlur = () => {
-    this.keys = 0;
+    this.keys.clear();
   };
 
-  constructor() {
+  constructor(private readonly mouse: Mouse) {
     window.addEventListener("keydown", this.onKey);
     window.addEventListener("keyup", this.onKey);
     window.addEventListener("blur", this.onBlur);
@@ -114,17 +130,25 @@ export class Input {
   }
 
   /**
-   * Buttons and sticks of each port: keyboard and first gamepad on 1,
-   * second gamepad on 2. In digital mode, the left stick also drives the
+   * Buttons and sticks of each port: keyboard, mouse and first gamepad on
+   * 1, second gamepad on 2. In digital mode, the left stick also drives the
    * d-pad, as there is nothing else to read it. `pads`: false leaves the
    * gamepads out.
    */
   poll(analog: [boolean, boolean], pads = true): { buttons: [number, number]; axes: [Axes, Axes]; home: [boolean, boolean] } {
-    const buttons: [number, number] = [this.keys, 0];
-    const axes: [Axes, Axes] = [
-      [128, 128, 128, 128],
-      [128, 128, 128, 128],
+    const buttons: [number, number] = [0, 0];
+    const sticks: [Axes, Axes] = [
+      [0, 0, 0, 0],
+      [0, 0, 0, 0],
     ];
+    for (const code of this.keys) buttons[0] |= KEYS[code] ?? 0;
+    const { down, stick: right } = this.mouse.take();
+    for (const b of down) buttons[0] |= MOUSE_BUTTONS[b] ?? 0;
+    const [up, left, back, forth] = STICK_KEYS.map((k) => Number(this.keys.has(k))) as [number, number, number, number];
+    const [x, y] = [forth - left, back - up];
+    // As far to the corners as to the sides: a stick moves in a circle.
+    const far = Math.max(1, Math.hypot(x, y));
+    sticks[0] = [x / far, y / far, ...right];
     const home: [boolean, boolean] = [false, false];
     (pads ? this.gamepads() : []).forEach((pad, i) => {
       // The pad's layout: set up by the user, else the browser's standard one.
@@ -134,23 +158,21 @@ export class Input {
         if (c.bit !== null && pressed(pad, mapping.buttons[c.name])) mask |= c.bit;
       }
       home[i] = pressed(pad, mapping.buttons.analog);
-      const [lx, ly, rx, ry] = (["lx", "ly", "rx", "ry"] as const).map((n) => stick(pad, mapping.sticks[n])) as [
-        number,
-        number,
-        number,
-        number,
-      ];
-      const byte = (v: number) => Math.max(0, Math.min(255, Math.round((v + 1) * 127.5)));
-      axes[i] = [byte(lx), byte(ly), byte(rx), byte(ry)];
-      if (!analog[i]) {
-        if (lx < -0.5) mask |= Button.Left;
-        if (lx > 0.5) mask |= Button.Right;
-        if (ly < -0.5) mask |= Button.Up;
-        if (ly > 0.5) mask |= Button.Down;
-      }
+      (["lx", "ly", "rx", "ry"] as const).forEach((n, k) => {
+        // The keyboard's or the pad's, whichever is pushed further.
+        const v = stick(pad, mapping.sticks[n]);
+        if (Math.abs(v) > Math.abs(sticks[i]![k]!)) sticks[i]![k] = v;
+      });
       buttons[i] = (buttons[i] ?? 0) | mask;
     });
-    return { buttons, axes, home };
+    sticks.forEach(([lx, ly], i) => {
+      if (analog[i]) return;
+      if (lx < -0.5) buttons[i]! |= Button.Left;
+      if (lx > 0.5) buttons[i]! |= Button.Right;
+      if (ly < -0.5) buttons[i]! |= Button.Up;
+      if (ly > 0.5) buttons[i]! |= Button.Down;
+    });
+    return { buttons, axes: sticks.map((s) => s.map(byte)) as [Axes, Axes], home };
   }
 
   /** Drives a gamepad's motors (0-1 each), when it has any. */

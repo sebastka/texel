@@ -745,5 +745,23 @@ pub unsafe extern "C" fn texel_keys_up(texel: *const Texel) {
     lock(&texel.keys).clear();
     if let Some(p) = &*lock(&texel.playing) {
         p.player.keys(0, pads::Pad::default());
+        p.player.mouse_rests();
+    }
+}
+
+/// See `texel.h`.
+///
+/// # Safety
+///
+/// `texel` is `texel_open`'s.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn texel_mouse(texel: *const Texel, dx: f32, dy: f32) {
+    // SAFETY: the caller's.
+    let Some(texel) = (unsafe { texel.as_ref() }) else {
+        return;
+    };
+    if let Some(p) = &*lock(&texel.playing) {
+        p.player.mouse_moved(dx, dy);
     }
 }

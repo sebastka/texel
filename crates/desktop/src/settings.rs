@@ -28,6 +28,9 @@ pub struct Settings {
     pub pause_in_background: bool,
     /// The kind of controller chosen for each port.
     pub ports: [Option<String>; 2],
+    /// The mouse is the right stick, and how fast it goes.
+    pub mouse: bool,
+    pub mouse_speed: f32,
     /// Buttons moved, by kind of controller (`pads::Mapping`).
     pub mappings: BTreeMap<String, Vec<u8>>,
     /// Games' own settings, by `Entry::key`.
@@ -47,6 +50,8 @@ impl Default for Settings {
             full_screen: false,
             pause_in_background: true,
             ports: [None, None],
+            mouse: false,
+            mouse_speed: 1.0,
             mappings: BTreeMap::new(),
             own: BTreeMap::new(),
         }

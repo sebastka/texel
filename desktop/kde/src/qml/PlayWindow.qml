@@ -264,6 +264,8 @@ Kirigami.AbstractApplicationWindow {
         window: GameView {
             id: view
             playing: root.playing
+            mouse: !!root.settings.mouse
+            mouseSpeed: root.settings.mouseSpeed ?? 1
             onMenuWanted: root.openMenu()
             onFullScreenWanted: root.toggleFullScreen()
             onSaveWanted: {

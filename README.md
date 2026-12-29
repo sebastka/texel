@@ -165,7 +165,8 @@ Users who are not administrators are guests: they play, keep saves, open and joi
 
 A game's page has its Play button, with the memory cards to use (the game's last ones preselected) and the BIOS. The BIOS page starts a console without a disc, to manage the cards' saves in its own menus.
 
-- **Keyboard**, split like the controller: WASD or the arrow keys for the D-pad, I △, J □, K ✕, L ○, Q/E L1/R1, 1/3 L2/R2, Enter Start, Backspace or Right Shift Select; F5 saves a state to slot 1, F9 loads it. A paused game resumes on any key, gamepad button or click, in full screen too.
+- **Keyboard**, split like the controller: WASD for the left stick (the D-pad while Analog is off), the arrow keys for the D-pad, I △, J □, K ✕, L ○, Q/E L1/R1, 1/3 L2/R2, C/V L3/R3, Enter Start, Backspace or Right Shift Select; F5 saves a state to slot 1, F9 loads it. A paused game resumes on any key, gamepad button or click, in full screen too.
+- **Mouse**: with Mouse on, in the player's toolbar, click the picture and the mouse is the right stick, to look around in games that use it (on PlayStation, with Analog on); the left button is R1, the right one L1, the middle one R3. Escape lets the mouse go. Its speed is under the picture, with the controls.
 - **Gamepads** use the browser's standard layout, with both sticks; their Home button is the DualShock's Analog button. A pad the browser does not know shows "Set up gamepad" in the player's toolbar, to record its layout one control at a time.
 - **The player's toolbar** has save states (4 slots per disc, with screenshots), disc changes, Analog, Resolution (1× to 4×), Precise geometry, Widescreen, Smooth, Fast-forward, Download disc (the whole disc kept in the browser, for players far from the server; your account page lists the discs kept, with what they take, to remove one or all) and Fullscreen; and Codes, for a PlayStation game with cheats or patches: each opt-in, off whenever a game starts or the disc changes (a room plays with its host's).
 
@@ -206,7 +207,7 @@ It works by itself: choose the folders with your games and your BIOS images in S
 
 It can also sign in to a Texel server (Settings, Texel Server): your browser opens, and asks whether to let the application in. The server's games are then listed with yours, and are read as they are played; its memory cards and your save states there can be used from both, so a game saved in the application goes on in the browser, and the other way round.
 
-- **Keyboard** and gamepads as in the web app. Esc pauses, with the menu: save states, cheats, disc, picture and sound. F5 saves a state and F9 loads it, F11 is full screen, Tab held is fast-forward.
+- **Keyboard** and gamepads as in the web app. Esc pauses, with the menu: save states, cheats, disc, picture and sound. F5 saves a state and F9 loads it, F11 is full screen, Tab held is fast-forward. The mouse can be the right stick here too (in Controllers, or the pause menu's settings): the game has it while it runs, and Esc gives it back.
 - **Zipped discs** are read whole once, the first time they are played.
 
 ## Diagnostics

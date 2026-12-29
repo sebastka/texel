@@ -8,6 +8,7 @@ import type { DiscKept } from "./disc-reader";
 import { h } from "./dom";
 import { Input } from "./input";
 import type { DiscFiles } from "./local-disc";
+import { Mouse } from "./mouse";
 import type { CodeSet, FromWorker, LocalStart, NetStatus, Ports, RoomSnapshot, Slots, SplitView, StartMessage, ToWorker } from "./protocol";
 import { keepScreenOn } from "./wake";
 
@@ -16,7 +17,8 @@ interface Callbacks {
   /** A save state slot was written. */
   onStateSaved?: (slot: number) => void;
   onPause: (paused: boolean) => void;
-  /** The first controller's analog mode changed (by the user or the game). */
+  /** The analog mode of the controller played with here changed (by the
+   * user or the game). */
   onAnalog: (analog: boolean) => void;
   /** Running, or drawn otherwise since (`setWebgpu`): on the GPU or not;
    * `precise`: precise geometry can be shown. */
@@ -96,7 +98,9 @@ function loadSmooth(): boolean {
 
 export class Player {
   private readonly worker: Worker;
-  private readonly input = new Input();
+  /** The mouse, as the right stick. */
+  readonly mouse: Mouse;
+  private readonly input: Input;
   private audio: AudioContext | null = null;
   /** The microphones SingStar's adapter records (the first player's, the
    * second's), once allowed, and what records them. */
@@ -108,8 +112,13 @@ export class Player {
   /** Game input is suspended while a gamepad is being set up. */
   inputSuspended = false;
   private lastAxes = "";
+  private analogShown = false;
   private homeHeld: [boolean, boolean] = [false, false];
   private analog: [boolean, boolean] = [false, false];
+  /** The port played on from here: in a room, not always the first. */
+  private mine = 0;
+  /** Over the picture while the mouse is to be captured. */
+  private readonly mouseOver = h("div.mouse-over", { hidden: true }, "Click the picture to play with the mouse. Escape lets it go.");
   /** Rumble, re-sent periodically: gamepad effects have a duration. */
   private rumble: [[number, number], [number, number]] = [
     [0, 0],
@@ -159,6 +168,9 @@ export class Player {
       recordLog("error", "worker", e.message);
     };
     document.addEventListener("visibilitychange", this.onVisibility);
+    this.mouse = new Mouse(screen);
+    this.mouse.onCapture = () => this.showMouse();
+    this.input = new Input(this.mouse);
     this.input.paused = () => this.paused && !this.inputSuspended;
     this.input.onResume = () => this.togglePause();
     const over = document.createElement("button");
@@ -352,7 +364,8 @@ export class Player {
 
   /** The canvas the game is seen on, from now on. */
   private show(canvas: HTMLCanvasElement) {
-    this.screen.replaceChildren(canvas, this.pausedOver, this.waitingOver);
+    this.screen.replaceChildren(canvas, this.mouseOver, this.pausedOver, this.waitingOver);
+    this.showMouse();
     this.resize?.disconnect();
     this.resize?.observe(canvas);
   }
@@ -449,7 +462,7 @@ export class Player {
         this.analog[msg.port] = msg.analog;
         this.rumble[msg.port] = [msg.small, msg.large];
         this.input.rumble(msg.port, msg.small, msg.large);
-        if (msg.port === 0) this.cb.onAnalog(msg.analog);
+        if (msg.port === this.mine) this.showAnalog();
         break;
       case "state-saved":
         this.cb.onStatus(`Saved to slot ${msg.slot}`);
@@ -486,6 +499,8 @@ export class Player {
         break;
       case "net":
         recordNet(msg.status);
+        this.mine = msg.status.state === "ended" ? 0 : Math.max(0, msg.status.ports.findIndex((p) => p.includes(msg.status.me)));
+        this.showAnalog();
         this.cb.onNet?.(msg.status);
         break;
       case "net-out":
@@ -516,7 +531,8 @@ export class Player {
 
   private pollInput = () => {
     this.pollResume();
-    const polled = this.input.poll(this.analog, !this.padsUntilReleased);
+    // The first gamepad's and the keyboard's port is the one held.
+    const polled = this.input.poll([this.analog[this.mine]!, this.analog[1]], !this.padsUntilReleased);
     const { buttons, axes, home } = this.inputSuspended
       ? {
           buttons: [0, 0] as [number, number],
@@ -551,6 +567,26 @@ export class Player {
     }
     this.raf = requestAnimationFrame(this.pollInput);
   };
+
+  /** Tells whether the controller here has its sticks, when that changes. */
+  private showAnalog() {
+    const analog = this.analog[this.mine]!;
+    if (analog === this.analogShown) return;
+    this.analogShown = analog;
+    this.cb.onAnalog(analog);
+    this.showMouse();
+  }
+
+  /** Says how to capture the mouse, while it is on and the game has sticks. */
+  private showMouse() {
+    this.mouseOver.hidden = !this.mouse.on || this.mouse.captured || !this.analogShown || this.paused;
+  }
+
+  /** The mouse as the right stick: on (call it on a click) or off. */
+  setMouse(on: boolean) {
+    this.mouse.on = on;
+    this.showMouse();
+  }
 
   /** The controller's Analog button. */
   pressAnalog(port = 0) {
@@ -623,6 +659,8 @@ export class Player {
     keepScreenOn(!this.paused);
     this.padsHeld = null;
     this.pausedOver.hidden = !this.paused;
+    if (this.paused) this.mouse.release();
+    this.showMouse();
     record("pause", { paused: this.paused });
     this.cb.onPause(this.paused);
     this.cb.onStatus(this.paused ? "Paused" : "Running");
@@ -766,6 +804,7 @@ export class Player {
     this.rumble.forEach((_, port) => this.input.rumble(port, 0, 0));
     this.resize?.disconnect();
     this.input.dispose();
+    this.mouse.dispose();
     keepScreenOn(false);
     document.removeEventListener("visibilitychange", this.onVisibility);
     void this.audio?.close();

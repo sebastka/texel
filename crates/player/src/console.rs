@@ -12,6 +12,7 @@ use texel_ps1::{Rewind, System};
 use texel_ps2::Ps2;
 use texel_ps2::gs::Rendering;
 
+use crate::mouse::Mouse;
 use crate::netplay::{self, Half, Session, Step};
 use crate::pads::{self, Pad};
 use crate::sound::Sound;
@@ -487,6 +488,7 @@ pub fn run(
     from: &Receiver<Do>,
     video: &Handle,
     keys: &Mutex<[Pad; 2]>,
+    mouse: &Mutex<Mouse>,
     events: &(dyn Fn(Event) + Send + Sync),
 ) -> Result<(), String> {
     let renderer = video.ready()?;
@@ -696,6 +698,13 @@ pub fn run(
         let show = !hurry || shown.elapsed() >= FAST_SHOWS_EVERY;
         let held = |port: usize, machine: &Machine, plays: usize| {
             let mut pad = pads::held(port).with(lock(keys)[port]);
+            if port == 0 {
+                let [x, y] = lock(mouse).take(Instant::now());
+                pad = pad.with(Pad {
+                    axes: [128, 128, x, y],
+                    ..Pad::default()
+                });
+            }
             // Nothing else reads the left stick on a controller without: it
             // plays as the directions.
             if !machine.analog(plays) {

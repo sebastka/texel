@@ -5,7 +5,7 @@ if(NOT TEXEL_VERSION)
     file(STRINGS ${TEXEL_ROOT}/Cargo.toml TEXEL_VERSION REGEX "^version = " LIMIT_COUNT 1)
     string(REGEX REPLACE "^version = \"(.*)\"$" "\\1" TEXEL_VERSION "${TEXEL_VERSION}")
 endif()
-project(texel-desktop VERSION ${TEXEL_VERSION} LANGUAGES CXX)
+project(texel-desktop VERSION ${TEXEL_VERSION} LANGUAGES C CXX)
 
 # The commit built, for the About page: given (packages), or git's, looked
 # at again after each commit.
@@ -19,6 +19,7 @@ if(NOT TEXEL_BUILD)
     endif()
 endif()
 
+# (C: the Wayland protocols, as generated.)
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(QT_MIN_VERSION 6.10)
@@ -32,9 +33,11 @@ include(KDECompilerSettings NO_POLICY_SCOPE)
 include(ECMQmlModule)
 include(FeatureSummary)
 
-find_package(Qt6 ${QT_MIN_VERSION} REQUIRED COMPONENTS Core Gui GuiPrivate Qml Quick QuickControls2 Widgets)
+find_package(Qt6 ${QT_MIN_VERSION} REQUIRED COMPONENTS Core Gui GuiPrivate Qml Quick QuickControls2 WaylandClient Widgets)
 find_package(KF6 ${KF_MIN_VERSION} REQUIRED COMPONENTS CoreAddons Crash DBusAddons I18n IconThemes Kirigami WindowSystem)
 find_package(KF6KirigamiAddons 1.8 REQUIRED)
+find_package(Wayland REQUIRED Client)
+find_package(WaylandProtocols REQUIRED)
 find_package(PkgConfig REQUIRED)
 # What the emulators' library (Rust) links to.
 pkg_check_modules(SDL3 REQUIRED IMPORTED_TARGET sdl3)

@@ -3,6 +3,7 @@ add_executable(texel-desktop
     backend.cpp backend.h
     gamemodel.cpp gamemodel.h
     gameview.cpp gameview.h
+    mousecapture.cpp mousecapture.h
     padnavigator.cpp padnavigator.h)
 
 ecm_add_qml_module(texel-desktop
@@ -28,8 +29,14 @@ ecm_add_qml_module(texel-desktop
     RESOURCES
         ../io.github.sebastka.texel.svg)
 
+# The mouse, given to a game.
+qt_generate_wayland_protocol_client_sources(texel-desktop FILES
+    ${WaylandProtocols_DATADIR}/unstable/pointer-constraints/pointer-constraints-unstable-v1.xml
+    ${WaylandProtocols_DATADIR}/unstable/relative-pointer/relative-pointer-unstable-v1.xml)
+
 target_link_libraries(texel-desktop PRIVATE
     texel_app
+    Qt6::WaylandClient Wayland::Client
     Qt6::Core Qt6::Gui Qt6::GuiPrivate Qt6::Qml Qt6::Quick Qt6::QuickControls2 Qt6::Widgets
     KF6::CoreAddons KF6::Crash KF6::DBusAddons KF6::I18n KF6::I18nQml KF6::IconThemes KF6::Kirigami KF6::WindowSystem)
 if(TARGET texel_cargo)

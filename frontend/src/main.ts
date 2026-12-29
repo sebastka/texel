@@ -35,10 +35,11 @@ import {
   year,
   type VerifyState,
 } from "./meta";
-import { controlsDiagram } from "./controls";
+import { controlsView } from "./controls";
 import { showBuild } from "./build";
 import { h, type Child } from "./dom";
 import { gamepadChip } from "./gamepad-ui";
+import { hasMouse, SPEEDS } from "./mouse";
 import { Player, chosenMicrophones, isSingStar, microphoneDevices, type MicrophoneChoice } from "./player";
 import type { NetStatus, Slots } from "./protocol";
 import { cardSlots, parseSlots, slotsParam } from "./card-slots";
@@ -1789,6 +1790,68 @@ function fastToggle() {
   return button;
 }
 
+/** The controls of a player's page: their drawing, the mouse's toggle for
+ * its bar and how fast it goes, the Analog button; `analog`: whether the
+ * game has the sticks (a PlayStation 2 game nearly always does). */
+function playerControls(platform: Console) {
+  const { view, show } = controlsView(platform === "ps2");
+  const analog = h(
+    "button.ghost.toggle",
+    {
+      title:
+        "The controller's Analog button (also the gamepad's Home button): with it on, the game reads the sticks, and WASD is the left one. " +
+        "Games may switch the mode themselves, or lock it.",
+      onclick: () => player?.pressAnalog(),
+    },
+    "Analog: off",
+  );
+  const mouse = h(
+    "button.ghost.toggle",
+    {
+      hidden: !hasMouse(),
+      title:
+        "The mouse as the right stick, which turns the camera in most 3D games; left click R1, right click L1, middle click R3. " +
+        "Click the picture to capture it, Escape to let it go. For games that read the sticks.",
+      onclick: () => {
+        if (!player) return;
+        player.setMouse(!player.mouse.on);
+        showMouse();
+      },
+    },
+    "Mouse: off",
+  );
+  const speed = h("input", {
+    type: "range",
+    min: SPEEDS.least,
+    max: SPEEDS.most,
+    step: SPEEDS.step,
+    oninput: () => {
+      if (player) player.mouse.speed = Number(speed.value);
+    },
+  }) as HTMLInputElement;
+  const speedRow = h("label.mouse-speed", { hidden: true }, "Mouse speed ", speed);
+  const showMouse = () => {
+    const on = player?.mouse.on ?? false;
+    mouse.textContent = on ? "Mouse: on" : "Mouse: off";
+    mouse.setAttribute("aria-pressed", String(on));
+    speedRow.hidden = !on;
+    speed.value = String(player?.mouse.speed ?? 1);
+    show({ mouse: on });
+  };
+  return {
+    analog,
+    mouse,
+    drawing: h("div", {}, view, speedRow),
+    /** Once the player is there. */
+    showMouse,
+    onAnalog: (on: boolean) => {
+      analog.textContent = on ? "Analog: on" : "Analog: off";
+      analog.setAttribute("aria-pressed", String(on));
+      show({ analog: on });
+    },
+  };
+}
+
 /** The WebGPU toggle of a player's bar: for this session, from the
  * setting of the account's page; `drawing`: what the game is drawn with. */
 function webgpuToggle(platform: Console) {
@@ -1933,14 +1996,7 @@ function renderPlayer(id: string, biosId: string, roomGame = false, cards: Slots
     },
     "",
   );
-  const analog = h(
-    "button.ghost.toggle",
-    {
-      title: "The controller's Analog button (also the gamepad's Home button). Games may switch the mode themselves, or lock it.",
-      onclick: () => player?.pressAnalog(),
-    },
-    "Analog: off",
-  );
+  const controls = playerControls("ps1");
   const resolution = h(
     "button.ghost",
     {
@@ -2129,7 +2185,8 @@ function renderPlayer(id: string, biosId: string, roomGame = false, cards: Slots
               reset,
               statesButton,
               codesButton,
-              analog,
+              controls.analog,
+              controls.mouse,
               webgpu.button,
               disc.button,
               resolution,
@@ -2149,7 +2206,7 @@ function renderPlayer(id: string, biosId: string, roomGame = false, cards: Slots
           "details.controls",
           { open: true },
           h("summary", {}, "Controls"),
-          controlsDiagram(),
+          controls.drawing,
           h(
             "p.controls-notes",
             {},
@@ -2176,10 +2233,7 @@ function renderPlayer(id: string, biosId: string, roomGame = false, cards: Slots
     },
     onDiscKept: disc.kept,
     onCodesRefused: (refused) => codesUi?.refused(refused),
-    onAnalog: (on) => {
-      analog.textContent = on ? "Analog: on" : "Analog: off";
-      analog.setAttribute("aria-pressed", String(on));
-    },
+    onAnalog: controls.onAnalog,
     onNet: (s) => {
       roomNet = s;
       if (room && s.state !== "ended") {
@@ -2193,6 +2247,7 @@ function renderPlayer(id: string, biosId: string, roomGame = false, cards: Slots
       else if (typeof data !== "string") room?.sendDatagram(data);
     },
   });
+  controls.showMouse();
   onRoomChange = lock;
   lock();
   setSmooth(player.smooth);
@@ -2250,6 +2305,7 @@ function renderConsole(biosId: string, game?: Game, cards: Slots | null = null, 
   const webgpu = webgpuToggle(platform);
   const disc = game ? discToggle() : null;
   fast.hidden = guest;
+  const controls = playerControls(platform);
   // Save states, for games (they are kept per disc).
   const states = game ? stateControls(() => game.id, () => biosId, ps2BiosList, guest) : null;
   // SingStar: its microphones, one a player.
@@ -2303,6 +2359,8 @@ function renderConsole(biosId: string, game?: Game, cards: Slots | null = null, 
               fast,
               ...(states ? [states.button] : []),
               ...(mics ? [mics.button] : []),
+              ...(platform === "ps1" ? [controls.analog] : []),
+              controls.mouse,
               webgpu.button,
               ...(disc ? [disc.button] : []),
               full,
@@ -2320,7 +2378,7 @@ function renderConsole(biosId: string, game?: Game, cards: Slots | null = null, 
           "details.controls",
           { open: true },
           h("summary", {}, "Controls"),
-          controlsDiagram(platform),
+          controls.drawing,
           platform === "ps2"
             ? h(
                 "p.controls-notes",
@@ -2348,7 +2406,7 @@ function renderConsole(biosId: string, game?: Game, cards: Slots | null = null, 
     onStateSaved: () => {
       if (states && !states.panel.hidden) void states.render();
     },
-    onAnalog: () => undefined,
+    onAnalog: controls.onAnalog,
     onDrawing: (onGpu) => webgpu.drawing(onGpu),
     onDiscKept: (kept) => disc?.kept(kept),
     onNet: (s) => {
@@ -2364,6 +2422,7 @@ function renderConsole(biosId: string, game?: Game, cards: Slots | null = null, 
       else if (typeof data !== "string") room?.sendDatagram(data);
     },
   });
+  controls.showMouse();
   onRoomChange = lock;
   lock();
   if (!game) {
@@ -2584,6 +2643,7 @@ async function renderLocalPlayer(disc: LocalDisc, files: DiscFiles, roomGame: bo
   const fast = fastToggle();
   const webgpu = webgpuToggle(platform);
   fast.hidden = guest;
+  const controls = playerControls(platform);
   const states = saveId
     ? stateControls(() => saveId, () => serverBios(choice), libraryBiosOf(platform), guest)
     : localStateControls(disc.hash, () => choice, guest);
@@ -2663,6 +2723,8 @@ async function renderLocalPlayer(disc: LocalDisc, files: DiscFiles, roomGame: bo
               states.button,
               codesButton,
               ...(mics ? [mics.button] : []),
+              ...(platform === "ps1" ? [controls.analog] : []),
+              controls.mouse,
               webgpu.button,
               full,
               reportChip,
@@ -2678,7 +2740,7 @@ async function renderLocalPlayer(disc: LocalDisc, files: DiscFiles, roomGame: bo
           "details.controls",
           { open: true },
           h("summary", {}, "Controls"),
-          controlsDiagram(platform),
+          controls.drawing,
           h(
             "p.controls-notes",
             {},
@@ -2707,7 +2769,7 @@ async function renderLocalPlayer(disc: LocalDisc, files: DiscFiles, roomGame: bo
     onStateSaved: () => {
       if (!states.panel.hidden) void states.render();
     },
-    onAnalog: () => undefined,
+    onAnalog: controls.onAnalog,
     onDrawing: (onGpu) => webgpu.drawing(onGpu),
     onCodesRefused: (refused) => codesUi?.refused(refused),
     onLocalState: (slot, state, shot) =>
@@ -2731,6 +2793,7 @@ async function renderLocalPlayer(disc: LocalDisc, files: DiscFiles, roomGame: bo
   });
   player = p;
   mics?.attach(p);
+  controls.showMouse();
   onRoomChange = lock;
   lock();
   try {

@@ -12,6 +12,9 @@
   sdl3,
   vulkan-loader,
   cacert,
+  wayland,
+  wayland-protocols,
+  wayland-scanner,
   zstd,
   kdePackages,
   # The commit built, for its About page ("-dirty": with changes).
@@ -137,9 +140,12 @@ stdenv.mkDerivation {
     pkg-config
     kdePackages.extra-cmake-modules
     kdePackages.wrapQtAppsHook
+    wayland-scanner
   ];
   buildInputs = [
     sdl3
+    wayland
+    wayland-protocols
   ]
   ++ (with kdePackages; [
     kcoreaddons
