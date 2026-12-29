@@ -15,17 +15,17 @@ texel-ps2.workspace = true
 texel-web-disc.workspace = true
 # Netplay's states, compressed at once (the browser's streams wait on the
 # frames run meanwhile): the zip reader's implementation.
-flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
+flate2 = { version = "1.2.0", default-features = false, features = ["zlib-rs"] }
 # Must match the wasm-bindgen-cli version exactly (flake.nix, Dockerfile).
-wasm-bindgen = "=0.2.130"
-js-sys = "0.3.107"
+wasm-bindgen = "=0.2.131"
+js-sys = "0.3.108"
 
 # The GS on the GPU, through WebGPU (browsers only).
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 texel-ps2-gpu.workspace = true
-wasm-bindgen-futures = "0.4.80"
+wasm-bindgen-futures = "0.4.81"
 # The same as wgpu's: its surfaces take this OffscreenCanvas.
-web-sys = { version = "0.3.107", features = ["OffscreenCanvas"] }
+web-sys = { version = "0.3.108", features = ["OffscreenCanvas"] }
 
 [lints]
 workspace = true

@@ -15,8 +15,8 @@ texel-images.workspace = true
 texel-cards.workspace = true
 anyhow = "1.0.105"
 serde_json = "1.0.157"
-wasm-bindgen = "=0.2.130"
-js-sys = "0.3.107"
+wasm-bindgen = "=0.2.131"
+js-sys = "0.3.108"
 
 [lints]
 workspace = true

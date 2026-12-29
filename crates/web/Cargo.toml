@@ -15,17 +15,17 @@ texel-ps1.workspace = true
 texel-disc.workspace = true
 texel-web-disc.workspace = true
 # Must match the wasm-bindgen-cli version exactly (flake.nix, Dockerfile).
-wasm-bindgen = "=0.2.130"
-js-sys = "0.3.107"
+wasm-bindgen = "=0.2.131"
+js-sys = "0.3.108"
 # Recorded drawing, sent to the drawing worker (as save states are encoded).
 postcard = { version = "1.2.0", default-features = false, features = ["use-std"] }
 
 # Higher resolutions on the GPU, through WebGPU (browsers only).
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 texel-ps1-gpu.workspace = true
-wasm-bindgen-futures = "0.4.80"
+wasm-bindgen-futures = "0.4.81"
 # The same as wgpu's: its surfaces take this OffscreenCanvas.
-web-sys = { version = "0.3.107", features = ["OffscreenCanvas"] }
+web-sys = { version = "0.3.108", features = ["OffscreenCanvas"] }
 
 [lints]
 workspace = true

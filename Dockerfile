@@ -10,7 +10,7 @@
 # so only layers carry work over from one build to the next; the last step
 # drops its target directory, keeping the layer it adds (exported to the
 # cache on every commit) to its outputs.
-FROM docker.io/library/rust:1.100.1-alpine3.24@sha256:8dff9d92dbf2ec89a5f1dca2cc9f1e8fff245268023e8697a1c219c5c175f31d AS chef
+FROM docker.io/library/rust:1.101.0-alpine3.24@sha256:35e1d77c3d3b5ba76e45a220f399bb331f6fdec5542b902bbbf76f4cd5c925ac AS chef
 
 ARG CARGO_CHEF_VERSION=0.1.78
 RUN apk add --no-cache binaryen \

@@ -10,8 +10,8 @@ publish.workspace = true
 [dependencies]
 texel-disc.workspace = true
 # Must match the wasm-bindgen-cli version exactly (flake.nix, Dockerfile).
-wasm-bindgen = "=0.2.130"
-js-sys = "0.3.107"
+wasm-bindgen = "=0.2.131"
+js-sys = "0.3.108"
 
 [lints]
 workspace = true
