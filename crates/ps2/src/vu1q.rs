@@ -384,15 +384,17 @@ pub fn replay_forwarded(
     while !r.0.is_empty() {
         match r.u8() {
             rec::VU1 if r.0.len() >= 8 => {
-                let first = r.u32();
-                let data = vu1(first, r.u32())?;
-                replay_forwarded(
-                    &data,
-                    gif,
-                    gs,
-                    &mut |_, _| Err("VU1's data within VU1's data".into()),
-                    after,
-                )?;
+                // One at a time: the first are drawn while VU1 makes the
+                // next (SSX waits for both).
+                for batch in r.u32()..=r.u32() {
+                    replay_forwarded(
+                        &vu1(batch, batch)?,
+                        gif,
+                        gs,
+                        &mut |_, _| Err("VU1's data within VU1's data".into()),
+                        after,
+                    )?;
+                }
             }
             rec::PATH if r.0.len() >= 5 => {
                 let path = r.u8() as usize;
@@ -587,55 +589,197 @@ impl Vu1Engine {
     }
 }
 
+/// A way for VU1's GIF data to the thread that draws, without passing by the
+/// EE's (`Thread::direct`): batches numbered from 1. One for as long as that
+/// thread lives: VU1 threads that follow each other (a state loaded) go on
+/// counting, as what the last one made may not be drawn yet.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone)]
+pub struct ToGs {
+    to: std::sync::mpsc::Sender<(u32, Vec<u8>)>,
+    sent: std::sync::Arc<std::sync::atomic::AtomicU32>,
+}
+
+/// Instead of a batch's number: VU1's thread panicked, whoever waits for its
+/// data must not wait on.
+#[cfg(not(target_arch = "wasm32"))]
+const FAILED: u32 = u32::MAX;
+
+#[cfg(not(target_arch = "wasm32"))]
+struct TellFailed(Option<std::sync::mpsc::Sender<(u32, Vec<u8>)>>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for TellFailed {
+    fn drop(&mut self) {
+        if let Some(to) = self.0.take().filter(|_| std::thread::panicking()) {
+            let _ = to.send((FAILED, Vec::new()));
+        }
+    }
+}
+
+/// The end of a `ToGs` where it is drawn.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct FromVu1 {
+    from: std::sync::mpsc::Receiver<(u32, Vec<u8>)>,
+    /// The last batch taken or dropped.
+    last: u32,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ToGs {
+    pub fn new() -> (Self, FromVu1) {
+        let (to, from) = std::sync::mpsc::channel();
+        let sent = std::sync::Arc::default();
+        (Self { to, sent }, FromVu1 { from, last: 0 })
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl FromVu1 {
+    /// The data of batches `first` to `upto` (`replay_forwarded`'s `vu1`),
+    /// those before `first` dropped; waits for them.
+    pub fn take(&mut self, first: u32, upto: u32) -> Result<Vec<u8>, String> {
+        let mut out = Vec::new();
+        while self.last < upto {
+            let (n, data) = self.from.recv().map_err(|_| "VU1's thread stopped")?;
+            if n == FAILED {
+                return Err("VU1's thread failed".into());
+            }
+            self.last = n;
+            if n < first {
+                continue;
+            }
+            if out.is_empty() {
+                out = data;
+            } else {
+                out.extend_from_slice(&data);
+            }
+        }
+        Ok(out)
+    }
+}
+
 /// VU1 in a thread of its own.
 #[cfg(not(target_arch = "wasm32"))]
 pub struct Thread {
     to: std::sync::mpsc::Sender<Vec<u8>>,
     from: std::sync::mpsc::Receiver<Vec<u8>>,
-    sent: usize,
+    /// Batches sent, and those whose records came back (counted on from the
+    /// `ToGs`'s).
+    sent: u32,
+    run: u32,
+    /// Records come back, not given yet.
+    held: Vec<u8>,
+    /// With it: the batches placed in the GIF's stream (`place`), and those
+    /// sent as of the last calls to `catch_up`, the oldest first.
+    direct: Option<ToGs>,
+    given: u32,
+    before: [u32; BEHIND],
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Thread {
     pub fn spawn() -> Self {
-        Self::spawn_with(|_| {})
+        Self::spawn_with(None, |_| {})
     }
 
     /// As `spawn`, `set_up` seeing the engine first, on its thread (to
-    /// give its VU a compiler).
-    pub fn spawn_with(set_up: impl FnOnce(&mut Vu1Engine) + Send + 'static) -> Self {
+    /// give its VU a compiler); with `direct`, VU1's GIF data goes there.
+    pub fn spawn_with(direct: Option<ToGs>, set_up: impl FnOnce(&mut Vu1Engine) + Send + 'static) -> Self {
         let (to, batches) = std::sync::mpsc::channel::<Vec<u8>>();
         let (records, from) = std::sync::mpsc::channel();
+        let first = direct
+            .as_ref()
+            .map_or(0, |d| d.sent.load(std::sync::atomic::Ordering::Relaxed));
+        let drawn = direct.as_ref().map(|d| d.to.clone());
         std::thread::Builder::new()
             .name("vu1".into())
             .spawn(move || {
                 // (On the heap: natively compiled code reaches nothing else.)
+                let _failed = TellFailed(drawn.clone());
                 let mut engine = Box::<Vu1Engine>::default();
+                engine.set_split(drawn.is_some());
                 set_up(&mut engine);
-                for batch in batches {
-                    if records.send(engine.process(&batch)).is_err() {
+                for (n, batch) in (first + 1..).zip(batches) {
+                    let rest = engine.process(&batch);
+                    // Before the records: a batch that is done can be drawn.
+                    // (Gone, when nothing is drawn any more.)
+                    if let Some(d) = &drawn {
+                        let _ = d.send((n, engine.gs_data().to_vec()));
+                    }
+                    if records.send(rest).is_err() {
                         break;
                     }
                 }
             })
             .expect("starting VU1's thread");
-        Self { to, from, sent: 0 }
+        Self {
+            to,
+            from,
+            sent: first,
+            run: first,
+            held: Vec::new(),
+            direct,
+            given: first,
+            before: [first; BEHIND],
+        }
+    }
+
+    /// Waits for the batches up to `upto` to have run.
+    fn receive(&mut self, upto: u32) {
+        while self.run < upto {
+            let records = self.from.recv().expect("VU1's thread stopped");
+            if self.held.is_empty() {
+                self.held = records;
+            } else {
+                self.held.extend_from_slice(&records);
+            }
+            self.run += 1;
+        }
     }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Vu1Backend for Thread {
     fn send(&mut self, batch: &mut Vec<u8>) {
-        self.to.send(std::mem::take(batch)).expect("VU1's thread stopped");
+        let room = Vec::with_capacity(batch.len());
+        self.to
+            .send(std::mem::replace(batch, room))
+            .expect("VU1's thread stopped");
         self.sent += 1;
+        if let Some(d) = &self.direct {
+            d.sent.store(self.sent, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     fn wait(&mut self) -> Vec<u8> {
-        let mut out = Vec::new();
-        for _ in 0..std::mem::take(&mut self.sent) {
-            out.extend(self.from.recv().expect("VU1's thread stopped"));
+        self.receive(self.sent);
+        let mut records = std::mem::take(&mut self.held);
+        if let Some((first, upto)) = self.place() {
+            mark_vu1(&mut records, first, upto);
         }
-        out
+        records
+    }
+
+    fn places(&self) -> bool {
+        self.direct.is_some()
+    }
+
+    fn place(&mut self) -> Option<(u32, u32)> {
+        let first = self.given + 1;
+        self.given = self.sent;
+        (self.places() && first <= self.sent).then_some((first, self.sent))
+    }
+
+    fn catch_up(&mut self) {
+        let upto = self.before[0];
+        self.before.rotate_left(1);
+        self.before[BEHIND - 1] = self.sent;
+        self.receive(upto);
+    }
+
+    fn dropped(&mut self) {
+        self.given = self.sent;
     }
 }
 
@@ -1527,6 +1671,60 @@ mod tests {
         fn places(&self) -> bool {
             true
         }
+    }
+
+    /// VU1's thread giving its data to the one that draws: what is drawn is
+    /// what one console alone draws, a second thread following the first
+    /// (whose last work was never placed) included.
+    #[test]
+    fn a_thread_gives_its_data_to_the_drawing() {
+        let (mut vu, mut gif, mut gs, mut vif) = (Vu::new(1), Gif::default(), Gs::default(), Vif::new(1));
+        gif.set_forward(true);
+        let (to_gs, mut from_vu1) = ToGs::new();
+        // DIRECT: a tag (A+D), then a register and SIGNAL.
+        let direct = |id: u32| {
+            let tag = [0x8002, 0x1000_0000, 0xE, 0];
+            [&[code(0x50, 0, 3)][..], &tag, &[id, 0, 0x3D, 0], &[id, 0xFF, 0x60, 0]].concat()
+        };
+        let mut drawn = (Gif::default(), Gs::default());
+        for turn in 0..3 {
+            let mut q = Vu1Queue::default();
+            q.set_backend(
+                Some(Box::new(Thread::spawn_with(Some(to_gs.clone()), |_| {}))),
+                &vu,
+                &gif,
+                &vif,
+            );
+            for k in 1..=5 {
+                let id = 16 * turn + k;
+                q.vif1(&mut vif, &mut vu, &direct(id));
+                // Placed before it has run, or as its records come.
+                if k % 2 == 0 {
+                    assert!(q.pass_blank(&mut gif));
+                } else {
+                    q.run(&mut vu, &mut gif, &mut gs, Why::Gif);
+                    assert_eq!(gs.read64(0x1080), u64::from(id));
+                }
+                let mut stream = Vec::new();
+                gif.forward_to(&mut stream);
+                let mut take = |first, upto| from_vu1.take(first, upto);
+                replay_forwarded(&stream, &mut drawn.0, &mut drawn.1, &mut take, &mut |_| {}).unwrap();
+                assert_eq!(drawn.1.regs[0x3D], u64::from(id), "turn {turn}, {k}");
+            }
+            // Sent, never placed: the thread is dropped.
+            let mut b = q.take_backend().unwrap();
+            b.send(&mut Vec::new());
+            b.wait();
+        }
+    }
+
+    /// Whoever draws does not wait for a VU1 thread that failed.
+    #[test]
+    fn a_failed_thread_stops_the_wait() {
+        let (to_gs, mut from_vu1) = ToGs::new();
+        let mut thread = Thread::spawn_with(Some(to_gs), |_| {});
+        thread.send(&mut vec![0xFF]);
+        assert!(from_vu1.take(1, 1).is_err());
     }
 
     /// Work done early for a save is seen at the next sync, not before.

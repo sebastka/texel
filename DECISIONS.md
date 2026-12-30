@@ -2491,3 +2491,12 @@ R-Type Final's movie was the only scene but SSX 3's, SSX's and Colin McRae Rally
 - **Exactly the same console.** The states of six games, two of them in a movie, are the same as before every ten frames.
 - **Measured**: the emulation worker takes 3% less a frame in R-Type Final's movie in Chromium, 1.5% in Firefox.
 - **Tried and dropped**: the small commands done in place too when their bits are held (98% of them are): another 0.5% only, the time being in the decoding of the macroblocks.
+
+## D278. The desktop app's VU1 draws directly, and drawing starts while VU1 still runs
+
+The desktop app was slower than Chromium in some games (Kya 43 to 47 frames a second uncapped against 62), with none of its threads busy: its VU1 thread gave what it drew back to the console's thread, which had to wait for it before passing it on. The website has sent it to the GS worker directly since VU1's data can be placed before it exists (`rec::VU1`).
+
+- **The same in the app.** `vu1q::Thread` gives VU1's GIF data to the drawing thread through a channel (`ToGs`, `FromVu1`), batches numbered as the website's are. The numbers go on from one VU1 thread to the next (a state loaded starts another), as what the last one made may not be drawn yet. A VU1 thread that fails says so there: the drawing thread does not wait for ever.
+- **One batch at a time**, in the app and on the website. Whoever draws was told "batches 1 to 35 go here" and waited for all of them before drawing the first. In a game that waits for its picture in the middle of a frame, VU1 and the drawing ran one after the other: SSX, which looks at the depth buffer around the sun every frame. `replay_forwarded` now takes and draws each as it comes.
+- **Exactly the same console.** Kya and SSX, 300 frames with a state saved and loaded every 100: the EE, its memory and the GS's memory are the same whether VU1's thread draws directly or not (`vu1_drawing_directly_changes_nothing`, run by hand: it needs a disc and a graphics card).
+- **Measured**, frames per second uncapped: in the app, Kya 43–47 → about 80, SSX's race about 40 → 52–62 (full speed is 49.76). On the website, SSX 34 → 44 in Chromium and 32 → 40 in Firefox; Jak II, Kya, Need for Speed Underground 2 and R-Type Final within 1 to 2% of before.

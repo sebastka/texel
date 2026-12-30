@@ -480,12 +480,13 @@ pub fn attach_ps2(ps2: &mut Ps2) -> Result<(), String> {
     attach_vu(&mut ps2.bus.vu1)
 }
 
-/// Runs VU1 on a thread of its own from now on, compiled.
-pub fn thread_vu1(ps2: &mut Ps2) {
+/// Runs VU1 on a thread of its own from now on, compiled; with `direct`, its
+/// GIF data goes to whoever draws without waiting for the EE.
+pub fn thread_vu1(ps2: &mut Ps2, direct: Option<texel_ps2::vu1q::ToGs>) {
     ps2.settle();
     let bus = &mut ps2.bus;
     bus.vu1q.take_backend();
-    let thread = texel_ps2::vu1q::Thread::spawn_with(|engine| {
+    let thread = texel_ps2::vu1q::Thread::spawn_with(direct, |engine| {
         if let Err(e) = attach_vu(&mut engine.vu) {
             eprintln!("VU1's compiler: {e}");
         }

@@ -82,9 +82,11 @@ fn defer(system: &mut System, video: &Handle) {
     })));
 }
 
-fn compile_ps2(ps2: &mut Ps2) -> Result<(), String> {
+/// Compiled code from now on, VU1 on a thread of its own, which gives what it
+/// draws to the drawing thread itself.
+fn compile_ps2(ps2: &mut Ps2, video: &Handle) -> Result<(), String> {
     texel_native_jit::attach_ps2(ps2)?;
-    texel_native_jit::thread_vu1(ps2);
+    texel_native_jit::thread_vu1(ps2, Some(video.vu1.clone()));
     Ok(())
 }
 
@@ -113,7 +115,7 @@ impl Machine {
                 }
                 let mut ps2 = Box::new(Ps2::new(&game.bios));
                 draw_elsewhere(&mut ps2, video);
-                compile_ps2(&mut ps2)?;
+                compile_ps2(&mut ps2, video)?;
                 if game.microphones {
                     ps2.plug_microphones(true);
                 }
@@ -246,7 +248,7 @@ impl Machine {
                 p.load_state(state)?;
                 restore_there(p, video);
                 draw_elsewhere(p, video);
-                compile_ps2(p)
+                compile_ps2(p, video)
             }
         }?;
         let disc = match self {
@@ -275,7 +277,7 @@ impl Machine {
                 p.bus.iop.sio2.cards = cards;
                 video.send(Draw::Clear);
                 draw_elsewhere(p, video);
-                compile_ps2(p)?;
+                compile_ps2(p, video)?;
                 if let Some(mut d) = disc {
                     d.medium.jumped(true);
                     p.insert_disc(d.medium, true)?;
@@ -799,6 +801,9 @@ pub fn run(
 mod tests {
     use super::*;
 
+    #[global_allocator]
+    static HEAP: texel_native_jit::window::Heap = texel_native_jit::window::Heap;
+
     #[test]
     fn states_come_back_compressed_or_not() {
         let state: Vec<u8> = (0..100_000u32).map(|i| (i >> 5) as u8).collect();
@@ -807,5 +812,67 @@ mod tests {
         assert_eq!(expand(small.clone()).unwrap(), state);
         assert_eq!(expand(state.clone()).unwrap(), state);
         assert!(expand(small[..small.len() / 2].to_vec()).is_err());
+    }
+
+    /// A game is the same, picture and all, whether VU1's thread gives what
+    /// it draws to the drawing thread or to the console's, a state loaded on
+    /// the way. `TEXEL_PLAY`: BIOS|DISC|STATE.
+    #[test]
+    #[ignore = "needs TEXEL_PLAY and a graphics card"]
+    fn vu1_drawing_directly_changes_nothing() {
+        let play = std::env::var("TEXEL_PLAY").expect("TEXEL_PLAY");
+        let [bios, disc, state] = play.split('|').collect::<Vec<_>>()[..] else {
+            panic!("BIOS|DISC|STATE");
+        };
+        let state = expand(std::fs::read(state).unwrap()).unwrap();
+        let run = |direct: bool| {
+            let index = std::env::temp_dir().join("texel-play-index");
+            let found = texel_library::scan::open_file(Console::Ps2, disc.as_ref(), &index, &Default::default());
+            let mut game = Game {
+                console: Console::Ps2,
+                bios: std::fs::read(bios).unwrap(),
+                disc: Some(crate::disc::from_library(&found[0], None).unwrap()),
+                cards: [None, None],
+                state: None,
+                microphones: false,
+                settings: Settings::default(),
+            };
+            let video = Handle::spawn(Console::Ps2);
+            video.ready().unwrap();
+            let mut machine = Machine::new(&mut game, &video).unwrap();
+            let mut seen = Vec::new();
+            let mut state = state.clone();
+            for turn in 0..3 {
+                machine.load(&state, &video).unwrap();
+                let Machine::Ps2(p) = &mut machine else { unreachable!() };
+                if !direct {
+                    texel_native_jit::thread_vu1(p, None);
+                }
+                let started = Instant::now();
+                for _ in 0..100 {
+                    machine.frame(&video, &mut Vec::new(), true);
+                }
+                println!("direct {direct}, turn {turn}: {:?} for 100 frames", started.elapsed());
+                state = machine.save(&video).unwrap();
+                let there = video.ask(Draw::State).unwrap();
+                let Machine::Ps2(p) = &machine else { unreachable!() };
+                seen.push((
+                    p.ee.cycles,
+                    p.ee.pc,
+                    p.ee.gpr,
+                    p.bus.ram.clone(),
+                    there.memory,
+                    there.clut,
+                ));
+            }
+            video.stop();
+            seen
+        };
+        let (a, b) = (run(true), run(false));
+        for (k, (a, b)) in a.iter().zip(&b).enumerate() {
+            assert!((a.0, a.1, a.2) == (b.0, b.1, b.2), "turn {k}: the EE");
+            assert!(a.3 == b.3, "turn {k}: memory");
+            assert!(a.4 == b.4 && a.5 == b.5, "turn {k}: the GS's memory");
+        }
     }
 }

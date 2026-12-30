@@ -16,6 +16,7 @@ use texel_ps1::gpu_record::{Command, Display, Replay};
 use texel_ps2::Ps2;
 use texel_ps2::gif::Gif;
 use texel_ps2::gs::{Gs, Privileged, Rendering};
+use texel_ps2::vu1q::{FromVu1, ToGs};
 
 use crate::lock;
 
@@ -110,6 +111,8 @@ type Ready = Option<Result<String, String>>;
 #[derive(Clone)]
 pub struct Handle {
     to: Sender<Draw>,
+    /// VU1's GIF data, from its thread.
+    pub vu1: ToGs,
     waiting: Arc<(Mutex<usize>, Condvar)>,
     /// The picture's own size, width in the high half.
     size: Arc<AtomicUsize>,
@@ -120,8 +123,10 @@ pub struct Handle {
 impl Handle {
     pub fn spawn(console: Console) -> Self {
         let (to, from) = channel();
+        let (vu1, vu1_data) = ToGs::new();
         let handle = Self {
             to,
+            vu1,
             waiting: Arc::default(),
             size: Arc::default(),
             ready: Arc::default(),
@@ -147,6 +152,7 @@ impl Handle {
                             gif: Box::default(),
                             gs: recording(),
                             privileged: Privileged::default(),
+                            vu1: vu1_data,
                         },
                     )
                 }),
@@ -257,6 +263,7 @@ enum Renderer {
         /// Recording what it is sent, for the card.
         gs: Box<Gs>,
         privileged: Privileged,
+        vu1: FromVu1,
     },
 }
 
@@ -288,6 +295,7 @@ impl Renderer {
             gif,
             gs,
             privileged,
+            vu1,
         } = self
         else {
             return;
@@ -305,8 +313,8 @@ impl Renderer {
                 }
             }
         };
-        let mut elsewhere = |_, _| Err("VU1's data, from nowhere".into());
-        if let Err(e) = texel_ps2::vu1q::replay_forwarded(stream, gif, gs, &mut elsewhere, &mut after) {
+        let mut direct = |first, upto| vu1.take(first, upto);
+        if let Err(e) = texel_ps2::vu1q::replay_forwarded(stream, gif, gs, &mut direct, &mut after) {
             tracing::error!(error = e, "drawing");
         }
         gpu.submit(gs.commands(), gs.draw_sets());

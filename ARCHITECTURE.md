@@ -53,7 +53,7 @@ The emulators run entirely in the browser, or in the desktop app: the server ser
 | `crates/library` | The library, for the server and the desktop app: directories scanned, what each file is remembered between looks (D268), games identified and verified against Redump, artwork and descriptions found, cheat codes, the open-source BIOSes (D252) |
 | `crates/server` | The server |
 | `crates/native-jit` | What the browser does for the cores' compilers, natively: their WebAssembly modules translated to machine code with Cranelift, and the memory they run in (D253) |
-| `crates/player` | A console played natively: its thread, its picture (wgpu), sound and controllers (SDL 3), without an interface (D254) |
+| `crates/player` | A console played natively: its thread, its picture (wgpu, in a thread of its own, which VU1's thread gives what it draws, D278), sound and controllers (SDL 3), without an interface (D254) |
 | `crates/desktop` | The desktop app without its interface: settings, library, memory cards, save states, the Texel server it is signed in to (D254, D255) |
 | `crates/desktop-ffi` | The same as a C library (`include/texel.h`), for each system's own interface |
 | `desktop/kde` | The interface for KDE Plasma: Qt Quick and Kirigami |

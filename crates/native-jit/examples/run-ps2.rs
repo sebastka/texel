@@ -42,7 +42,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::var_os("INTERPRET").is_none() {
         texel_native_jit::attach_ps2(&mut ps2)?;
         if std::env::var_os("VU1THREAD").is_some() {
-            texel_native_jit::thread_vu1(&mut ps2);
+            texel_native_jit::thread_vu1(&mut ps2, None);
         }
     }
     // INTERPRETED=ee,iop,vu0,vu1: these are not compiled.
