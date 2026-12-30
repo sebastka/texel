@@ -972,6 +972,24 @@ impl Ipu {
         (self.pos % 128) as u32 | ifc << 8 | fp << 16
     }
 
+    /// What a load of `width` bytes at `pa` reads, where it changes nothing and
+    /// time does not matter (commands are done at once): IPU_CMD, IPU_CTRL
+    /// and IPU_BP; IPU_TOP while the FIFO holds its bits.
+    pub fn peek(&mut self, pa: u32, width: usize) -> Option<u64> {
+        Some(match (pa, width) {
+            (0x1000_2000, 8) => {
+                let (data, busy) = self.read_cmd();
+                u64::from(data) | u64::from(busy) << 63
+            }
+            (0x1000_2010, 4) => u64::from(self.read_ctrl()),
+            (0x1000_2020, 4) => u64::from(self.read_bp()),
+            (0x1000_2030, 8) if self.input.len() as u64 * 128 >= self.pos + 32 => {
+                u64::from(self.read_top(&mut || None).0)
+            }
+            _ => return None,
+        })
+    }
+
     /// IPU_TOP: the next 32 bits, and whether they are not all there.
     pub fn read_top(&mut self, pull: &mut dyn FnMut() -> Option<u128>) -> (u32, bool) {
         let mut b = Bits::new(&mut self.input, self.pos, pull);

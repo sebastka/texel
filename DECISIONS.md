@@ -2482,3 +2482,12 @@ Firefox optimises a function only once it has run much, some 400,000 calls for a
 - **VU1's worker waits for its warming worker to load**, five seconds at most: workers load through the one that started them, which will block.
 - **Measured** in Firefox, frames per second, on top of D275: just after loading, Midnight Club 3 42.4 → 52.8, Kya 54.0 → 55.3, Jak II and Colin McRae Rally 2005 the same (the emulation worker limits them there); 200 frames later, Jak II 51.3 → 56.6, Midnight Club 3 52.5 → 56.6.
 - **In Firefox only.** Chromium optimises these programs soon enough: warming gained nothing there, and in 5 runs of 26 VU1 took 4 ms more a frame (Jak II 49 → 44 frames per second), in none of 16 without. Why is not known: perhaps it optimises with nothing learnt from real runs. (EE groups, D272, do gain there.)
+
+## D277. Movies: reading the IPU's registers costs less
+
+R-Type Final's movie was the only scene but SSX 3's, SSX's and Colin McRae Rally 2005's under 50 frames a second in Firefox. A movie player gives the IPU thousands of small commands a frame (five or six thousand there, nine in ten of them reading one code or skipping a few bits) and looks at its registers around each: some 20,000 reads a frame, each handed to the interpreter with all an instruction may need around it (time brought up to date, the end of a stretch of slices, the bus's decoding, then what may stop a block).
+
+- **Those reads need none of it.** Commands are done at once here, so IPU_CMD, IPU_CTRL and IPU_BP depend on no time, and reading them changes nothing; nor does IPU_TOP while the FIFO holds its 32 bits. `helpers::exec` answers them first (`Ee::ipu_load`, `Ipu::peek`); anything else goes on as before.
+- **Exactly the same console.** The states of six games, two of them in a movie, are the same as before every ten frames.
+- **Measured**: the emulation worker takes 3% less a frame in R-Type Final's movie in Chromium, 1.5% in Firefox.
+- **Tried and dropped**: the small commands done in place too when their bits are held (98% of them are): another 0.5% only, the time being in the decoding of the macroblocks.

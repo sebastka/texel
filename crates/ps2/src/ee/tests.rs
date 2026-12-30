@@ -330,3 +330,52 @@ fn waits_for_the_rest_of_a_vu0_program() {
         assert_eq!(bus.vu0.apart, 0);
     }
 }
+
+/// The loads `ipu_load` does give what the bus reads, and change nothing
+/// else; it leaves the others.
+#[test]
+fn ipu_registers_loaded_from_compiled_code() {
+    let mut bus = Bus::new(&[]);
+    let mut ee = Ee::new();
+    ee.gpr[4] = u128::from(0xB000_2000_u32 as i32 as i64 as u64);
+    let load = |op: u32, at: u32| op << 26 | 4 << 21 | 5 << 16 | at;
+    let mut quick = [0; 4];
+    // FIFO: empty, then 1 to 3 quadwords, the bit pointer near the end of
+    // the first (BCLR), then FDEC's data.
+    for step in 0..6 {
+        match step {
+            1 => bus.write32(0x1000_2000, 100),
+            2..=4 => bus.write128(0x1000_7010, 0x8123_4567_89AB_CDEF_1122_3344_5566_7788 << step),
+            5 => bus.write32(0x1000_2000, 4 << 28 | 3),
+            _ => {}
+        }
+        for (k, (op, at)) in [(0x37, 0), (0x23, 0x10), (0x23, 0x20), (0x37, 0x30)]
+            .into_iter()
+            .enumerate()
+        {
+            ee.gpr[5] = 0x55 << 64 | 7;
+            let i = load(op, at);
+            let before = (ee.cycles, ee.pc, ee.next_pc);
+            if ee.ipu_load(i, &mut bus) {
+                quick[k] += 1;
+                let got = ee.gpr[5];
+                assert_eq!(before, (ee.cycles, ee.pc, ee.next_pc));
+                ee.gpr[5] = 0x55 << 64 | 7;
+                ee.execute(i, &mut bus);
+                assert_eq!(got, ee.gpr[5], "step {step}, {at:X}");
+            }
+        }
+    }
+    assert_eq!(quick, [6, 6, 6, 3]);
+    // Other widths, registers, addresses and instructions.
+    ee.gpr[4] = u128::from(0xB000_2000_u32 as i32 as i64 as u64);
+    for i in [
+        load(0x23, 0x30),
+        load(0x37, 0x10),
+        load(0x24, 0x10),
+        load(0x2B, 0x10),
+        load(0x23, 0x1010),
+    ] {
+        assert!(!ee.ipu_load(i, &mut bus));
+    }
+}

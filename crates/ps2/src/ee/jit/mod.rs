@@ -1074,6 +1074,10 @@ pub mod helpers {
     /// slice then passes at once, from right after it, as with the
     /// interpreter).
     pub fn exec(ee: &mut Ee, bus: &mut Bus, instr: u32, pc: u32, flags: u32) -> u32 {
+        if ee.ipu_load(instr, bus) {
+            ee.charged = 0;
+            return 0;
+        }
         let left = flags >> LEFT_BIT;
         ee.catch_up(ee.block_left - left);
         let (p, n) = (ee.pc, ee.next_pc);

@@ -886,6 +886,31 @@ impl Ee {
         Some(v)
     }
 
+    /// LW and LD of what `Ipu::peek` answers: whether `i` was one, and is
+    /// done. Movie players look at the IPU's registers tens of thousands of
+    /// times a frame, each a few instructions apart; from compiled code, this
+    /// spares them what other instructions need around them.
+    #[inline]
+    fn ipu_load(&mut self, i: u32, bus: &mut Bus) -> bool {
+        let width = match i >> 26 {
+            0x23 => 4,
+            0x37 => 8,
+            _ => return false,
+        };
+        let va = self.addr((i >> 21) & 31, sext16(i as u16));
+        if va & 0x1FFF_FFC0 != 0x1000_2000 || self.read_watch.is_some() {
+            return false;
+        }
+        let Ok(pa) = self.cop0.translate(va, false) else {
+            return false;
+        };
+        let Some(v) = bus.ipu.peek(pa, width) else {
+            return false;
+        };
+        self.set64((i >> 16) & 31, if width == 4 { sext32(v as u32) } else { v });
+        true
+    }
+
     /// INTC_STAT, read by the instruction at `current_pc`: the same value
     /// twice in a row from there, and the EE is waiting for an interrupt.
     /// INTC_STAT only changes between slices (or by the EE's own stores,
