@@ -1726,11 +1726,26 @@ impl Bus {
                     self.d_stat |= 1 << 14;
                     return;
                 }
+                let tadr = self.reg(base + TADR);
                 let tag = if ch == 8 {
                     self.spr_dest_tag()
                 } else {
                     self.chain_tag(ch)
                 };
+                // VIF1's words in the tag, and its data right behind (nearly
+                // every tag: Colin McRae Rally 2005 has 20,000 a frame).
+                if ch == 1 && chcr & CHCR_TTE != 0 {
+                    let (madr, qwc) = (self.reg(base + MADR), self.qwc(base));
+                    if qwc != 0
+                        && madr == tadr.wrapping_add(16)
+                        && self.vif1_takes_runs()
+                        && self.vif1_in_ram(tadr, qwc + 1).is_some()
+                    {
+                        self.vu1q.vif1_tag(&mut self.vif1);
+                        self.vif1_run(base, qwc, true);
+                        continue;
+                    }
+                }
                 if chcr & CHCR_TTE != 0 && ch <= 1 {
                     // The tag's second half (`Vif::qpos`).
                     if ch == 1 {
@@ -1748,8 +1763,8 @@ impl Bus {
             }
             // VIF1's quadwords in one go (not with a diagnostic watching
             // each one's address).
-            if ch == 1 && !self.vif1.stalled && self.vif1.held.is_empty() && self.vif1.watch.is_none() {
-                self.vif1_run(base, qwc);
+            if ch == 1 && self.vif1_takes_runs() {
+                self.vif1_run(base, qwc, false);
                 continue;
             }
             // The scratchpad's, to or from memory, in a loop of their own
@@ -1927,11 +1942,15 @@ impl Bus {
     /// a quadword. A code's IRQ bit stalling it leaves in its FIFO what the
     /// quadwords one by one would (the rest of the quadword it stopped in,
     /// then whole ones while they fit), the rest still to transfer.
-    fn vif1_run(&mut self, base: u32, qwc: u32) {
+    /// `tagged`: after the tag's second half, just before them (in RAM:
+    /// `vif1_in_ram`).
+    fn vif1_run(&mut self, base: u32, qwc: u32, tagged: bool) {
         let madr = self.reg(base + MADR);
         self.vif1.dma_source = madr;
         // From memory as it is, the usual case (megabytes a frame).
-        let ram = self.vif1_in_ram(madr, qwc).and_then(|at| self.ram.get(at));
+        let ram = self
+            .vif1_in_ram(madr, qwc)
+            .and_then(|at| self.ram.get(at.start - if tagged { 8 } else { 0 }..at.end));
         if let Some(words) = ram.and_then(|b| bytemuck::try_cast_slice(b).ok()) {
             self.vu1q.vif1(&mut self.vif1, &mut self.vu1, words);
             self.regs.insert(base + MADR, madr.wrapping_add(16 * qwc));
@@ -1940,6 +1959,10 @@ impl Bus {
         } else {
             let mut words = std::mem::take(&mut self.vif1_words);
             words.clear();
+            if tagged {
+                let half = self.read64(Self::dma_address(madr) - 8);
+                words.extend([half as u32, (half >> 32) as u32]);
+            }
             let next = self.vif1_words_from(madr, qwc, Some(&mut words));
             self.regs.insert(base + MADR, next);
             self.regs.insert(base + QWC, 0);
@@ -1960,6 +1983,12 @@ impl Bus {
                 self.regs.insert(base + QWC, back);
             }
         }
+    }
+
+    /// Whether VIF1 takes its quadwords in one go (`vif1_run`): not
+    /// stalled, nor with a diagnostic watching each one's address.
+    fn vif1_takes_runs(&self) -> bool {
+        !self.vif1.stalled && self.vif1.held.is_empty() && self.vif1.watch.is_none()
     }
 
     /// Where the `qwc` quadwords from `madr` for VIF1 are in memory, when
@@ -2703,6 +2732,99 @@ mod tests {
         assert_eq!(bus.read32(GIF_STAT) & 0xE00, 0xE00);
         bus.advance(1);
         assert_eq!(bus.read32(GIF_STAT) & 0xE00, 0);
+    }
+
+    /// A chain's tags and their data given to VIF1 in one go do what they do
+    /// a quadword at a time (as with a diagnostic watching), at each stall:
+    /// VIF1, VU1's memory, the GIF, and the channels' registers.
+    #[test]
+    fn tagged_runs_are_quadwords() {
+        const VIF1: u32 = 0x1000_9000;
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut rand = move |n: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % u64::from(n)) as u32
+        };
+        let mut stalls = 0;
+        for round in 0..300 {
+            // VIF codes, their data random; IRQ bits and MSKPATH3s among them.
+            let mut stream = Vec::new();
+            while stream.len() < 300 {
+                let irq = u32::from(rand(12) == 0) << 31;
+                let n = rand(9) + 1;
+                let (code, data) = match rand(8) {
+                    0..=2 => (0, 0),
+                    3 => (0x0600_0000 | rand(2) << 15, 0),
+                    4 => (0x3000_0000, 4),
+                    5 => (0x0100_0000 | (rand(3) + 1) << 8 | (rand(3) + 3), 0),
+                    6 => (0x6C00_0000 | rand(2) << 28 | n << 16 | rand(0x400), 4 * n),
+                    _ => (0x6D00_0000 | n << 16 | rand(0x400), 2 * n),
+                };
+                stream.push(code | irq);
+                stream.extend((0..data).map(|_| rand(u32::MAX)));
+            }
+            // CNT tags, and REF ones whose data is elsewhere; END last.
+            let mut words = stream.into_iter();
+            let mut half = || {
+                let mut w = || u128::from(words.next().unwrap_or(0));
+                w() | w() << 32
+            };
+            let mut writes = Vec::new();
+            let mut tadr = 0x1_0000;
+            for k in 0..30 {
+                let qwc = rand(20);
+                let id = if k == 29 { 7 } else { [1, 1, 1, 3][rand(4) as usize] };
+                let from = if id == 3 { 0x4_0000 + 0x400 * k } else { tadr + 16 };
+                writes.push((tadr, u128::from(qwc | id << 28) | u128::from(from) << 32 | half() << 64));
+                writes.extend((0..qwc).map(|q| (from + 16 * q, half() | half() << 64)));
+                tadr += if id == 1 { 16 * (qwc + 1) } else { 16 };
+            }
+            let [mut one, mut bulk] = [true, false].map(|watched| {
+                let mut bus = Bus::new(&[]);
+                // Out of VU1's memory: it sees nothing.
+                bus.vif1.watch = watched.then_some((0x1_0000, 0x1_0000));
+                // An upload waits on path 3, masked: empty tags.
+                bus.write128(0x1000_5000, 0x0600_8000);
+                for q in 0..20 {
+                    bus.write128(0x1000 + 16 * q, 1 << 15);
+                }
+                bus.write32(GIF_BASE + MADR, 0x1000);
+                bus.write32(GIF_BASE + QWC, 20);
+                bus.write32(GIF_BASE, CHCR_STR);
+                for &(at, q) in &writes {
+                    bus.write128(at, q);
+                }
+                bus.write32(VIF1 + TADR, 0x1_0000);
+                bus.write32(VIF1, CHCR_STR | CHCR_TTE | 1 << 2 | 1);
+                bus
+            });
+            for step in 0..200 {
+                let state = |bus: &mut Bus| {
+                    let regs = [VIF1, GIF_BASE].map(|c| [0, MADR, QWC, TADR].map(|r| bus.reg(c + r)));
+                    let vif = postcard::to_stdvec(&(&bus.vif1, bus.vif1.carried())).expect("to memory");
+                    (
+                        regs,
+                        vif,
+                        postcard::to_stdvec(&bus.gif).expect("to memory"),
+                        bus.vu1.data.clone(),
+                    )
+                };
+                assert!(
+                    state(&mut one) == state(&mut bulk),
+                    "round {round}, step {step}: differs"
+                );
+                if !one.vif1.stalled {
+                    break;
+                }
+                stalls += 1;
+                one.write32(VIF1_FBRST, 8);
+                bulk.write32(VIF1_FBRST, 8);
+            }
+            assert_eq!(one.reg(VIF1) & CHCR_STR, 0, "round {round}: not ended");
+        }
+        assert!(stalls > 1000, "{stalls} stalls");
     }
 
     /// VIF1_CODE is the last VIFcode: here a NOP with its IRQ bit, which

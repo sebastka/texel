@@ -289,6 +289,16 @@ impl Vif {
     pub fn write(&mut self, words: &[u32], vu: &mut impl VuSink) -> usize {
         let mut i = 0;
         while i < words.len() && !self.stalled && !self.path3_released {
+            // NOPs (a list's padding), all at once: the last is the code read.
+            if matches!(self.pending, Pending::None) {
+                let nops = words[i..].iter().take_while(|&&w| w >> 24 == 0).count();
+                if nops > 0 {
+                    i += nops;
+                    self.code = words[i - 1];
+                    self.qpos = ((usize::from(self.qpos) + nops) % 4) as u8;
+                    continue;
+                }
+            }
             // MPG's and DIRECT's data, in one go (DIRECT's in whole
             // quadwords).
             let bulk = self.bulk(&words[i..], vu);

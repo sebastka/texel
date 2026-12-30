@@ -56,6 +56,8 @@ mod op {
     pub const TE: u8 = 12;
     /// `Vu::exact_adds` (bit 0) and `Vu::exact_divider` (bit 1): u8.
     pub const EXACT: u8 = 13;
+    /// Nothing: puts VIF1's words at a multiple of 4 bytes (`Stream::align`).
+    pub const PAD: u8 = 14;
 }
 
 /// Records, what comes back.
@@ -126,6 +128,17 @@ impl Stream {
         self.put(header);
         self.run = Some((tag, key, after, self.buf.len()));
         self.put(&n.to_le_bytes());
+    }
+
+    /// If a run of `tag` starts next, with no header: its elements at a
+    /// multiple of 4 bytes.
+    fn align(&mut self, tag: u8) {
+        if !matches!(self.run, Some((t, ..)) if t == tag) {
+            // The tag and the count go before them.
+            while (self.buf.len() + 5) % 4 != 0 {
+                self.tag(op::PAD);
+            }
+        }
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -263,14 +276,21 @@ fn execute(ops: &[u8], vu: &mut Vu, gif: &mut Gif, gs: &mut Gs, vif: &mut Vif, w
             }
             op::VIF => {
                 let n = r.u32() as usize;
-                words.clear();
-                words.extend(r.bytes(4 * n).as_chunks::<4>().0.iter().map(|w| u32::from_le_bytes(*w)));
+                let bytes = r.bytes(4 * n);
+                // As they are (`Stream::align`), wherever the batch itself
+                // is aligned.
+                let words = bytemuck::try_cast_slice(bytes).unwrap_or_else(|_| {
+                    words.clear();
+                    words.extend(bytes.as_chunks::<4>().0.iter().map(|w| u32::from_le_bytes(*w)));
+                    words
+                });
                 // The EE side's VIF1 stalls (these are the words it took
                 // in one go): not this one.
                 vif.mask_irq = true;
                 vif.write(words, &mut d);
             }
             op::QPOS => vif.qpos = r.u8(),
+            op::PAD => {}
             op::TE => d.vu.t_enabled = r.u8() != 0,
             op::EXACT => {
                 let bits = r.u8();
@@ -308,6 +328,22 @@ fn signal_data(words: &[u32], range: std::ops::Range<usize>) -> bool {
         chunk.iter().fold(false, |any, w| any | (w.wrapping_sub(0x60) <= 2))
             && (0..chunk.len()).any(|k| signal(start + 16 * c + k))
     })
+}
+
+/// Whether a quadword whose third word is one of those in `range` (its
+/// first, then every fourth) writes SIGNAL, FINISH or LABEL.
+fn third_signals(words: &[u32], range: std::ops::Range<usize>) -> bool {
+    let number = |w: u32| w.wrapping_sub(0x60) <= 2;
+    let signal = |k: usize| number(words[k]) && words.get(k + 1).is_none_or(|&w| w == 0);
+    if range.is_empty() {
+        return false;
+    }
+    // Four quadwords at once first: few have such a number.
+    let start = range.start;
+    let (sixteens, _) = words[range.clone()].as_chunks::<16>();
+    sixteens.iter().enumerate().any(|(c, w)| {
+        (number(w[0]) | number(w[4]) | number(w[8]) | number(w[12])) && (0..4).any(|k| signal(start + 16 * c + 4 * k))
+    }) || (start + 16 * sixteens.len()..range.end).step_by(4).any(signal)
 }
 
 /// Passes what an engine recorded to the real GIF and GS, and VU1's state
@@ -1059,6 +1095,7 @@ impl Vu1Queue {
         self.unseen |= took > 0;
         if self.backend.is_some() && took > 0 {
             self.begin();
+            self.ops.align(op::VIF);
             self.ops.elements(op::VIF, 0, 0, 0, &[], took as u32);
             // (Little-endian here as everywhere this runs.)
             self.ops.put(bytemuck::cast_slice(&words[..took]));
@@ -1495,9 +1532,7 @@ impl VuSink for Feed<'_> {
         if !self.q.signal_data {
             self.q.signal_data = match third {
                 // (What follows not there yet: it may be.)
-                Third::At(first) => (first..range.end)
-                    .step_by(4)
-                    .any(|k| matches!(words[k], 0x60..=0x62) && words.get(k + 1).is_none_or(|&w| w == 0)),
+                Third::At(first) => third_signals(words, first..range.end),
                 Third::Any => signal_data(words, range),
             };
         }
@@ -1514,6 +1549,29 @@ mod tests {
 
     fn code(cmd: u32, num: u32, imm: u32) -> u32 {
         (cmd << 24) | (num << 16) | imm
+    }
+
+    #[test]
+    fn third_words_are_scanned_whole() {
+        let mut seed = 5u32;
+        let mut rand = move |n: u32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) % n
+        };
+        let mut found = 0;
+        for _ in 0..20_000 {
+            let words: Vec<u32> = (0..rand(80))
+                .map(|_| if rand(8) == 0 { 0x5F + rand(5) } else { rand(3) / 2 })
+                .collect();
+            let end = rand(words.len() as u32 + 1) as usize;
+            let first = rand(end as u32 + 4) as usize;
+            let plain = (first..end)
+                .step_by(4)
+                .any(|k| matches!(words[k], 0x60..=0x62) && words.get(k + 1).is_none_or(|&w| w == 0));
+            assert_eq!(third_signals(&words, first..end), plain, "{first}..{end} of {words:x?}");
+            found += u32::from(plain);
+        }
+        assert!((1_000..18_000).contains(&found), "{found}");
     }
 
     #[test]

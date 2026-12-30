@@ -252,8 +252,14 @@ impl Default for Slot {
     }
 }
 
-/// Dispatch cache slots (by address bits 2 and up).
-const SLOTS: usize = 1 << 14;
+/// Dispatch cache slots (by address bits 2 and up): for 256 KiB of code.
+/// Blocks that share one put each other out, and go through `Ee::run` each
+/// time (with 64 KiB, 60% of Colin McRae Rally 2005's dispatches did). More
+/// slots, over more pages of memory, cost the games without such blocks.
+const SLOTS: usize = 1 << 16;
+
+/// Places in `Jit::heat` (by the same bits): few are hot.
+const HEATS: usize = 1 << 14;
 
 pub struct Jit {
     backend: Box<dyn Backend>,
@@ -327,7 +333,7 @@ impl Jit {
             backend,
             direct: direct::Direct::default(),
             slots: vec![Slot::default(); SLOTS].into_boxed_slice(),
-            heat: vec![(0, 0); SLOTS].into_boxed_slice(),
+            heat: vec![(0, 0); HEATS].into_boxed_slice(),
             groups: Map::default(),
             spare: Vec::new(),
             group_queue: Vec::new(),
@@ -408,7 +414,7 @@ impl Jit {
         if start >> GROUP_BIT != 0 {
             return false;
         }
-        let heat = &mut self.heat[slot_of(va)];
+        let heat = &mut self.heat[heat_of(va)];
         if heat.0 != va {
             *heat = (va, 0);
         }
@@ -465,7 +471,7 @@ impl Jit {
                 *group = 0;
             }
             clear(&mut self.slots, va);
-            self.heat[slot_of(va)] = (va, 0);
+            self.heat[heat_of(va)] = (va, 0);
         }
         self.spare.push(id);
     }
@@ -588,6 +594,11 @@ impl Jit {
     }
 }
 
+/// The place in `Jit::heat` of the block at `va`.
+fn heat_of(va: u32) -> usize {
+    (va >> 2) as usize & (HEATS - 1)
+}
+
 fn slot_of(va: u32) -> usize {
     (va >> 2) as usize & (SLOTS - 1)
 }
@@ -649,9 +660,11 @@ impl Ee {
                     break;
                 }
                 // After a jump, where a block would start.
-                if self.waits.watching() && left > extra && self.jumped() && self.looked(bus) {
+                if self.waits.watching() && left > extra && self.jumped() {
+                    let found = self.looked(bus);
                     self.stretched(bus, &mut left, &mut over, extra);
-                    if left > extra
+                    if found
+                        && left > extra
                         && let Some(over) = self.hold(bus, left - extra, extra)
                     {
                         return over;
@@ -686,9 +699,13 @@ impl Ee {
                 left = left.min(extra);
                 break;
             }
-            if self.waits.watching() && left > extra && self.jumped() && self.looked(bus) {
+            // (A look may cut the stretch without finding a wait: less is left
+            // all the same.)
+            if self.waits.watching() && left > extra && self.jumped() {
+                let found = self.looked(bus);
                 self.stretched(bus, &mut left, &mut over, extra);
-                if left > extra
+                if found
+                    && left > extra
                     && let Some(over) = self.hold(bus, left - extra, extra)
                 {
                     self.jit = Some(jit);
