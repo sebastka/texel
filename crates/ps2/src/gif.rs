@@ -120,6 +120,14 @@ impl Gif {
 
     /// Quadwords on a path, as bytes (from VU1's engine).
     pub(crate) fn write_bytes(&mut self, path: usize, bytes: &[u8], gs: &mut Gs) {
+        if self.forward.is_none()
+            && let Some(c) = self.capture.as_mut()
+        {
+            // Recorded: in one go too.
+            c.path_bytes(path, bytes);
+            self.skip_bytes(path, bytes);
+            return;
+        }
         let Some(f) = self.forward.as_mut() else {
             let qwords = bytes.as_chunks::<16>().0;
             if gs.dump.is_some() {
@@ -131,11 +139,11 @@ impl Gif {
             }
             let mut k = 0;
             while k < qwords.len() {
-                // PACKED data, not recorded: the packet's quadwords in this
+                // PACKED data: the packet's quadwords in this
                 // run in one loop, as `write` takes them (megabytes a
                 // frame from VU1, in the GS's worker).
                 let p = self.paths[path];
-                if p.nloop != 0 && p.format == 0 && self.capture.is_none() {
+                if p.nloop != 0 && p.format == 0 {
                     let n = ((p.nloop * p.nreg - p.index) as usize).min(qwords.len() - k);
                     self.path = path;
                     self.qwords[path] += n as u64;
@@ -157,9 +165,9 @@ impl Gif {
                     k += n;
                     continue;
                 }
-                // IMAGE data, not recorded: the packet's in this run, as
+                // IMAGE data: the packet's in this run, as
                 // `write` takes them.
-                if p.nloop != 0 && p.format >= 2 && self.capture.is_none() {
+                if p.nloop != 0 && p.format >= 2 {
                     let n = (p.nloop as usize).min(qwords.len() - k);
                     self.path = path;
                     self.qwords[path] += n as u64;
@@ -175,7 +183,6 @@ impl Gif {
                     && p.nreg == 4
                     && p.regs & 0xFFFF == 0x5353
                     && p.index == 0
-                    && self.capture.is_none()
                     && !gs.watched()
                 {
                     let n = (2 * p.nloop as usize).min(qwords.len() - k);
@@ -398,6 +405,32 @@ impl Gif {
                 }
             }
             _ => p.nloop -= 1,
+        }
+    }
+
+    /// `skip` for all of `bytes`' quadwords, on a path (counted as `write`
+    /// counts them).
+    fn skip_bytes(&mut self, path: usize, bytes: &[u8]) {
+        let qwords = bytes.as_chunks::<16>().0;
+        self.path = path;
+        self.qwords[path] += qwords.len() as u64;
+        let p = &mut self.paths[path];
+        let mut k = 0;
+        while k < qwords.len() {
+            let left = qwords.len() - k;
+            // What is left of the packet, passed whole.
+            if p.nloop != 0 && p.format == 0 {
+                let n = ((p.nloop * p.nreg - p.index) as usize).min(left);
+                Self::advance_by(p, n as u32);
+                k += n;
+            } else if p.nloop != 0 && p.format >= 2 {
+                let n = (p.nloop as usize).min(left);
+                p.nloop -= n as u32;
+                k += n;
+            } else {
+                Self::skip(p, u128::from_le_bytes(qwords[k]));
+                k += 1;
+            }
         }
     }
 
@@ -804,6 +837,53 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// Recording in runs (DIRECT's data) records the same, and leaves the
+    /// packets the same, as a quadword at a time: packets of every kind, cut
+    /// anywhere.
+    #[test]
+    fn recorded_runs_are_quadwords() {
+        let mut seed = 0x1234_5678_9ABC_DEF1u64;
+        let mut rand = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        for _ in 0..500 {
+            let mut bytes = Vec::new();
+            for _ in 0..1 + rand(8) {
+                let (nloop, format, nreg) = (rand(7), rand(4), rand(16));
+                let nregs = if nreg == 0 { 16 } else { nreg };
+                bytes.extend((nloop | rand(2) << 15 | format << 58 | nreg << 60).to_le_bytes());
+                bytes.extend(rand(u64::MAX).to_le_bytes());
+                let n = match format {
+                    0 => nloop * nregs,
+                    1 => (nloop * nregs).div_ceil(2),
+                    _ => nloop,
+                };
+                bytes.extend((0..2 * n).flat_map(|_| rand(u64::MAX).to_le_bytes()));
+            }
+            let recording = || Gif {
+                capture: Some(crate::vu1q::Stream::default()),
+                ..Gif::default()
+            };
+            let (mut one, mut runs, mut gs) = (recording(), recording(), Gs::default());
+            for q in bytes.as_chunks::<16>().0 {
+                one.write(1, u128::from_le_bytes(*q), &mut gs);
+            }
+            let mut rest = &bytes[..];
+            while !rest.is_empty() {
+                let (now, later) = rest.split_at((16 * (1 + rand(20) as usize)).min(rest.len()));
+                runs.write_bytes(1, now, &mut gs);
+                rest = later;
+            }
+            let records = |g: &mut Gif| g.capture.as_mut().expect("recording").take();
+            assert!(records(&mut one) == records(&mut runs));
+            let state = |g: &Gif| postcard::to_stdvec(g).expect("to memory");
+            assert!(state(&one) == state(&runs));
         }
     }
 

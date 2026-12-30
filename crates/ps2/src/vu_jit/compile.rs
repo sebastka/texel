@@ -2373,16 +2373,18 @@ impl Emitter {
                         self.shuffle([2, 3, 2, 3]);
                     }
                     self.simd(simd::F64X2_CONVERT_LOW_I32X4_S);
-                    let bits = (1.0 / scale).to_bits();
-                    self.v128_const([bits as i32, (bits >> 32) as i32, bits as i32, (bits >> 32) as i32]);
-                    self.simd(simd::F64X2_MUL);
+                    if bc != 0 {
+                        let bits = (1.0 / scale).to_bits();
+                        self.v128_const([bits as i32, (bits >> 32) as i32, bits as i32, (bits >> 32) as i32]);
+                        self.simd(simd::F64X2_MUL);
+                    }
                     self.rz_demote();
                     if half == 0 {
                         self.code.local_set(VX);
                     }
                 }
+                // Zeros, or from 2^-15 to 2^31: nothing to sanitize.
                 self.halves_joined();
-                self.sanitize();
                 self.code.local_set(VUP);
                 return Some((Some(ft), mask, false));
             }

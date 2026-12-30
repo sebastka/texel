@@ -2523,3 +2523,14 @@ Colin McRae Rally 2005 ran at 39.5 frames a second in Firefox, held back by the 
 - **Exactly the same console.** Ten games, 500 frames each: the whole machine's state is the same every second. A new test runs each FPU instruction compiled and interpreted on 300,000 sets of operands, made of the edges: it found a mistake in the first version, for numbers 2^25 apart.
 - **Measured**, frames per second uncapped, Firefox: Colin McRae 39.5 → 44.5, SSX 39.6 → 42.5, Tony Hawk's Pro Skater 4 66 → 69.5, Kya 54 → 56, Jak II 54.6 → 56.8, five others +1 to 3%. Chromium: Colin McRae 52.7 → 56.8, Kya 59.5 → 62.4, SSX 44.3 → 45.6, the others 0 to 3%. Compiled natively as in the desktop app, without drawing: +4 to 28%.
 - **Tried and dropped**: having Firefox optimise single blocks early (it made Kya 10% slower), grouping blocks sooner, a dispatch cache four times larger (30% fewer returns to the emulator, no gain).
+
+## D281. VU1's thread moves its data in bulk: DIRECT whole, masked UNPACKs a vector at a time
+
+SSX's EE waits for nearly all of VU1's work each frame (7 of its 8 ms), so what VU1 saves there the frame gains. A profile of VU1's worker showed that a third of its time or more was not VU programs.
+
+- **DIRECT's data** (path 2) was recorded for the GS a quadword at a time, each with its place in its packet worked out: 11% of VU1's time in SSX. It is copied in one go now, following only the packets' tags (`Gif::skip_bytes`), as an XGKICK's data already was.
+- **Masked UNPACKs** read each element, and wrote each vector through the mask, with their own checks: some 80 instructions a vector. A vector is read at once now, its sign extended without a branch, and written straight into VU memory, as unmasked ones were (`unpack_masked`, `Input`). The other way there was is gone, which makes the website's module 300 KB smaller.
+- **ITOF's results are not sanitized**: they are zeros, or from 2^-15 to 2^31.
+- **Exactly the same console.** Ten games, 500 frames each: the machine's state is the same every second, and so are the GS's pictures in Chromium. 80,000 random VU programs end the same compiled and interpreted. A new test records random packets in runs and a quadword at a time.
+- **Measured**, VU1's time a frame in Firefox: SSX 8.0 → 7.0 ms, Colin McRae Rally 2005 18.1 → 16.1, Jak II 16.0 → 14.3, Kya 10.9 → 9.6, Need for Speed Underground 2 9.1 → 8.0. Frames per second change only where VU1 is waited for: SSX 42.6 → 43.7 in Firefox and 46.2 → 48.0 in Chromium, Jak II 56.8 → 57.9 and 62.2 → 66.1.
+- **Looked at, and left**: VU programs' float arithmetic (DEFERRED).

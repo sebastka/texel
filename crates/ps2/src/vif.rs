@@ -34,10 +34,6 @@ pub trait VuSink {
     fn write_vec(&mut self, qaddr: u32, v: [u32; 4]) {
         self.write_lanes(qaddr, v.map(Some));
     }
-    /// The bits of data quadword `qaddr` (wrapped) that `mask` has.
-    fn write_bits(&mut self, qaddr: u32, v: [u32; 4], mask: [u32; 4]) {
-        self.write_lanes(qaddr, std::array::from_fn(|k| (mask[k] != 0).then_some(v[k])));
-    }
     /// Data memory itself, when the sink writes it at once (UNPACK's usual
     /// vectors then go straight there).
     fn data(&mut self) -> Option<&mut [u8]> {
@@ -99,12 +95,6 @@ impl VuSink for Direct<'_> {
         Some(&mut self.vu.data)
     }
 
-    fn write_bits(&mut self, qaddr: u32, v: [u32; 4], mask: [u32; 4]) {
-        let old = self.vu.read_q(qaddr);
-        self.vu
-            .write_vec(qaddr, std::array::from_fn(|k| (old[k] & !mask[k]) | (v[k] & mask[k])));
-    }
-
     fn write_micro(&mut self, at: u32, word: u32) {
         let at = at as usize & (self.vu.micro.len() - 1);
         self.vu.micro[at..at + 4].copy_from_slice(&word.to_le_bytes());
@@ -135,6 +125,10 @@ impl VuSink for Direct<'_> {
 
     fn direct(&mut self, q: u128) {
         self.gif.write(1, q, self.gs);
+    }
+
+    fn direct_run(&mut self, words: &[u32]) {
+        self.gif.write_bytes(1, bytemuck::cast_slice(words), self.gs);
     }
 }
 
@@ -796,10 +790,10 @@ impl Vif {
         let mode_ok = self.mode <= 1 || self.mode == 2 && !masked && (vu.data().is_some() || !vu.values());
         if self.wl <= self.cl && mode_ok && self.watch.is_none() {
             at = match elements {
-                1 => self.unpack_fast::<1, BITS>(words, signed, size, get, vu),
-                2 => self.unpack_fast::<2, BITS>(words, signed, size, get, vu),
-                3 => self.unpack_fast::<3, BITS>(words, signed, size, get, vu),
-                _ => self.unpack_fast::<4, BITS>(words, signed, size, get, vu),
+                1 => self.unpack_fast::<1, BITS>(words, signed, size, vu),
+                2 => self.unpack_fast::<2, BITS>(words, signed, size, vu),
+                3 => self.unpack_fast::<3, BITS>(words, signed, size, vu),
+                _ => self.unpack_fast::<4, BITS>(words, signed, size, vu),
             };
         }
         while self.vectors_left() > 0 {
@@ -838,7 +832,6 @@ impl Vif {
         words: &[u32],
         signed: bool,
         size: usize,
-        get: impl Fn(usize, usize) -> u32,
         vu: &mut impl VuSink,
     ) -> usize {
         let total = words.len() * 4;
@@ -851,32 +844,34 @@ impl Vif {
         let mut scratch = [0u8; 16];
         let row_only = self.mode == 2 && !vu.values();
         let data = if row_only { Some(&mut scratch[..]) } else { vu.data() };
-        if !masked && let Some(data) = data {
-            let place = (self.written % wl, self.addr + self.written / wl * self.cl, wl, self.cl);
-            // V3's w: where the data starts in its quadword, and whether
-            // the last vector's must not be read ahead (`v3_waits`).
-            let v3 = (
-                usize::from(self.qpos) * 4,
-                self.vectors_left() as usize,
-                self.stall_next,
-            );
-            let k = unpack_plain::<N, BITS>(words, n, signed, (self.mode, &mut self.row), data, place, v3);
-            self.written += k as u32;
-            if let Pending::Unpack(left) = self.pending {
-                self.pending = Pending::Unpack(left - k as u32);
-            }
-            return k * size;
+        let Some(data) = data else {
+            return 0;
+        };
+        let place = (self.written % wl, self.addr + self.written / wl * self.cl, wl, self.cl);
+        // V3's w: where the data starts in its quadword, and whether
+        // the last vector's must not be read ahead (`v3_waits`).
+        let v3 = (
+            usize::from(self.qpos) * 4,
+            self.vectors_left() as usize,
+            self.stall_next,
+        );
+        let k = if masked {
+            unpack_masked::<N, BITS>(words, n, signed, (add, &self.mask_rows()), data, place, v3)
+        } else {
+            unpack_plain::<N, BITS>(words, n, signed, (self.mode, &mut self.row), data, place, v3)
+        };
+        self.written += k as u32;
+        if let Pending::Unpack(left) = self.pending {
+            self.pending = Pending::Unpack(left - k as u32);
         }
-        // By row of the mask (a cycle's vectors, the fourth on alike): the
-        // bits from the data, those written, and the others' values.
-        let rows: [[[u32; 4]; 3]; 4] = std::array::from_fn(|row| {
-            let m = |k: usize| {
-                if masked {
-                    (self.mask >> (row * 8 + 2 * k)) & 3
-                } else {
-                    0
-                }
-            };
+        k * size
+    }
+
+    /// By row of the mask (a cycle's vectors, the fourth on alike): the bits
+    /// from the data, those written, and the others' values.
+    fn mask_rows(&self) -> [[[u32; 4]; 3]; 4] {
+        std::array::from_fn(|row| {
+            let m = |k: usize| (self.mask >> (row * 8 + 2 * k)) & 3;
             [
                 std::array::from_fn(|k| if m(k) == 0 { u32::MAX } else { 0 }),
                 std::array::from_fn(|k| if m(k) == 3 { 0 } else { u32::MAX }),
@@ -886,52 +881,7 @@ impl Vif {
                     _ => 0,
                 }),
             ]
-        });
-        let (mut cycle, mut base) = (self.written % wl, self.addr + self.written / wl * self.cl);
-        let mut at = 0;
-        for k in 0..n {
-            let w = if N == 3 {
-                // As in `unpack_run`.
-                let end = at + size;
-                if (usize::from(self.qpos) * 4 + end).is_multiple_of(16) {
-                    0
-                } else if end + size / 3 <= total && (k + 1 < self.vectors_left() as usize || !self.stall_next) {
-                    get(at, 3)
-                } else {
-                    break;
-                }
-            } else {
-                0
-            };
-            let v: [u32; 4] = match N {
-                1 => [get(at, 0); 4],
-                2 => {
-                    let (x, y) = (get(at, 0), get(at, 1));
-                    [x, y, x, y]
-                }
-                3 => [get(at, 0), get(at, 1), get(at, 2), w],
-                _ => [get(at, 0), get(at, 1), get(at, 2), get(at, 3)],
-            };
-            let v: [u32; 4] = std::array::from_fn(|k| v[k].wrapping_add(add[k]));
-            if masked {
-                let [data, written, fixed] = rows[cycle.min(3) as usize];
-                let v = std::array::from_fn(|k| (v[k] & data[k]) | fixed[k]);
-                vu.write_bits(base + cycle, v, written);
-            } else {
-                vu.write_vec(base + cycle, v);
-            }
-            self.written += 1;
-            at += size;
-            cycle += 1;
-            if cycle == wl {
-                cycle = 0;
-                base += self.cl;
-            }
-        }
-        if let Pending::Unpack(left) = self.pending {
-            self.pending = Pending::Unpack(left - (at / size) as u32);
-        }
-        at
+        })
     }
 
     /// `unpack_words`' vectors, counted, not read: of `total` bytes, those
@@ -1086,45 +1036,12 @@ fn unpack_mode<const N: usize, const BITS: u32, const MODE: u32>(
     (qbyte, left, stall_next): (usize, usize, bool),
 ) -> usize {
     let size = N * BITS as usize / 8;
-    let total = words.len() * 4;
     let qmask = data.len() / 16 - 1;
-    // The element at byte `b` of the input (16-bit ones at even bytes, so
-    // within a word).
-    let el = |b: usize| -> u32 {
-        let w = words[b / 4];
-        match BITS {
-            32 => w,
-            16 => {
-                let v = (w >> (8 * (b % 4))) as u16;
-                if signed { v as i16 as i32 as u32 } else { u32::from(v) }
-            }
-            _ => {
-                let v = (w >> (8 * (b % 4))) as u8;
-                if signed { v as i8 as i32 as u32 } else { u32::from(v) }
-            }
-        }
-    };
-    let step = BITS as usize / 8;
+    let input = Input::<BITS>::new(words, signed);
     let mut at = 0;
     for k in 0..n {
-        let v: [u32; 4] = match N {
-            1 => [el(at); 4],
-            2 => {
-                let (x, y) = (el(at), el(at + step));
-                [x, y, x, y]
-            }
-            3 => {
-                let end = at + size;
-                let w = if (qbyte + end).is_multiple_of(16) {
-                    0
-                } else if end + size / 3 <= total && (k + 1 < left || !stall_next) {
-                    el(at + 3 * step)
-                } else {
-                    return k;
-                };
-                [el(at), el(at + step), el(at + 2 * step), w]
-            }
-            _ => [el(at), el(at + step), el(at + 2 * step), el(at + 3 * step)],
+        let Some(v) = input.vector::<N>(at, (qbyte, k + 1 < left || !stall_next)) else {
+            return k;
         };
         let q = ((base + cycle) as usize & qmask) * 16;
         let out: &mut [u8; 16] = (&mut data[q..q + 16]).try_into().expect("a quadword");
@@ -1147,6 +1064,107 @@ fn unpack_mode<const N: usize, const BITS: u32, const MODE: u32>(
         }
     }
     n
+}
+
+/// `unpack_mode` with a mask, the row added or not (MODE 0 or 1). `rows`: by
+/// row of the mask, the bits the input gives, those written, and the values
+/// of the others (`unpack_fast`).
+#[inline(never)]
+fn unpack_masked<const N: usize, const BITS: u32>(
+    words: &[u32],
+    n: usize,
+    signed: bool,
+    (add, rows): ([u32; 4], &[[[u32; 4]; 3]; 4]),
+    data: &mut [u8],
+    (mut cycle, mut base, wl, cl): (u32, u32, u32, u32),
+    (qbyte, left, stall_next): (usize, usize, bool),
+) -> usize {
+    let size = N * BITS as usize / 8;
+    let qmask = data.len() / 16 - 1;
+    let input = Input::<BITS>::new(words, signed);
+    let mut at = 0;
+    for k in 0..n {
+        let Some(v) = input.vector::<N>(at, (qbyte, k + 1 < left || !stall_next)) else {
+            return k;
+        };
+        let [given, written, fixed] = &rows[cycle.min(3) as usize];
+        let q = ((base + cycle) as usize & qmask) * 16;
+        let out: &mut [u8; 16] = (&mut data[q..q + 16]).try_into().expect("a quadword");
+        let old: [u32; 4] =
+            std::array::from_fn(|j| u32::from_le_bytes([out[4 * j], out[4 * j + 1], out[4 * j + 2], out[4 * j + 3]]));
+        let new: [u32; 4] = std::array::from_fn(|j| {
+            (old[j] & !written[j]) | (((v[j].wrapping_add(add[j]) & given[j]) | fixed[j]) & written[j])
+        });
+        for j in 0..4 {
+            out[4 * j..4 * j + 4].copy_from_slice(&new[j].to_le_bytes());
+        }
+        at += size;
+        cycle += 1;
+        if cycle == wl {
+            cycle = 0;
+            base += cl;
+        }
+    }
+    n
+}
+
+/// UNPACK's input, of `BITS`-bit elements, a vector read at a time.
+struct Input<'a, const BITS: u32> {
+    bytes: &'a [u8],
+    /// The elements' sign bit, or 0 for unsigned ones: `(x ^ s) - s` extends
+    /// it, whichever.
+    sign: u32,
+}
+
+impl<'a, const BITS: u32> Input<'a, BITS> {
+    #[inline(always)]
+    fn new(words: &'a [u32], signed: bool) -> Self {
+        Self {
+            bytes: bytemuck::cast_slice(words),
+            sign: if signed && BITS < 32 { 1 << (BITS - 1) } else { 0 },
+        }
+    }
+
+    /// `N` elements from byte `at` on (inside, by the caller).
+    #[inline(always)]
+    fn elements<const M: usize>(&self, at: usize) -> [u32; M] {
+        let step = BITS as usize / 8;
+        let b = &self.bytes[at..at + M * step];
+        let v: [u32; M] = std::array::from_fn(|k| match BITS {
+            32 => u32::from_le_bytes([b[4 * k], b[4 * k + 1], b[4 * k + 2], b[4 * k + 3]]),
+            16 => u32::from(u16::from_le_bytes([b[2 * k], b[2 * k + 1]])),
+            _ => u32::from(b[k]),
+        });
+        v.map(|x| (x ^ self.sign).wrapping_sub(self.sign))
+    }
+
+    /// The vector at byte `at`, its lanes as UNPACK fills them. V3's w is
+    /// the next element, or 0 where the vector ends its quadword of input
+    /// (`qbyte`: the input's place in its own); None when it is not here, or
+    /// must not be read ahead (not `ahead`).
+    #[inline(always)]
+    fn vector<const N: usize>(&self, at: usize, (qbyte, ahead): (usize, bool)) -> Option<[u32; 4]> {
+        let step = BITS as usize / 8;
+        Some(match N {
+            1 => [self.elements::<1>(at)[0]; 4],
+            2 => {
+                let [x, y] = self.elements(at);
+                [x, y, x, y]
+            }
+            3 => {
+                let end = at + 3 * step;
+                if (qbyte + end).is_multiple_of(16) {
+                    let [x, y, z] = self.elements(at);
+                    [x, y, z, 0]
+                } else if end + step <= self.bytes.len() && ahead {
+                    self.elements(at)
+                } else {
+                    return None;
+                }
+            }
+            _ => self.elements(at),
+        })
+    }
 }
 
 #[cfg(test)]
