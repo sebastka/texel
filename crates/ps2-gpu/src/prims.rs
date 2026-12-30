@@ -100,6 +100,17 @@ impl Pages {
         self.0.iter().zip(&o.0).any(|(a, b)| a & b != 0)
     }
 
+    /// Those a transfer writes, `size` pixels at `at` (all, when it wraps
+    /// around at 2048).
+    pub fn transfer(&mut self, psm: u32, block: u32, width: u32, at: [u32; 2], size: [u32; 2]) {
+        let end = [at[0] + size[0], at[1] + size[1]];
+        if end[0] > 2048 || end[1] > 2048 {
+            self.0 = [u64::MAX; 8];
+        } else if size[0] > 0 && size[1] > 0 {
+            self.add_area(psm, block, width, [at[0], at[1], end[0], end[1]]);
+        }
+    }
+
     /// Those of the pixels from (`x0`, `y0`) to (`x1`, `y1`), end excluded,
     /// of a buffer in format `psm` at `block` (of 64 words), `width` wide (in
     /// 64 pixels).

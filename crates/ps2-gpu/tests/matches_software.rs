@@ -161,6 +161,105 @@ fn paletted_texture() {
     check(gs);
 }
 
+/// Four CLUTs at pages 8 to 11, and a texture of every index at page 12.
+fn four_cluts() -> Gs {
+    let mut gs = gs();
+    for k in 0..4 {
+        upload(&mut gs, 256 + 32 * k, psm::CT32, 16, 16, &palette(k));
+    }
+    let indices: Vec<u64> = (0..32u64)
+        .map(|i| u64::from_le_bytes(std::array::from_fn(|k| (8 * i) as u8 + k as u8)))
+        .collect();
+    upload(&mut gs, 384, psm::T8, 16, 16, &indices);
+    gs
+}
+
+fn palette(k: u64) -> Vec<u64> {
+    (0..128u64)
+        .map(|i| 0x8000_0000_8000_0000 | ((i * 0x0002_0304 + k * 0x11_0000) << 32) | (i * 0x0003_0102 + k * 0x1100))
+        .collect()
+}
+
+/// That texture as the sprite `n` of 8×8 (there is room for 64), with the
+/// CLUT at page 8 + `k`: all its entries loaded, or 16 to `csa`.
+fn clut_sprite(gs: &mut Gs, n: u32, k: u64, csa: Option<u64>) {
+    let format = |f: u32| u64::from(f) << 20;
+    let common = 384 | (1 << 14) | (4 << 26) | (4 << 30) | (1 << 34) | (1 << 35) | ((256 + 32 * k) << 37);
+    if let Some(csa) = csa {
+        gs.write_reg(reg::TEX0_1, common | format(psm::T4) | (csa << 56) | (1 << 61));
+    }
+    gs.write_reg(reg::TEX0_1, common | format(psm::T8) | (u64::from(csa.is_none()) << 61));
+    let (x, y) = (n % 8 * 8, n / 8 * 8);
+    gs.write_reg(reg::PRIM, 6 | (1 << 4) | (1 << 8));
+    gs.write_reg(reg::UV, uv(0, 0));
+    gs.write_reg(reg::XYZ2, xyz(x, y));
+    gs.write_reg(reg::UV, uv(16, 16));
+    gs.write_reg(reg::XYZ2, xyz(x + 8, y + 8));
+}
+
+/// CLUTs loaded again and again, as a game going back and forth between
+/// textures does: the GPU loads one again only when its memory changed (by a
+/// transfer, a draw or a copy), or, of 16 entries, when the others may have.
+#[test]
+fn cluts_loaded_again() {
+    let mut gs = four_cluts();
+    let mut places = 0..64;
+    let mut sprite = |gs: &mut Gs, k, csa| clut_sprite(gs, places.next().expect("room"), k, csa);
+    // Back and forth.
+    for k in [0, 1, 0, 1, 2, 0, 1] {
+        sprite(&mut gs, k, None);
+    }
+    // A transfer over the first one.
+    upload(&mut gs, 256, psm::CT32, 16, 16, &palette(5));
+    sprite(&mut gs, 0, None);
+    sprite(&mut gs, 1, None);
+    // A draw over the second: a frame there, then back.
+    gs.write_reg(reg::FRAME_1, 9 | (1 << 16));
+    gs.write_reg(reg::PRIM, 6);
+    gs.write_reg(reg::RGBAQ, 0x8012_3456);
+    gs.write_reg(reg::XYZ2, xyz(2, 2));
+    gs.write_reg(reg::XYZ2, xyz(12, 9));
+    gs.write_reg(reg::FRAME_1, 1 << 16);
+    sprite(&mut gs, 1, None);
+    sprite(&mut gs, 0, None);
+    // The second copied over the third.
+    gs.write_reg(reg::BITBLTBUF, 288 | (1 << 16) | (320 << 32) | (1 << 48));
+    gs.write_reg(reg::TRXPOS, 0);
+    gs.write_reg(reg::TRXREG, 16 | (16 << 32));
+    gs.write_reg(reg::TRXDIR, 2);
+    sprite(&mut gs, 2, None);
+    // Sixteen entries at a time, on this one or that; the same onto the
+    // same, and onto another.
+    for (k, csa) in [(3, 1), (3, 2), (3, 1), (0, 1), (3, 1), (0, 5)] {
+        sprite(&mut gs, k, Some(csa));
+    }
+    sprite(&mut gs, 1, None);
+    sprite(&mut gs, 3, Some(1));
+    sprite(&mut gs, 2, None);
+    sprite(&mut gs, 3, Some(1));
+    check(gs);
+}
+
+/// One CLUT kept in use while more than there are slots are loaded, within
+/// the same batches.
+#[test]
+fn a_clut_among_many() {
+    let mut gs = four_cluts();
+    // (Its slot in the middle of a batch's: a batch's loads are a quarter
+    // of the slots.)
+    for k in 0..100 {
+        clut_sprite(&mut gs, 63, 1 + k % 3, Some(k));
+    }
+    for turn in 0..32u32 {
+        clut_sprite(&mut gs, turn, 0, None);
+        // (Each from the one before: all different.)
+        for k in 0..50 {
+            clut_sprite(&mut gs, 32 + turn, 1 + k % 3, Some(u64::from(turn) + k));
+        }
+    }
+    check(gs);
+}
+
 #[test]
 fn local_to_local_copy() {
     let mut gs = gs();

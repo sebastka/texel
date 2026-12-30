@@ -73,6 +73,7 @@ pub struct GpuGs {
     snap: wgpu::Buffer,
     /// The CLUT slot draws use now.
     clut_slot: u32,
+    loaded: Loaded,
     /// Batches and primitives submitted, for diagnostics.
     pub batches: u64,
     pub primitives: u64,
@@ -113,14 +114,28 @@ pub struct GpuGs {
 #[derive(Default)]
 struct Open {
     batch: Batch,
-    /// The registers of the last draws, the CLUT slot they were drawn with,
-    /// and what they come to.
-    context: Option<(DrawRegs, u32, prims::Context)>,
-    /// PRIM of the last register set stored, when it is the context's.
-    last_prim: Option<u32>,
+    /// The registers of the last draws, a few of them: games go back and
+    /// forth between textures. Replaced in turn.
+    known: Vec<Known>,
+    turn: usize,
     /// Words of `GpuGs::bodies` used.
     bodies: usize,
 }
+
+/// Registers draws had, with the CLUT slot they were drawn with, and what
+/// they come to.
+struct Known {
+    regs: DrawRegs,
+    clut: u32,
+    context: prims::Context,
+    /// PRIM of their register set stored last, and which it is of the list's.
+    stored: Option<(u32, u32)>,
+    /// Where the batch numbered so has draws of theirs.
+    seen: (u64, Seen),
+}
+
+/// How many are kept.
+const KNOWN: usize = 8;
 
 /// Buffers to write through, mapped again once the GPU has read them: in
 /// Firefox, `write_buffer` took a fifth of the GS worker's time.
@@ -302,6 +317,7 @@ impl GpuGs {
             device,
             queue,
             clut_slot: 0,
+            loaded: Loaded::default(),
             batches: 0,
             primitives: 0,
             ended: [0; 4],
@@ -341,12 +357,14 @@ impl GpuGs {
         let mut bodies = std::mem::take(&mut self.bodies);
         let Open {
             mut batch,
-            mut context,
-            mut last_prim,
+            mut known,
+            mut turn,
             bodies: mut used,
         } = std::mem::take(&mut self.open);
-        // The register set the context was looked up for, in this piece.
+        // The register set last looked up in this piece, and where it is of
+        // those known.
         let mut current: Option<(u32, u32)> = None;
+        let mut now = 0;
         for command in commands {
             match command {
                 Command::Draw { kind, regs, vertices } => {
@@ -355,17 +373,35 @@ impl GpuGs {
                         let Some(set) = draw_sets.get(*regs as usize) else {
                             continue;
                         };
-                        if context
-                            .as_ref()
-                            .is_none_or(|(r, clut, _)| r != set || *clut != self.clut_slot)
-                        {
-                            context = Some((*set, self.clut_slot, prims::Context::new(set, self.clut_slot)));
-                            last_prim = None;
-                            batch.seen.clear();
-                        }
+                        let clut = self.clut_slot;
+                        now = known
+                            .iter()
+                            .position(|k| k.clut == clut && k.regs == *set)
+                            .unwrap_or_else(|| {
+                                let new = Known {
+                                    regs: *set,
+                                    clut,
+                                    context: prims::Context::new(set, clut),
+                                    stored: None,
+                                    seen: (batch.number, Seen::default()),
+                                };
+                                if known.len() < KNOWN {
+                                    known.push(new);
+                                    return known.len() - 1;
+                                }
+                                turn = (turn + 1) % KNOWN;
+                                known[turn] = new;
+                                turn
+                            });
                         current = Some((*regs, self.clut_slot));
                     }
-                    let Some((_, _, c)) = &context else { continue };
+                    let Known {
+                        context: c,
+                        stored,
+                        seen: (seen_in, seen),
+                        ..
+                    } = &mut known[now];
+                    let c = &*c;
                     // The record's body straight into the list, which counts
                     // it only when something is covered.
                     if bodies.len() < used + BODY_WORDS {
@@ -381,8 +417,9 @@ impl GpuGs {
                     // Where the batch has the same registers' draws already,
                     // it can do nothing they did not: only counted.
                     if batch.count < BATCH
-                        && batch.seen.has(&shape.bbox)
-                        && match batch.seen.reads {
+                        && *seen_in == batch.number
+                        && seen.has(&shape.bbox)
+                        && match seen.reads {
                             Reads::Apart => true,
                             Reads::Itself(r) => prims::harmless(c, &shape) == Some(r),
                         }
@@ -419,21 +456,26 @@ impl GpuGs {
                                 Some(Reads::Apart)
                             };
                             if let Some(reads) = reads {
-                                batch.seen.add(&p.bbox, reads);
+                                if *seen_in != batch.number {
+                                    *seen = Seen::default();
+                                    *seen_in = batch.number;
+                                }
+                                seen.add(&p.bbox, reads);
                             }
                         }
                     }
                     // Register sets after the primitives, each stored once
-                    // while consecutive primitives share it (compared only
-                    // when the context or PRIM changed); its index above the
+                    // while its registers are known; its index above the
                     // kind's two bits.
-                    if last_prim != Some(prim) {
-                        let set = c.set(prim);
-                        if sets.len() < REG_WORDS || sets[sets.len() - REG_WORDS..] != set {
-                            sets.extend_from_slice(&set);
+                    let set = match *stored {
+                        Some((p, at)) if p == prim => at,
+                        _ => {
+                            let at = (sets.len() / REG_WORDS) as u32;
+                            sets.extend_from_slice(&c.set(prim));
+                            *stored = Some((prim, at));
+                            at
                         }
-                        last_prim = Some(prim);
-                    }
+                    };
                     // A strip's triangle starts with the last two vertices of
                     // the one before: only the third is added then.
                     // (Word by word, and a copy of one size: browsers do the
@@ -451,7 +493,7 @@ impl GpuGs {
                         bodies[used..used + prims::CORNER_WORDS].copy_from_slice(&third);
                         (at, end) = (used - shared, end - shared);
                     }
-                    prims.extend_from_slice(&shape.head((sets.len() / REG_WORDS - 1) as u32, at as u32));
+                    prims.extend_from_slice(&shape.head(set, at as u32));
                     used = end;
                     self.primitives += 1;
                 }
@@ -467,6 +509,11 @@ impl GpuGs {
                     data: pixels,
                 } => {
                     batch.flush(&mut dispatches, &mut data, &mut self.batches);
+                    let row = (*w).max(1);
+                    let (top, last) = (first / row, (first + count.saturating_sub(1)) / row);
+                    batch
+                        .written
+                        .transfer(*psm, *bp, *bw, [*x, *y + top], [row, last - top + 1]);
                     let offset = data.len() as u32;
                     data.extend_from_slice(pixels);
                     let count = *count;
@@ -496,6 +543,7 @@ impl GpuGs {
                     h,
                 } => {
                     batch.flush(&mut dispatches, &mut data, &mut self.batches);
+                    batch.written.transfer(*dpsm, *dbp, *dbw, [*dx, *dy], [*w, *h]);
                     let mut job = Job::default();
                     job.words[..12]
                         .copy_from_slice(&[*sbp, *sbw, *spsm, *w, *dbp, *dbw, *dpsm, *h, *sx, *sy, *dx, *dy]);
@@ -515,11 +563,23 @@ impl GpuGs {
                     let mut source = Pages::default();
                     source.add(block / 32);
                     source.add(block / 32 + 1);
-                    if batch.cluts.len() == CLUT_BATCH || batch.writes(&source) {
+                    if batch.writes(&source) {
+                        batch.flush(&mut dispatches, &mut data, &mut self.batches);
+                    }
+                    self.loaded.forget(&std::mem::take(&mut batch.written));
+                    // The same load again, its memory as it was: the slot has
+                    // it (Colin McRae Rally 2005 goes back and forth between
+                    // two CLUTs, 10,000 loads a frame, 58 of them different).
+                    let key = Loaded::key(*tex0, self.clut_slot);
+                    if let Some(slot) = self.loaded.find(key) {
+                        self.clut_slot = slot;
+                        continue;
+                    }
+                    if batch.cluts.len() == CLUT_BATCH {
                         batch.flush(&mut dispatches, &mut data, &mut self.batches);
                     }
                     let previous = self.clut_slot;
-                    self.clut_slot = (self.clut_slot + 1) % CLUT_SLOTS;
+                    self.clut_slot = self.loaded.add(key, source);
                     batch
                         .cluts
                         .push([self.clut_slot, previous, *tex0 as u32, (*tex0 >> 32) as u32]);
@@ -530,8 +590,8 @@ impl GpuGs {
         self.bodies = bodies;
         self.open = Open {
             batch,
-            context,
-            last_prim,
+            known,
+            turn,
             bodies: used,
         };
     }
@@ -543,6 +603,18 @@ impl GpuGs {
         let mut dispatches = std::mem::take(&mut self.dispatches);
         let mut open = std::mem::take(&mut self.open);
         open.batch.flush(&mut dispatches, &mut data, &mut self.batches);
+        // The registers stay known, not where the list had them.
+        open.known.iter_mut().for_each(|k| k.stored = None);
+        self.open = Open {
+            batch: Batch {
+                written: open.batch.written,
+                number: open.batch.number,
+                ..Default::default()
+            },
+            known: open.known,
+            turn: open.turn,
+            bodies: 0,
+        };
         if !dispatches.is_empty() {
             // The register sets go after the primitives (draws find them
             // from job.b.x).
@@ -779,6 +851,7 @@ impl GpuGs {
 
     /// Clears the GS memory (a console reset).
     pub fn clear(&mut self) {
+        self.loaded = Loaded::default();
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("clear") });
@@ -898,6 +971,7 @@ impl GpuGs {
         let n = vram.len().min(VRAM_WORDS as usize);
         self.queue.write_buffer(&self.vram, 0, &bytes(&vram[..n]));
         self.clut_slot = 0;
+        self.loaded = Loaded::default();
         self.queue
             .write_buffer(&self.cluts, 0, &bytes(&clut[..clut.len().min(256)]));
         self.queue.submit([]);
@@ -1034,11 +1108,94 @@ struct Batch {
     /// What its primitives read of the snapshot: GS memory copied before
     /// the draw.
     snapshot: Pages,
-    /// Where the current registers' draws went already.
-    seen: Seen,
+    /// Which batch this is (`Known::seen`).
+    number: u64,
+    /// The memory written by the batches before it, and transfers, since CLUT
+    /// loads last looked (`Loaded::forget`).
+    written: Pages,
 }
 
-/// How a batch's draws of the current registers read their texture.
+/// What the CLUT slots hold: a load done already is not done again.
+#[derive(Default)]
+struct Loaded {
+    /// The last slot written; they are written in turn.
+    head: u32,
+    /// Those found last first, more or less: `KEPT` at most.
+    slots: Vec<Slot>,
+}
+
+struct Slot {
+    key: ClutKey,
+    slot: u32,
+    /// The memory it was loaded from.
+    source: Pages,
+}
+
+/// All that makes a load's outcome but the memory it reads: the fields of
+/// TEX0 that count, and for 16 entries, the slot the others come from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ClutKey {
+    fields: u32,
+    previous: Option<u32>,
+}
+
+impl Loaded {
+    const KEPT: usize = 64;
+
+    fn key(tex0: u64, previous: u32) -> ClutKey {
+        let field = |at: u32, bits: u32| (tex0 >> at) as u32 & ((1 << bits) - 1);
+        // (As the shader's `clut_entry`.)
+        let format = match field(51, 4) {
+            1 => 0,
+            f => f,
+        };
+        let memory = field(37, 14) | format << 14;
+        if texel_ps2::gs::mem::bits(field(20, 6)) == 8 {
+            ClutKey {
+                fields: memory,
+                previous: None,
+            }
+        } else {
+            ClutKey {
+                fields: memory | field(56, 4) << 18,
+                previous: Some(previous),
+            }
+        }
+    }
+
+    /// The slot that holds this load. Not one written long ago: its turn to
+    /// be written again could come within the batch that would draw with it
+    /// (loads go before the batch's draw).
+    fn find(&mut self, key: ClutKey) -> Option<u32> {
+        let at = self.slots.iter().position(|s| s.key == key)?;
+        let slot = self.slots[at].slot;
+        if (self.head + CLUT_SLOTS - slot) % CLUT_SLOTS >= CLUT_SLOTS / 2 {
+            self.slots.swap_remove(at);
+            return None;
+        }
+        self.slots.swap(0, at);
+        Some(slot)
+    }
+
+    /// The next slot, for a load not found.
+    fn add(&mut self, key: ClutKey, source: Pages) -> u32 {
+        self.head = (self.head + 1) % CLUT_SLOTS;
+        let slot = self.head;
+        self.slots.retain(|s| s.slot != slot && s.key.previous != Some(slot));
+        self.slots.truncate(Self::KEPT - 1);
+        self.slots.insert(0, Slot { key, slot, source });
+        slot
+    }
+
+    /// Those loaded from memory written since.
+    fn forget(&mut self, written: &Pages) {
+        if *written != Pages::default() {
+            self.slots.retain(|s| !s.source.overlaps(written));
+        }
+    }
+}
+
+/// How a batch's draws of some registers read their texture.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Reads {
     /// None of its pages are drawn into.
@@ -1048,12 +1205,12 @@ enum Reads {
     Itself((u8, Option<u32>)),
 }
 
-/// Where a batch has draws of the current registers that read all of their
+/// Where a batch has draws of some registers that read all of their
 /// texture, all in the same way: cells of 64×32 pixels, the smallest page. A
 /// later one with the same registers that reads so too, within those, writes
 /// and reads nothing the batch does not already: it cannot conflict with it
-/// (what came between would have ended the batch, conflicting with those
-/// before).
+/// (what came between, with these registers or others, would have ended the
+/// batch, conflicting with those before).
 struct Seen {
     reads: Reads,
     /// The cells' rows, a bit a column (the GS draws within 2048 pixels).
@@ -1098,12 +1255,6 @@ impl Seen {
             *r |= columns;
         }
         self.any = true;
-    }
-
-    fn clear(&mut self) {
-        if self.any {
-            *self = Self::default();
-        }
     }
 }
 
@@ -1195,6 +1346,9 @@ impl Batch {
                 groups: (4, 1),
             });
         }
+        for w in &self.writes {
+            self.written.join(&w.pages);
+        }
         let mut tiles = std::mem::take(&mut self.tiles);
         if self.count > 0 {
             let mut job = Job::default();
@@ -1210,6 +1364,8 @@ impl Batch {
         }
         *self = Batch {
             tiles,
+            written: self.written,
+            number: self.number + 1,
             ..Default::default()
         };
     }
