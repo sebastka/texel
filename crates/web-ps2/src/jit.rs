@@ -13,7 +13,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use js_sys::{Object, Reflect, Uint8Array, WebAssembly};
+use js_sys::{Function, Object, Promise, Reflect, Uint8Array, WebAssembly};
 use texel_ps2::bus::Bus;
 use texel_ps2::ee::Ee;
 use texel_ps2::ee::jit::{Backend, helpers};
@@ -23,10 +23,11 @@ use texel_ps2::iop::IopBus;
 use texel_ps2::ps1::cpu::Cpu;
 use texel_ps2::vu::Vu;
 use texel_ps2::vu_jit::{VuBackend, helpers as vu_helpers};
+use wasm_bindgen::prelude::wasm_bindgen;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 
-type Block = extern "C" fn(*mut Ee, *mut Bus, u32) -> u32;
+type Block = extern "C" fn(*mut Ee, *mut Bus, u32, u32) -> u32;
 type IopBlock = extern "C" fn(*mut Cpu, *mut IopBus) -> u32;
 type IopExec = extern "C" fn(*mut Cpu, *mut IopBus, u32, u32, u32) -> u32;
 type Exec = extern "C" fn(*mut Ee, *mut Bus, u32, u32, u32) -> u32;
@@ -44,6 +45,22 @@ pub struct WebBackend {
     /// Modules compiled at once (`new_sync`).
     sync: bool,
     tail_calls: bool,
+}
+
+thread_local! {
+    /// What compiles groups elsewhere, if anything (`set_warmer`).
+    static WARMER: RefCell<Option<Function>> = const { RefCell::new(None) };
+}
+
+/// Gives the groups of EE blocks that run most to `compile(bytes)`, which
+/// promises their module compiled, its functions on their way to being
+/// optimised (warm-worker.ts); compiled here when it fails. Without it (or
+/// `undefined`), blocks are not grouped: browsers compile a function on the
+/// thread that first calls it, which costs more than groups bring back while
+/// a game loads.
+#[wasm_bindgen(js_name = setWarmer)]
+pub fn set_warmer(compile: Option<Function>) {
+    WARMER.set(compile);
 }
 
 /// A module whose one function tail-calls itself.
@@ -127,10 +144,9 @@ impl WebBackend {
         self.table.set(index, block.unchecked_ref()).ok()?;
         Some(index)
     }
-}
 
-impl Backend for WebBackend {
-    fn submit(&mut self, module: &[u8], count: usize) -> u32 {
+    /// `submit`'s, compiled by `warmer` if there is one.
+    fn submit_to(&mut self, module: &[u8], count: usize, warmer: Option<Function>) -> u32 {
         let number = self.next;
         self.next = self.next.wrapping_add(1);
         if self.sync {
@@ -143,7 +159,18 @@ impl Backend for WebBackend {
         // the table when ready; `ready` hands the slots over.
         wasm_bindgen_futures::spawn_local(async move {
             let funcs = async {
-                let module = JsFuture::from(WebAssembly::compile(&bytes)).await.ok()?;
+                let warmed = match warmer {
+                    // (A copy: it gives it to its worker.)
+                    Some(f) => match f.call1(&JsValue::NULL, &bytes.unchecked_ref::<Uint8Array>().slice(0, u32::MAX)) {
+                        Ok(promise) => JsFuture::from(promise.unchecked_into::<Promise>()).await.ok(),
+                        Err(_) => None,
+                    },
+                    None => None,
+                };
+                let module = match warmed {
+                    Some(module) => module,
+                    None => JsFuture::from(WebAssembly::compile(&bytes)).await.ok()?,
+                };
                 let instance = WebAssembly::Instance::new(module.unchecked_ref(), &imports).ok()?;
                 let exports = instance.exports();
                 let mut slots = {
@@ -168,6 +195,12 @@ impl Backend for WebBackend {
         });
         number
     }
+}
+
+impl Backend for WebBackend {
+    fn submit(&mut self, module: &[u8], count: usize) -> u32 {
+        self.submit_to(module, count, None)
+    }
 
     fn compile_now(&mut self, module: &[u8], count: usize) -> Option<Vec<u32>> {
         self.compile_batch(module, count)
@@ -181,12 +214,20 @@ impl Backend for WebBackend {
         self.shared.borrow_mut().free.push(func);
     }
 
-    fn call(&mut self, func: u32, ee: &mut Ee, bus: &mut Bus, left: u32) -> u32 {
+    fn call(&mut self, func: u32, ee: &mut Ee, bus: &mut Bus, left: u32, start: u32) -> u32 {
         // SAFETY: `func` is the table index `ready` gave a block's
         // function, whose type is `Block`; in WebAssembly a function
         // pointer is its table index.
         let block = unsafe { std::mem::transmute::<usize, Block>(func as usize) };
-        block(ee, bus, left)
+        block(ee, bus, left, start)
+    }
+
+    fn groups(&self) -> bool {
+        self.tail_calls && !self.sync && WARMER.with_borrow(Option::is_some)
+    }
+
+    fn submit_group(&mut self, module: &[u8], count: usize) -> u32 {
+        self.submit_to(module, count, WARMER.with_borrow(Clone::clone))
     }
 
     fn tail_calls(&self) -> bool {

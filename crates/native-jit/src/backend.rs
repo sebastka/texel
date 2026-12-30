@@ -26,7 +26,6 @@ use crate::translate::{self, Function, Helpers, Module, Translator};
 use crate::window::{base, low};
 
 type Call2 = extern "C" fn(usize, u32, u32) -> u32;
-type Call3 = extern "C" fn(usize, u32, u32, u32) -> u32;
 type Call4 = extern "C" fn(usize, u32, u32, u32, u32) -> u32;
 type Exec = extern "C" fn(u32, u32, u32, u32, u32) -> u32;
 type Lower = extern "C" fn(u32, u32, u32, u32, u32);
@@ -53,7 +52,6 @@ fn helpers() -> Helpers {
 /// How Rust enters compiled code, by its number of arguments.
 struct Doors {
     two: Call2,
-    three: Call3,
     four: Call4,
 }
 
@@ -62,12 +60,11 @@ fn doors() -> Result<&'static Doors, String> {
     DOORS
         .get_or_init(|| {
             let mut t = Translator::new(Helpers::new())?;
-            let (two, three, four) = (t.trampoline(2)?, t.trampoline(3)?, t.trampoline(4)?);
+            let (two, four) = (t.trampoline(2)?, t.trampoline(4)?);
             // SAFETY: `trampoline` made them with these types, for good.
             unsafe {
                 Ok(Doors {
                     two: std::mem::transmute::<usize, Call2>(two.address()),
-                    three: std::mem::transmute::<usize, Call3>(three.address()),
                     four: std::mem::transmute::<usize, Call4>(four.address()),
                 })
             }
@@ -354,8 +351,8 @@ impl texel_ps2::ee::jit::Backend for Native {
     fn compile_now(&mut self, module: &[u8], _count: usize) -> Option<Vec<u32>> {
         self.compile_here(module)
     }
-    fn call(&mut self, func: u32, ee: &mut Ee, bus: &mut Bus, left: u32) -> u32 {
-        (self.doors.three)(Self::at(func), low(ee), low(bus), left)
+    fn call(&mut self, func: u32, ee: &mut Ee, bus: &mut Bus, left: u32, start: u32) -> u32 {
+        (self.doors.four)(Self::at(func), low(ee), low(bus), left, start)
     }
     fn release(&mut self, func: u32) {
         self.release(func);

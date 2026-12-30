@@ -2427,3 +2427,14 @@ The app put its own first card in every game's first slot. A game saved on the w
 - **In order**: the cards chosen in the app for this game; the app's first card, if it has saves of this game; the cards the game was last played with on the server; the app's first card. The second is for those who already saved in the app: their saves do not disappear in turn.
 - **Saves of a game** are told by its serial, which their names carry. A game that names them otherwise gets the server's cards.
 - **The other way too**: a game played in the app with the server's cards has them next time on the website.
+
+## D272. The PS2 code that runs most is compiled again in large functions, by a worker
+
+Each block of the EE's code was a WebAssembly function, going on to the next through the function table: some 34 instructions of the computer's for each one of the EE's in Colin McRae Rally 2005. And browsers optimise a function only once it ran much, which thousands of small ones take long to do: a sixth of the blocks' time was still in code not optimised.
+
+- **Groups.** A block found running at the start of eight time slices is compiled again with all those it leads to (`compile::group`), up to 3,000 instructions in one function, where a jump from one to another is a branch. Leaving out the blocks seen running less made it slower: what counts is that jumps stay inside. Small groups (400 instructions) gained half as much.
+- **Exactly the same console.** A jump within a group goes on only where the function table would have; the slices end at the same places. A group is dropped when the code of one of its blocks is written or mapped elsewhere, and its blocks run apart again.
+- **In a worker** (`warm-worker.ts`). Browsers compile a function on the thread that first calls it: 0.7 ms a group, in the emulation's time, which cost more than groups brought back while a game loads (−13%). Workers share a module's compiled code, so that worker compiles each group and runs it for nothing until the browser optimises it; it is used half a second later. Machines with fewer than four cores have no such worker, and no groups.
+- **Measured** (frames per second, same end state): Chromium, once warm: Colin McRae +10%, Tony Hawk's Pro Skater 4 +4%, Kya, Jak and Jak II +2%; just after loading: +17%, +7%, +4%, +2%, 0. Firefox, once warm: Colin McRae +16%, Kya and Jak II +8%.
+- **Not in the desktop app**: Cranelift optimises every block at once, and groups changed nothing there (±2%).
+- **Tried and dropped**: having the browser optimise the single blocks early, by calling them for nothing (0 to +3%).

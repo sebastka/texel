@@ -9,6 +9,16 @@ use crate::ee::Ee;
 
 const VA: u32 = 0x0010_0000;
 
+const PLACES: Places = Places {
+    direct: 0x10_0000,
+    codes: 0x97_0000,
+    lines: 0x98_0000,
+    slots: Some(0x90_0000),
+    exact: false,
+    divider: false,
+    exact_fpu: false,
+};
+
 fn r(rs: u32, rt: u32, rd: u32, sa: u32, funct: u32) -> u32 {
     (rs << 21) | (rt << 16) | (rd << 11) | (sa << 6) | funct
 }
@@ -27,20 +37,7 @@ fn compiled(words: Vec<u32>) -> super::Compiled {
 }
 
 fn compiled_with(words: Vec<u32>, idle: Vec<u32>) -> super::Compiled {
-    let c = compile(
-        &Source { va: VA, words, idle },
-        7,
-        Places {
-            direct: 0x10_0000,
-            codes: 0x97_0000,
-            lines: 0x98_0000,
-            slots: Some(0x90_0000),
-            exact: false,
-            divider: false,
-            exact_fpu: false,
-        },
-    )
-    .expect("a block");
+    let c = compile(&Source { va: VA, words, idle }, 7, PLACES).expect("a block");
     let mut v = wasmparser::Validator::new();
     if let Err(e) = v.validate_all(&super::batch(&[&c])) {
         panic!("invalid module: {e}");
@@ -542,6 +539,58 @@ fn jumps_nest_whatever_their_order() {
     }
 }
 
+/// Blocks compiled in one function make a valid module, whichever way they
+/// go to one another: forwards, backwards, to themselves, by a register, by
+/// falling through, from within a loop of their own; with the FPU's locals or
+/// without.
+#[test]
+fn groups_are_valid() {
+    let at = |k: u32| VA + 0x200 * k;
+    let j = |op: u32, to: u32| (op << 26) | (to >> 2 & 0x03FF_FFFF);
+    let bne = |from: u32, to: u32| i(5, 4, 5, ((to as i32 - from as i32 - 4) >> 2) as u16);
+    for fpu in [0, i(0x31, 4, 3, 16)] {
+        let blocks = [
+            // To the next, or by a call to the last.
+            vec![bne(at(0), at(1)), 0, j(3, at(4)), fpu],
+            // A loop of its own, then to itself, then back.
+            vec![
+                i(9, 4, 4, 1),
+                bne(at(1) + 4, at(1) + 4),
+                0,
+                bne(at(1) + 12, at(1)),
+                0,
+                j(2, at(0)),
+                0,
+            ],
+            // Falls through, into nothing compiled.
+            vec![i(9, 4, 4, 1); 80],
+            // By a register.
+            vec![r(31, 0, 0, 0, 0x08), i(0x23, 4, 6, 8)],
+            vec![i(4, 0, 0, rel(0, 0)), 0],
+        ];
+        for n in 1..=blocks.len() {
+            let sources: Vec<Source> = (0..n)
+                .map(|k| Source {
+                    va: at(k as u32),
+                    words: blocks[k].clone(),
+                    idle: Vec::new(),
+                })
+                .collect();
+            let c = super::group(&sources, 3, 7, PLACES).expect("a group");
+            assert_eq!(c.words as usize, sources.iter().map(super::length).sum::<usize>());
+            if let Err(e) = wasmparser::Validator::new().validate_all(&super::batch(&[&c])) {
+                panic!("invalid module of {n}: {e}");
+            }
+        }
+        let to = super::successors(&Source {
+            va: at(0),
+            words: blocks[0].clone(),
+            idle: Vec::new(),
+        });
+        assert_eq!(to, [at(1), at(4), at(0) + 16]);
+    }
+}
+
 /// A backend that only counts: handles from 100 for modules compiled in the
 /// background (once `arrived`), from 200 for those compiled at once.
 #[derive(Default)]
@@ -572,7 +621,7 @@ impl super::Backend for std::rc::Rc<std::cell::RefCell<Counting>> {
         Some((200..200 + count as u32).collect())
     }
 
-    fn call(&mut self, _: u32, _: &mut Ee, _: &mut Bus, left: u32) -> u32 {
+    fn call(&mut self, _: u32, _: &mut Ee, _: &mut Bus, left: u32, _: u32) -> u32 {
         left
     }
 
@@ -582,6 +631,14 @@ impl super::Backend for std::rc::Rc<std::cell::RefCell<Counting>> {
 
     fn exec_index(&self) -> u32 {
         0
+    }
+
+    fn tail_calls(&self) -> bool {
+        true
+    }
+
+    fn groups(&self) -> bool {
+        true
     }
 }
 
@@ -621,5 +678,64 @@ fn a_module_compiled_at_once_replaces_the_one_awaited() {
         assert_eq!(funcs(&jit), [200, 201], "sent {sent}");
         let released = backend.borrow().released.clone();
         assert_eq!(released, if sent { vec![100, 101] } else { vec![] });
+    }
+}
+
+/// A group whose module is ready is used once it has had time to be
+/// optimised; when the code of one of its blocks is written, it is dropped, and
+/// its other blocks run apart; dropped before its module is ready, what the
+/// browser gives back is not used.
+#[test]
+fn a_group_goes_with_its_code() {
+    for late in [false, true] {
+        let backend = std::rc::Rc::new(std::cell::RefCell::new(Counting::default()));
+        let mut jit = super::Jit::new(Box::new(backend.clone()));
+        let mut ee = Ee::new();
+        let mut bus = Bus::new(&[]);
+        // Two blocks, jumping to each other, in kseg0.
+        let vas = [0x8010_0000u32, 0x8010_0100];
+        for (k, va) in vas.into_iter().enumerate() {
+            bus.write32(va & 0x1FFF_FFFF, (2 << 26) | (vas[1 - k] >> 2 & 0x03FF_FFFF));
+            jit.blocks.insert(
+                va,
+                super::Entry::Compiled {
+                    pa: va & 0x1FFF_FFFF,
+                    len: 2,
+                    func: 10 + k as u32,
+                    group: 0,
+                },
+            );
+            let line = (va & 0x1FFF_FFFF) / crate::bus::CODE_LINE as u32;
+            jit.lines.entry(line).or_default().push(va);
+            bus.watch_code(line);
+        }
+        ee.compile_group(&mut jit, &mut bus, vas[0]);
+        let group = |jit: &super::Jit, k: usize| match jit.blocks.get(&vas[k]) {
+            Some(super::Entry::Compiled { group, .. }) => Some(*group),
+            _ => None,
+        };
+        assert_eq!(group(&jit, 0), Some(1 << super::GROUP_BIT));
+        assert_eq!(group(&jit, 1), Some(1 << super::GROUP_BIT | 1 << super::MEMBER_BIT));
+        jit.end_frame();
+        assert_eq!(backend.borrow().sent.len(), 1, "sent at the end of the frame");
+        if !late {
+            backend.borrow_mut().arrived = true;
+            for _ in 1..super::WARMING {
+                jit.end_frame();
+                assert!(!jit.groups[&1].used);
+            }
+            jit.end_frame();
+            assert!(jit.groups[&1].used);
+        }
+        bus.write32(vas[1] & 0x1FFF_FFFF, 0);
+        assert!(bus.code_written());
+        jit.invalidate(&mut ee.cop0, &mut bus);
+        assert_eq!((group(&jit, 0), group(&jit, 1)), (Some(0), None), "late {late}");
+        assert!(jit.groups.is_empty());
+        if late {
+            backend.borrow_mut().arrived = true;
+            jit.end_frame();
+        }
+        assert_eq!(backend.borrow().released, [11, 100]);
     }
 }

@@ -16,6 +16,7 @@ pub mod op {
     pub const BR: u8 = 0x0C;
     pub const BR_IF: u8 = 0x0D;
     pub const RETURN: u8 = 0x0F;
+    pub const UNREACHABLE: u8 = 0x00;
     pub const CALL: u8 = 0x10;
     pub const CALL_INDIRECT: u8 = 0x11;
     pub const DROP: u8 = 0x1A;

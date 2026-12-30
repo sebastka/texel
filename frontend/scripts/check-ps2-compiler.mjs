@@ -22,6 +22,8 @@ if (!biosPath || (discPath && !statePath)) {
 const dir = process.env.WASM_DIR ? `${process.env.WASM_DIR}/` : fileURLToPath(new URL("../src/wasm/", import.meta.url));
 const mod = await import(`${dir}texel_web_ps2.js`);
 await mod.default({ module_or_path: readFileSync(`${dir}texel_web_ps2_bg.wasm`) });
+// The code that runs most in larger functions, as in the app.
+mod.setWarmer?.((bytes) => WebAssembly.compile(bytes));
 const bios = readFileSync(biosPath);
 const frames = 60 * Number(secondsArg ?? 10);
 

@@ -10,6 +10,7 @@ import { GS_DATA_BYTES, OPS_BYTES, Pipe, RECORDS_BYTES, Vu1Link } from "./vu1-pi
 import { GsClient } from "./gs-client";
 import type { ToGs } from "./gs-worker";
 import type { ToVu1 } from "./vu1-worker";
+import { Warmer } from "./warmer";
 import { type Painter, painter as makePainter } from "./paint";
 import { SOUND_RATE, Session } from "./netplay";
 import { cardUrl } from "./api";
@@ -364,6 +365,9 @@ async function start(msg: StartMessage) {
     // The EE's code compiled to WebAssembly as it runs; interpreted if this
     // browser will not make modules.
     try {
+      // What runs most, compiled again in larger functions by a worker of its
+      // own, where there are cores to spare (warm-worker.ts).
+      if (navigator.hardwareConcurrency >= 4) ps2.setWarmer(new Warmer().compile);
       ps2emu.setCompiler(true);
       ps2emu.setVuCompiler(true);
       compiled = "EE and VUs compiled";

@@ -11,7 +11,8 @@
 //!
 //! Blocks go to the browser in batches (`BATCH` to a module, see `flush`),
 //! compiled in the background: until their module is ready, they stay
-//! interpreted.
+//! interpreted. Those that run most are then compiled again, with the ones
+//! they go to, in one function (`compile::group`).
 
 mod compile;
 mod direct;
@@ -25,8 +26,8 @@ use std::hash::{BuildHasherDefault, Hasher};
 use super::{Ee, NOWHERE};
 use crate::bus::{Bus, CODE_LINE};
 
-use compile::SEGMENT;
-pub use compile::{Compiled, MAX_LEN, Places, Source, batch, compile, idle_candidate};
+pub use compile::{Compiled, MAX_LEN, Places, Source, batch, compile, group, idle_candidate};
+use compile::{GROUP, GROUP_WORDS, SEGMENT, length, successors};
 
 /// The type index of `exec` in compiled modules.
 const EXEC_TYPE: u32 = 1;
@@ -73,6 +74,22 @@ const HOTTER: u32 = 64;
 /// a loop just loaded can take five times a frame's time interpreted.
 const URGENT: u32 = 4096;
 
+/// A block found running at the start of this many slices is compiled again
+/// with those it goes to, at most this many groups a frame.
+const SAMPLES: u32 = 8;
+const GROUPS_PER_FRAME: u32 = 4;
+
+/// Where the block's number in its group starts in `Slot::start`, and the
+/// group's (from 1; 0: none).
+const MEMBER_BIT: u32 = 8;
+const GROUP_BIT: u32 = 16;
+
+/// `Slot::start` for a group to warm up (`compile::group`): no block's.
+pub const WARM_UP: u32 = 0xFF << MEMBER_BIT;
+
+/// Frames a group is given to be optimised before it is used.
+const WARMING: u32 = 30;
+
 /// What compiles modules and runs their function: the browser, through
 /// the module running the emulator (where the little unsafe code calling
 /// into compiled blocks, and back, lives).
@@ -93,9 +110,21 @@ pub trait Backend {
     }
 
     /// Runs function `func` (from `ready`) on `ee` and `bus`, for at
-    /// most `left` instructions (with the blocks it goes on with): returns
-    /// how many are left.
-    fn call(&mut self, func: u32, ee: &mut Ee, bus: &mut Bus, left: u32) -> u32;
+    /// most `left` instructions (with the blocks it goes on with), from
+    /// the block `start` says (`Slot::start`): returns how many are left.
+    fn call(&mut self, func: u32, ee: &mut Ee, bus: &mut Bus, left: u32, start: u32) -> u32;
+
+    /// Whether to compile the blocks that run most again in groups (needs
+    /// `tail_calls`): not worth it where all code is optimised at once.
+    fn groups(&self) -> bool {
+        false
+    }
+
+    /// `submit`'s, for functions of groups (`compile::group`): may have
+    /// them optimised first, by running them for nothing (`WARM_UP`).
+    fn submit_group(&mut self, module: &[u8], count: usize) -> u32 {
+        self.submit(module, count)
+    }
 
     /// Function `func` (from `ready`) will not be called again: its
     /// handle may be given to another.
@@ -117,8 +146,8 @@ enum Entry {
     /// Run this many times by the interpreter so far.
     Cold(u32),
     /// Compiled: at physical address `pa`, needing `len` instructions left
-    /// to start.
-    Compiled { pa: u32, len: u32, func: u32 },
+    /// to start; `group`: its place in one, as in `Slot::start`, or 0.
+    Compiled { pa: u32, len: u32, func: u32, group: u32 },
     /// Compiled, waiting for its batch's module (interpreted meanwhile);
     /// the ticket tells it from a later compilation of the same address.
     Queued(u64),
@@ -141,6 +170,10 @@ pub struct Stats {
     pub queued: u64,
     /// Modules compiled at once, for a block that ran too often without.
     pub urgent: u64,
+    /// Groups compiled, their blocks, and those dropped.
+    pub groups: u64,
+    pub grouped: u64,
+    pub ungrouped: u64,
     /// Why instructions were interpreted: in a delay slot, the block did
     /// not fit in the slice, not compiled yet, left to the interpreter.
     pub delay: u64,
@@ -177,15 +210,23 @@ impl Hasher for AddressHasher {
 /// A map by address, hashed cheaply (also the IOP's waits').
 pub(crate) type Map<V> = HashMap<u32, V, BuildHasherDefault<AddressHasher>>;
 
-/// A compiled block in the dispatch cache (`len`: the instructions it
-/// needs left to start), and the mapping it was looked up with.
+/// A compiled block in the dispatch cache (`start`: the instructions it
+/// needs left to start, its number in its group from `MEMBER_BIT`, the
+/// group's from `GROUP_BIT`), and the mapping it was looked up with.
 #[derive(Clone, Copy)]
 #[repr(C)]
 struct Slot {
     va: u32,
     mapping: u32,
     func: u32,
-    len: u32,
+    start: u32,
+}
+
+impl Slot {
+    /// The instructions the block needs left to start.
+    fn len(self) -> u32 {
+        self.start & ((1 << MEMBER_BIT) - 1)
+    }
 }
 
 /// Lines of code in a 4 KiB page.
@@ -198,7 +239,7 @@ impl Default for Slot {
             va: 1,
             mapping: 0,
             func: 0,
-            len: 0,
+            start: 0,
         }
     }
 }
@@ -213,6 +254,19 @@ pub struct Jit {
     /// The blocks run lately, found without hashing or translating: valid
     /// while the mapping has not changed (and the block is not dropped).
     slots: Box<[Slot]>,
+    /// The blocks found running when slices started, and how many times, by
+    /// slot (`SAMPLES`).
+    heat: Box<[(u32, u32)]>,
+    /// The groups, by number; the numbers used no more; those compiled and
+    /// not sent yet, and those sent, by their module's number.
+    groups: Map<Group>,
+    spare: Vec<u32>,
+    group_queue: Vec<(u32, u64, Compiled)>,
+    grouping: HashMap<u32, Vec<(u32, u64)>>,
+    /// Those being optimised, until frame `frame` is theirs.
+    warming: std::collections::VecDeque<(u32, u32, u64)>,
+    frame: u32,
+    groups_this_frame: u32,
     /// By virtual address of their first instruction.
     blocks: Map<Entry>,
     /// The blocks compiled from each line of RAM (`CODE_LINE` bytes).
@@ -238,6 +292,18 @@ pub struct Jit {
     pub stats: Stats,
 }
 
+/// Blocks compiled in one function.
+struct Group {
+    ticket: u64,
+    /// `None`: its module is not ready.
+    func: Option<u32>,
+    /// Whether it is used yet (`WARMING`).
+    used: bool,
+    /// Their virtual and physical addresses, under this mapping last.
+    members: Vec<(u32, u32)>,
+    mapping: u32,
+}
+
 /// A block compiled, waiting for its batch's module.
 struct Pending {
     va: u32,
@@ -253,6 +319,14 @@ impl Jit {
             backend,
             direct: direct::Direct::default(),
             slots: vec![Slot::default(); SLOTS].into_boxed_slice(),
+            heat: vec![(0, 0); SLOTS].into_boxed_slice(),
+            groups: Map::default(),
+            spare: Vec::new(),
+            group_queue: Vec::new(),
+            grouping: HashMap::new(),
+            warming: Default::default(),
+            frame: 0,
+            groups_this_frame: 0,
             blocks: Map::default(),
             lines: Map::default(),
             queue: Vec::new(),
@@ -263,6 +337,19 @@ impl Jit {
             waited: 0,
             exact: (false, false, false),
             stats: Stats::default(),
+        }
+    }
+
+    /// Where compiled blocks find the emulator's tables.
+    fn places(&self) -> Places {
+        Places {
+            direct: self.direct.address() as u32,
+            codes: self.direct.codes_address() as u32,
+            lines: self.direct.lines_address() as u32,
+            slots: self.backend.tail_calls().then_some(self.slots.as_ptr() as u32),
+            exact: self.exact.0,
+            exact_fpu: self.exact.1,
+            divider: self.exact.2,
         }
     }
 
@@ -287,12 +374,99 @@ impl Jit {
     pub fn end_frame(&mut self) {
         self.flush();
         self.this_frame = 0;
+        self.groups_this_frame = 0;
+        self.frame = self.frame.wrapping_add(1);
+        while let Some(&(at, id, ticket)) = self.warming.front()
+            && at == self.frame
+        {
+            self.warming.pop_front();
+            self.use_group(id, ticket);
+        }
+        if !self.group_queue.is_empty() {
+            let queue = std::mem::take(&mut self.group_queue);
+            let compiled: Vec<&Compiled> = queue.iter().map(|q| &q.2).collect();
+            let number = self.backend.submit_group(&batch(&compiled), queue.len());
+            let sent = queue.iter().map(|&(id, ticket, _)| (id, ticket)).collect();
+            self.grouping.insert(number, sent);
+        }
+    }
+
+    /// Whether the block at `va`, in the dispatch cache as `start`, where a
+    /// slice starts, is to be compiled with those it goes to.
+    #[inline]
+    fn sample(&mut self, va: u32, start: u32) -> bool {
+        if start >> GROUP_BIT != 0 {
+            return false;
+        }
+        let heat = &mut self.heat[slot_of(va)];
+        if heat.0 != va {
+            *heat = (va, 0);
+        }
+        if heat.1 > SAMPLES || heat.1 == SAMPLES && self.groups_this_frame >= GROUPS_PER_FRAME {
+            return false;
+        }
+        heat.1 += 1;
+        heat.1 > SAMPLES
+    }
+
+    /// Group `id` runs from now on, if it is still the one of this ticket.
+    fn use_group(&mut self, id: u32, ticket: u64) {
+        if let Some(group) = self.groups.get_mut(&id).filter(|g| g.ticket == ticket) {
+            group.used = true;
+            self.stats.groups += 1;
+            self.stats.grouped += group.members.len() as u64;
+            // Found again by `Ee::run_block`.
+            for &(va, _) in &group.members {
+                clear(&mut self.slots, va);
+            }
+        }
+    }
+
+    /// The groups of a module ready (`funcs`: `None`, it failed): run once
+    /// optimised, those still current.
+    fn put_groups_in_use(&mut self, queue: Vec<(u32, u64)>, funcs: Option<Vec<u32>>) {
+        let funcs = funcs.filter(|f| f.len() == queue.len());
+        for (k, (id, ticket)) in queue.into_iter().enumerate() {
+            let group = self.groups.get_mut(&id).filter(|g| g.ticket == ticket);
+            match (funcs.as_ref().map(|f| f[k]), group) {
+                (Some(func), Some(group)) => {
+                    group.func = Some(func);
+                    self.warming.push_back((self.frame.wrapping_add(WARMING), id, ticket));
+                }
+                (Some(func), None) => self.backend.release(func),
+                (None, Some(_)) => self.ungroup(id),
+                (None, None) => {}
+            }
+        }
+    }
+
+    /// Drops group `id`: its blocks run apart.
+    fn ungroup(&mut self, id: u32) {
+        let Some(group) = self.groups.remove(&id) else { return };
+        if let Some(func) = group.func {
+            self.backend.release(func);
+            self.stats.ungrouped += 1;
+        }
+        for (va, _) in group.members {
+            if let Some(Entry::Compiled { group, .. }) = self.blocks.get_mut(&va)
+                && *group >> GROUP_BIT == id
+            {
+                *group = 0;
+            }
+            clear(&mut self.slots, va);
+            self.heat[slot_of(va)] = (va, 0);
+        }
+        self.spare.push(id);
     }
 
     /// The modules compiled since: their blocks run compiled from now on,
     /// unless their code changed meanwhile (`invalidate` dropped them).
     pub fn take_ready(&mut self) {
         for (number, funcs) in self.backend.ready() {
+            if let Some(queue) = self.grouping.remove(&number) {
+                self.put_groups_in_use(queue, funcs);
+                continue;
+            }
             let Some(queue) = self.compiling.remove(&number) else {
                 for func in funcs.into_iter().flatten() {
                     self.backend.release(func);
@@ -346,6 +520,7 @@ impl Jit {
                             pa: p.pa,
                             len: p.len,
                             func,
+                            group: 0,
                         },
                     );
                 }
@@ -368,6 +543,14 @@ impl Jit {
                 self.stats.invalidated += 1;
             }
         }
+        for (_, group) in self.groups.drain() {
+            if let Some(func) = group.func {
+                self.backend.release(func);
+            }
+        }
+        self.spare.clear();
+        self.group_queue.clear();
+        self.heat.fill((0, 0));
         self.lines.clear();
         self.queue.clear();
         self.slots.fill(Slot::default());
@@ -383,14 +566,12 @@ impl Jit {
                 self.direct.code(cop0, bus, page);
             }
             for va in self.lines.remove(&line).unwrap_or_default() {
-                if let Some(Entry::Compiled { func, .. }) = self.blocks.remove(&va) {
+                if let Some(Entry::Compiled { func, group, .. }) = self.blocks.remove(&va) {
                     self.backend.release(func);
                     self.stats.invalidated += 1;
+                    self.ungroup(group >> GROUP_BIT);
                 }
-                let slot = &mut self.slots[slot_of(va)];
-                if slot.va == va {
-                    *slot = Slot::default();
-                }
+                clear(&mut self.slots, va);
             }
         }
     }
@@ -398,6 +579,14 @@ impl Jit {
 
 fn slot_of(va: u32) -> usize {
     (va >> 2) as usize & (SLOTS - 1)
+}
+
+/// The block at `va` leaves the dispatch cache.
+fn clear(slots: &mut [Slot], va: u32) {
+    let slot = &mut slots[slot_of(va)];
+    if slot.va == va {
+        *slot = Slot::default();
+    }
 }
 
 /// Executable memory: RAM (whose writes are watched) and the BIOS.
@@ -466,6 +655,7 @@ impl Ee {
         // the rest of one that is there already), nor a slice that landed
         // nowhere.
         let mut natural = self.jumped() | std::mem::take(&mut self.resume);
+        let mut started = true;
         while left > extra || (left > 0 && !self.landed()) {
             let polled = std::mem::take(&mut self.polling);
             if self.idling() || polled {
@@ -475,10 +665,7 @@ impl Ee {
                 // No block goes on with the idle loop: time passes here.
                 if let Some((a, b)) = self.idle {
                     for va in (a..=b).step_by(4) {
-                        let slot = &mut jit.slots[slot_of(va)];
-                        if slot.va == va {
-                            *slot = Slot::default();
-                        }
+                        clear(&mut jit.slots, va);
                     }
                 }
                 self.skip(left.saturating_sub(extra));
@@ -503,10 +690,7 @@ impl Ee {
             }
             // Not the anchor of a wait looked for: no block goes on there.
             if let Some(a) = self.waits.anchor() {
-                let slot = &mut jit.slots[slot_of(a)];
-                if slot.va == a {
-                    *slot = Slot::default();
-                }
+                clear(&mut jit.slots, a);
             }
             // The dispatch cache first.
             let slot = jit.slots[slot_of(self.pc)];
@@ -515,9 +699,12 @@ impl Ee {
                 && !self.pending_di
                 && slot.mapping == self.cop0.mapping()
                 && jit.direct.follows(slot.mapping)
-                && u64::from(slot.len) <= left
+                && u64::from(slot.len()) <= left
             {
-                let n = self.call_block(&mut jit, bus, slot.func, left);
+                if std::mem::take(&mut started) && jit.sample(slot.va, slot.start) {
+                    self.compile_group(&mut jit, bus, slot.va);
+                }
+                let n = self.call_block(&mut jit, bus, slot.func, left, slot.start);
                 jit.stats.runs += 1;
                 jit.stats.in_blocks += u64::from(n);
                 left -= u64::from(n);
@@ -577,6 +764,12 @@ impl Ee {
         }
         let va = self.pc;
         let pa = self.cop0.translate(va, false).ok()?;
+        if let Some(&Entry::Compiled { pa: at, group, .. }) = jit.blocks.get(&va)
+            && group != 0
+            && (at != pa || !self.still_mapped(jit, group >> GROUP_BIT))
+        {
+            jit.ungroup(group >> GROUP_BIT);
+        }
         let entry = jit.blocks.entry(va).or_insert(Entry::Cold(0));
         match *entry {
             Entry::Interpreted => {
@@ -593,21 +786,34 @@ impl Ee {
                 }
                 return None;
             }
-            Entry::Compiled { pa: at, len, func } if at == pa => {
+            Entry::Compiled {
+                pa: at,
+                len,
+                func,
+                group,
+            } if at == pa => {
                 if u64::from(len) > left {
                     jit.stats.tail += 1;
                     return None;
                 }
                 jit.direct.follow(&mut self.cop0, bus);
+                let (func, start) = match jit
+                    .groups
+                    .get(&(group >> GROUP_BIT))
+                    .and_then(|g| g.func.filter(|_| g.used))
+                {
+                    Some(all) => (all, len | group),
+                    None => (func, len),
+                };
                 if self.waits.anchor() != Some(va) {
                     jit.slots[slot_of(va)] = Slot {
                         va,
                         mapping: self.cop0.mapping(),
                         func,
-                        len,
+                        start,
                     };
                 }
-                let n = self.call_block(jit, bus, func, left);
+                let n = self.call_block(jit, bus, func, left, start);
                 jit.stats.runs += 1;
                 return Some(n);
             }
@@ -615,10 +821,7 @@ impl Ee {
             Entry::Compiled { func, .. } => {
                 *entry = Entry::Cold(HOT);
                 jit.backend.release(func);
-                let slot = &mut jit.slots[slot_of(va)];
-                if slot.va == va {
-                    *slot = Slot::default();
-                }
+                clear(&mut jit.slots, va);
             }
             Entry::Cold(n) if n + 1 < HOT || jit.this_frame >= MANY && n + 1 < HOTTER => {
                 *entry = Entry::Cold(n + 1);
@@ -637,33 +840,10 @@ impl Ee {
         if !compilable(pa) {
             return None;
         }
-        let page_end = (va | 0xFFF).wrapping_add(1);
-        let count = (page_end.wrapping_sub(va) / 4).min(MAX_LEN as u32 + 1) as usize;
-        let words: Vec<u32> = (0..count as u32).map(|k| bus.read32(pa + 4 * k)).collect();
-        // Idle loops: NOPs from the branch's target to its delay slot.
-        let mut idle = Vec::new();
-        for (k, &w) in words.iter().enumerate() {
-            let at = va.wrapping_add(4 * k as u32);
-            if let Some(target) = idle_candidate(w, at) {
-                let nops = (target..=at + 4)
-                    .step_by(4)
-                    .all(|a| a == at || matches!(self.cop0.translate(a, false), Ok(p) if bus.read32(p) == 0));
-                if nops {
-                    idle.push(at);
-                }
-            }
-        }
-        let places = Places {
-            direct: jit.direct.address() as u32,
-            codes: jit.direct.codes_address() as u32,
-            lines: jit.direct.lines_address() as u32,
-            slots: jit.backend.tail_calls().then_some(jit.slots.as_ptr() as u32),
-            exact: jit.exact.0,
-            exact_fpu: jit.exact.1,
-            divider: jit.exact.2,
-        };
+        let src = self.source(bus, va, pa);
+        let places = jit.places();
         jit.this_frame += 1;
-        let compiled = compile(&Source { va, words, idle }, jit.backend.exec_index(), places)?;
+        let compiled = compile(&src, jit.backend.exec_index(), places)?;
         let len = compiled.first;
         let compiled_words = compiled.words;
         jit.stats.native += u64::from(compiled.native);
@@ -698,8 +878,110 @@ impl Ee {
         None
     }
 
+    /// The code at `va`, physical address `pa`, for `compile`.
+    fn source(&mut self, bus: &mut Bus, va: u32, pa: u32) -> Source {
+        let page_end = (va | 0xFFF).wrapping_add(1);
+        let count = (page_end.wrapping_sub(va) / 4).min(MAX_LEN as u32 + 1) as usize;
+        let words: Vec<u32> = (0..count as u32).map(|k| bus.read32(pa + 4 * k)).collect();
+        // Idle loops: NOPs from the branch's target to its delay slot.
+        let mut idle = Vec::new();
+        for (k, &w) in words.iter().enumerate() {
+            let at = va.wrapping_add(4 * k as u32);
+            if let Some(target) = idle_candidate(w, at) {
+                let nops = (target..=at + 4)
+                    .step_by(4)
+                    .all(|a| a == at || matches!(self.cop0.translate(a, false), Ok(p) if bus.read32(p) == 0));
+                if nops {
+                    idle.push(at);
+                }
+            }
+        }
+        Source { va, words, idle }
+    }
+
+    /// Whether group `id`'s blocks are mapped where they were compiled from.
+    fn still_mapped(&mut self, jit: &mut Jit, id: u32) -> bool {
+        let Some(group) = jit.groups.get_mut(&id) else {
+            return true;
+        };
+        let mapping = self.cop0.mapping();
+        if group.mapping != mapping {
+            if !(group.members.iter()).all(|&(va, pa)| matches!(self.cop0.translate(va, false), Ok(p) if p == pa)) {
+                return false;
+            }
+            group.mapping = mapping;
+        }
+        true
+    }
+
+    /// Compiles the block at `va` again, in one function with those it goes
+    /// to (compiled, and in no group), nearest first. (Not idle loops, whose
+    /// time passes in `run_slice`.)
+    #[cold]
+    fn compile_group(&mut self, jit: &mut Jit, bus: &mut Bus, va: u32) {
+        if !jit.backend.groups() {
+            return;
+        }
+        let mut members: Vec<(u32, u32)> = Vec::new();
+        let mut sources = Vec::new();
+        let mut words = 0;
+        let mut to = std::collections::VecDeque::from([va]);
+        while let Some(va) = to.pop_front() {
+            if members.len() == GROUP {
+                break;
+            }
+            let Some(&Entry::Compiled { pa, group: 0, .. }) = jit.blocks.get(&va) else {
+                continue;
+            };
+            if members.iter().any(|m| m.0 == va) || !matches!(self.cop0.translate(va, false), Ok(p) if p == pa) {
+                continue;
+            }
+            let src = self.source(bus, va, pa);
+            let n = length(&src);
+            if !src.idle.is_empty() || words + n > GROUP_WORDS {
+                continue;
+            }
+            words += n;
+            to.extend(successors(&src));
+            members.push((va, pa));
+            sources.push(src);
+        }
+        // (Alone, a block gains nothing: its own loops are in it already.)
+        if members.len() < 2 {
+            return;
+        }
+        let id = match jit.spare.pop() {
+            Some(id) => id,
+            None if jit.groups.len() < 0xFFFF => jit.groups.len() as u32 + 1,
+            None => return,
+        };
+        let Some(compiled) = group(&sources, id, jit.backend.exec_index(), jit.places()) else {
+            jit.spare.push(id);
+            return;
+        };
+        for (k, (va, _)) in members.iter().enumerate() {
+            if let Some(Entry::Compiled { group, .. }) = jit.blocks.get_mut(va) {
+                *group = id << GROUP_BIT | (k as u32) << MEMBER_BIT;
+            }
+        }
+        let ticket = jit.next_ticket;
+        jit.next_ticket += 1;
+        jit.groups_this_frame += 1;
+        jit.group_queue.push((id, ticket, compiled));
+        jit.groups.insert(
+            id,
+            Group {
+                ticket,
+                func: None,
+                used: false,
+                members,
+                mapping: self.cop0.mapping(),
+            },
+        );
+    }
+
     /// Runs block `func`, and those it goes on with: the cycles they took.
-    fn call_block(&mut self, jit: &mut Jit, bus: &mut Bus, func: u32, left: u64) -> u32 {
+    fn call_block(&mut self, jit: &mut Jit, bus: &mut Bus, func: u32, left: u64, start: u32) -> u32 {
         // (`exec` gets it with a flag below.)
         self.block_left = left.min(1 << 20) as u32;
         // While looking for a wait, every jump comes back to `run` until
@@ -712,7 +994,7 @@ impl Ee {
         };
         // Blocks end with a jump (`landed`), unless they say otherwise.
         (self.current_pc, self.in_delay) = (NOWHERE, true);
-        let n = self.block_left - jit.backend.call(func, self, bus, self.block_left);
+        let n = self.block_left - jit.backend.call(func, self, bus, self.block_left, start);
         self.catch_up(n);
         self.counted = 0;
         n

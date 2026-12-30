@@ -162,7 +162,7 @@ fn entry(bus: &Bus, page: u32, pa: u32, writable: bool) -> ([u32; 2], bool) {
 }
 
 /// The helper compiled writes call (`module_helped`, function 0; its type
-/// that of blocks, the last two parameters unused): for address VA, in a
+/// that of blocks, the last three parameters unused): for address VA, in a
 /// page with compiled code, what to add to it if its line has none (as the
 /// write entry would be), else 0. `codes` and `lines` as `Direct`'s, `direct`
 /// its table.

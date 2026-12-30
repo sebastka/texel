@@ -1,7 +1,14 @@
 //! Compiles a block of EE code into a WebAssembly function:
-//! `(ee: i32, bus: i32, left: i32) -> i32`, which runs the block on the
+//! `(ee: i32, bus: i32, left: i32, start: i32) -> i32`, which runs the block on the
 //! `Ee` and `Bus` at those addresses (of the emulator's own memory), for at
-//! at most `left` cycles (`cost`), and returns how many are left.
+//! at most `left` cycles (`cost`), and returns how many are left (`start`:
+//! see `Slot::start`).
+//!
+//! Blocks that run much are compiled again with those they go to, up to
+//! `GROUP_WORDS` instructions in one function (`group`), where a jump from
+//! one to another is a branch: a call through the table costs as much as
+//! ten instructions of the EE's, and browsers optimise a function once
+//! enough of its code ran, which thousands of small ones take long to do.
 //!
 //! A block runs from its first instruction to a jump and its delay slot,
 //! or to an instruction after which the interpreter must look again (COP0,
@@ -18,7 +25,7 @@ use std::mem::offset_of;
 
 use super::super::{Ee, cost};
 use super::wasm::{self, Code, FuncType, I32, op};
-use super::{BLOCK_TYPE, EXEC_TYPE, EXTRA, FENCED, LEFT_BIT, SLOTS, Slot};
+use super::{BLOCK_TYPE, EXEC_TYPE, EXTRA, FENCED, GROUP_BIT, LEFT_BIT, MEMBER_BIT, SLOTS, Slot, UNFENCED};
 use crate::ee::fpu;
 use crate::vu_jit::{MACRO_I32_LOCALS, MACRO_V128_LOCALS, V128_TYPE, macro_lower, macro_upper};
 
@@ -26,6 +33,12 @@ use crate::vu_jit::{MACRO_I32_LOCALS, MACRO_V128_LOCALS, V128_TYPE, macro_lower,
 pub const MAX_LEN: usize = 64;
 /// Instructions between two checks that the rest fits in the slice, at most.
 pub(super) const SEGMENT: usize = 8;
+
+/// Blocks in a group, at most (`Slot::start` counts them in 8 bits), and
+/// their instructions.
+pub(super) const GROUP: usize = 128;
+pub(super) const GROUP_WORDS: usize = 3000;
+const BR_TABLE: u8 = 0x0E;
 
 /// Float opcodes the shared encoder does not name.
 const F64_EQ: u8 = 0x61;
@@ -237,8 +250,9 @@ fn lanes_of(size: usize, map: &[(u8, u8)]) -> [u8; 16] {
 const EE: u32 = 0;
 const BUS: u32 = 1;
 const LEFT: u32 = 2;
-const COND: u32 = 3;
-const TARGET: u32 = 4;
+/// The `Slot::start` it was called with.
+const START: u32 = 3;
+const COND: u32 = 4;
 const DEST: u32 = 5;
 const VA: u32 = 6;
 const PA: u32 = 7;
@@ -495,6 +509,17 @@ struct Gen {
     /// The scopes open for jumps within the block (`Scope`): how many
     /// labels the way out is up, from the block's own code.
     depth: u32,
+    group: Option<Group>,
+}
+
+/// The group of blocks being compiled in one function.
+struct Group {
+    /// The blocks' addresses, and the cycles they need left to start.
+    members: Vec<(u32, u32)>,
+    /// The one being compiled.
+    me: usize,
+    /// Its number (`Slot::start`).
+    id: u32,
 }
 
 /// Where a branch goes: in the DEST local, or worked out only where it is
@@ -677,10 +702,52 @@ impl Gen {
     fn land(&mut self, target: u32, after: u32, ran: u32, depth: u32) {
         if target == after {
             self.stop_at(target, ran);
+        } else if self.hop(target, ran, depth) {
+            self.dest = Dest::Const(target);
+            self.put_dest();
+            self.code.br(depth);
         } else {
             self.dest = Dest::Const(target);
             self.leave(ran, depth);
         }
+    }
+
+    /// On to the group's block at `target`, if there is one, after `ran` of
+    /// the block's cycles, when `go_on` would go on there: the slice goes
+    /// on, no wait is looked for. (Its code is current and mapped as it was:
+    /// the group is dropped when one of its blocks is, and checked when the
+    /// mapping changes, `Ee::run_block`.) Else LEFT is brought up to date and
+    /// the code after this goes on. The group's way out is `depth` labels up.
+    fn hop(&mut self, target: u32, ran: u32, depth: u32) -> bool {
+        let Some(group) = &self.group else { return false };
+        let Some(to) = group.members.iter().position(|m| m.0 == target) else {
+            return false;
+        };
+        let (n, me) = (group.members.len(), group.me);
+        let need = group.members[to].1.max(EXTRA as u32 + 1);
+        self.left_after(ran);
+        self.code
+            .local_tee(LEFT)
+            .i32_const(need as i32)
+            .op(op::I32_GE_U)
+            .local_get(EE)
+            .mem(op::I32_LOAD, 2, field(offset_of!(Ee, fence)))
+            .i32_const(UNFENCED as i32)
+            .op(op::I32_EQ)
+            .op(op::I32_AND)
+            .hint(true)
+            .if_();
+        if to > me {
+            // To the end of its label, right before its code (`group`).
+            self.code.br(depth + 1 - (n - to) as u32);
+        } else {
+            self.code
+                .i32_const((to << MEMBER_BIT) as i32)
+                .local_set(START)
+                .br(depth + 3);
+        }
+        self.code.op(op::END);
+        true
     }
 
     /// A jump to `target`, one of the block's own instructions, the scope
@@ -725,7 +792,8 @@ impl Gen {
     /// The block at DEST goes on from here if it is in the dispatch cache,
     /// for this mapping, the slice does not end here, and it may start with
     /// what is left to run (`Ee::run`'s own conditions; the others cannot
-    /// change within a block, or `exec` stops it).
+    /// change within a block, or `exec` stops it). In a group, its table is
+    /// `depth` labels up.
     fn go_on(&mut self) {
         if let Some(slots) = self.places.slots {
             let at = |o: usize| slots + o as u32;
@@ -748,7 +816,10 @@ impl Gen {
                 .op(op::I32_AND);
             self.code
                 .local_get(TMP)
-                .mem(op::I32_LOAD, 2, at(offset_of!(Slot, len)))
+                .mem(op::I32_LOAD, 2, at(offset_of!(Slot, start)))
+                .local_tee(START)
+                .i32_const((1 << MEMBER_BIT) - 1)
+                .op(op::I32_AND)
                 .local_get(LEFT)
                 .op(op::I32_GT_U)
                 .op(op::I32_EQZ)
@@ -759,10 +830,22 @@ impl Gen {
                 .op(op::I32_AND)
                 .hint(true)
                 .if_();
+            if let Some(g) = &self.group {
+                // One of the group's: back to its table.
+                self.code
+                    .local_get(START)
+                    .i32_const(GROUP_BIT as i32)
+                    .op(op::I32_SHR_U)
+                    .i32_const(g.id as i32)
+                    .op(op::I32_EQ)
+                    .hint(true)
+                    .br_if(self.depth + 1);
+            }
             self.code
                 .local_get(EE)
                 .local_get(BUS)
                 .local_get(LEFT)
+                .local_get(START)
                 .local_get(TMP)
                 .mem(op::I32_LOAD, 2, at(offset_of!(Slot, func)))
                 .return_call_indirect(BLOCK_TYPE)
@@ -1630,6 +1713,7 @@ impl Gen {
             self.helped = true;
             self.code
                 .local_get(VA)
+                .i32_const(0)
                 .i32_const(0)
                 .i32_const(0)
                 .call(0)
@@ -2525,11 +2609,11 @@ fn cycles(words: &[u32]) -> u32 {
     words.iter().map(|&w| cost(w)).sum()
 }
 
-/// The functions' types in compiled modules: blocks (`ee`, `bus`, `left`
+/// The functions' types in compiled modules: blocks (`ee`, `bus`, `left`, `start`
 /// → left after it), and `exec` (see `helpers::exec`).
 const TYPES: [FuncType; 2] = [
     FuncType {
-        params: &[I32, I32, I32],
+        params: &[I32, I32, I32, I32],
         results: &[I32],
     },
     FuncType {
@@ -2568,250 +2652,406 @@ pub struct Compiled {
 /// `exec`: the function-table index of the interpreter's entry point (see
 /// `Backend::exec_index`); `places`: where its tables are.
 pub fn compile(src: &Source, exec: u32, places: Places) -> Option<Compiled> {
-    // (COP1 and COP2.)
-    let vu0 = src
-        .words
-        .iter()
-        .take(MAX_LEN + 1)
-        .any(|i| matches!(i >> 26, 0x11 | 0x12));
-    let mut g = Gen {
-        code: Code::default(),
-        exec,
-        places,
-        natives: 0,
-        helped: false,
-        gprs: if vu0 { RES_F + 1 } else { PLAIN },
-        kept: Vec::new(),
-        held: 0,
-        vu0_done: false,
-        need: 0,
-        dest: Dest::Local,
-        depth: 0,
-    };
-    let (end, jumps) = walk(src);
-    let (mut scopes, jumps) = scopes(jumps);
-    scopes.sort_by_key(|s| (s.start, std::cmp::Reverse(s.end)));
-    let mut open: Vec<Scope> = Vec::new();
-    let mut opened = 0;
+    let vu0 = coprocessors(src);
+    let mut g = Gen::new(exec, places, if vu0 { RES_F + 1 } else { PLAIN });
     g.code.block();
-    // k: the next word; ran: the cycles taken so far on the path
-    // compiled (a likely branch not taken skips its delay slot), from the
-    // last label (where LEFT is brought up to date).
-    let mut k = 0;
-    let mut ran = 0u32;
-    let mut ended = false;
-    // The instructions before `checked` fit (`first` cycles to start);
-    // `was`: as of the word before.
-    let (mut checked, mut was, mut first) = (0, 0, 1u32);
-    while k < src.words.len() && k < MAX_LEN {
-        let i = src.words[k];
-        let pc = src.va.wrapping_add(4 * k as u32);
-        // A label: what ran is counted, nothing is known of the registers
-        // (the jumps there come from elsewhere). Then the scopes closing
-        // here, and those opening (the outer first).
-        if jumps.iter().any(|&(_, t)| t == k) {
-            if ran != 0 {
-                g.left_after(ran);
-                g.code.local_set(LEFT);
-                ran = 0;
-            }
-            g.held = 0;
-            g.vu0_done = false;
-        }
-        while open.last().is_some_and(|s| s.end == k) {
-            g.code.op(op::END);
-            open.pop();
-        }
-        while let Some(&s) = scopes.get(opened)
-            && s.start == k
-        {
-            if s.back {
-                g.code.loop_();
-            } else {
-                g.code.block();
-            }
-            open.push(s);
-            opened += 1;
-        }
-        debug_assert!(open.iter().all(|s| s.end > k));
-        g.depth = open.len() as u32;
-        if k == checked {
-            // Out here unless the instructions up to the next check fit.
-            // (A branch is not cut from its delay slot.)
-            let need = match segment(src, k).max(1) {
-                n if n == SEGMENT + 1 => n,
-                n => n.min(SEGMENT),
-            };
-            checked = k + need;
-            if k == 0 {
-                first = cycles(&src.words[k..checked.min(src.words.len())]);
-            }
-        }
-        if k > 0 && checked != was {
-            let need = cycles(&src.words[k..checked.min(src.words.len())]);
-            g.code
-                .local_get(LEFT)
-                .i32_const(ran as i32 + need as i32)
-                .op(op::I32_LT_U)
-                .hint(false)
-                .if_();
-            g.stop_at(pc, ran);
-            g.code.op(op::END);
-        }
-        was = checked;
-        let b = match branch(i, pc, &src.idle) {
-            Err(()) => break,
-            Ok(None) => {
-                g.need = cycles(&src.words[k..checked.min(src.words.len())]).max(cost(i));
-                g.instruction(i, pc, ran, false);
-                ran += cost(i);
-                k += 1;
-                if stops(i) {
-                    break;
-                }
-                continue;
-            }
-            Ok(Some(b)) => b,
-        };
-        // The delay slot must be in the block's page, and plain.
-        let Some(&slot) = src.words.get(k + 1) else { break };
-        if !matches!(branch(slot, pc + 4, &src.idle), Ok(None)) || slot_stops(slot) {
-            break;
-        }
-        let after = pc.wrapping_add(8);
-        // The cycles to the delay slot, and to after it.
-        let (to_slot, both) = (ran + cost(i), ran + cost(i) + cost(slot));
-        g.natives += 1;
-        g.need = cost(slot);
-        // A jump to the block's own code: the scope it goes to, how many
-        // labels up from here.
-        let inner = jumps.iter().find(|&&(p, _)| p == k).map(|&(_, t)| {
-            let back = t <= k;
-            let at = open
-                .iter()
-                .rposition(|s| s.back == back && if back { s.start == t } else { s.end == t })
-                .expect("a jump's scope is open");
-            (open.len() - 1 - at) as u32
-        });
-        // DEST: where the EE goes after the delay slot. Registers are read
-        // before the delay slot runs, and links written before it too.
-        match b {
-            Branch::Jump { target, link } => {
-                if let Some(r) = link {
-                    g.set_const(r, u64::from(after));
-                }
-                g.dest = Dest::Const(target);
-            }
-            Branch::Register { rs, link } => {
-                g.get(rs);
-                g.code.op(op::I32_WRAP_I64).local_set(TARGET);
-                if let Some(r) = link {
-                    g.set_const(r, u64::from(after));
-                }
-                g.code.local_get(TARGET).local_set(DEST);
-                g.dest = Dest::Local;
-            }
-            Branch::If { cond, target, link, .. } => {
-                g.cond(cond);
-                g.code.local_set(COND);
-                if link {
-                    g.set_const(31, u64::from(after));
-                }
-                g.dest = Dest::If { target, after };
-            }
-        }
-        match b {
-            Branch::If {
-                likely: true, target, ..
-            } => {
-                // Taken: the delay slot, then out. Not taken: the slot is
-                // skipped (and takes no time), and the block goes on.
-                let (held, vu0_done) = (g.held, g.vu0_done);
-                g.dest = Dest::Const(target);
-                g.code.local_get(COND).if_();
-                g.instruction(slot, pc + 4, to_slot, true);
-                match inner {
-                    Some(label) => g.jump_in(target, both, label + 1, g.depth + 1),
-                    None => g.land(target, after, both, g.depth + 1),
-                }
-                g.code.op(op::END);
-                (g.held, g.vu0_done) = (held, vu0_done);
-                ran = to_slot;
-            }
-            Branch::If { target, .. } => {
-                g.instruction(slot, pc + 4, to_slot, true);
-                g.code.local_get(COND).if_();
-                match inner {
-                    Some(label) => g.jump_in(target, both, label + 1, g.depth + 1),
-                    None => g.land(target, after, both, g.depth + 1),
-                }
-                g.code.op(op::END);
-                ran = both;
-            }
-            Branch::Jump { target, .. } => {
-                g.instruction(slot, pc + 4, to_slot, true);
-                match inner {
-                    Some(label) => g.jump_in(target, both, label, g.depth),
-                    None => g.land(target, after, both, g.depth),
-                }
-                ended = true;
-            }
-            Branch::Register { .. } => {
-                g.instruction(slot, pc + 4, to_slot, true);
-                g.code
-                    .local_get(DEST)
-                    .i32_const(after as i32)
-                    .op(op::I32_EQ)
-                    .hint(false)
-                    .if_();
-                g.stop_at(after, both);
-                g.code.op(op::END);
-                g.leave(both, g.depth);
-                ended = true;
-            }
-        }
-        k += 2;
-        if ended {
-            break;
-        }
-    }
-    if k == 0 {
-        return None;
-    }
-    debug_assert_eq!(k, end, "the walk and the block end alike");
-    if !ended {
-        let next = src.va.wrapping_add(4 * k as u32);
-        if stops(src.words[k - 1]) {
-            g.stop_at(next, ran);
-        } else {
-            g.dest = Dest::Const(next);
-            g.put_dest();
-            g.left_after(ran);
-            g.code.local_set(LEFT);
-            g.go_on();
-            g.stop_at(next, 0);
-        }
-    }
-    for _ in open.drain(..) {
-        g.code.op(op::END);
-    }
+    let words = g.block(src)?;
     g.code.op(op::END);
     g.out();
     g.code.op(op::END);
-    let mut locals = if vu0 {
-        vec![(MACRO_I32_LOCALS, I32), (MACRO_V128_LOCALS, V128_TYPE), (2, F64)]
-    } else {
-        vec![(PLAIN - 3, I32)]
-    };
-    locals.push((g.kept.len() as u32, I64));
-    Some(Compiled {
-        code: g.code,
-        locals,
-        first,
-        words: k as u32,
-        native: g.natives,
-        helper: g.helped.then_some((g.places.direct, g.places.codes, g.places.lines)),
-    })
+    Some(g.compiled(vu0, first(src), words))
+}
+
+/// Compiles blocks (`GROUP` at most, each one `compile` compiled) in one
+/// function, number `id`, which runs the one its `start` says and goes on from one to
+/// another (`Gen::hop`, `Gen::go_on`). In it, the way out, common, comes after
+/// the blocks, each after the end of a label of its own:
+///
+/// ```text
+/// loop
+///   block (warming up)
+///     block (the way out)
+///       block (n - 1) ... block (0)
+///         br_table
+///       end (0): block 0's code
+///       ...
+///       end (n - 1): block n - 1's code
+///     end
+///     the way out
+///   end
+///   again, `ee` times
+/// end
+/// ```
+///
+/// Started at no block of its own, it only turns, for browsers to optimise it
+/// before it is used (`Backend::warm`): they count turns, by their length.
+pub fn group(sources: &[Source], id: u32, exec: u32, places: Places) -> Option<Compiled> {
+    let n = sources.len();
+    if n == 0 || n > GROUP {
+        return None;
+    }
+    let vu0 = sources.iter().any(coprocessors);
+    let mut g = Gen::new(exec, places, if vu0 { RES_F + 1 } else { PLAIN });
+    g.group = Some(Group {
+        members: sources.iter().map(|s| (s.va, first(s))).collect(),
+        me: 0,
+        id,
+    });
+    g.code.loop_().block().block();
+    for _ in 0..n {
+        g.code.block();
+    }
+    g.code
+        .local_get(START)
+        .i32_const(MEMBER_BIT as i32)
+        .op(op::I32_SHR_U)
+        .i32_const((1 << (GROUP_BIT - MEMBER_BIT)) - 1)
+        .op(op::I32_AND)
+        .op(BR_TABLE);
+    wasm::uleb(&mut g.code.bytes, n as u64);
+    for k in (0..n).chain([n + 1]) {
+        wasm::uleb(&mut g.code.bytes, k as u64);
+    }
+    let mut words = 0;
+    for (k, src) in sources.iter().enumerate() {
+        g.code.op(op::END);
+        if let Some(group) = &mut g.group {
+            group.me = k;
+        }
+        g.held = 0;
+        g.vu0_done = false;
+        words += g.block(src)?;
+    }
+    g.code.op(op::END);
+    g.depth = 1;
+    g.out();
+    g.code.op(op::RETURN).op(op::END);
+    g.code
+        .local_get(EE)
+        .i32_const(1)
+        .op(op::I32_SUB)
+        .local_tee(EE)
+        .br_if(0)
+        .i32_const(0)
+        .op(op::RETURN)
+        .op(op::END)
+        .op(op::UNREACHABLE)
+        .op(op::END);
+    Some(g.compiled(vu0, 0, words))
+}
+
+/// Whether a block may have COP1 or COP2 instructions (their locals).
+fn coprocessors(src: &Source) -> bool {
+    src.words
+        .iter()
+        .take(MAX_LEN + 1)
+        .any(|i| matches!(i >> 26, 0x11 | 0x12))
+}
+
+/// The words from `k` whose cycles are checked together there.
+fn checked_from(src: &Source, k: usize) -> usize {
+    // (A branch is not cut from its delay slot.)
+    match segment(src, k).max(1) {
+        n if n == SEGMENT + 1 => n,
+        n => n.min(SEGMENT),
+    }
+}
+
+/// The cycles the block at `src` must have left to start.
+fn first(src: &Source) -> u32 {
+    cycles(&src.words[..checked_from(src, 0).min(src.words.len())])
+}
+
+/// How many of `src`'s words its block takes.
+pub(super) fn length(src: &Source) -> usize {
+    walk(src).0
+}
+
+/// Where the block at `src` goes: its jumps and branches, where it ends
+/// without one, and where its calls return.
+pub(super) fn successors(src: &Source) -> Vec<u32> {
+    let (end, _) = walk(src);
+    let mut to = Vec::new();
+    let mut k = 0;
+    while k < end {
+        let pc = src.va.wrapping_add(4 * k as u32);
+        match branch(src.words[k], pc, &src.idle) {
+            Ok(Some(b)) => {
+                let after = pc.wrapping_add(8);
+                match b {
+                    Branch::Jump { target, link } => {
+                        to.push(target);
+                        if link.is_some() {
+                            to.push(after);
+                        }
+                        return to;
+                    }
+                    Branch::Register { link, .. } => {
+                        if link.is_some() {
+                            to.push(after);
+                        }
+                        return to;
+                    }
+                    Branch::If { target, .. } => to.push(target),
+                }
+                k += 2;
+            }
+            _ => k += 1,
+        }
+    }
+    to.push(src.va.wrapping_add(4 * end as u32));
+    to
+}
+
+impl Gen {
+    fn new(exec: u32, places: Places, gprs: u32) -> Self {
+        Self {
+            code: Code::default(),
+            exec,
+            places,
+            natives: 0,
+            helped: false,
+            gprs,
+            kept: Vec::new(),
+            held: 0,
+            vu0_done: false,
+            need: 0,
+            dest: Dest::Local,
+            depth: 0,
+            group: None,
+        }
+    }
+
+    fn compiled(self, vu0: bool, first: u32, words: u32) -> Compiled {
+        let mut locals = if vu0 {
+            vec![(MACRO_I32_LOCALS - 1, I32), (MACRO_V128_LOCALS, V128_TYPE), (2, F64)]
+        } else {
+            vec![(PLAIN - 4, I32)]
+        };
+        locals.push((self.kept.len() as u32, I64));
+        let places = self.places;
+        Compiled {
+            code: self.code,
+            locals,
+            first,
+            words,
+            native: self.natives,
+            helper: self.helped.then_some((places.direct, places.codes, places.lines)),
+        }
+    }
+
+    /// The code of the block at `src`, within a label its way out comes
+    /// after (`depth` its scopes and, in a group, the labels of the blocks
+    /// after it): how many words it took. `None`: there was nothing to
+    /// compile.
+    fn block(&mut self, src: &Source) -> Option<u32> {
+        let g = self;
+        let base = g.group.as_ref().map_or(0, |b| (b.members.len() - 1 - b.me) as u32);
+        let (end, jumps) = walk(src);
+        let (mut scopes, jumps) = scopes(jumps);
+        scopes.sort_by_key(|s| (s.start, std::cmp::Reverse(s.end)));
+        let mut open: Vec<Scope> = Vec::new();
+        let mut opened = 0;
+        // k: the next word; ran: the cycles taken so far on the path
+        // compiled (a likely branch not taken skips its delay slot), from the
+        // last label (where LEFT is brought up to date).
+        let mut k = 0;
+        let mut ran = 0u32;
+        let mut ended = false;
+        // The instructions before `checked` fit (`first` cycles to start);
+        // `was`: as of the word before.
+        let (mut checked, mut was) = (0, 0);
+        while k < src.words.len() && k < MAX_LEN {
+            let i = src.words[k];
+            let pc = src.va.wrapping_add(4 * k as u32);
+            // A label: what ran is counted, nothing is known of the registers
+            // (the jumps there come from elsewhere). Then the scopes closing
+            // here, and those opening (the outer first).
+            if jumps.iter().any(|&(_, t)| t == k) {
+                if ran != 0 {
+                    g.left_after(ran);
+                    g.code.local_set(LEFT);
+                    ran = 0;
+                }
+                g.held = 0;
+                g.vu0_done = false;
+            }
+            while open.last().is_some_and(|s| s.end == k) {
+                g.code.op(op::END);
+                open.pop();
+            }
+            while let Some(&s) = scopes.get(opened)
+                && s.start == k
+            {
+                if s.back {
+                    g.code.loop_();
+                } else {
+                    g.code.block();
+                }
+                open.push(s);
+                opened += 1;
+            }
+            debug_assert!(open.iter().all(|s| s.end > k));
+            g.depth = base + open.len() as u32;
+            if k == checked {
+                // Out here unless the instructions up to the next check fit.
+                checked = k + checked_from(src, k);
+            }
+            if k > 0 && checked != was {
+                let need = cycles(&src.words[k..checked.min(src.words.len())]);
+                g.code
+                    .local_get(LEFT)
+                    .i32_const(ran as i32 + need as i32)
+                    .op(op::I32_LT_U)
+                    .hint(false)
+                    .if_();
+                g.stop_at(pc, ran);
+                g.code.op(op::END);
+            }
+            was = checked;
+            let b = match branch(i, pc, &src.idle) {
+                Err(()) => break,
+                Ok(None) => {
+                    g.need = cycles(&src.words[k..checked.min(src.words.len())]).max(cost(i));
+                    g.instruction(i, pc, ran, false);
+                    ran += cost(i);
+                    k += 1;
+                    if stops(i) {
+                        break;
+                    }
+                    continue;
+                }
+                Ok(Some(b)) => b,
+            };
+            // The delay slot must be in the block's page, and plain.
+            let Some(&slot) = src.words.get(k + 1) else { break };
+            if !matches!(branch(slot, pc + 4, &src.idle), Ok(None)) || slot_stops(slot) {
+                break;
+            }
+            let after = pc.wrapping_add(8);
+            // The cycles to the delay slot, and to after it.
+            let (to_slot, both) = (ran + cost(i), ran + cost(i) + cost(slot));
+            g.natives += 1;
+            g.need = cost(slot);
+            // A jump to the block's own code: the scope it goes to, how many
+            // labels up from here.
+            let inner = jumps.iter().find(|&&(p, _)| p == k).map(|&(_, t)| {
+                let back = t <= k;
+                let at = open
+                    .iter()
+                    .rposition(|s| s.back == back && if back { s.start == t } else { s.end == t })
+                    .expect("a jump's scope is open");
+                (open.len() - 1 - at) as u32
+            });
+            // DEST: where the EE goes after the delay slot. Registers are read
+            // before the delay slot runs, and links written before it too.
+            match b {
+                Branch::Jump { target, link } => {
+                    if let Some(r) = link {
+                        g.set_const(r, u64::from(after));
+                    }
+                    g.dest = Dest::Const(target);
+                }
+                Branch::Register { rs, link } => {
+                    g.get(rs);
+                    g.code.op(op::I32_WRAP_I64).local_set(DEST);
+                    if let Some(r) = link {
+                        g.set_const(r, u64::from(after));
+                    }
+                    g.dest = Dest::Local;
+                }
+                Branch::If { cond, target, link, .. } => {
+                    g.cond(cond);
+                    g.code.local_set(COND);
+                    if link {
+                        g.set_const(31, u64::from(after));
+                    }
+                    g.dest = Dest::If { target, after };
+                }
+            }
+            match b {
+                Branch::If {
+                    likely: true, target, ..
+                } => {
+                    // Taken: the delay slot, then out. Not taken: the slot is
+                    // skipped (and takes no time), and the block goes on.
+                    let (held, vu0_done) = (g.held, g.vu0_done);
+                    g.dest = Dest::Const(target);
+                    g.code.local_get(COND).if_();
+                    g.instruction(slot, pc + 4, to_slot, true);
+                    match inner {
+                        Some(label) => g.jump_in(target, both, label + 1, g.depth + 1),
+                        None => g.land(target, after, both, g.depth + 1),
+                    }
+                    g.code.op(op::END);
+                    (g.held, g.vu0_done) = (held, vu0_done);
+                    ran = to_slot;
+                }
+                Branch::If { target, .. } => {
+                    g.instruction(slot, pc + 4, to_slot, true);
+                    g.code.local_get(COND).if_();
+                    match inner {
+                        Some(label) => g.jump_in(target, both, label + 1, g.depth + 1),
+                        None => g.land(target, after, both, g.depth + 1),
+                    }
+                    g.code.op(op::END);
+                    ran = both;
+                }
+                Branch::Jump { target, .. } => {
+                    g.instruction(slot, pc + 4, to_slot, true);
+                    match inner {
+                        Some(label) => g.jump_in(target, both, label, g.depth),
+                        None => g.land(target, after, both, g.depth),
+                    }
+                    ended = true;
+                }
+                Branch::Register { .. } => {
+                    g.instruction(slot, pc + 4, to_slot, true);
+                    g.code
+                        .local_get(DEST)
+                        .i32_const(after as i32)
+                        .op(op::I32_EQ)
+                        .hint(false)
+                        .if_();
+                    g.stop_at(after, both);
+                    g.code.op(op::END);
+                    g.leave(both, g.depth);
+                    ended = true;
+                }
+            }
+            k += 2;
+            if ended {
+                break;
+            }
+        }
+        if k == 0 {
+            return None;
+        }
+        debug_assert_eq!(k, end, "the walk and the block end alike");
+        if !ended {
+            let next = src.va.wrapping_add(4 * k as u32);
+            if stops(src.words[k - 1]) {
+                g.stop_at(next, ran);
+            } else {
+                // (The scopes opened are closed below: none is a jump's here.)
+                g.depth = base + open.len() as u32;
+                if !g.hop(next, ran, g.depth) {
+                    g.left_after(ran);
+                    g.code.local_set(LEFT);
+                }
+                g.dest = Dest::Const(next);
+                g.put_dest();
+                // (The table is two labels past the way out.)
+                g.depth += 2;
+                g.go_on();
+                g.stop_at(next, 0);
+            }
+        }
+        for _ in open.drain(..) {
+            g.code.op(op::END);
+        }
+        Some(k as u32)
+    }
 }
 
 /// One module of compiled blocks, exporting their functions as `b0`, `b1`
