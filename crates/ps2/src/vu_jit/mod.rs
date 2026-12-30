@@ -17,6 +17,8 @@ mod tests;
 pub use compile::{Compiled, compile};
 pub(crate) use compile::{MACRO_I32_LOCALS, MACRO_V128_LOCALS, V128_TYPE, macro_lower, macro_upper};
 
+use compile::sticky_flags;
+
 use crate::gif::Gif;
 use crate::gs::Gs;
 use crate::vu::{MAX_STEPS, Vu};
@@ -32,6 +34,9 @@ const UNCHECKED: u64 = u64::MAX;
 /// Times a paused program goes on without coming to a block compiled,
 /// before one is compiled where it is.
 const LOST: u32 = 16;
+/// Runs of a program that work out sticky flags set already, before one is
+/// compiled that does not.
+const WASTED: u32 = 64;
 
 /// What compiles modules and runs their function: the browser, through the
 /// module running the emulator.
@@ -104,9 +109,34 @@ struct Program {
     pcs: Pcs,
     /// The micro memory generation it was last found the same at.
     generation: u64,
+    /// It runs only with these sticky flags set (`compile`'s `sticky`);
+    /// whether it may clear them; its runs with more set (`WASTED`).
+    sticky: u32,
+    clears: bool,
+    wasted: u32,
 }
 
 impl Program {
+    fn new(c: Compiled, entries: Vec<u32>, generation: u64) -> (Self, Vec<u8>) {
+        let program = Self {
+            func: 0,
+            words: c.words,
+            pcs: pcs(&c.starts),
+            starts: c.starts,
+            entries,
+            generation,
+            sticky: c.sticky,
+            clears: c.clears,
+            wasted: 0,
+        };
+        (program, c.module)
+    }
+
+    /// Whether it may run with the sticky flags `set`.
+    fn fits(&self, set: u32) -> bool {
+        self.sticky & !set == 0
+    }
+
     /// Whether micro memory has the instructions it was compiled from.
     fn is_in(&self, micro: &[u8]) -> bool {
         self.words.iter().all(|&(at, w)| word(micro, at) == w)
@@ -236,10 +266,14 @@ impl VuJit {
             self.arrived();
         }
         let generation = vu.micro_gen;
+        let set = sticky_flags(vu.status);
         let Some(start) = self.starts.get_mut(pc as usize) else {
             return false;
         };
         let found = start.programs.iter_mut().position(|p| {
+            if !p.fits(set) {
+                return false;
+            }
             if p.generation == generation {
                 return true;
             }
@@ -274,13 +308,14 @@ impl VuJit {
             return false;
         }
         self.lost = 0;
-        !self.find(vu.pc, vu) && self.compile(vu.pc, vu)
+        !self.find(vu.pc, vu) && self.compile(vu.pc, vu, Vec::new())
     }
 
     /// Runs the program from `start`, found (`find`), at `vu.pc`: from its
     /// instruction `vu.run_n`, to `vu.run_limit` at most.
     pub(crate) fn call(&mut self, start: u32, vu: &mut Vu, gif: &mut Gif, gs: &mut Gs) -> Ran {
         self.lost = 0;
+        self.spare_flags(start, vu);
         let programs = &mut self.starts[start as usize].programs;
         let from = vu.run_n;
         let ran = self.backend.call(programs[0].func, vu, gif, gs);
@@ -299,10 +334,11 @@ impl VuJit {
         // to a PC found at run time): compiled again with a block
         // there, for the next run.
         let at = vu.pc;
+        let set = sticky_flags(vu.status);
         if !programs[0].starts.contains(&at)
             && let Some(k) = programs
                 .iter()
-                .position(|p| p.starts.contains(&at) && p.is_in(&vu.micro))
+                .position(|p| p.fits(set) && p.starts.contains(&at) && p.is_in(&vu.micro))
         {
             // Another version has it: that one, next time. (A game changing
             // some of its microcode in the middle of a frame, back at the
@@ -333,17 +369,12 @@ impl VuJit {
                 [self.backend.helper_index(), self.backend.quotient_index()],
                 self.exact.0,
                 self.exact.1,
+                p.sticky,
             ) {
-                let mut program = Program {
-                    func: programs[0].func,
-                    words: c.words,
-                    pcs: pcs(&c.starts),
-                    starts: c.starts,
-                    entries,
-                    generation: vu.micro_gen,
-                };
+                let (mut program, module) = Program::new(c, entries, vu.micro_gen);
+                program.func = programs[0].func;
                 if !vu.is_vu0()
-                    && let Some(number) = self.backend.install_later(&c.module)
+                    && let Some(number) = self.backend.install_later(&module)
                 {
                     program.generation = UNCHECKED;
                     self.coming.push(Coming {
@@ -352,7 +383,7 @@ impl VuJit {
                         program,
                         replaces: true,
                     });
-                } else if let Some(func) = self.backend.install(&c.module) {
+                } else if let Some(func) = self.backend.install(&module) {
                     self.stats.compiled += 1;
                     let old = std::mem::replace(&mut program.func, func);
                     programs[0] = program;
@@ -379,12 +410,42 @@ impl VuJit {
         }
         start.runs = 0;
         // It runs compiled the next time.
-        self.compile(pc, vu);
+        self.compile(pc, vu, Vec::new());
         None
     }
 
-    /// Compiles the program at `pc`: whether it could.
-    fn compile(&mut self, pc: u32, vu: &Vu) -> bool {
+    /// The program from `start` (its first version, about to run) works out
+    /// sticky flags that are set already: after some runs, the version that
+    /// does not goes first, compiled if there is none.
+    fn spare_flags(&mut self, start: u32, vu: &Vu) {
+        let set = sticky_flags(vu.status);
+        let programs = &mut self.starts[start as usize].programs;
+        let p = &mut programs[0];
+        if p.clears || p.sticky == set {
+            return;
+        }
+        p.wasted += 1;
+        if p.wasted < WASTED {
+            return;
+        }
+        p.wasted = 0;
+        // (With the same places to start at: VU0's goes on in the middle.)
+        let (entries, starts) = (p.entries.clone(), p.starts.clone());
+        let better = programs
+            .iter()
+            .position(|q| q.sticky == set && q.starts == starts && q.is_in(&vu.micro));
+        if let Some(k) = better {
+            let mut p = programs.remove(k);
+            p.generation = vu.micro_gen;
+            programs.insert(0, p);
+        } else {
+            self.compile(start, vu, entries);
+        }
+    }
+
+    /// Compiles the program at `pc` (`entries`: more places it starts at),
+    /// for the sticky flags set now: whether it could.
+    fn compile(&mut self, pc: u32, vu: &Vu, entries: Vec<u32>) -> bool {
         if self
             .coming
             .iter()
@@ -396,26 +457,20 @@ impl VuJit {
         let Some(c) = compile(
             &vu.micro,
             pc,
-            &[],
+            &entries,
             qwords,
             [self.backend.helper_index(), self.backend.quotient_index()],
             self.exact.0,
             self.exact.1,
+            sticky_flags(vu.status),
         ) else {
             self.stats.failed += 1;
             return false;
         };
-        let mut program = Program {
-            func: 0,
-            words: c.words,
-            pcs: pcs(&c.starts),
-            starts: c.starts,
-            entries: Vec::new(),
-            generation: vu.micro_gen,
-        };
+        let (mut program, module) = Program::new(c, entries, vu.micro_gen);
         // (VU0's at once: where it pauses depends on what is compiled.)
         if !vu.is_vu0()
-            && let Some(number) = self.backend.install_later(&c.module)
+            && let Some(number) = self.backend.install_later(&module)
         {
             program.generation = UNCHECKED;
             self.coming.push(Coming {
@@ -426,7 +481,7 @@ impl VuJit {
             });
             return false;
         }
-        let Some(func) = self.backend.install(&c.module) else {
+        let Some(func) = self.backend.install(&module) else {
             self.stats.failed += 1;
             return false;
         };

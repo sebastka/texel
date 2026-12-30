@@ -101,7 +101,7 @@ The player runs a console in workers:
 - **Drawing**: where the browser has WebGPU, the cores' drawing runs on the GPU (`crates/ps1-gpu`, `crates/ps2-gpu`, D28, D29, D37, D39); the PS1's scaled drawing otherwise runs in software in a draw worker (`draw-worker.ts`), on another core (D40). Pictures drawn in software are shown through WebGL 2 (`paint.ts`): the PS1's as its VRAM holds them, read from the module's memory and unpacked by a shader, the PS2's as RGBA; on a 2D canvas where there is no WebGL 2 (D64).
 - **Audio**: samples go to an audio worklet (`audio-worklet.ts`) through a ring in a `SharedArrayBuffer`.
 - **VU1 worker** (`vu1-worker.ts`, PS2): VU1 and VIF1 run beside the EE, fed through pipes in `SharedArrayBuffer`s, when the page is cross-origin isolated and the machine has four cores or more (D57).
-- **Compiling worker** (`warm-worker.ts`, PS2): compiles the EE code that runs most in large functions and has the browser optimise them before the emulation uses them, on machines with four cores or more (D272).
+- **Compiling worker** (`warm-worker.ts`, PS2): compiles the EE code that runs most in large functions and has the browser optimise them before the emulation uses them, on machines with four cores or more (D272). In Firefox, VU programs are optimised there too while they already run; VU1's worker has one of its own (D276).
 
 Controllers come from the keyboard and the Gamepad API (`input.ts`, `gamepad.ts`), with a set-up for pads the browser does not know (`gamepad-ui.ts`). The mouse can be the right stick (`mouse.ts`; `mouse.rs` and `mousecapture.cpp` in the desktop app; D262). In a room, everyone runs the game in step: input is delayed by a few frames, measured from the round trips; every 120 frames the machines' checksums are compared, and a member who differs gets the state of the one with the controls (D16, D46).
 
@@ -146,7 +146,7 @@ One Rust library (`crates/desktop-ffi`) does everything but the interface, which
 | Part | State |
 |---|---|
 | Emotion Engine | MIPS R5900: interpreter with COP0 (exceptions, TLB), the FPU, the MMI SIMD instructions; compiled to WebAssembly in browsers, a block at a time, 64 blocks to a module compiled in the background, or at once when a loop waits for it (D30, D70, D250) |
-| Vector units | VU0 (macro mode, as the EE's COP2, and microprograms) and VU1: interpreter with the flags' pipeline, microprograms compiled to WebAssembly (four lanes at once, in its SIMD) (D49). VU1's work is queued until the EE side needs it, and can run in its own worker (D57) |
+| Vector units | VU0 (macro mode, as the EE's COP2, and microprograms) and VU1: interpreter with the flags' pipeline, microprograms compiled to WebAssembly (four lanes at once, in its SIMD) (D49), for the sticky flags already set (D275). VU1's work is queued until the EE side needs it, and can run in its own worker (D57) |
 | VIF0, VIF1 | UNPACK (all formats, masks, modes), MPG, MSCAL/MSCNT, DIRECT, double buffering |
 | GIF | Paths 1 to 3: PACKED, REGLIST and IMAGE; path 3 waits while masked (GIF_MODE, VIF1's MSKPATH3), as GIF_STAT reports (D76) |
 | Graphics Synthesizer | Software rasteriser (sprites, triangles, lines, textures in every format, CLUTs, blending, depth and alpha tests, fog), transfers both ways, privileged registers; on the GPU through WebGPU: the software GS records what it is asked, `crates/ps2-gpu` draws it (D25, D28, D29) |

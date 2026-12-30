@@ -20,7 +20,7 @@ fn micro(prog: &[(u32, u32)]) -> Vec<u8> {
 }
 
 fn compiled(prog: &[(u32, u32)]) -> super::Compiled {
-    let c = compile(&micro(prog), 0, &[], 1024, [7, 8], true, false).expect("a program");
+    let c = compile(&micro(prog), 0, &[], 1024, [7, 8], true, false, 0).expect("a program");
     let mut v = wasmparser::Validator::new();
     if let Err(e) = v.validate_all(&c.module) {
         panic!("invalid module: {e}");
@@ -138,7 +138,7 @@ fn vu0_loops_that_wait() {
         (NOP, b(-1)),
         (NOP, LNOP),
     ];
-    let c = compile(&micro(&prog)[..4096], 0, &[], 256, [7, 8], true, false).expect("a program");
+    let c = compile(&micro(&prog)[..4096], 0, &[], 256, [7, 8], true, false, 0).expect("a program");
     let mut v = wasmparser::Validator::new();
     if let Err(e) = v.validate_all(&c.module) {
         panic!("invalid module: {e}");
@@ -203,9 +203,9 @@ fn entries_found_at_run_time_start_blocks() {
         (NOP | E, LNOP),
         (NOP, LNOP),
     ];
-    let without = compile(&micro(&prog), 0, &[], 1024, [7, 8], false, false).expect("a program");
+    let without = compile(&micro(&prog), 0, &[], 1024, [7, 8], false, false, 0).expect("a program");
     assert!(!without.starts.contains(&3));
-    let with = compile(&micro(&prog), 0, &[3], 1024, [7, 8], false, false).expect("a program");
+    let with = compile(&micro(&prog), 0, &[3], 1024, [7, 8], false, false, 0).expect("a program");
     assert!(with.starts.contains(&3));
     let mut v = wasmparser::Validator::new();
     v.validate_all(&with.module).expect("valid");
@@ -259,7 +259,7 @@ fn versions_with_the_jumps_they_take() {
                     vu.pc = 0;
                     vu.vi[1] = to;
                     if !jit.find(0, &vu) {
-                        assert!(jit.compile(0, &vu));
+                        assert!(jit.compile(0, &vu, Vec::new()));
                     }
                     let has = |p: &Program| p.starts.contains(&u32::from(to));
                     if !has(&jit.starts[0].programs[0]) {
@@ -273,4 +273,67 @@ fn versions_with_the_jumps_they_take() {
         compiled.push(jit.stats.compiled);
     }
     assert_eq!(compiled[1..], [compiled[1]; 5], "{compiled:?}");
+}
+
+/// A program compiled with sticky flags set runs only with them set; one
+/// that works out flags set already gives way to a version that does not.
+#[test]
+fn versions_by_sticky_flags() {
+    use super::{VuBackend, VuJit, WASTED};
+    use crate::gif::Gif;
+    use crate::gs::Gs;
+    use crate::vu::Vu;
+
+    struct Ends(u32);
+    impl VuBackend for Ends {
+        fn install(&mut self, _: &[u8]) -> Option<u32> {
+            self.0 += 1;
+            Some(self.0)
+        }
+        fn release(&mut self, _: u32) {}
+        fn call(&mut self, _: u32, _: &mut Vu, _: &mut Gif, _: &mut Gs) -> u32 {
+            0
+        }
+        fn helper_index(&self) -> u32 {
+            7
+        }
+        fn quotient_index(&self) -> u32 {
+            8
+        }
+    }
+    let (mut gif, mut gs) = (Gif::default(), Gs::default());
+    let start = |lower: u32| {
+        let mut vu = Vu::new(1);
+        let prog = [(up(0x28), lower), (NOP | E, LNOP), (NOP, LNOP)];
+        let code = micro(&prog);
+        vu.micro[..code.len()].copy_from_slice(&code);
+        (vu, VuJit::new(Box::new(Ends(0))))
+    };
+
+    let (mut vu, mut jit) = start(LNOP);
+    vu.status = 0x3C0;
+    assert!(jit.compile(0, &vu, Vec::new()));
+    assert!(jit.find(0, &vu));
+    // Cleared: it does not run, another does.
+    vu.status = 0;
+    assert!(!jit.find(0, &vu));
+    assert!(jit.compile(0, &vu, Vec::new()));
+    // Set again: that one still may, then the first goes first again.
+    vu.status = 0x3C0;
+    for _ in 0..WASTED {
+        assert!(jit.find(0, &vu));
+        jit.call(0, &mut vu, &mut gif, &mut gs);
+    }
+    assert_eq!(jit.starts[0].programs[0].sticky, 0xF);
+    assert_eq!(jit.stats.compiled, 2);
+
+    // FSSET 0 may clear them: one version, for none set.
+    let (mut vu, mut jit) = start(0x15 << 25);
+    vu.status = 0x3C0;
+    assert!(jit.compile(0, &vu, Vec::new()));
+    for _ in 0..2 * WASTED {
+        assert!(jit.find(0, &vu));
+        jit.call(0, &mut vu, &mut gif, &mut gs);
+    }
+    assert_eq!((jit.starts[0].programs[0].sticky, jit.stats.compiled), (0, 1));
 }

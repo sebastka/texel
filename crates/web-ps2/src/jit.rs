@@ -50,6 +50,19 @@ pub struct WebBackend {
 thread_local! {
     /// What compiles groups elsewhere, if anything (`set_warmer`).
     static WARMER: RefCell<Option<Function>> = const { RefCell::new(None) };
+    /// What has VU programs optimised elsewhere, if anything
+    /// (`set_vu_warmer`).
+    static VU_WARMER: RefCell<Option<Function>> = const { RefCell::new(None) };
+}
+
+/// Gives each VU program's module, compiled and about to run here, to
+/// `optimise(module, its length)`, which has the browser optimise it on another thread
+/// (warm-worker.ts): threads share a module's code, so nothing comes back.
+/// Of its functions, `g0`, `g1` and so on do nothing when started where the
+/// memory is all ones: at a PC they have no block for.
+#[wasm_bindgen(js_name = setVuWarmer)]
+pub fn set_vu_warmer(optimise: Option<Function>) {
+    VU_WARMER.set(optimise);
 }
 
 /// Gives the groups of EE blocks that run most to `compile(bytes)`, which
@@ -132,8 +145,8 @@ impl WebBackend {
 
     /// Compiles a module exporting one function, `block`, at once: a VU
     /// program, needed now.
-    fn install_now(&mut self, module: &[u8]) -> Option<u32> {
-        let module = WebAssembly::Module::new(&Uint8Array::from(module).into()).ok()?;
+    fn install_now(&mut self, bytes: &[u8]) -> Option<u32> {
+        let module = WebAssembly::Module::new(&Uint8Array::from(bytes).into()).ok()?;
         let instance = WebAssembly::Instance::new(&module, &self.imports).ok()?;
         let block = Reflect::get(&instance.exports(), &"block".into()).ok()?;
         let reused = self.shared.borrow_mut().free.pop();
@@ -142,6 +155,10 @@ impl WebBackend {
             None => self.table.grow(1).ok()?,
         };
         self.table.set(index, block.unchecked_ref()).ok()?;
+        if let Some(f) = VU_WARMER.with_borrow(Clone::clone) {
+            // (Only faster: it runs without.)
+            let _ = f.call2(&JsValue::NULL, &module, &(bytes.len() as u32).into());
+        }
         Some(index)
     }
 

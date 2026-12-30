@@ -135,26 +135,27 @@ const LASTF: u32 = 24;
 const ACCF: u32 = 25;
 const PROGRAM_I32_LOCALS: u32 = 7;
 /// More v128 locals, in programs only. An upper instruction's raw result
-/// (1.0 in the lanes it does not write: no flags), its magnitude, and
-/// which lanes are not zero or denormal: for its flags, once committed.
+/// (1.0 in the lanes it does not write: no flags), and which lanes are not
+/// zero or denormal: for its flags, once committed.
 const VRAW: u32 = 26;
-const VMAG: u32 = 27;
-const VNZ: u32 = 28;
+const VNZ: u32 = 27;
 /// MAC and status as the block's upper instructions leave them, kept here
 /// until something can see them (`flush_flags`): the last instruction's raw
 /// result; and for status's sticky bits, all of theirs since: signs (ORed),
-/// the largest magnitudes, lanes never zero (ANDed), denormals (ORed).
-const LAST: u32 = 29;
-const ACC_S: u32 = 30;
-const ACC_M: u32 = 31;
-const ACC_N: u32 = 32;
-const ACC_U: u32 = 33;
+/// lanes never zero (ANDed), and the bits `sanitize` took away (ORed): of a
+/// denormal its mantissa, of an infinity (what overflows gives, nothing
+/// more) `OVER`. Only for the sticky bits not set already
+/// (`Emitter::sticky`).
+const LAST: u32 = 28;
+const ACC_S: u32 = 29;
+const ACC_N: u32 = 30;
+const ACC_X: u32 = 31;
 /// MADD's halves.
-const VP: u32 = 34;
+const VP: u32 = 32;
 /// The constants of `KONSTS`, set once: browsers build one at each use.
-const KONST: u32 = 35;
+const KONST: u32 = 33;
 const KONSTS: [i32; 9] = [ABS, MAX, DENORMAL, SIGN, EXP, ONE, ALIGN_MIN, ALIGN_OVER, ALIGN_G];
-const PROGRAM_V128_LOCALS: u32 = 9 + KONSTS.len() as u32 + 1 + 2 * 33 + 1;
+const PROGRAM_V128_LOCALS: u32 = 7 + KONSTS.len() as u32 + 1 + 2 * 33 + 1;
 /// `rz`'s: f64s' bits down to an f32's mantissa.
 const KONST_RZ: u32 = KONST + KONSTS.len() as u32;
 /// The VF registers and ACC as the block loaded or wrote them (memory is
@@ -198,6 +199,15 @@ const ABS: i32 = i32::MAX;
 /// The largest denormal.
 const DENORMAL: i32 = 0x007F_FFFF;
 const ONE: i32 = 0x3F80_0000;
+/// What an infinity has and the largest number has not.
+const OVER: i32 = 0x0080_0000;
+
+/// Status's sticky bits (its bits 6 to 9): a result was zero, negative,
+/// underflowed, overflowed.
+const STICKY_Z: u32 = 1;
+const STICKY_S: u32 = 2;
+const STICKY_U: u32 = 4;
+const STICKY_O: u32 = 8;
 /// `align`'s: the least exponent it scales by; 1 / g's and g's from the
 /// larger exponent (151 - E + 127 and E - 151 + 127, in place).
 const ALIGN_MIN: i32 = 25 << 23;
@@ -230,6 +240,10 @@ pub struct Compiled {
     /// The PCs its blocks start at (where it can be entered, its jumps
     /// through registers included).
     pub starts: Vec<u32>,
+    /// It runs only with these sticky flags set (`sticky_flags`).
+    pub sticky: u32,
+    /// It may clear them: compiled for none.
+    pub clears: bool,
 }
 
 fn field(offset: usize) -> u32 {
@@ -502,13 +516,20 @@ fn dispatcher(blocks: &[Block], groups: &[Vec<usize>], wrap: u32) -> Code {
     code
 }
 
+/// The sticky flags set in status `status`, for `compile`.
+pub(super) fn sticky_flags(status: u32) -> u32 {
+    status >> 6 & 0xF
+}
+
 /// Compiles the program at `start` (in 64-bit units) of a VU's micro memory,
 /// for a data memory of `qwords` quadwords (1024 for VU1, 256 for VU0).
 /// `helpers`: the function-table indices of `helpers::lower` and
 /// `helpers::quotient`; `entries`: more PCs to start blocks at (see
 /// `blocks`). `exact`: adds and subtracts as the console computes them
 /// (`Vu::exact_adds`); `divider`: DIV, SQRT, RSQRT, ELENG and ERLENG as its
-/// divider and square root unit does (`Vu::exact_divider`).
+/// divider and square root unit does (`Vu::exact_divider`). `sticky`: the
+/// sticky flags set when it starts (`sticky_flags`), for code that does not
+/// work those out again (`Compiled::sticky`: it runs only with them set).
 #[allow(clippy::too_many_arguments)]
 pub fn compile(
     micro: &[u8],
@@ -518,6 +539,7 @@ pub fn compile(
     helpers: [u32; 2],
     exact: bool,
     divider: bool,
+    sticky: u32,
 ) -> Option<Compiled> {
     let wrap = (micro.len() / 8).max(1) as u32 - 1;
     let start = start & wrap;
@@ -534,6 +556,12 @@ pub fn compile(
         .iter()
         .any(|b| b.len != 0 && crate::vu::is_xgkick(word_at(micro, (b.start + b.len - 1) & wrap)));
     let vi_before = field(offset_of!(Vu, vi_before));
+    // Only FSSET clears them, in a program: none set stays so with one.
+    let clears = blocks
+        .iter()
+        .flat_map(|b| (0..b.len).map(|k| word_at(micro, (b.start + k) & wrap)))
+        .any(|w| w >> 63 == 0 && w as u32 >> 25 == 0x15);
+    let sticky = if clears { 0 } else { sticky };
     let groups = groups(&blocks);
     let mut codes = Vec::new();
     for group in &groups {
@@ -545,6 +573,7 @@ pub fn compile(
             quotient: helpers[1],
             exact,
             divider,
+            sticky,
             wrap,
             qmask: qwords.max(1) - 1,
             cond_early: false,
@@ -867,7 +896,13 @@ pub fn compile(
     funcs.push((&[(1, I32)], &entry));
     let module = wasm::module_entry(&types, &funcs, "block", "vu.program");
     let starts = blocks.iter().map(|b| b.start).collect();
-    Some(Compiled { module, words, starts })
+    Some(Compiled {
+        module,
+        words,
+        starts,
+        sticky,
+        clears,
+    })
 }
 
 /// The locals `macro_upper`'s code uses, past the function's first three
@@ -1008,6 +1043,7 @@ impl Emitter {
             quotient: 0,
             exact,
             divider: false,
+            sticky: 0,
             wrap: 0,
             qmask: 0,
             cond_early: false,
@@ -1035,6 +1071,8 @@ struct Emitter {
     /// DIV, SQRT, RSQRT, ELENG, ERLENG by the divider and square root
     /// unit's recurrence (`Vu::exact_divider`, as it was when compiling).
     divider: bool,
+    /// The sticky flags set already, not worked out (`compile`).
+    sticky: u32,
     /// Adds and subtracts aligned as the console's adder aligns them
     /// (`Vu::exact_adds`, as it was when compiling).
     exact: bool,
@@ -1666,7 +1704,7 @@ impl Emitter {
 
     /// The raw result on the stack, of an instruction writing the lanes
     /// `mask`: its value (sanitized) into VUP, and what its flags come from
-    /// into VRAW, VMAG and VNZ (in macro mode, its flags into FLAGS).
+    /// into VRAW and VNZ (in macro mode, its flags into FLAGS).
     fn result_with_flags(&mut self, mask: u32) {
         if mask != 0xF {
             self.splat_i32(ONE);
@@ -1676,8 +1714,9 @@ impl Emitter {
             self.code.local_tee(VRAW);
             self.sanitize();
             self.code.local_set(VUP);
-            self.code.local_get(VY).local_set(VMAG);
-            self.code.local_get(VZ).local_set(VNZ);
+            if self.sticky & STICKY_Z == 0 {
+                self.code.local_get(VZ).local_set(VNZ);
+            }
         } else {
             self.code.local_tee(VUP);
             self.code.local_set(VX);
@@ -1699,25 +1738,25 @@ impl Emitter {
             // Kept for `flush_flags`.
             self.code.local_get(VRAW).local_set(LAST);
             let first = self.flags_pending == 0 && !self.flags_before;
-            for (acc, new, opcode) in [
-                (ACC_S, VRAW, simd::OR),
-                (ACC_M, VMAG, simd::I32X4_MAX_S),
-                (ACC_N, VNZ, simd::AND),
+            for (bits, acc, new, opcode) in [
+                (STICKY_S, ACC_S, VRAW, simd::OR),
+                (STICKY_Z, ACC_N, VNZ, simd::AND),
+                (STICKY_U | STICKY_O, ACC_X, VRAW, simd::OR),
             ] {
+                if self.sticky & bits == bits {
+                    continue;
+                }
                 self.code.local_get(new);
+                if acc == ACC_X {
+                    self.code.local_get(VUP);
+                    self.simd(simd::ANDNOT);
+                }
                 if !first {
                     self.code.local_get(acc);
                     self.simd(opcode);
                 }
                 self.code.local_set(acc);
             }
-            self.code.local_get(VMAG).local_get(VNZ);
-            self.simd(simd::ANDNOT);
-            if !first {
-                self.code.local_get(ACC_U);
-                self.simd(simd::OR);
-            }
-            self.code.local_set(ACC_U);
             self.flags_pending += 1;
         } else if flags {
             // MAC: the lanes written only; status: its four bits, sticky
@@ -1806,7 +1845,7 @@ impl Emitter {
     /// LAST and ACC_* hold no flags: ACC_* as none would leave them.
     fn no_flags_held(&mut self) {
         self.code.i32_const(0).local_set(HELD);
-        for (acc, v) in [(ACC_S, 0), (ACC_M, 0), (ACC_N, -1), (ACC_U, 0)] {
+        for (acc, v) in [(ACC_S, 0), (ACC_N, -1), (ACC_X, 0)] {
             self.v128_const([v; 4]);
             self.code.local_set(acc);
         }
@@ -1821,24 +1860,31 @@ impl Emitter {
         });
         self.any_flags(FLAGS);
         self.code.local_tee(LASTF);
-        // One instruction: its own flags are all the sticky ones.
-        if !one {
-            self.code.local_get(ACC_N);
-            self.simd(simd::I32X4_ALL_TRUE);
-            self.code.op(op::I32_EQZ);
-            self.code.local_get(ACC_S);
-            self.simd(simd::I32X4_BITMASK);
-            self.code.i32_const(0).op(op::I32_NE);
-            self.code.i32_const(1).op(op::I32_SHL).op(op::I32_OR);
-            self.code.local_get(ACC_U);
-            self.simd(simd::ANY_TRUE);
-            self.code.i32_const(2).op(op::I32_SHL).op(op::I32_OR);
-            self.code.local_get(ACC_M);
-            self.splat_i32(MAX);
-            self.simd(simd::I32X4_GT_S);
-            self.simd(simd::ANY_TRUE);
-            self.code.i32_const(3).op(op::I32_SHL).op(op::I32_OR);
-            self.code.op(op::I32_OR);
+        // One instruction: its own flags are all the sticky ones. (Those set
+        // already stay so in memory.)
+        for (k, bit) in [STICKY_Z, STICKY_S, STICKY_U, STICKY_O].into_iter().enumerate() {
+            if one || self.sticky & bit != 0 {
+                continue;
+            }
+            match bit {
+                STICKY_Z => {
+                    self.code.local_get(ACC_N);
+                    self.simd(simd::I32X4_ALL_TRUE);
+                    self.code.op(op::I32_EQZ);
+                }
+                STICKY_S => {
+                    self.code.local_get(ACC_S);
+                    self.simd(simd::I32X4_BITMASK);
+                    self.code.i32_const(0).op(op::I32_NE);
+                }
+                _ => {
+                    self.code.local_get(ACC_X);
+                    self.splat_i32(if bit == STICKY_U { DENORMAL } else { OVER });
+                    self.simd(simd::AND);
+                    self.simd(simd::ANY_TRUE);
+                }
+            }
+            self.code.i32_const(k as i32).op(op::I32_SHL).op(op::I32_OR);
         }
         self.code.local_set(ACCF);
         let status = field(offset_of!(Vu, status));

@@ -514,6 +514,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 [0, 0],
                 ps2.bus.vu1.exact_adds,
                 ps2.bus.vu1.exact_divider,
+                0,
             );
             println!(
                 "VU1 program {start:#06x}: {n} kicks, {}",

@@ -2460,3 +2460,25 @@ The EE and the IOP run in slices of 512 EE cycles, some 11,500 a frame, with the
 - **Exactly the same console.** Nothing is approximate, so everything can be compared: `cargo run --release -p texel-ps2 --example slices` compares the whole states of two consoles each frame, one of them running slice by slice. The same in 12 games, with waits skipped and without; compiled, interpreted and the version before agree too.
 - **Groups (D272) are found by the blocks at the start of slices**, of which there are now fewer: a stretch counts for several (`SAMPLE_OF`). Without that, half as many groups were made and the gain was lost.
 - **Measured** in Chromium, on top of D273: Jak II +7%, Kya +6%, R-Type Final +5%, Need for Speed Underground +4%, Tony Hawk's Pro Skater 4 and Colin McRae Rally 2005 +2%.
+- **D273 and D274 together**, against the version before, frames per second: in Chromium Colin McRae Rally 2005 41.3 → 44.7, Jak II 51.0 → 55.1, Kya 57.4 → 61.9, Need for Speed Underground 61.1 → 65.6, Tony Hawk's Pro Skater 4 66.6 → 68.8; in Firefox 32.1 → 36.4, 44.3 → 44.3, 48.0 → 53.4, not measured, 61.4 → 64.4.
+
+## D275. VU programs do not work out sticky flags that are set already
+
+The VUs' status register has four sticky bits: some result was zero, negative, underflowed, overflowed. Each arithmetic instruction of a compiled program kept what they come from in four vectors, for the rare instruction that reads them. In most games all four are set nearly all the time, as nothing clears them: working them out again changes nothing.
+
+- **A program is compiled for the sticky flags set when it starts** (`compile`'s `sticky`), and leaves out the work for those. It runs only with them set (`Program::fits`); with fewer set, another version runs. Only FSSET clears them within a program: one that has it is compiled for none.
+- **A version working out flags that are set already gives way** after 64 runs (`WASTED`) to one that does not, with the same places to start at.
+- **Three vectors instead of four, for the flags not set**: underflow and overflow both come from the bits taken away when a result is brought into the VU's range.
+- **Exactly the same console.** 48,000 random programs with random flags end the same as interpreted, pipeline included, and the states of ten games are the same as before.
+- **Measured**, frames per second: in Firefox Jak II 44.4 → 50.6, Colin McRae Rally 2005 36.0 → 38.0, Midnight Club 3 51.1 → 53.2, Kya 53.0 → 53.5; in Chromium Jak II 54.7 → 56.5, the others 0 to +1.4%. VU1's worker is what held Jak II back in Firefox, busy 22 ms a frame, now 19: that is why D274 gave nothing there.
+- **Tried and dropped**: leaving out the narrowing between a MADD's product and its sum, not exact, to see what it could give: nothing.
+
+## D276. VU programs are optimised by the warming worker while they run
+
+Firefox optimises a function only once it has run much, some 400,000 calls for a group of a large VU program (D172): the first 10 to 20 seconds after loading were slower there. D272's worker does this for groups of EE blocks, but gives them back compiled, and VU1's worker cannot take anything back: it blocks on its pipe for good (D57).
+
+- **Nothing needs to come back.** Threads share a module's code. VU1's worker compiles a program and runs it at once, as before, and hands the same module to a warming worker of its own (`setVuWarmer`, `Warmer.optimise`). That one calls the program's groups for nothing until the browser optimises them, and the program running gets the faster code. VU0's programs go to the emulation worker's.
+- **Called for nothing**: in a memory all ones, where the PC is none the group has a block for. The compiler makes nothing more for it.
+- **VU1's worker waits for its warming worker to load**, five seconds at most: workers load through the one that started them, which will block.
+- **Measured** in Firefox, frames per second, on top of D275: just after loading, Midnight Club 3 42.4 → 52.8, Kya 54.0 → 55.3, Jak II and Colin McRae Rally 2005 the same (the emulation worker limits them there); 200 frames later, Jak II 51.3 → 56.6, Midnight Club 3 52.5 → 56.6.
+- **In Firefox only.** Chromium optimises these programs soon enough: warming gained nothing there, and in 5 runs of 26 VU1 took 4 ms more a frame (Jak II 49 → 44 frames per second), in none of 16 without. Why is not known: perhaps it optimises with nothing learnt from real runs. (EE groups, D272, do gain there.)

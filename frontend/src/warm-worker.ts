@@ -3,12 +3,22 @@
 // function when it is first called, on the thread that calls it, and optimise
 // it once it ran much; workers share a module's code. So: each function is
 // run here, for nothing (`compile::group` in texel-ps2), then the module goes
-// back.
+// back. The VUs' programs come compiled, running already: only optimised.
 
 export interface ToWarm {
   number: number;
   module: Uint8Array;
 }
+
+/** A VU program's module (`setVuWarmer`). */
+export interface ToOptimise {
+  program: WebAssembly.Module;
+  /** Its length, in bytes. */
+  bytes: number;
+}
+
+/** Sent once, when this worker has loaded. */
+export type Loaded = "loaded";
 
 /** `null`: it did not compile. */
 export interface Warmed {
@@ -30,7 +40,30 @@ const env = {
   table: new WebAssembly.Table({ initial: 1, element: "anyfunc" }),
 };
 
-scope.onmessage = async (e: MessageEvent<ToWarm>) => {
+/** Memory all ones, for VU programs: no PC of theirs. */
+const nowhere = { ...env, memory: new WebAssembly.Memory({ initial: 1 }) };
+
+/** Runs a VU program's functions for nothing, one group of blocks after
+ * another (about as long as each other). */
+function optimise({ program, bytes }: ToOptimise) {
+  const { exports } = new WebAssembly.Instance(program, { env: nowhere });
+  const groups = Object.entries(exports).filter(([name]) => name.startsWith("g"));
+  const calls = turns((2 * bytes) / groups.length);
+  for (const [, f] of groups) {
+    new Uint8Array(nowhere.memory.buffer).fill(0xff);
+    for (let k = 0; k < calls; k++) (f as (...a: number[]) => number)(0, 0, 0, 0);
+  }
+}
+
+scope.onmessage = async (e: MessageEvent<ToWarm | ToOptimise>) => {
+  if ("program" in e.data) {
+    try {
+      optimise(e.data);
+    } catch (err) {
+      console.warn("Optimising a VU program failed:", err);
+    }
+    return;
+  }
   const { number, module: bytes } = e.data;
   let module: WebAssembly.Module | null = null;
   try {
@@ -42,3 +75,4 @@ scope.onmessage = async (e: MessageEvent<ToWarm>) => {
   }
   scope.postMessage({ number, module } satisfies Warmed);
 };
+scope.postMessage("loaded" satisfies Loaded);
