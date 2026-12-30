@@ -17,6 +17,7 @@ const PLACES: Places = Places {
     exact: false,
     divider: false,
     exact_fpu: false,
+    alone: 8,
 };
 
 fn r(rs: u32, rt: u32, rd: u32, sa: u32, funct: u32) -> u32 {
@@ -267,6 +268,7 @@ fn fpu_exact_units() {
             exact: false,
             divider: false,
             exact_fpu,
+            alone: 8,
         };
         let c = compile(
             &Source {
@@ -478,6 +480,7 @@ fn jumps_within_the_block() {
             exact: false,
             divider: false,
             exact_fpu: false,
+            alone: 8,
         },
     )
     .expect("a block");
@@ -630,6 +633,10 @@ impl super::Backend for std::rc::Rc<std::cell::RefCell<Counting>> {
     }
 
     fn exec_index(&self) -> u32 {
+        0
+    }
+
+    fn alone_index(&self) -> u32 {
         0
     }
 

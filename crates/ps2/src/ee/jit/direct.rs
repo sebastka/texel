@@ -161,7 +161,7 @@ fn entry(bus: &Bus, page: u32, pa: u32, writable: bool) -> ([u32; 2], bool) {
     ([add, if writable && !code { add } else { 0 }], writable && code)
 }
 
-/// The helper compiled writes call (`module_helped`, function 0; its type
+/// The helper compiled writes call (`module_helped`; its type
 /// that of blocks, the last three parameters unused): for address VA, in a
 /// page with compiled code, what to add to it if its line has none (as the
 /// write entry would be), else 0. `codes` and `lines` as `Direct`'s, `direct`

@@ -31,6 +31,7 @@ use compile::{GROUP, GROUP_WORDS, SEGMENT, length, successors};
 
 /// The type index of `exec` in compiled modules.
 const EXEC_TYPE: u32 = 1;
+const ALONE_TYPE: u32 = 2;
 /// And that of blocks.
 const BLOCK_TYPE: u32 = 0;
 
@@ -138,6 +139,10 @@ pub trait Backend {
     /// `(ee: i32, bus: i32, instr: i32, pc: i32, flags: i32) -> i32` doing
     /// what `helpers::exec` does.
     fn exec_index(&self) -> u32;
+
+    /// And for one that touches the EE's registers only: a function of type
+    /// `(ee: i32, instr: i32)` doing what `helpers::alone` does.
+    fn alone_index(&self) -> u32;
 
     /// Whether compiled code may use tail calls.
     fn tail_calls(&self) -> bool {
@@ -352,6 +357,7 @@ impl Jit {
             slots: self.backend.tail_calls().then_some(self.slots.as_ptr() as u32),
             exact: self.exact.0,
             exact_fpu: self.exact.1,
+            alone: self.backend.alone_index(),
             divider: self.exact.2,
         }
     }
@@ -1063,6 +1069,17 @@ pub mod helpers {
     use super::super::{Ee, NOWHERE, starts_vu0, waits_for_vu0};
     use super::{EXTRA, LEFT_BIT};
     use crate::bus::Bus;
+
+    /// Runs `instr`, COP1's (no branch) or MMI's, which reads and writes the
+    /// EE's registers only: none of what `exec` does around it matters.
+    pub fn alone(ee: &mut Ee, instr: u32) {
+        let [rs, rt, rd, sa] = [21, 16, 11, 6].map(|bit| instr >> bit & 31);
+        if instr >> 26 == 0x11 {
+            ee.fpu_op(instr, rs, rt, rd, sa);
+        } else {
+            ee.mmi(instr, rs, rt, rd, sa);
+        }
+    }
 
     /// Runs one instruction of a compiled block through the interpreter:
     /// `instr`, at `pc`; `flags`: bit 0, it is a delay slot; bits 1 to 8, the

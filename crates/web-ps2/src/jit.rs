@@ -31,6 +31,7 @@ type Block = extern "C" fn(*mut Ee, *mut Bus, u32, u32) -> u32;
 type IopBlock = extern "C" fn(*mut Cpu, *mut IopBus) -> u32;
 type IopExec = extern "C" fn(*mut Cpu, *mut IopBus, u32, u32, u32) -> u32;
 type Exec = extern "C" fn(*mut Ee, *mut Bus, u32, u32, u32) -> u32;
+type Alone = extern "C" fn(*mut Ee, u32);
 type Program = extern "C" fn(*mut Vu, *mut u8, *mut Gif, *mut Gs) -> u32;
 type Lower = extern "C" fn(*mut Vu, *mut Gif, *mut Gs, u32, u32);
 type Quotient = extern "C" fn(u32, u32, u32) -> u32;
@@ -254,6 +255,10 @@ impl Backend for WebBackend {
     fn exec_index(&self) -> u32 {
         exec as Exec as usize as u32
     }
+
+    fn alone_index(&self) -> u32 {
+        alone as Alone as usize as u32
+    }
 }
 
 /// What compiled blocks call for the instructions they leave to the
@@ -263,6 +268,13 @@ extern "C" fn exec(ee: *mut Ee, bus: *mut Bus, instr: u32, pc: u32, flags: u32) 
     // and bus, borrowed for the call; they pass them back here unchanged.
     let (ee, bus) = unsafe { (&mut *ee, &mut *bus) };
     helpers::exec(ee, bus, instr, pc, flags)
+}
+
+/// What compiled blocks call for the instructions they leave to the
+/// interpreter that touch registers only (see `helpers::alone`).
+extern "C" fn alone(ee: *mut Ee, instr: u32) {
+    // SAFETY: as `exec`'s.
+    helpers::alone(unsafe { &mut *ee }, instr);
 }
 
 impl VuBackend for WebBackend {

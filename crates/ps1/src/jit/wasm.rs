@@ -269,26 +269,34 @@ fn declare(locals: &[(u32, u8)]) -> Vec<u8> {
 /// `end` included). It imports `env.memory` and `env.table` (funcref).
 /// `label` names the function (the name section: what profilers show).
 pub fn module(types: &[FuncType], locals: &[(u32, u8)], code: &Code, label: &str) -> Vec<u8> {
-    encode(types, &[(locals, code)], |_| Some("block".into()), label)
+    encode(types, &[(0, locals, code)], |_| Some("block".into()), label)
 }
 
 /// A module of several functions, all of type 0, exported as `b0`, `b1`
 /// and so on, in order: fewer modules than functions (browsers' costs are
 /// per module, Firefox's growing with how many there are).
 pub fn module_of(types: &[FuncType], funcs: &[(&[(u32, u8)], &Code)], label: &str) -> Vec<u8> {
-    encode(types, funcs, |k| Some(format!("b{k}")), label)
+    encode(types, &blocks(funcs), |k| Some(format!("b{k}")), label)
+}
+
+/// A function: its type (a number), its locals and code.
+pub type Function<'a> = (u32, &'a [(u32, u8)], &'a Code);
+
+/// `funcs`, all of type 0.
+fn blocks<'a>(funcs: &[(&'a [(u32, u8)], &'a Code)]) -> Vec<Function<'a>> {
+    funcs.iter().map(|&(locals, code)| (0, locals, code)).collect()
 }
 
 /// `module_of`, with `helpers` before the functions: functions 0, 1 and so
 /// on, which they may call, not exported (the functions still `b0`, `b1`).
 pub fn module_helped(
     types: &[FuncType],
-    helpers: &[(&[(u32, u8)], &Code)],
+    helpers: &[Function],
     funcs: &[(&[(u32, u8)], &Code)],
     label: &str,
 ) -> Vec<u8> {
     let n = helpers.len();
-    let all: Vec<_> = helpers.iter().chain(funcs).copied().collect();
+    let all: Vec<_> = helpers.iter().copied().chain(blocks(funcs)).collect();
     encode(types, &all, |k| k.checked_sub(n).map(|k| format!("b{k}")), label)
 }
 
@@ -297,18 +305,13 @@ pub fn module_helped(
 pub fn module_entry(types: &[FuncType], funcs: &[(&[(u32, u8)], &Code)], entry: &str, label: &str) -> Vec<u8> {
     let last = funcs.len() - 1;
     let export = |k| Some(if k == last { entry.into() } else { format!("g{k}") });
-    encode(types, funcs, export, label)
+    encode(types, &blocks(funcs), export, label)
 }
 
 /// The module: the types, the memory and the table imported from `env`,
-/// the functions (all of type 0) exported by `export`'s names (`None`: not
+/// the functions exported by `export`'s names (`None`: not
 /// exported), each named `label` in the name section.
-fn encode(
-    types: &[FuncType],
-    funcs: &[(&[(u32, u8)], &Code)],
-    export: impl Fn(usize) -> Option<String>,
-    label: &str,
-) -> Vec<u8> {
+fn encode(types: &[FuncType], funcs: &[Function], export: impl Fn(usize) -> Option<String>, label: &str) -> Vec<u8> {
     let mut out = b"\0asm\x01\0\0\0".to_vec();
 
     let mut body = Vec::new();
@@ -334,10 +337,12 @@ fn encode(
     body.extend_from_slice(&[0x01, 0x70, 0x00, 0x01]);
     section(&mut out, 2, &body);
 
-    // The functions, of type 0.
+    // The functions' types.
     body.clear();
     uleb(&mut body, funcs.len() as u64);
-    body.resize(body.len() + funcs.len(), 0);
+    for f in funcs {
+        uleb(&mut body, u64::from(f.0));
+    }
     section(&mut out, 3, &body);
 
     body.clear();
@@ -352,12 +357,12 @@ fn encode(
 
     // The branch hints (custom, before the code): by function, where each
     // branch is from the start of the function's locals.
-    let hinted = funcs.iter().filter(|(_, code)| !code.hints.is_empty()).count();
+    let hinted = funcs.iter().filter(|(_, _, code)| !code.hints.is_empty()).count();
     if hinted > 0 {
         body.clear();
         name(&mut body, "metadata.code.branch_hint");
         uleb(&mut body, hinted as u64);
-        for (k, (locals, code)) in funcs.iter().enumerate() {
+        for (k, (_, locals, code)) in funcs.iter().enumerate() {
             if code.hints.is_empty() {
                 continue;
             }
@@ -374,7 +379,7 @@ fn encode(
 
     body.clear();
     uleb(&mut body, funcs.len() as u64);
-    for (locals, code) in funcs {
+    for (_, locals, code) in funcs {
         let mut func = declare(locals);
         func.extend_from_slice(&code.bytes);
         uleb(&mut body, func.len() as u64);

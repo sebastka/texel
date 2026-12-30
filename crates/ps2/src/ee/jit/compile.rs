@@ -25,7 +25,7 @@ use std::mem::offset_of;
 
 use super::super::{Ee, cost};
 use super::wasm::{self, Code, FuncType, I32, op};
-use super::{BLOCK_TYPE, EXEC_TYPE, EXTRA, FENCED, GROUP_BIT, LEFT_BIT, MEMBER_BIT, SLOTS, Slot, UNFENCED};
+use super::{ALONE_TYPE, BLOCK_TYPE, EXEC_TYPE, EXTRA, FENCED, GROUP_BIT, LEFT_BIT, MEMBER_BIT, SLOTS, Slot, UNFENCED};
 use crate::ee::fpu;
 use crate::vu_jit::{MACRO_I32_LOCALS, MACRO_V128_LOCALS, V128_TYPE, macro_lower, macro_upper};
 
@@ -39,15 +39,20 @@ pub(super) const SEGMENT: usize = 8;
 pub(super) const GROUP: usize = 128;
 pub(super) const GROUP_WORDS: usize = 3000;
 const BR_TABLE: u8 = 0x0E;
+const NOP: u8 = 0x01;
 
 /// Float opcodes the shared encoder does not name.
 const F64_EQ: u8 = 0x61;
 const F64_LT: u8 = 0x63;
 const F64_LE: u8 = 0x65;
 const F64_ADD: u8 = 0xA0;
-const F64_SUB: u8 = 0xA1;
 const F64_MUL: u8 = 0xA2;
 const F64_DIV: u8 = 0xA3;
+const I32_GE_U: u8 = 0x4F;
+const F32_DEMOTE_F64: u8 = 0xB6;
+const F64_PROMOTE_F32: u8 = 0xBB;
+const I32_REINTERPRET_F32: u8 = 0xBC;
+const F32_REINTERPRET_I32: u8 = 0xBE;
 const F64_NE: u8 = 0x62;
 const F64_GT: u8 = 0x64;
 const F64_GE: u8 = 0x66;
@@ -264,8 +269,8 @@ const VU0: u32 = 9;
 /// divisor, a result being cut to the PS2's (`f64_to_ps2`).
 const COND_F: u32 = 19;
 const RES_F: u32 = 20;
-/// Two FPU addends' bits being aligned, and their exponents' difference
-/// (`Gen::fpu_aligned`; VU0's locals, free between instructions).
+/// Two FPU operands' bits, and the smaller's (`Gen::arithmetic`; VU0's
+/// locals, free between instructions).
 const ADD_A: u32 = 10;
 const ADD_B: u32 = 11;
 const ADD_D: u32 = 12;
@@ -300,6 +305,8 @@ pub struct Places {
     /// The FPU's multiplies and divides as the console's units do them
     /// (`Ee::exact_fpu`).
     pub exact_fpu: bool,
+    /// The function-table index of `helpers::alone` (`Backend::alone_index`).
+    pub alone: u32,
 }
 
 /// A block's code, read from memory: its instructions from `va`; and the
@@ -636,39 +643,47 @@ impl Gen {
         if slot {
             self.put_dest();
             self.set_pc_dest();
-        } else {
-            self.set_pc(pc.wrapping_add(4));
         }
+        // The rest in a function of the module's (`slow`): out of the way of
+        // the code that runs, of which there is a lot.
         self.code
             .local_get(EE)
             .local_get(BUS)
+            .local_get(LEFT)
             .i32_const(i as i32)
             .i32_const(pc as i32)
+            .i32_const((index << INDEX_BIT | cost(i) << LEFT_BIT | self.need << 1 | u32::from(slot)) as i32)
+            .call(SLOW)
+            .local_tee(LEFT)
+            .i32_const(0)
+            .op(op::I32_LT_S)
+            .hint(false)
+            .if_()
             .local_get(LEFT)
-            .i32_const(index as i32)
-            .op(op::I32_SUB)
-            .i32_const(LEFT_BIT as i32)
-            .op(op::I32_SHL)
-            .i32_const((self.need << 1) as i32 | i32::from(slot))
-            .op(op::I32_OR)
-            .i32_const(self.exec as i32)
-            .call_indirect(EXEC_TYPE);
-        self.code.hint(false).if_();
-        self.left_after(index + cost(i));
-        self.code.op(op::RETURN).op(op::END);
-        // What it stalled for VU0, or what a stretch of slices cut there
-        // loses, goes off the cycles left (`Ee::charged`).
-        self.code
-            .local_get(LEFT)
-            .local_get(EE)
-            .mem(op::I32_LOAD, 2, field(offset_of!(Ee, charged)))
-            .op(op::I32_SUB)
-            .local_set(LEFT);
+            .i32_const(-1)
+            .op(op::I32_XOR)
+            .op(op::RETURN)
+            .op(op::END);
         // It may have written any register.
         self.held = 0;
         if i >> 26 == 0x12 {
             self.vu0_done = !super::super::starts_vu0(i) && (self.vu0_done || super::super::waits_for_vu0(i));
         }
+    }
+
+    /// Has the interpreter run `i`, one that touches registers only
+    /// (`registers_only`): nothing to tell it of the time, nor to ask it
+    /// after (some 20,000 a frame in SSX, with the exact units).
+    fn alone(&mut self, i: u32) {
+        self.code
+            .local_get(EE)
+            .local_get(BUS)
+            .i32_const(i as i32)
+            .i32_const(0)
+            .call(ALONE)
+            .op(op::DROP);
+        // It may have written any register.
+        self.held = 0;
     }
 
     /// Pushes how many cycles are left after `ran` of the block's.
@@ -952,74 +967,6 @@ impl Gen {
             .op(op::SELECT);
     }
 
-    /// Pushes the addends in ADD_A and ADD_B as f64s, aligned as
-    /// `vu::align_bits` aligns them: the smaller's bits below the guard bit
-    /// cleared, with -1 << n, n the exponents' distance less one (31, the
-    /// sign alone, from 25 on). Without branches.
-    fn fpu_aligned(&mut self) {
-        // The exponents (a denormal's as 1), their difference in ADD_D.
-        for (from, to) in [(ADD_A, ADD_D), (ADD_B, TMP)] {
-            self.code
-                .local_get(from)
-                .i32_const(23)
-                .op(op::I32_SHR_U)
-                .i32_const(0xFF)
-                .op(op::I32_AND)
-                .local_tee(to)
-                .i32_const(1)
-                .local_get(to)
-                .op(op::SELECT)
-                .local_set(to);
-        }
-        self.code
-            .local_get(ADD_D)
-            .local_get(TMP)
-            .op(op::I32_SUB)
-            .local_set(ADD_D);
-        // The distance, then the shift, then the mask, in TMP.
-        self.code
-            .local_get(ADD_D)
-            .i32_const(0)
-            .local_get(ADD_D)
-            .op(op::I32_SUB)
-            .local_get(ADD_D)
-            .i32_const(0)
-            .op(op::I32_GE_S)
-            .op(op::SELECT)
-            .local_set(TMP);
-        self.code
-            .i32_const(31)
-            .local_get(TMP)
-            .i32_const(1)
-            .op(op::I32_SUB)
-            .i32_const(0)
-            .local_get(TMP)
-            .op(op::SELECT)
-            .local_get(TMP)
-            .i32_const(24)
-            .op(op::I32_GT_S)
-            .op(op::SELECT)
-            .local_set(TMP);
-        self.code.i32_const(-1).local_get(TMP).op(op::I32_SHL).local_set(TMP);
-        // The smaller cut.
-        for (x, smaller) in [(ADD_A, op::I32_LT_S), (ADD_B, op::I32_GT_S)] {
-            self.code
-                .local_get(x)
-                .local_get(TMP)
-                .i32_const(-1)
-                .local_get(ADD_D)
-                .i32_const(0)
-                .op(smaller)
-                .op(op::SELECT)
-                .op(op::I32_AND)
-                .local_set(x);
-        }
-        for x in [ADD_A, ADD_B] {
-            self.code.local_get(x);
-            self.ps2_to_f64();
-        }
-    }
-
     /// Pushes an FPU register (or ACC, at `offset`) as an f64, the PS2's
     /// value.
     fn fpu_operand(&mut self, offset: u32) {
@@ -1027,63 +974,226 @@ impl Gen {
         self.ps2_to_f64();
     }
 
-    /// Stores the f64 on the stack, cut to the PS2's, at `offset`; with
-    /// `flags` (adds and multiplies), FCR31's O and U cleared, O and SO set
-    /// on overflow (as `Ee::fpu_single`'s `arith`).
-    fn fpu_result(&mut self, offset: u32, flags: bool) {
+    /// Stores the f64 on the stack, cut to the PS2's, at `offset`.
+    fn fpu_result(&mut self, offset: u32) {
         self.f64_to_ps2();
         self.code.local_set(VA);
         self.code.local_get(EE).local_get(VA).mem(op::I32_STORE, 2, offset);
-        if flags {
-            self.fpu_overflow_flags();
-        }
     }
 
-    /// FCR31's O and U cleared, O and SO set if the last `f64_to_ps2` went
-    /// beyond the largest exponent (PA above 255).
-    fn fpu_overflow_flags(&mut self) {
-        let (o, u, so) = (fpu::O, fpu::U, fpu::SO);
+    /// Compiles ADD, SUB, MUL, MADD, MSUB and those to ACC, as
+    /// `Ee::fpu_single` does them, with the computer's own conversions
+    /// between f32 and f64: right for the PS2's values but the largest (the
+    /// computer's infinities and NaNs) and the denormals (0). So results
+    /// that may come of one (`fits`), overflows too, are the interpreter's
+    /// (`alone`). With the exact units (`Places::exact_fpu`), so are the
+    /// products the multiplier may cut (`fpu::product`). False if `i` is not
+    /// one.
+    fn arithmetic(&mut self, i: u32) -> bool {
+        let funct = i & 0x3F;
+        if i >> 21 != 0x11 << 5 | 0x10 || !matches!(funct, 0x00..=0x02 | 0x18..=0x1A | 0x1C..=0x1F) {
+            return false;
+        }
+        let [ft, fs, fd] = [16, 11, 6].map(|bit| fpr((i >> bit) & 31));
+        let acc = (offset_of!(Ee, fpu) + offset_of!(fpu::Fpu, acc)) as u32;
+        for (from, to) in [(fs, ADD_A), (ft, ADD_B)] {
+            self.code.local_get(EE).mem(op::I32_LOAD, 2, from).local_set(to);
+        }
+        // Whether the result holds stays on the stack.
+        let (product, sum) = (funct & 0x07 == 2 || funct >= 0x1C, funct & 0x07 != 2);
+        if product {
+            self.product();
+        }
+        if product && sum {
+            self.code.local_get(EE).mem(op::I32_LOAD, 2, acc).local_set(ADD_A);
+            self.code.local_get(VA).local_set(ADD_B);
+        }
+        if sum {
+            if funct & 1 != 0 {
+                self.code
+                    .local_get(ADD_B)
+                    .i32_const(i32::MIN)
+                    .op(op::I32_XOR)
+                    .local_set(ADD_B);
+            }
+            self.sum();
+            if product {
+                self.code.op(op::I32_AND);
+            }
+        }
+        self.code.hint(true).if_();
+        let to_acc = matches!(funct, 0x18..=0x1A | 0x1E | 0x1F);
+        self.code
+            .local_get(EE)
+            .local_get(VA)
+            .mem(op::I32_STORE, 2, if to_acc { acc } else { fd });
         self.code
             .local_get(EE)
             .local_get(EE)
             .mem(op::I32_LOAD, 2, FCR31)
-            .i32_const(!(o | u) as i32)
+            .i32_const(!(fpu::O | fpu::U) as i32)
             .op(op::I32_AND)
-            .i32_const((o | so) as i32)
-            .i32_const(0)
-            .local_get(PA)
-            .i32_const(255)
-            .op(op::I32_GT_S)
-            .op(op::SELECT)
-            .op(op::I32_OR)
             .mem(op::I32_STORE, 2, FCR31);
+        self.code.op(op::ELSE);
+        let held = self.held;
+        self.alone(i);
+        self.held = held;
+        self.code.op(op::END);
+        true
     }
 
-    /// COP1's single-precision instructions, as `Ee::fpu_single` does them
+    /// VA: the product of the floats in ADD_A and ADD_B, cut to the PS2's
+    /// precision. Pushes whether it holds.
+    fn product(&mut self) {
+        for x in [ADD_A, ADD_B] {
+            self.code.local_get(x).op(F32_REINTERPRET_I32).op(F64_PROMOTE_F32);
+        }
+        self.code.op(F64_MUL);
+        self.cut_to_f32();
+        // (The cut value may round up to the smallest exponent from below.)
+        self.fits(2);
+        // Neither is a denormal: twice its bits, less one, from 2^24 - 1 on
+        // (0: the largest number).
+        for x in [ADD_A, ADD_B] {
+            self.code
+                .local_get(x)
+                .i32_const(1)
+                .op(op::I32_SHL)
+                .i32_const(1)
+                .op(op::I32_SUB)
+                .i32_const(0xFF_FFFF)
+                .op(I32_GE_U)
+                .op(op::I32_AND);
+        }
+        if !self.places.exact_fpu {
+            return;
+        }
+        // The multiplier gives the exact product unless its mantissa's bits
+        // 15 to 22 are zero; whatever they are for ft's mantissa ending
+        // with 16 zeros (round numbers: the partial products it adds up are
+        // zero, `fpu::multiplier_low`) and for fs 0: together, 19 in 20 of
+        // the others in SSX.
+        for x in [ADD_A, ADD_B] {
+            self.code
+                .local_get(x)
+                .i32_const(0x7F_FFFF)
+                .op(op::I32_AND)
+                .i32_const(0x80_0000)
+                .op(op::I32_OR)
+                .op(op::I64_EXTEND_I32_U);
+        }
+        self.code
+            .op(op::I64_MUL)
+            .i64_const(0x7F_8000)
+            .op(op::I64_AND)
+            .i64_const(0)
+            .op(op::I64_NE)
+            .local_get(ADD_B)
+            .i32_const(0xFFFF)
+            .op(op::I32_AND)
+            .op(op::I32_EQZ)
+            .op(op::I32_OR)
+            .local_get(ADD_A)
+            .i32_const(0x7F80_0000)
+            .op(op::I32_AND)
+            .op(op::I32_EQZ)
+            .op(op::I32_OR)
+            .op(op::I32_AND);
+    }
+
+    /// VA: the sum of the floats in ADD_A and ADD_B, the smaller's bits below
+    /// the guard bit cleared first (`vu::align_bits`), cut to the PS2's
+    /// precision. Pushes whether it holds.
+    fn sum(&mut self) {
+        // The smaller in ADD_D, the larger in TMP.
+        self.code
+            .local_get(ADD_A)
+            .local_get(ADD_B)
+            .local_get(ADD_A)
+            .i32_const(1)
+            .op(op::I32_SHL)
+            .local_get(ADD_B)
+            .i32_const(1)
+            .op(op::I32_SHL)
+            .op(op::I32_LT_U)
+            .op(op::SELECT)
+            .local_tee(ADD_D)
+            .local_get(ADD_A)
+            .op(op::I32_XOR)
+            .local_get(ADD_B)
+            .op(op::I32_XOR)
+            .local_tee(TMP)
+            .op(F32_REINTERPRET_I32)
+            .op(F64_PROMOTE_F32);
+        // Its exponent n below: n - 1 bits go, with (-1 << n) >> 1; from 25
+        // on, all of it.
+        self.code.local_get(ADD_D).i32_const(-1);
+        for x in [TMP, ADD_D] {
+            self.code
+                .local_get(x)
+                .i32_const(23)
+                .op(op::I32_SHR_U)
+                .i32_const(0xFF)
+                .op(op::I32_AND);
+        }
+        self.code
+            .op(op::I32_SUB)
+            .local_tee(TMP)
+            .op(op::I32_SHL)
+            .i32_const(1)
+            .op(op::I32_SHR_S)
+            .op(op::I32_AND)
+            .i32_const(0)
+            .local_get(TMP)
+            .i32_const(25)
+            .op(op::I32_LT_U)
+            .op(op::SELECT)
+            .op(F32_REINTERPRET_I32)
+            .op(F64_PROMOTE_F32)
+            .op(F64_ADD);
+        self.cut_to_f32();
+        // From the 25th exponent on, a denormal is too small to have
+        // counted.
+        self.fits(25);
+    }
+
+    /// VA: the f64 on the stack cut to an f32's precision, as an f32.
+    fn cut_to_f32(&mut self) {
+        self.code
+            .op(I64_REINTERPRET_F64)
+            .i64_const(!0x1FFF_FFFF)
+            .op(op::I64_AND)
+            .op(F64_REINTERPRET_I64)
+            .op(F32_DEMOTE_F64)
+            .op(I32_REINTERPRET_F32)
+            .local_set(VA);
+    }
+
+    /// Pushes whether VA is 0 or its exponent from `first` to 254.
+    fn fits(&mut self, first: i32) {
+        self.code
+            .local_get(VA)
+            .i32_const(1)
+            .op(op::I32_SHL)
+            .local_tee(TMP)
+            .i32_const(first << 24)
+            .op(op::I32_SUB)
+            .i32_const((255 - first) << 24)
+            .op(op::I32_LT_U)
+            .local_get(TMP)
+            .op(op::I32_EQZ)
+            .op(op::I32_OR);
+    }
+
+    /// COP1's other single-precision instructions, as `Ee::fpu_single` does them
     /// (its f32 arithmetic is these WebAssembly instructions); false for the
     /// divisions (`divide`) and the rest.
     fn fpu_single(&mut self, i: u32) -> bool {
         let ft = (i >> 16) & 31;
         let fs = (i >> 11) & 31;
         let fd = (i >> 6) & 31;
-        let acc = (offset_of!(Ee, fpu) + offset_of!(fpu::Fpu, acc)) as u32;
         let funct = i & 0x3F;
         match funct {
-            // MUL, MULA.
-            0x02 | 0x1A => {
-                self.fpu_operand(fpr(fs));
-                self.fpu_operand(fpr(ft));
-                self.code.op(F64_MUL);
-                self.fpu_result(if funct < 0x18 { fpr(fd) } else { acc }, true);
-            }
-            // ADD, SUB; ADDA, SUBA: the addends aligned first.
-            0x00 | 0x01 | 0x18 | 0x19 => {
-                self.code.local_get(EE).mem(op::I32_LOAD, 2, fpr(fs)).local_set(ADD_A);
-                self.code.local_get(EE).mem(op::I32_LOAD, 2, fpr(ft)).local_set(ADD_B);
-                self.fpu_aligned();
-                self.code.op(if funct & 1 == 0 { F64_ADD } else { F64_SUB });
-                self.fpu_result(if funct < 0x18 { fpr(fd) } else { acc }, true);
-            }
             // ABS, MOV, NEG: the bits.
             0x05..=0x07 => {
                 self.code.local_get(EE).local_get(EE).mem(op::I32_LOAD, 2, fpr(fs));
@@ -1119,31 +1229,6 @@ impl Gen {
                     .op(op::SELECT)
                     .mem(op::I32_STORE, 2, fpr(fd));
             }
-            // MADD, MSUB (to fd); MADDA, MSUBA (to ACC): ACC ± fs×ft, the
-            // product as the PS2 has it; one beyond ±max is the result
-            // (negated for MSUB).
-            0x1C..=0x1F => {
-                let dest = if funct < 0x1E { fpr(fd) } else { acc };
-                self.fpu_operand(fpr(fs));
-                self.fpu_operand(fpr(ft));
-                self.code.op(F64_MUL);
-                self.f64_to_ps2();
-                self.code.local_set(VA);
-                self.code.local_get(PA).i32_const(255).op(op::I32_GT_S).if_();
-                self.code.local_get(EE).local_get(VA);
-                if funct & 1 != 0 {
-                    self.code.i32_const(i32::MIN).op(op::I32_XOR);
-                }
-                self.code.mem(op::I32_STORE, 2, dest);
-                self.fpu_overflow_flags();
-                self.code.op(op::ELSE);
-                self.code.local_get(EE).mem(op::I32_LOAD, 2, acc).local_set(ADD_A);
-                self.code.local_get(VA).local_set(ADD_B);
-                self.fpu_aligned();
-                self.code.op(if funct & 1 == 0 { F64_ADD } else { F64_SUB });
-                self.fpu_result(dest, true);
-                self.code.op(op::END);
-            }
             // CVT.W.S: truncating, saturating.
             0x24 => {
                 self.code.local_get(EE);
@@ -1172,49 +1257,12 @@ impl Gen {
         true
     }
 
-    /// With the exact units (`Places::exact_fpu`), compiles MUL, MULA and
-    /// the MADD family for operands whose exact product the multiplier
-    /// gives (`fpu::product`): those where it may not (its mantissa's bits
-    /// 15 to 22 zero: often, with round numbers) are the interpreter's.
-    /// False if `i` is not one (`fpu_single` compiles them without).
-    fn multiply(&mut self, i: u32, pc: u32, index: u32, slot: bool) -> bool {
-        let funct = i & 0x3F;
-        if i >> 21 != 0x11 << 5 | 0x10 || !matches!(funct, 0x02 | 0x1A | 0x1C..=0x1F) || !self.places.exact_fpu {
-            return false;
-        }
-        for f in [(i >> 11) & 31, (i >> 16) & 31] {
-            self.code
-                .local_get(EE)
-                .mem(op::I32_LOAD, 2, fpr(f))
-                .i32_const(0x7F_FFFF)
-                .op(op::I32_AND)
-                .i32_const(0x80_0000)
-                .op(op::I32_OR)
-                .op(op::I64_EXTEND_I32_U);
-        }
-        self.code
-            .op(op::I64_MUL)
-            .i64_const(0x7F_8000)
-            .op(op::I64_AND)
-            .i64_const(0)
-            .op(op::I64_NE)
-            .hint(true)
-            .if_();
-        let held = self.held;
-        self.fpu_single(i);
-        self.code.op(op::ELSE);
-        self.exec(i, pc, index, slot);
-        self.held = held;
-        self.code.op(op::END);
-        true
-    }
-
     /// Compiles DIV, SQRT and RSQRT (as `Ee::fpu_single` computes them
     /// without the exact units) for operands that set no flag; the others (a
     /// divisor of 0, the root of a negative number), and all with the exact
     /// units (`fpu::divide`'s recurrence), are the interpreter's. False if
     /// `i` is not one.
-    fn divide(&mut self, i: u32, pc: u32, index: u32, slot: bool) -> bool {
+    fn divide(&mut self, i: u32) -> bool {
         let funct = i & 0x3F;
         if i >> 21 != 0x11 << 5 | 0x10 || !matches!(funct, 0x03 | 0x04 | 0x16) || self.places.exact_fpu {
             return false;
@@ -1262,9 +1310,9 @@ impl Gen {
                 self.nearest();
             }
         }
-        self.fpu_result(fpr(fd), false);
+        self.fpu_result(fpr(fd));
         self.code.op(op::ELSE);
-        self.exec(i, pc, index, slot);
+        self.alone(i);
         self.held = held;
         self.code.op(op::END);
         true
@@ -1296,7 +1344,7 @@ impl Gen {
             .local_get(EE)
             .mem(op::I32_LOAD, 2, fpr(fs))
             .op(F64_CONVERT_I32_S);
-        self.fpu_result(fpr(fd), false);
+        self.fpu_result(fpr(fd));
     }
 
     /// A SIMD instruction (after the 0xFD prefix).
@@ -1588,8 +1636,8 @@ impl Gen {
         if self.memory(i, pc, index, slot)
             || self.unaligned(i, pc, index, slot)
             || self.unaligned_word(i, pc, index, slot)
-            || self.divide(i, pc, index, slot)
-            || self.multiply(i, pc, index, slot)
+            || self.divide(i)
+            || self.arithmetic(i)
             || self.status(i, pc, index, slot)
             || self.cause(i, pc, index, slot)
             || self.vu0(i, pc, index, slot)
@@ -1597,6 +1645,8 @@ impl Gen {
             || (i >> 26 == 0x1C && self.mmi(i))
         {
             self.natives += 1;
+        } else if registers_only(i) {
+            self.alone(i);
         } else {
             self.exec(i, pc, index, slot);
         }
@@ -1722,7 +1772,7 @@ impl Gen {
                 .i32_const(0)
                 .i32_const(0)
                 .i32_const(0)
-                .call(0)
+                .call(WRITE)
                 .local_tee(PA)
                 .hint(true)
                 .if_();
@@ -2616,8 +2666,9 @@ fn cycles(words: &[u32]) -> u32 {
 }
 
 /// The functions' types in compiled modules: blocks (`ee`, `bus`, `left`, `start`
-/// → left after it), and `exec` (see `helpers::exec`).
-const TYPES: [FuncType; 2] = [
+/// → left after it), `exec` (see `helpers::exec`) and `alone`
+/// (`helpers::alone`), and `slow`.
+const TYPES: [FuncType; 4] = [
     FuncType {
         params: &[I32, I32, I32, I32],
         results: &[I32],
@@ -2626,7 +2677,115 @@ const TYPES: [FuncType; 2] = [
         params: &[I32, I32, I32, I32, I32],
         results: &[I32],
     },
+    FuncType {
+        params: &[I32, I32],
+        results: &[],
+    },
+    FuncType {
+        params: &[I32, I32, I32, I32, I32, I32],
+        results: &[I32],
+    },
 ];
+const SLOW_TYPE: u32 = 3;
+
+/// The functions of a module its blocks call: `slow`, `alone`, and if one
+/// of them needs it `direct::helper`.
+const SLOW: u32 = 0;
+const ALONE: u32 = 1;
+const WRITE: u32 = 2;
+
+/// Where the cycles gone before an instruction start in `slow`'s last
+/// parameter; its own are from `LEFT_BIT` on.
+const INDEX_BIT: u32 = 14;
+
+/// Has the interpreter run an instruction (`helpers::exec`, at `exec` in the
+/// table): `(ee, bus, left, instr, pc, what)`, `left` the block's cycles
+/// left at its last check; `what`: bit 0, it is a delay slot (pc and
+/// next_pc are set already); then the cycles the block needs from it on
+/// (`Gen::need`), its own (`LEFT_BIT`), those gone since `left`
+/// (`INDEX_BIT`). Returns what `left` is now, or its complement (negative)
+/// where the block must return it, right after the instruction.
+fn slow(exec: u32) -> Code {
+    const INSTR: u32 = 3;
+    const PC: u32 = 4;
+    const WHAT: u32 = 5;
+    let mut c = Code::default();
+    c.local_get(WHAT).i32_const(1).op(op::I32_AND).op(op::I32_EQZ).if_();
+    for (to, ahead) in [(offset_of!(Ee, pc), 4), (offset_of!(Ee, next_pc), 8)] {
+        c.local_get(EE)
+            .local_get(PC)
+            .i32_const(ahead)
+            .op(op::I32_ADD)
+            .mem(op::I32_STORE, 2, field(to));
+    }
+    c.op(op::END);
+    let at = |c: &mut Code| {
+        c.local_get(LEFT)
+            .local_get(WHAT)
+            .i32_const(INDEX_BIT as i32)
+            .op(op::I32_SHR_U)
+            .op(op::I32_SUB);
+    };
+    c.local_get(EE).local_get(BUS).local_get(INSTR).local_get(PC);
+    at(&mut c);
+    c.i32_const(LEFT_BIT as i32)
+        .op(op::I32_SHL)
+        .local_get(WHAT)
+        .i32_const((1 << LEFT_BIT) - 1)
+        .op(op::I32_AND)
+        .op(op::I32_OR)
+        .i32_const(exec as i32)
+        .call_indirect(EXEC_TYPE);
+    c.hint(false).if_();
+    at(&mut c);
+    c.local_get(WHAT)
+        .i32_const(LEFT_BIT as i32)
+        .op(op::I32_SHR_U)
+        .i32_const((1 << (INDEX_BIT - LEFT_BIT)) - 1)
+        .op(op::I32_AND)
+        .op(op::I32_SUB)
+        .i32_const(-1)
+        .op(op::I32_XOR)
+        .op(op::RETURN)
+        .op(op::END);
+    // What it stalled for VU0, or what a stretch of slices cut there loses,
+    // goes off the cycles left (`Ee::charged`).
+    c.local_get(LEFT)
+        .local_get(EE)
+        .mem(op::I32_LOAD, 2, field(offset_of!(Ee, charged)))
+        .op(op::I32_SUB)
+        .op(op::END);
+    c
+}
+
+/// `c`, a function's whole code, too long for browsers to copy it into the
+/// blocks that call it, as Firefox does small ones': 1 KB more, never run.
+fn apart(mut c: Code) -> Code {
+    c.bytes.pop();
+    c.op(op::RETURN);
+    c.bytes.resize(c.bytes.len() + 1024, NOP);
+    c.op(op::UNREACHABLE).op(op::END);
+    c
+}
+
+/// Has the interpreter run an instruction that touches registers only
+/// (`helpers::alone`, at `alone` in the table): `(ee, _, instr, _)`.
+fn alone(alone: u32) -> Code {
+    let mut c = Code::default();
+    c.local_get(EE)
+        .local_get(2)
+        .i32_const(alone as i32)
+        .call_indirect(ALONE_TYPE)
+        .i32_const(0)
+        .op(op::END);
+    c
+}
+
+/// Whether `i`, not a branch, reads and writes nothing but the EE's
+/// registers: COP1's and the MMI instructions.
+fn registers_only(i: u32) -> bool {
+    matches!(i >> 26, 0x11 | 0x1C)
+}
 
 /// A compiled block: its function's body and locals (see `batch`).
 pub struct Compiled {
@@ -2638,8 +2797,11 @@ pub struct Compiled {
     /// branches included).
     pub words: u32,
     pub native: u32,
+    /// The table's `exec` and `alone` (`Backend::exec_index`,
+    /// `alone_index`), for its module's functions `slow` and `alone`.
+    calls: (u32, u32),
     /// The places `direct::helper` needs (direct, codes, lines), if it
-    /// calls it (as function 0 of its module).
+    /// calls it.
     pub helper: Option<(u32, u32, u32)>,
 }
 
@@ -2842,6 +3004,7 @@ impl Gen {
             first,
             words,
             native: self.natives,
+            calls: (self.exec, places.alone),
             helper: self.helped.then_some((places.direct, places.codes, places.lines)),
         }
     }
@@ -3065,14 +3228,14 @@ impl Gen {
 /// with their number), not per function.
 pub fn batch(blocks: &[&Compiled]) -> Vec<u8> {
     let funcs: Vec<_> = blocks.iter().map(|c| (&c.locals[..], &c.code)).collect();
-    // The helper of writes, function 0, if one calls it (all from the same
-    // places). A module without it numbers no function differently: blocks
-    // call one another through the table.
-    match blocks.iter().find_map(|c| c.helper) {
-        Some((direct, codes, lines)) => {
-            let helper = super::direct::helper(direct, codes, lines);
-            wasm::module_helped(&TYPES, &[(&[], &helper)], &funcs, "ee.block")
-        }
-        None => wasm::module_of(&TYPES, &funcs, "ee.block"),
-    }
+    // (What they call is the same for all: they are from the same places.)
+    let (exec, registers) = blocks.first().map_or((0, 0), |c| c.calls);
+    let (slow, alone) = (apart(slow(exec)), apart(alone(registers)));
+    let write = blocks
+        .iter()
+        .find_map(|c| c.helper)
+        .map(|(direct, codes, lines)| apart(super::direct::helper(direct, codes, lines)));
+    let mut helpers: Vec<wasm::Function> = vec![(SLOW_TYPE, &[], &slow), (0, &[], &alone)];
+    helpers.extend(write.iter().map(|c| (0, &[][..], c)));
+    wasm::module_helped(&TYPES, &helpers, &funcs, "ee.block")
 }

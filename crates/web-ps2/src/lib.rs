@@ -20,8 +20,16 @@ use texel_ps2::Ps2;
 use texel_ps2::gs::Rendering;
 use wasm_bindgen::prelude::*;
 
+/// A little more than the EE's compiler's tables take (`Jit::new`).
+const ROOM: usize = 9 << 20;
+
 #[wasm_bindgen]
 pub struct Ps2Emulator {
+    /// Room for the EE's compiler's tables, taken before the console's
+    /// memory and given back for them: compiled code reads one at each
+    /// access to memory, at an address it knows, and Firefox adds an
+    /// instruction and a check to addresses beyond 32 MB.
+    room: Vec<u8>,
     ps2: Ps2,
     bios: Vec<u8>,
     frame: Vec<u8>,
@@ -163,6 +171,8 @@ impl Ps2Emulator {
             return Err(JsError::new("not a PlayStation 2 BIOS"));
         }
         Ok(Self {
+            // (Before the rest.)
+            room: Vec::with_capacity(ROOM),
             ps2: Ps2::new(bios),
             bios: bios.to_vec(),
             frame: Vec::new(),
@@ -310,6 +320,7 @@ impl Ps2Emulator {
         self.ps2.ee.waits.on = on;
         self.ps2.iop_waits.on = on;
         self.ps2.iop_jit = None;
+        drop(std::mem::take(&mut self.room));
         #[cfg(target_arch = "wasm32")]
         if on {
             let backend = jit::WebBackend::new().map_err(|e| JsError::new(&format!("{e:?}")))?;
@@ -607,6 +618,8 @@ impl Ps2Emulator {
         let disc = self.ps2.bus.iop.cdvd.disc.take();
         let cards = std::mem::take(&mut self.ps2.bus.iop.sio2.cards);
         let vu1 = self.ps2.bus.vu1q.take_backend();
+        self.ps2.ee.jit = None;
+        self.room = Vec::with_capacity(ROOM);
         self.ps2 = Ps2::new(&self.bios);
         let b = &mut self.ps2.bus;
         b.vu1q.set_backend(vu1, &b.vu1, &b.gif, &b.vif1);

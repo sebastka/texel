@@ -741,6 +741,28 @@ mod tests {
         }
     }
 
+    /// The multiplier gives the exact product of 0 and of an `ft` whose
+    /// mantissa ends with 16 zeros: compiled code counts on it.
+    #[test]
+    fn round_products_are_exact() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        for k in 0..2_000_000u32 {
+            seed = seed
+                .wrapping_mul(0x5851_F42D_4C95_7F2D)
+                .wrapping_add(0x1405_7B7E_F767_814F);
+            let (a, b) = ((seed >> 32) as u32, seed as u32 & 0xFFFF_0000);
+            // Products with the bits that matter zero, too.
+            let a = if k % 2 == 0 { a } else { a & 0xFF80_FFFF };
+            assert_eq!(
+                product(a, b).to_bits(),
+                (to_f64(a) * to_f64(b)).to_bits(),
+                "{a:#x} × {b:#x}"
+            );
+            let zero = a & 0x807F_FFFF;
+            assert_eq!(product(zero, a), 0.0);
+        }
+    }
+
     /// DIV, SQRT and RSQRT as the console's divider and square root unit
     /// give them (ps2autotests' sqrt), neither rounded to nearest nor cut:
     /// 3 / sqrt(3) below the nearest, 1 / sqrt(25) above the cut.

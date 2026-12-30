@@ -28,6 +28,7 @@ use crate::window::{base, low};
 type Call2 = extern "C" fn(usize, u32, u32) -> u32;
 type Call4 = extern "C" fn(usize, u32, u32, u32, u32) -> u32;
 type Exec = extern "C" fn(u32, u32, u32, u32, u32) -> u32;
+type Alone = extern "C" fn(u32, u32);
 type Lower = extern "C" fn(u32, u32, u32, u32, u32);
 type Quotient = extern "C" fn(u32, u32, u32) -> u32;
 
@@ -38,10 +39,12 @@ const IOP_EXEC: u32 = 2;
 const PS1_EXEC: u32 = 3;
 const VU_LOWER: u32 = 4;
 const VU_QUOTIENT: u32 = 5;
+const EE_ALONE: u32 = 6;
 
 fn helpers() -> Helpers {
     vec![
         (EE_EXEC, ee_exec as Exec as usize),
+        (EE_ALONE, ee_alone as Alone as usize),
         (IOP_EXEC, iop_exec as Exec as usize),
         (PS1_EXEC, ps1_exec as Exec as usize),
         (VU_LOWER, vu_lower as Lower as usize),
@@ -360,6 +363,9 @@ impl texel_ps2::ee::jit::Backend for Native {
     fn exec_index(&self) -> u32 {
         EE_EXEC
     }
+    fn alone_index(&self) -> u32 {
+        EE_ALONE
+    }
     fn tail_calls(&self) -> bool {
         true
     }
@@ -370,6 +376,11 @@ extern "C" fn ee_exec(ee: u32, bus: u32, instr: u32, pc: u32, flags: u32) -> u32
     // and bus, borrowed for the call; they pass them back here unchanged.
     let (ee, bus) = unsafe { (reach::<Ee>(ee), reach::<Bus>(bus)) };
     texel_ps2::ee::jit::helpers::exec(ee, bus, instr, pc, flags)
+}
+
+extern "C" fn ee_alone(ee: u32, instr: u32) {
+    // SAFETY: as `ee_exec`'s.
+    texel_ps2::ee::jit::helpers::alone(unsafe { reach::<Ee>(ee) }, instr);
 }
 
 impl texel_ps1::jit::Backend<IopBus> for Native {
