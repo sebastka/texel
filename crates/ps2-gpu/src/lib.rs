@@ -130,11 +130,15 @@ struct Staging {
     ready: Arc<Mutex<Vec<wgpu::Buffer>>>,
     /// The one the commands being encoded read.
     used: Option<wgpu::Buffer>,
+    /// The size new ones have: enough for all asked so far (made to measure,
+    /// small ones were made only to be thrown away at the next large list).
+    size: u64,
 }
 
 impl Staging {
     /// A mapped buffer of `size` bytes at least.
     fn take(&mut self, device: &wgpu::Device, size: u64) -> wgpu::Buffer {
+        self.size = self.size.max(size.next_power_of_two()).max(1 << 20);
         let mut ready = self.ready.lock().expect("not poisoned");
         while let Some(b) = ready.pop() {
             if b.size() >= size {
@@ -145,7 +149,7 @@ impl Staging {
         }
         device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("staging"),
-            size: size.next_power_of_two().max(1 << 20),
+            size: self.size,
             usage: wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: true,
         })
@@ -430,8 +434,25 @@ impl GpuGs {
                         }
                         last_prim = Some(prim);
                     }
-                    prims.extend_from_slice(&shape.head((sets.len() / REG_WORDS - 1) as u32, used as u32));
-                    used += shape.len;
+                    // A strip's triangle starts with the last two vertices of
+                    // the one before: only the third is added then.
+                    // (Word by word, and a copy of one size: browsers do the
+                    // others by a call.)
+                    let (mut at, mut end) = (used, used + shape.len);
+                    let shared = 2 * shape.corner;
+                    if shared != 0
+                        && used >= shared
+                        && let (before, new) = bodies[used - shared..used + shared].split_at(shared)
+                        && before.iter().zip(new).all(|(a, b)| a == b)
+                    {
+                        let third: [u32; prims::CORNER_WORDS] = bodies[used + shared..][..prims::CORNER_WORDS]
+                            .try_into()
+                            .expect("CORNER_WORDS words");
+                        bodies[used..used + prims::CORNER_WORDS].copy_from_slice(&third);
+                        (at, end) = (used - shared, end - shared);
+                    }
+                    prims.extend_from_slice(&shape.head((sets.len() / REG_WORDS - 1) as u32, at as u32));
+                    used = end;
                     self.primitives += 1;
                 }
                 Command::Pixels {

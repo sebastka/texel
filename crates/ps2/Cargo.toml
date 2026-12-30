@@ -8,6 +8,8 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+# Memory given to VIF1 as words, without a copy (texel-ps2-gpu's version).
+bytemuck = "=1.25.2"
 texel-disc.workspace = true
 texel-ps1.workspace = true
 # Save states, as the PlayStation's.

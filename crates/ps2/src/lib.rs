@@ -598,9 +598,9 @@ impl Ps2 {
             let input = std::mem::take(&mut self.input);
             let msg = self.bus.sif.give(slices, self.bus.timing(), input);
             self.iop_send(&msg);
-            for k in 0..slices {
-                self.bus.sif.now = k;
-                self.ee_slice();
+            let mut k = 0;
+            while k < slices {
+                k += self.ee_slices(k, slices - k);
             }
             let reply = self.iop_receive();
             self.bus.sif.take(reply);
@@ -653,6 +653,66 @@ impl Ps2 {
         reply
     }
 
+    /// Slices of the EE's, from the epoch's number `first`, `max` at most: in
+    /// one stretch as far as nothing happens in between (`Bus::quiet`), and
+    /// just as one by one. How many.
+    fn ee_slices(&mut self, first: u32, max: u32) -> u32 {
+        let slices = self.quiet(max);
+        self.bus.sif.now = first;
+        if slices <= 1 {
+            self.ee_slice();
+            return 1;
+        }
+        self.bus.signal_soon();
+        self.ee.waits.slice(self.ee.cycles, self.ee.debt, &self.bus);
+        let start = self.ee.cycles - self.ee.debt;
+        self.bus.stretch = bus::Stretch {
+            on: true,
+            start,
+            first,
+            now: start,
+            landed: start,
+            looked: false,
+            idle: if self.ee.idling() { start } else { u64::MAX },
+            ended: 0,
+            end: None,
+        };
+        self.run_ee(u64::from(slices) * SLICE);
+        let cut = self.bus.stretch.end.take().is_some();
+        self.bus.stretch.on = false;
+        let ended = if cut {
+            self.bus.stretch.ended
+        } else {
+            self.bus.advance_quiet(slices - 1);
+            slices - 1
+        };
+        if !self.bus.stretch.looked {
+            let awake = (self.bus.stretch.idle - start) / SLICE;
+            self.ee
+                .waits
+                .stretched(ended.min(awake.min(u64::from(u32::MAX)) as u32));
+        }
+        self.bus.sif.now = first + ended;
+        self.end_slice();
+        ended + 1
+    }
+
+    /// How many slices the EE may run in one stretch, `max` at most.
+    fn quiet(&self, max: u32) -> u32 {
+        let cop0 = &self.ee.cop0;
+        let apart = self.ee.intc_watch || self.ee.debt >= SLICE;
+        if max <= 1 || self.ee.waits.one_by_one || apart || self.boot.is_some() || cop0.lines_up() || cop0.times() {
+            return 1;
+        }
+        // Count's interrupt, a slice's end being late by `EXTRA` and an
+        // instruction at most.
+        let compare = 1 + cop0.until_compare(self.ee.owed_ticks()).saturating_sub(128) / SLICE;
+        let max = max
+            .min(self.ee.waits.stretch())
+            .min(compare.min(u64::from(u32::MAX)) as u32);
+        if max <= 1 { 1 } else { self.bus.quiet(max) }
+    }
+
     /// A slice of the EE's (with VU0, the DMA, the timers and the video
     /// timing).
     fn ee_slice(&mut self) {
@@ -671,6 +731,11 @@ impl Ps2 {
             self.ee.check_interrupts(&mut self.bus);
         }
         self.run_ee(left);
+        self.end_slice();
+    }
+
+    /// What goes on at the end of an EE's slice.
+    fn end_slice(&mut self) {
         self.ee.beside_vu0(&mut self.bus);
         // VU0 running (a paused program) goes on beside the EE.
         if self.bus.vu0.busy() {
@@ -900,9 +965,12 @@ impl IopSide<'_> {
                 _ => {}
             }
         }
-        for k in 0..msg.slices {
+        let mut k = 0;
+        while k < msg.slices {
             self.bus.sif.now = k;
             self.slice(msg.timing);
+            // (What the EE sent is there from the first's end on.)
+            k += 1 + self.idle_slices(msg.slices - k - 1, msg.timing);
         }
         // The run's last exchange: out of any wait (none between runs).
         if msg.slices == 0 {
@@ -913,6 +981,36 @@ impl IopSide<'_> {
             reply.pads[k] = (pad.analog, pad.rumble);
         }
         reply
+    }
+
+    /// After a slice, the IOP in its kernel's idle loop: the next ones, `max`
+    /// at most, in one go, as far as nothing happens meanwhile. How many;
+    /// the machine is as if they had run one by one.
+    fn idle_slices(&mut self, max: u32, timing: (u64, u64, u64)) -> u32 {
+        // Each runs one instruction (`run_budget`), the loop has two: an
+        // even number leave it where it was, once a load before it landed.
+        if self.waits.idle < 2 || max < 2 || self.waits.one_by_one {
+            return 0;
+        }
+        if self.bus.irq_active() || *self.budget != 0 || self.printf.is_some() {
+            return 0;
+        }
+        let step = SLICE / iop::IOP_CLOCK_DIVIDER;
+        let slices = (self.bus.quiet() / step)
+            .min(self.clock.until_blank(timing).saturating_sub(1) / SLICE)
+            .min(u64::from(max)) as u32
+            & !1;
+        let mut clock = *self.clock;
+        let (cycles, hblanks, blank) = clock.advance(u64::from(slices) * SLICE, timing);
+        if slices == 0 || !self.bus.quiet_timers(cycles, hblanks) || !self.waits.idle_for(slices) {
+            return 0;
+        }
+        debug_assert_eq!(blank, 0);
+        *self.clock = clock;
+        *self.slices += u64::from(slices);
+        *self.ran += u64::from(slices);
+        self.bus.advance(cycles, hblanks);
+        slices
     }
 
     /// A slice of the IOP's (an eighth of the EE's cycles), with its DMA
@@ -932,6 +1030,7 @@ impl IopSide<'_> {
         let (held, looking, watch) = if self.waits.on {
             self.wait_slice(now, timing)
         } else {
+            self.waits.idled = false;
             (false, false, false)
         };
         if !held {
@@ -955,6 +1054,8 @@ impl IopSide<'_> {
             self.bus.timers.early(k, &mut self.bus.intc);
         }
         self.run_part(now, timing, watch, looking, if held { 0 } else { IOP_EXTRA });
+        let idle = if self.waits.idled { self.waits.idle + 1 } else { 0 };
+        self.waits.idle = idle.min(2);
         while self.bus.pump_sif1() | self.bus.pump_sif0() {}
         let (cycles, hblanks, blank) = self.clock.advance(SLICE, timing);
         self.bus.advance(cycles, hblanks);
@@ -1153,6 +1254,16 @@ impl IopClock {
             line_pos,
             frame_pos,
         }
+    }
+
+    /// The EE cycles to the vertical blank's next start or end.
+    fn until_blank(&self, (frame_cycles, _, vblank_start): (u64, u64, u64)) -> u64 {
+        let next = if self.frame_pos < vblank_start {
+            vblank_start
+        } else {
+            frame_cycles
+        };
+        next.saturating_sub(self.frame_pos)
     }
 
     /// `cycles` EE cycles on: the IOP's cycles, the lines ended, and the
@@ -1537,6 +1648,50 @@ mod tests {
         ps2.ee.pc = 0x0008_2000;
         ps2.boot = Some("cdrom0:\\SLUS_123.45;1".into());
         ps2
+    }
+
+    /// Slices run in one go leave the machine as one by one does: a program
+    /// that computes for uneven lengths, then reads a timer (which reaches
+    /// its compare value now and then) and keeps what it read.
+    #[test]
+    fn slices_in_one_go_run_as_one_by_one() {
+        let bios: Vec<u8> = [
+            0x3C08_B000u32, // lui t0, 0xB000 (timer 0)
+            0x3C0C_8000,    // lui t4, 0x8000
+            0x2409_0381,    // addiu t1, zero, 0x381 (counts, both interrupts, 1/16)
+            0xAD09_0010,    // sw t1, 0x10(t0)
+            0x2409_1234,    // addiu t1, zero, 0x1234
+            0xAD09_0020,    // sw t1, 0x20(t0)
+            0x2610_0001,    // again: addiu s0, s0, 1
+            0x320A_03FF,    // andi t2, s0, 0x3FF
+            0x1540_FFFF,    // bne t2, zero, itself
+            0x254A_FFFF,    // addiu t2, t2, -1
+            0x8D0B_0000,    // lw t3, 0(t0)
+            0x320D_00FF,    // andi t5, s0, 0xFF
+            0x000D_6880,    // sll t5, t5, 2
+            0x018D_6821,    // addu t5, t4, t5
+            0xADAB_0100,    // sw t3, 0x100(t5)
+            0x0BF0_0006,    // j again
+            0x0000_0000,    // nop
+        ]
+        .iter()
+        .flat_map(|i| i.to_le_bytes())
+        .collect();
+        for waits in [false, true] {
+            let states = [false, true].map(|one_by_one| {
+                let mut ps2 = Ps2::new(&bios);
+                (ps2.ee.waits.on, ps2.iop_waits.on) = (waits, waits);
+                (ps2.ee.waits.one_by_one, ps2.iop_waits.one_by_one) = (one_by_one, one_by_one);
+                (0..40)
+                    .map(|_| {
+                        ps2.run(100_003);
+                        ps2.save_state()
+                    })
+                    .collect::<Vec<_>>()
+            });
+            assert!(states[0] == states[1], "waits {waits}");
+            assert!(states[0][38] != states[0][39]);
+        }
     }
 
     #[test]

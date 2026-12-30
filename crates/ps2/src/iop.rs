@@ -622,6 +622,32 @@ impl IopBus {
         }
     }
 
+    /// The cycles that may pass (`advance`) with nothing happening, once they
+    /// have for a slice, the IOP doing nothing: `advance` once for all of
+    /// them is then as by slices. (The timers apart: `quiet_timers`.)
+    pub(crate) fn quiet(&self) -> u64 {
+        let dma = &self.dma;
+        // A block is moved at each; SIF0's end is held, counted by slices.
+        let moving = (0..2).any(|core| dma.adma[core] && self.spu2.adma_wants(core))
+            || dma.enabled(9) && dma.ch[9][2] & CHCR_BUSY != 0 && dma.sif0_end
+            || dma.sio2_out_waiting && self.sio2.has_replies();
+        if moving {
+            return 0;
+        }
+        let pending = dma.pending.iter().map(|p| p.1.saturating_sub(1)).min();
+        self.spu2
+            .quiet()
+            .min(self.usb.quiet())
+            .min(self.cdvd.quiet())
+            .min(pending.unwrap_or(u64::MAX))
+    }
+
+    /// Whether no timer reaches its target or its end within `cycles` and
+    /// `hblanks` lines.
+    pub(crate) fn quiet_timers(&self, cycles: u64, hblanks: u64) -> bool {
+        (0..self.timers.t.len()).all(|t| self.timers.count_after(t, cycles, hblanks).is_some())
+    }
+
     /// Advances the timers by `cycles` IOP cycles and `hblanks` lines.
     pub fn advance(&mut self, cycles: u64, hblanks: u64) {
         self.timers.advance(cycles, hblanks, &mut self.intc);

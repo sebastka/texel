@@ -2438,3 +2438,25 @@ Each block of the EE's code was a WebAssembly function, going on to the next thr
 - **Measured** (frames per second, same end state): Chromium, once warm: Colin McRae +10%, Tony Hawk's Pro Skater 4 +4%, Kya, Jak and Jak II +2%; just after loading: +17%, +7%, +4%, +2%, 0. Firefox, once warm: Colin McRae +16%, Kya and Jak II +8%.
 - **Not in the desktop app**: Cranelift optimises every block at once, and groups changed nothing there (±2%).
 - **Tried and dropped**: having the browser optimise the single blocks early, by calling them for nothing (0 to +3%).
+
+## D273. Triangles go to the graphics card by their corners
+
+In Colin McRae Rally 2005 the GS's worker spends most of its time writing primitives for the graphics card: 86,000 a frame, each triangle with its edges and the planes of its colours, depth and texture worked out (11 MB a frame).
+
+- **By corners.** A triangle is now its three vertices, and the shader works out the edges, the top-left rule and the interpolation. Triangles of a strip follow one another, so that each shares two vertices with the one before: 3.4 MB a frame instead of 11.
+- **Large triangles as before.** One spread over more than 1,024 pixels keeps its planes: the shader's 32-bit sums would not hold it.
+- **Upload buffers as large as the largest needed so far**: they were thrown away and made again as sizes went up and down.
+- **Same picture**: in 10 games, at most 0.06% of the pixels differ by more than 2 (of 255) from the planes' picture.
+- **VIF1 reads main memory in place** (`Bus::vif1_in_ram`), when a transfer lies there in one piece: its data was copied once more on the way to VU1. +1.4 to +1.8% in three games.
+- **Tried and dropped**: mapped upload buffers in Chromium as in Firefox (the GS's worker 7% faster, but the emulation 3% slower); writes in pieces of 64 or 256 KB (nothing).
+
+## D274. Time slices in which nothing happens run in one go
+
+The EE and the IOP run in slices of 512 EE cycles, some 11,500 a frame, with the timers, the video timing and the DMA moved on at the end of each (D50). At nearly all of those ends nothing happens.
+
+- **The EE: stretches** (`Ps2::ee_slices`, `Bus::quiet`). Before running, the number of slices until something can happen is worked out: a timer reaching its value, a vertical blank, the SIF or the IPU with work, VU0 running, a SIGNAL to wait for, a wait to look for. They run in one go, and time is added at once. Colin McRae's 11,000 runs a frame become about 830.
+- **Cut where the EE looks** (`Bus::reach`). When the EE reads or writes anything beyond its memory in a stretch, time is first brought to the slice it is in, and the stretch ends with that slice. Which slice that is depends on where the last jump landed (D207), which compiled code notes at each jump.
+- **The IOP: its idle loop** (`IopSide::idle_slices`). Slices spent in the kernel's idle loop pass together, up to the next sound sample, timer, transfer or blank.
+- **Exactly the same console.** Nothing is approximate, so everything can be compared: `cargo run --release -p texel-ps2 --example slices` compares the whole states of two consoles each frame, one of them running slice by slice. The same in 12 games, with waits skipped and without; compiled, interpreted and the version before agree too.
+- **Groups (D272) are found by the blocks at the start of slices**, of which there are now fewer: a stretch counts for several (`SAMPLE_OF`). Without that, half as many groups were made and the gain was lost.
+- **Measured** in Chromium, on top of D273: Jak II +7%, Kya +6%, R-Type Final +5%, Need for Speed Underground +4%, Tony Hawk's Pro Skater 4 and Colin McRae Rally 2005 +2%.

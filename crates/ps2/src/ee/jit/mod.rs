@@ -45,7 +45,7 @@ const UNFENCED: u32 = 3;
 
 /// Instructions a slice may run past its end, at most, to where a jump
 /// lands (`Ee::run`): more than most blocks have.
-pub(super) const EXTRA: u64 = 80;
+pub(crate) const EXTRA: u64 = 80;
 
 /// Where the cycles left start in `helpers::exec`'s flags, above those the
 /// block's segment needs (nine instructions' at most: `compile::SEGMENT`).
@@ -75,8 +75,11 @@ const HOTTER: u32 = 64;
 const URGENT: u32 = 4096;
 
 /// A block found running at the start of this many slices is compiled again
-/// with those it goes to, at most this many groups a frame.
+/// with those it goes to, at most this many groups a frame. A stretch of
+/// slices counts for some of those it stands for (`SAMPLE_OF`: one in so
+/// many, more would make a block of one that ran there by chance).
 const SAMPLES: u32 = 8;
+const SAMPLE_OF: u32 = 4;
 const GROUPS_PER_FRAME: u32 = 4;
 
 /// Where the block's number in its group starts in `Slot::start`, and the
@@ -392,9 +395,10 @@ impl Jit {
     }
 
     /// Whether the block at `va`, in the dispatch cache as `start`, where a
-    /// slice starts, is to be compiled with those it goes to.
+    /// slice starts (or a stretch of `slices`), is to be compiled with those
+    /// it goes to.
     #[inline]
-    fn sample(&mut self, va: u32, start: u32) -> bool {
+    fn sample(&mut self, va: u32, start: u32, slices: u32) -> bool {
         if start >> GROUP_BIT != 0 {
             return false;
         }
@@ -402,10 +406,11 @@ impl Jit {
         if heat.0 != va {
             *heat = (va, 0);
         }
-        if heat.1 > SAMPLES || heat.1 == SAMPLES && self.groups_this_frame >= GROUPS_PER_FRAME {
+        let more = heat.1 + 1 + slices / SAMPLE_OF;
+        if heat.1 > SAMPLES || more > SAMPLES && self.groups_this_frame >= GROUPS_PER_FRAME {
             return false;
         }
-        heat.1 += 1;
+        heat.1 = more;
         heat.1 > SAMPLES
     }
 
@@ -632,20 +637,22 @@ impl Ee {
         let Some(mut jit) = self.jit.take() else {
             while left > extra || (left > 0 && !self.landed()) {
                 if self.idling() || std::mem::take(&mut self.polling) {
+                    bus.stretch.idle = self.cycles;
                     self.skip(left.saturating_sub(extra));
                     left = left.min(extra);
                     break;
                 }
                 // After a jump, where a block would start.
-                if self.waits.watching()
-                    && left > extra
-                    && self.jumped()
-                    && self.looked(bus)
-                    && let Some(over) = self.hold(bus, left - extra, extra)
-                {
-                    return over;
+                if self.waits.watching() && left > extra && self.jumped() && self.looked(bus) {
+                    self.stretched(bus, &mut left, &mut over, extra);
+                    if left > extra
+                        && let Some(over) = self.hold(bus, left - extra, extra)
+                    {
+                        return over;
+                    }
                 }
                 left = self.step_within(bus, left, &mut over);
+                self.stretched(bus, &mut left, &mut over, extra);
             }
             self.rest();
             return extra - left + over;
@@ -659,6 +666,7 @@ impl Ee {
         while left > extra || (left > 0 && !self.landed()) {
             let polled = std::mem::take(&mut self.polling);
             if self.idling() || polled {
+                bus.stretch.idle = self.cycles;
                 // The next slice goes on from right after the poll: compiled
                 // too (Jak and Daxter polls thousands of times a frame).
                 self.resume = polled;
@@ -672,14 +680,14 @@ impl Ee {
                 left = left.min(extra);
                 break;
             }
-            if self.waits.watching()
-                && left > extra
-                && self.jumped()
-                && self.looked(bus)
-                && let Some(over) = self.hold(bus, left - extra, extra)
-            {
-                self.jit = Some(jit);
-                return over;
+            if self.waits.watching() && left > extra && self.jumped() && self.looked(bus) {
+                self.stretched(bus, &mut left, &mut over, extra);
+                if left > extra
+                    && let Some(over) = self.hold(bus, left - extra, extra)
+                {
+                    self.jit = Some(jit);
+                    return over;
+                }
             }
             if bus.code_written() {
                 jit.invalidate(&mut self.cop0, bus);
@@ -701,7 +709,7 @@ impl Ee {
                 && jit.direct.follows(slot.mapping)
                 && u64::from(slot.len()) <= left
             {
-                if std::mem::take(&mut started) && jit.sample(slot.va, slot.start) {
+                if std::mem::take(&mut started) && jit.sample(slot.va, slot.start, (cycles / crate::SLICE) as u32) {
                     self.compile_group(&mut jit, bus, slot.va);
                 }
                 let n = self.call_block(&mut jit, bus, slot.func, left, slot.start);
@@ -710,6 +718,7 @@ impl Ee {
                 left -= u64::from(n);
                 natural = left > SEGMENT as u64;
                 self.take_stall(&mut left, &mut over, &mut natural);
+                self.stretched(bus, &mut left, &mut over, extra);
                 continue;
             }
             if natural && let Some(n) = self.run_block(&mut jit, bus, left) {
@@ -722,10 +731,26 @@ impl Ee {
                 jit.stats.interpreted += 1;
                 natural = std::mem::take(&mut jit.resume) || self.jumped();
             }
+            self.stretched(bus, &mut left, &mut over, extra);
         }
         self.jit = Some(jit);
         self.rest();
         extra - left + over
+    }
+
+    /// In a stretch of slices (`Bus::stretch`), after what ran: when a jump
+    /// last landed, and where the run ends if it was cut.
+    #[inline]
+    fn stretched(&mut self, bus: &mut Bus, left: &mut u64, over: &mut u64, extra: u64) {
+        let stretch = &mut bus.stretch;
+        if stretch.on {
+            if self.landed() {
+                stretch.landed = self.cycles;
+            }
+        } else if let Some(end) = stretch.end {
+            *left = (end + extra).saturating_sub(self.cycles);
+            *over = self.cycles.saturating_sub(end + extra);
+        }
     }
 
     /// After a block that stopped where it stalled for VU0 (`stalled`): the
@@ -746,7 +771,9 @@ impl Ee {
     /// to `over`.
     fn step_within(&mut self, bus: &mut Bus, left: u64, over: &mut u64) -> u64 {
         let before = self.cycles;
+        bus.stretch.now = before;
         self.step(bus);
+        self.may_interrupt(bus);
         let took = self.cycles - before;
         *over += took.saturating_sub(left);
         left.saturating_sub(took)
@@ -994,10 +1021,32 @@ impl Ee {
         };
         // Blocks end with a jump (`landed`), unless they say otherwise.
         (self.current_pc, self.in_delay) = (NOWHERE, true);
-        let n = self.block_left - jit.backend.call(func, self, bus, self.block_left, start);
+        let ago = self.cycles.wrapping_sub(bus.stretch.landed) as u32;
+        self.landed_left = self.block_left.wrapping_add(ago);
+        let left = jit.backend.call(func, self, bus, self.block_left, start);
+        // (`exec` may have lowered `block_left`.)
+        let n = self.block_left - left;
         self.catch_up(n);
+        if bus.stretch.on {
+            bus.stretch.landed = self.last_landed();
+        }
         self.counted = 0;
         n
+    }
+
+    /// The cycle a jump last landed at, as compiled code noted it.
+    fn last_landed(&self) -> u64 {
+        // (May be from before the block, by less than 2^32 cycles.)
+        let since = self.landed_left.wrapping_sub(self.block_left - self.counted);
+        self.cycles.wrapping_sub(u64::from(since))
+    }
+
+    /// In a stretch of slices, after an instruction: it goes on only while
+    /// no interrupt can be pending where a slice would end, nor VU0 run.
+    fn may_interrupt(&mut self, bus: &mut Bus) {
+        if bus.stretch.on && (bus.vu0.busy() || self.cop0.lines_up()) {
+            bus.reach();
+        }
     }
 
     /// Counts the cycles blocks took up to `index` (from the call) that are
@@ -1012,7 +1061,7 @@ impl Ee {
 
 pub mod helpers {
     use super::super::{Ee, NOWHERE, starts_vu0, waits_for_vu0};
-    use super::LEFT_BIT;
+    use super::{EXTRA, LEFT_BIT};
     use crate::bus::Bus;
 
     /// Runs one instruction of a compiled block through the interpreter:
@@ -1033,7 +1082,12 @@ pub mod helpers {
         ee.delay_pending = false;
         let apart = bus.vu0.apart;
         ee.vu0_stall = 0;
+        let stretch = bus.stretch.on;
+        if stretch {
+            (bus.stretch.now, bus.stretch.landed) = (ee.cycles, ee.last_landed());
+        }
         ee.execute(instr, bus);
+        ee.may_interrupt(bus);
         let mut stop =
             ee.pc != p || ee.next_pc != n || ee.delay_pending || ee.polling || ee.pending_di || bus.code_written();
         // VU0 at work where the block's code takes it to be done
@@ -1045,9 +1099,23 @@ pub mod helpers {
         // Stalled for VU0: those cycles (counted already) are the slice's.
         let stall = ee.vu0_stall;
         ee.charged = 0;
+        // The stretch of slices cut there (`Bus::reach`): less is left.
+        let mut cut = 0;
+        if stretch && let Some(end) = bus.stretch.end {
+            let fewer = (end + EXTRA).saturating_sub(bus.stretch.now) as u32;
+            cut = left - fewer.min(left);
+            if stall + u64::from(flags >> 1 & 0xFF) > u64::from(left - cut) {
+                stop = true;
+            }
+            if !stop {
+                ee.charged = cut;
+                ee.block_left -= cut;
+                ee.landed_left = ee.landed_left.wrapping_sub(cut);
+            }
+        }
         if stall != 0 {
-            if !stop && stall + u64::from(flags >> 1 & 0xFF) <= u64::from(left) {
-                ee.charged = stall as u32;
+            if !stop && stall + u64::from(flags >> 1 & 0xFF) <= u64::from(left - cut) {
+                ee.charged += stall as u32;
                 ee.counted += stall as u32;
             } else {
                 ee.stalled = stall;

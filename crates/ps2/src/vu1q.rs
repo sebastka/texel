@@ -916,13 +916,8 @@ impl Vu1Queue {
         if self.backend.is_some() && took > 0 {
             self.begin();
             self.ops.elements(op::VIF, 0, 0, 0, &[], took as u32);
-            // In one go: a transfer's words (a word at a time, the buffer
-            // is checked for room at each).
-            let at = self.ops.buf.len();
-            self.ops.buf.resize(at + 4 * took, 0);
-            for (to, w) in self.ops.buf[at..].as_chunks_mut::<4>().0.iter_mut().zip(&words[..took]) {
-                *to = w.to_le_bytes();
-            }
+            // (Little-endian here as everywhere this runs.)
+            self.ops.put(bytemuck::cast_slice(&words[..took]));
             self.end();
         }
     }

@@ -2,7 +2,8 @@
 //! shader (see gs.wgsl), in two parts: a head of `HEAD_WORDS` words, with its
 //! covered area; and a body only as long as it needs, with its colour, the
 //! attributes its registers use as planes, and edge functions (triangles) or
-//! end points (lines). And the registers its pixels need, `REG_WORDS` words that consecutive
+//! end points (lines). Most triangles are their vertices instead, which the
+//! shader interpolates: those of a strip share them (see `Corners`). And the registers its pixels need, `REG_WORDS` words that consecutive
 //! primitives mostly share (stored once, see `GpuGs::submit`). The same
 //! setup as the software GS's draw.rs, so that both draw the same pixels.
 
@@ -18,6 +19,8 @@ pub const REG_WORDS: usize = 24;
 const KIND_RECT: u32 = 0;
 const KIND_TRIANGLE: u32 = 1;
 const KIND_LINE: u32 = 2;
+/// A triangle by its vertices (`Corners`), not by planes and edges.
+const KIND_CORNERS: u32 = 3;
 
 fn field(v: u64, lo: u32, n: u32) -> u32 {
     ((v >> lo) & ((1u64 << n) - 1)) as u32
@@ -252,6 +255,74 @@ impl Layout {
 
 /// Register sets' word with their `Layout`.
 const REG_LAYOUT: usize = 22;
+/// With XYOFFSET, its x in the low half.
+const REG_OFFSET: usize = 23;
+/// With the CLUT slot, and `Corners` from bit 16.
+const REG_CLUT: usize = 15;
+
+/// Where a triangle's vertices have what its context's draws use, for
+/// triangles sent as such: x and y (word 0, as the game gave them), colour
+/// (word 1), then these; 0 for those not used.
+#[derive(Clone, Copy, Default)]
+struct Corners {
+    z: u8,
+    /// s, t and q; or u and v, in one word.
+    tex: u8,
+    fog: u8,
+    /// A vertex's words.
+    size: u8,
+    by_uv: bool,
+}
+
+/// The longest vertex.
+pub const CORNER_WORDS: usize = 7;
+
+/// Triangles are sent as their vertices when these are apart by less, in 1/16
+/// pixels: the shader's edges stay within 30 bits.
+const NEAR: i32 = 1 << 14;
+
+impl Corners {
+    fn new(prim: u32, z: bool) -> Self {
+        let mut size = 2;
+        let mut words = |used: bool, words: u8| {
+            let at = if used { size } else { 0 };
+            size += if used { words } else { 0 };
+            at
+        };
+        let by_uv = prim & 0x100 != 0;
+        Self {
+            z: words(z, 1),
+            tex: words(prim & 0x10 != 0, if by_uv { 1 } else { 3 }),
+            fog: words(prim & 0x20 != 0, 1),
+            size,
+            by_uv,
+        }
+    }
+
+    /// As the shader reads it, four bits each.
+    fn word(&self) -> u32 {
+        u32::from(self.z) | u32::from(self.tex) << 4 | u32::from(self.fog) << 8 | u32::from(self.size) << 12
+    }
+
+    fn write(&self, v: &Vertex, to: &mut [u32; CORNER_WORDS]) {
+        to[0] = v.x & 0xFFFF | v.y << 16;
+        to[1] = color(v);
+        if self.z != 0 {
+            to[usize::from(self.z)] = v.z;
+        }
+        if self.tex != 0 {
+            let at = usize::from(self.tex);
+            if self.by_uv {
+                to[at] = v.u & 0xFFFF | v.v << 16;
+            } else {
+                to[at..at + 3].copy_from_slice(&[v.s, v.t, v.q].map(f32::to_bits));
+            }
+        }
+        if self.fog != 0 {
+            to[usize::from(self.fog)] = v.fog.into();
+        }
+    }
+}
 
 /// What a draw's registers give each primitive drawn with them, worked out
 /// once while they stay the same (see `GpuGs::submit`): the drawing
@@ -268,6 +339,7 @@ pub struct Context {
     /// Without Gouraud shading (its bit cleared: see `Shape::prim`), and as
     /// PRIM says.
     layouts: [Layout; 2],
+    corners: Corners,
     /// Its draws change nothing: the frame buffer masked whole, depth not
     /// written; or a depth test that never passes.
     idle: bool,
@@ -550,7 +622,6 @@ impl Context {
             | (field(r.tex1, 5, 1) << 11)
             | (field(r.tex1, 6, 3) << 12)
             | (field(r.tex1, 32, 12) << 16);
-        words[15] = clut;
         // Mipmap levels 1 to 6: base pointer, and buffer width from bit 14.
         for (i, miptbp) in [r.miptbp1, r.miptbp2].into_iter().enumerate() {
             for j in 0..3 {
@@ -635,15 +706,20 @@ impl Context {
         });
         let test = field(r.test, 16, 1) != 0;
         let writes_depth = test && field(r.zbuf, 32, 1) == 0;
+        let corners = Corners::new(prim as u32, depth.is_some());
+        words[REG_CLUT] = clut | corners.word() << 16;
+        let e = r.window();
+        words[REG_OFFSET] = e.ofx as u32 & 0xFFFF | (e.ofy as u32) << 16;
         let layouts = [prim as u32 & !8, prim as u32].map(|p| Layout::new(p, depth.is_some()));
         Self {
-            e: r.window(),
+            e,
             regs: words,
             frame,
             depth,
             fbw,
             tex,
             layouts,
+            corners,
             idle: (frame.is_none() && !writes_depth) || (test && field(r.test, 17, 2) == 0),
         }
     }
@@ -663,6 +739,9 @@ pub struct Shape {
     pub bbox: [i32; 4],
     /// Its body's words.
     pub len: usize,
+    /// A vertex's words, when the body is a triangle's vertices (0: it is
+    /// not): the next triangle of a strip has the last two first.
+    pub corner: usize,
     /// A rectangle's u and v (when it is drawn by them): at its corner, and
     /// a pixel's change along x and y.
     uv: [(f32, f32); 2],
@@ -698,6 +777,7 @@ pub fn shape(kind: u32, c: &Context, v: &[Vertex], body: &mut Body) -> Option<Sh
         kind: KIND_RECT,
         bbox: [0; 4],
         len: 0,
+        corner: 0,
         uv: [(0.0, 0.0); 2],
     };
     match kind {
@@ -984,6 +1064,11 @@ fn triangle(c: &Context, v: &[Vertex], body: &mut Body, s: &mut Shape) -> Option
     // The corner the edges and planes start from is the scissor's when the
     // triangle reaches beyond it, to keep them small.
     let bbox = e.bounds(v)?;
+    let across = p[0].0.max(p[1].0).max(p[2].0) - p[0].0.min(p[1].0).min(p[2].0);
+    let down = p[0].1.max(p[1].1).max(p[2].1) - p[0].1.min(p[1].1).min(p[2].1);
+    if across < NEAR && down < NEAR {
+        return corners(c, v, p, bbox, body, s);
+    }
     let p = p.map(|(x, y)| (i64::from(x), i64::from(y)));
     let edge = |a: (i64, i64), b: (i64, i64), c: (i64, i64)| (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0);
     let area = edge(p[0], p[1], p[2]);
@@ -1052,6 +1137,46 @@ fn triangle(c: &Context, v: &[Vertex], body: &mut Body, s: &mut Shape) -> Option
     }
     if at.fog != 0 {
         planes(body, at.fog, &weights, v.each_ref().map(|v| [v.fog.into()]));
+    }
+    Some(())
+}
+
+/// A triangle as its vertices: `triangle`'s for those not huge, most of them.
+#[inline(always)]
+fn corners(
+    c: &Context,
+    v: &[Vertex; 3],
+    p: [(i32, i32); 3],
+    bbox: [i32; 4],
+    body: &mut Body,
+    s: &mut Shape,
+) -> Option<()> {
+    let edge = |a: (i32, i32), b: (i32, i32), c: (i32, i32)| (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0);
+    let area = edge(p[0], p[1], p[2]);
+    if area == 0 {
+        return None;
+    }
+    if (bbox[2] - bbox[0]) * (bbox[3] - bbox[1]) <= TINY {
+        // (As the shader's `mark`.)
+        let sign = area.signum();
+        let covered = |x: i32, y: i32| {
+            [(1, 2), (2, 0), (0, 1)].into_iter().all(|(i, j)| {
+                let (dx, dy) = ((p[j].0 - p[i].0) * sign, (p[j].1 - p[i].1) * sign);
+                let bias = if (dy == 0 && dx > 0) || dy < 0 { 0 } else { -1 };
+                edge(p[i], p[j], (x * 16, y * 16)) * sign + bias >= 0
+            })
+        };
+        if !(bbox[1]..bbox[3]).any(|y| (bbox[0]..bbox[2]).any(|x| covered(x, y))) {
+            return None;
+        }
+    }
+    s.kind = KIND_CORNERS;
+    s.bbox = bbox;
+    s.corner = c.corners.size.into();
+    s.len = 3 * s.corner;
+    for (k, v) in v.iter().enumerate() {
+        let to = &mut body[k * s.corner..k * s.corner + CORNER_WORDS];
+        c.corners.write(v, to.try_into().expect("CORNER_WORDS words"));
     }
     Some(())
 }

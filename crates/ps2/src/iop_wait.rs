@@ -373,6 +373,11 @@ pub struct Waits {
     /// The last slice went to the kernel's idle loop (`IopSide::idle`): the
     /// IOP had time to spare, no wait to skip.
     pub(crate) idled: bool,
+    /// How many slices in a row did, up to the last (`IopSide::idle_slices`).
+    pub(crate) idle: u32,
+    /// Idle slices pass one by one, not in one go (`IopSide::idle_slices`):
+    /// to check that it is the same.
+    pub one_by_one: bool,
     /// Diagnostics.
     pub stats: Stats,
 }
@@ -389,6 +394,8 @@ impl Default for Waits {
             refused: Map::default(),
             worth: Map::default(),
             idled: false,
+            idle: 0,
+            one_by_one: false,
             stats: Stats::default(),
         }
     }
@@ -438,6 +445,16 @@ impl Waits {
             sp: 0,
             slices: PROBE_SLICES,
         });
+        true
+    }
+
+    /// `slices` pass in the idle loop, no wait looked for (`look`); false if
+    /// one is held, or looked for.
+    pub(crate) fn idle_for(&mut self, slices: u32) -> bool {
+        if self.active.is_some() || self.probe.is_some() {
+            return false;
+        }
+        self.rest = self.rest.saturating_sub(slices);
         true
     }
 

@@ -186,6 +186,8 @@ pub struct Bus {
     d_enable: u32,
     /// Other hardware registers: kept as written.
     regs: HwRegs,
+    #[serde(skip)]
+    pub(crate) stretch: Stretch,
     /// What the kernel writes to its debug port.
     #[serde(skip)]
     pub sio_out: Vec<u8>,
@@ -388,6 +390,7 @@ impl Bus {
             d_stat: 0,
             d_enable: 0x1201,
             regs: HwRegs::default(),
+            stretch: Stretch::default(),
             sio_out: Vec::new(),
             unknown: BTreeMap::new(),
             dma_starts: BTreeMap::new(),
@@ -453,7 +456,7 @@ impl Bus {
         // The same number too where the signal is known without waiting
         // (`Vu1Queue::signal`, drawing on the GPU): a room's members, or a
         // game that changes renderer, see it at the same time.
-        if self.gs.privileged.imr & 1 << 8 == 0 && self.vu1q.signal_queued() {
+        if self.signal_due() {
             if self.signal_late >= SIGNAL_LATE {
                 self.signal_late = 0;
                 if !self.vu1q.signal(&mut self.gs) {
@@ -508,6 +511,112 @@ impl Bus {
         // The vertical blanks only: the timers' interrupts come at once.
         let blanks = 1 << Interrupt::VblankStart as u32 | 1 << Interrupt::VblankEnd as u32;
         self.intc.fresh = self.intc.stat & !raised & blanks;
+    }
+
+    /// How many slices the EE may run in one stretch (`stretch`), `max` at
+    /// most: until the end of the last, nothing happens at a slice's end but
+    /// time passing (`advance`, `pump_sif`), unless the EE itself reaches
+    /// what is beyond its memory.
+    pub(crate) fn quiet(&self, max: u32) -> u32 {
+        let to = self.reg(IPU_TO) & CHCR_STR != 0;
+        let from = self.reg(IPU_FROM) & CHCR_STR != 0;
+        let ipu = self.ipu.busy() || to && (self.ipu.wants_input() || from) || from && !self.ipu.output.is_empty();
+        let raised = self.gs.irq || self.vif0.irq || self.vif1.irq || self.vu0.t_stopped || self.intc.fresh != 0;
+        if ipu
+            || raised
+            || self.vu0.busy()
+            || self.path3_paced && self.reg(GIF_BASE) & CHCR_STR != 0 && !self.path3_masked()
+            || self.sif_moves()
+            || self.vu1.t_enabled && self.vu1q.pending()
+        {
+            return 1;
+        }
+        let (frame, line, blank) = self.timing();
+        let next = if self.frame_pos < blank { blank } else { frame };
+        let blank = next.saturating_sub(self.frame_pos).div_ceil(crate::SLICE);
+        // (Until a SIGNAL is waited for.)
+        let signal = if self.signal_due() {
+            u64::from(SIGNAL_LATE.saturating_sub(self.signal_late)) + 1
+        } else {
+            u64::MAX
+        };
+        let max = u64::from(max).min(blank).min(signal).max(1);
+        self.timers
+            .quiet(crate::SLICE, self.bus_remainder, self.line_pos, line, max) as u32
+    }
+
+    /// Whether VU1's work queued writes a SIGNAL that interrupts (`advance`).
+    fn signal_due(&self) -> bool {
+        self.gs.privileged.imr & 1 << 8 == 0 && self.vu1q.signal_queued()
+    }
+
+    /// VU1's worker starts on work that writes a SIGNAL (`advance`), at a
+    /// stretch's start already, not to be waited for longer.
+    pub(crate) fn signal_soon(&mut self) {
+        if self.signal_due() {
+            self.vu1q.start();
+        }
+    }
+
+    /// Whether `pump_sif` has anything to do.
+    fn sif_moves(&self) -> bool {
+        let out = self.reg(SIF1_BASE) & CHCR_STR != 0 && {
+            let chain = (self.reg(SIF1_BASE) >> 2) & 3 == 1;
+            let ends = self.reg(SIF1_BASE + QWC) & 0xFFFF == 0 && (!chain || self.chain_end[SIF1 as usize]);
+            ends || self.sif.sif1_space() >= 4
+        };
+        let into = self.reg(SIF0_BASE) & CHCR_STR != 0
+            && (self.sif.sif0.len() >= 4 || self.reg(SIF0_BASE + QWC) & 0xFFFF == 0 && self.sif0_end);
+        out || into
+    }
+
+    /// `slices` slices' ends at which nothing happens (`quiet`): as many
+    /// calls of `advance` would do this.
+    pub(crate) fn advance_quiet(&mut self, slices: u32) {
+        if slices == 0 {
+            return;
+        }
+        let cycles = u64::from(slices) * crate::SLICE;
+        if self.signal_due() {
+            self.signal_late += slices;
+        } else {
+            self.signal_late = 0;
+        }
+        self.path3_seen = false;
+        self.vu1q.now += cycles;
+        self.bus_remainder += cycles;
+        let bus_cycles = self.bus_remainder / 2;
+        self.bus_remainder %= 2;
+        let line_cycles = self.timing().1;
+        self.line_pos += cycles;
+        let hblanks = self.line_pos / line_cycles;
+        self.line_pos %= line_cycles;
+        let raised = self.intc.stat;
+        self.timers.advance(bus_cycles, hblanks, &mut self.intc);
+        debug_assert_eq!(raised, self.intc.stat, "nothing happens in a stretch");
+        self.frame_pos += cycles;
+    }
+
+    /// The EE reaches beyond its memory (or changes when it is interrupted)
+    /// in a stretch of slices, at `stretch.now`: the bus's time is brought
+    /// up to the slice it is in, where the stretch ends.
+    #[cold]
+    pub(crate) fn reach(&mut self) {
+        let s = &mut self.stretch;
+        if !std::mem::take(&mut s.on) {
+            return;
+        }
+        // The slices ended: all those due, but for the last one's when no
+        // jump landed since (it ends there, or `EXTRA` later: `Ee::run`).
+        let mut ended = (s.now - s.start) / crate::SLICE;
+        let due = s.start + ended * crate::SLICE;
+        if ended > 0 && s.landed < due && s.now < due + crate::ee::jit::EXTRA {
+            ended -= 1;
+        }
+        s.ended = ended as u32;
+        s.end = Some(s.start + (ended + 1) * crate::SLICE);
+        self.sif.now = s.first + s.ended;
+        self.advance_quiet(ended as u32);
     }
 
     /// A timer's count after `cycles` more (EE cycles, nothing written to it
@@ -585,6 +694,9 @@ impl Bus {
 
     pub fn read<const N: usize>(&mut self, pa: u32) -> [u8; N] {
         let pa = pa & !(N as u32 - 1);
+        if self.stretch.on && beyond(pa) {
+            self.reach();
+        }
         if (0x1100_8000..0x1101_0000).contains(&pa) {
             self.sync_vu1(Why::VuMemory);
         }
@@ -612,6 +724,9 @@ impl Bus {
 
     pub fn write<const N: usize>(&mut self, pa: u32, data: [u8; N]) {
         let pa = pa & !(N as u32 - 1);
+        if self.stretch.on && beyond(pa) {
+            self.reach();
+        }
         if let Some((value, hits)) = &mut self.value_watch
             && N >= 4
             && data.as_chunks::<4>().0.iter().any(|w| u32::from_le_bytes(*w) == *value)
@@ -1814,14 +1929,23 @@ impl Bus {
     /// then whole ones while they fit), the rest still to transfer.
     fn vif1_run(&mut self, base: u32, qwc: u32) {
         let madr = self.reg(base + MADR);
-        let mut words = std::mem::take(&mut self.vif1_words);
-        words.clear();
-        let next = self.vif1_words_from(madr, qwc, Some(&mut words));
         self.vif1.dma_source = madr;
-        self.regs.insert(base + MADR, next);
-        self.regs.insert(base + QWC, 0);
-        self.vif1(&words);
-        self.vif1_words = words;
+        // From memory as it is, the usual case (megabytes a frame).
+        let ram = self.vif1_in_ram(madr, qwc).and_then(|at| self.ram.get(at));
+        if let Some(words) = ram.and_then(|b| bytemuck::try_cast_slice(b).ok()) {
+            self.vu1q.vif1(&mut self.vif1, &mut self.vu1, words);
+            self.regs.insert(base + MADR, madr.wrapping_add(16 * qwc));
+            self.regs.insert(base + QWC, 0);
+            self.vif1_released();
+        } else {
+            let mut words = std::mem::take(&mut self.vif1_words);
+            words.clear();
+            let next = self.vif1_words_from(madr, qwc, Some(&mut words));
+            self.regs.insert(base + MADR, next);
+            self.regs.insert(base + QWC, 0);
+            self.vif1(&words);
+            self.vif1_words = words;
+        }
         if self.vif1.stalled {
             // (Its FIFO was empty: what it holds is what it did not take.)
             let untaken = self.vif1.held.len();
@@ -1836,6 +1960,15 @@ impl Bus {
                 self.regs.insert(base + QWC, back);
             }
         }
+    }
+
+    /// Where the `qwc` quadwords from `madr` for VIF1 are in memory, when
+    /// they are there in one piece: not in the scratchpad, nor in the memory
+    /// FIFO's ring.
+    fn vif1_in_ram(&self, madr: u32, qwc: u32) -> Option<std::ops::Range<usize>> {
+        let at = Self::dma_address(madr) as usize;
+        let end = at + 16 * qwc as usize;
+        (madr & 0x8000_0000 == 0 && end <= RAM_SIZE && self.mfifo_drain() != Some(1)).then_some(at..end)
     }
 
     /// The `qwc` quadwords from `madr` for VIF1, added to `words` if given,
@@ -1854,9 +1987,8 @@ impl Bus {
             words.extend(bytes.as_chunks::<4>().0.iter().map(|w| u32::from_le_bytes(*w)));
         };
         let ring = self.mfifo_drain() == Some(1);
-        let len = 16 * qwc as usize;
-        if !ring && madr & 0x8000_0000 == 0 && Self::dma_address(madr) as usize + len <= RAM_SIZE {
-            copy(madr, len);
+        if self.vif1_in_ram(madr, qwc).is_some() {
+            copy(madr, 16 * qwc as usize);
             return madr.wrapping_add(16 * qwc);
         }
         let (rbor, rbsr) = (self.reg(D_RBOR), self.reg(D_RBSR));
@@ -1924,6 +2056,11 @@ impl Bus {
     /// between: Kya: Dark Lineage streams its textures so.)
     fn vif1(&mut self, words: &[u32]) {
         self.vu1q.vif1(&mut self.vif1, &mut self.vu1, words);
+        self.vif1_released();
+    }
+
+    /// Goes on where VIF1 stopped for path 3, if it did.
+    fn vif1_released(&mut self) {
         while std::mem::take(&mut self.vif1.path3_released) {
             self.path3_paced = true;
             self.resume_path3();
@@ -2077,6 +2214,38 @@ impl Bus {
             self.sync_vu1(Why::TBit);
         }
     }
+}
+
+/// Whether physical address `pa` is anything but the EE's memory: RAM, the
+/// scratchpad, the BIOS.
+fn beyond(pa: u32) -> bool {
+    pa as usize >= RAM_SIZE && !(0x1FC0_0000..0x2000_4000).contains(&pa)
+}
+
+/// Slices the EE runs in one stretch, their ends skipped as nothing happens
+/// there (`Bus::quiet`): most of a frame's 11,000. Exactly as if they were
+/// not: when the EE reaches beyond its memory (`Bus::reach`), or for how the
+/// slices end (`Ee::run`), time is where it would be.
+#[derive(Default)]
+pub(crate) struct Stretch {
+    /// Under way, and not cut yet.
+    pub on: bool,
+    /// The cycle the first slice was due at, and its number in the epoch.
+    pub start: u64,
+    pub first: u32,
+    /// The cycle of the instruction running, and that of the last jump that
+    /// landed before it.
+    pub now: u64,
+    pub landed: u64,
+    /// A wait was looked into: it counted the slices ended (`Ee::looked`).
+    pub looked: bool,
+    /// The cycle from which only time passes, in the idle loop: no wait is
+    /// looked for in the slices after.
+    pub idle: u64,
+    /// Once cut: the slices that ended, and the cycle the one it was cut in
+    /// ends at (the stretch's last).
+    pub ended: u32,
+    pub end: Option<u64>,
 }
 
 /// Registers kept as written: those from 0x10000000 (DMA, VIFs, GIF, IPU:

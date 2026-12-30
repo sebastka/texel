@@ -35,6 +35,21 @@ impl Timer {
         }
     }
 
+    /// The ticks until it may raise its interrupt, or fewer (`None`: it
+    /// cannot): reaching its compare value, or overflowing, with that
+    /// interrupt on and not raised already.
+    fn until_interrupt(&self) -> Option<u64> {
+        let compares = self.mode & 0x500 == 0x100;
+        let overflows = self.mode & 0xA00 == 0x200;
+        let to_overflow = u64::from(0x1_0000 - self.count.min(0xFFFF));
+        let to_compare = if self.compare > self.count {
+            u64::from(self.compare - self.count)
+        } else {
+            to_overflow
+        };
+        (compares || overflows).then_some(if compares { to_compare } else { to_overflow })
+    }
+
     /// Counts `n` ticks; returns whether to interrupt.
     fn count_ticks(&mut self, n: u64) -> bool {
         let mut irq = false;
@@ -103,6 +118,21 @@ impl Timers {
                 intc.raise(IRQ[i]);
             }
         }
+    }
+
+    /// In how many slices of `slice` EE cycles the next interrupt comes at
+    /// the soonest (1: in the next), `bus_remainder` EE cycles into a bus
+    /// cycle and `line_pos` into a line of `line` cycles; `max` at most.
+    pub fn quiet(&self, slice: u64, bus_remainder: u64, line_pos: u64, line: u64, max: u64) -> u64 {
+        self.t.iter().filter(|t| t.enabled()).fold(max, |max, t| {
+            let Some(ticks) = t.until_interrupt() else { return max };
+            // The EE cycles until that many ticks have gone by.
+            let cycles = match t.divider() {
+                Some(d) => ((ticks * d).saturating_sub(t.remainder) * 2).saturating_sub(bus_remainder),
+                None => (ticks * line).saturating_sub(line_pos),
+            };
+            max.min(cycles.div_ceil(slice)).max(1)
+        })
     }
 
     pub fn counts(&self) -> [u32; 4] {

@@ -141,7 +141,7 @@ One Rust library (`crates/desktop-ffi`) does everything but the interface, which
 
 ## The PlayStation 2 core
 
-`crates/ps2` is in progress: it boots retail BIOSes to their browser, and a disc's game directly (fast boot: EELOAD starts the game's executable, D31). It runs in slices of 512 EE cycles, the IOP and the devices between them (D50). Of a library of 18 games, most reach their title screens or menus in their first minute (Jak and Daxter plays), some stop earlier.
+`crates/ps2` is in progress: it boots retail BIOSes to their browser, and a disc's game directly (fast boot: EELOAD starts the game's executable, D31). It runs in slices of 512 EE cycles, the IOP and the devices between them (D50). Slices in which nothing happens run in one go, with the same result (D274). Of a library of 18 games, most reach their title screens or menus in their first minute (Jak and Daxter plays), some stop earlier.
 
 | Part | State |
 |---|---|

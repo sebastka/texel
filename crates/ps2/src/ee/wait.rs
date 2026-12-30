@@ -358,6 +358,9 @@ const BACK_WITHIN: u32 = 64;
 pub struct Waits {
     /// Waits are skipped.
     pub on: bool,
+    /// Slices run one by one, not in stretches (`Bus::stretch`): to check
+    /// that it is the same.
+    pub one_by_one: bool,
     active: Option<Box<Wait>>,
     probe: Option<Probe>,
     /// The last wait, when an interrupt ended it and a pass of it changes
@@ -411,6 +414,31 @@ impl Waits {
         self.probe = None;
         self.every = (self.every * 2).clamp(PROBE_EVERY[0], PROBE_EVERY[1]);
         self.rest = self.every;
+    }
+
+    /// How many slices may run in one stretch (`Bus::stretch`), as far as
+    /// waits go: those until the next look, or a look's own.
+    pub fn stretch(&self) -> u32 {
+        if !self.on {
+            u32::MAX
+        } else if self.active.is_some() {
+            1
+        } else {
+            let left = self.probe.as_ref().map_or(self.rest, |p| p.slices - 1);
+            left.max(1)
+        }
+    }
+
+    /// `slices` more passed in the stretch that `Ee::look` was called for.
+    pub fn stretched(&mut self, slices: u32) {
+        if let Some(p) = &mut self.probe {
+            p.slices = p.slices.saturating_sub(slices);
+            if p.slices == 0 {
+                self.rest_more();
+            }
+        } else {
+            self.rest = self.rest.saturating_sub(slices);
+        }
     }
 
     /// A slice starts at `cycle`, `debt` after it was due: the timers'
@@ -1167,6 +1195,16 @@ impl Ee {
         let c = &self.cop0;
         if c.regs[cop0::CAUSE] & c.regs[cop0::STATUS] & LINES != 0 || self.delay_pending || self.pending_di {
             return false;
+        }
+        // (The slices ended were this look's: what comes after is another's.)
+        bus.stretch.looked = true;
+        // (Passes are tried from this slice on: a stretch ends with it.)
+        if bus.stretch.on {
+            (bus.stretch.now, bus.stretch.landed) = (self.cycles, self.cycles);
+            bus.reach();
+            if let Some(end) = bus.stretch.end {
+                self.waits.slice(self.cycles, self.cycles + crate::SLICE - end, bus);
+            }
         }
         let ended = self.waits.ended.take();
         self.waits.rest_more();

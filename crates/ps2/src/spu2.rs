@@ -700,6 +700,11 @@ impl Spu2 {
         c.reverb_out
     }
 
+    /// The cycles that may pass (`tick`) with no sample made.
+    pub fn quiet(&self) -> u64 {
+        (CYCLES_PER_SAMPLE - 1).saturating_sub(self.frac)
+    }
+
     /// Advances by `cycles` IOP cycles; returns whether interrupt 9 is due.
     pub fn tick(&mut self, cycles: u64) -> bool {
         self.frac += cycles;

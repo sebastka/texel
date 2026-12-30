@@ -656,6 +656,14 @@ impl Gen {
         self.code.hint(false).if_();
         self.left_after(index + cost(i));
         self.code.op(op::RETURN).op(op::END);
+        // What it stalled for VU0, or what a stretch of slices cut there
+        // loses, goes off the cycles left (`Ee::charged`).
+        self.code
+            .local_get(LEFT)
+            .local_get(EE)
+            .mem(op::I32_LOAD, 2, field(offset_of!(Ee, charged)))
+            .op(op::I32_SUB)
+            .local_set(LEFT);
         // It may have written any register.
         self.held = 0;
         if i >> 26 == 0x12 {
@@ -677,6 +685,14 @@ impl Gen {
         self.put_dest();
         self.left_after(ran);
         self.code.local_set(LEFT).br(depth);
+    }
+
+    /// Notes that a jump lands now (`Ee::landed_left`).
+    fn landed(&mut self) {
+        self.code
+            .local_get(EE)
+            .local_get(LEFT)
+            .mem(op::I32_STORE, 2, field(offset_of!(Ee, landed_left)));
     }
 
     /// Tells `Ee::run` that the block ends elsewhere than where a jump lands
@@ -702,7 +718,7 @@ impl Gen {
     fn land(&mut self, target: u32, after: u32, ran: u32, depth: u32) {
         if target == after {
             self.stop_at(target, ran);
-        } else if self.hop(target, ran, depth) {
+        } else if self.hop(target, ran, depth, true) {
             self.dest = Dest::Const(target);
             self.put_dest();
             self.code.br(depth);
@@ -718,7 +734,8 @@ impl Gen {
     /// the group is dropped when one of its blocks is, and checked when the
     /// mapping changes, `Ee::run_block`.) Else LEFT is brought up to date and
     /// the code after this goes on. The group's way out is `depth` labels up.
-    fn hop(&mut self, target: u32, ran: u32, depth: u32) -> bool {
+    /// `lands`: by a jump.
+    fn hop(&mut self, target: u32, ran: u32, depth: u32, lands: bool) -> bool {
         let Some(group) = &self.group else { return false };
         let Some(to) = group.members.iter().position(|m| m.0 == target) else {
             return false;
@@ -737,6 +754,9 @@ impl Gen {
             .op(op::I32_AND)
             .hint(true)
             .if_();
+        if lands {
+            self.landed();
+        }
         if to > me {
             // To the end of its label, right before its code (`group`).
             self.code.br(depth + 1 - (n - to) as u32);
@@ -773,9 +793,9 @@ impl Gen {
             .op(op::I32_NE)
             .op(op::I32_AND)
             .hint(true)
-            .if_()
-            .br(label + 1)
-            .op(op::END);
+            .if_();
+        self.landed();
+        self.code.br(label + 1).op(op::END);
         self.dest = Dest::Const(target);
         self.put_dest();
         self.code.br(depth);
@@ -784,6 +804,7 @@ impl Gen {
     /// The way out, where a jump lands: to the next block (`go_on`), else
     /// back to `Ee::run`.
     fn out(&mut self) {
+        self.landed();
         self.go_on();
         self.set_pc_dest();
         self.code.local_get(LEFT);
@@ -1578,7 +1599,6 @@ impl Gen {
             self.natives += 1;
         } else {
             self.exec(i, pc, index, slot);
-            self.charge(i);
         }
     }
 
@@ -1613,7 +1633,6 @@ impl Gen {
         let held = self.held;
         self.code.op(op::ELSE);
         self.exec(i, pc, index, slot);
-        self.charge(i);
         self.code.op(op::END);
         // (The interpreter writes no other register than `native` does:
         // in memory only.)
@@ -1629,19 +1648,6 @@ impl Gen {
     /// VU0 local, if it is one compiled.
     fn macro_mode(&self, code: &mut Code, i: u32) -> bool {
         macro_upper(code, i, VU0, self.places.exact) || macro_lower(code, i, VU0, self.places.divider)
-    }
-
-    /// After `exec` of a COP2 instruction that waits for VU0: what it stalled
-    /// goes off the cycles left (`Ee::charged`).
-    fn charge(&mut self, i: u32) {
-        if i >> 26 == 0x12 && super::super::waits_for_vu0(i) {
-            self.code
-                .local_get(LEFT)
-                .local_get(EE)
-                .mem(op::I32_LOAD, 2, field(offset_of!(Ee, charged)))
-                .op(op::I32_SUB)
-                .local_set(LEFT);
-        }
     }
 
     /// Compiles loads and stores to and from RAM, with the interpreter for
@@ -3035,7 +3041,7 @@ impl Gen {
             } else {
                 // (The scopes opened are closed below: none is a jump's here.)
                 g.depth = base + open.len() as u32;
-                if !g.hop(next, ran, g.depth) {
+                if !g.hop(next, ran, g.depth, false) {
                     g.left_after(ran);
                     g.code.local_set(LEFT);
                 }

@@ -342,6 +342,15 @@ impl Ohci {
         }
     }
 
+    /// The cycles that may pass (`advance`) with no frame started.
+    pub fn quiet(&self) -> u64 {
+        if self.reg(CONTROL) & HCFS != OPERATIONAL {
+            u64::MAX
+        } else {
+            (FRAME_CYCLES - 1).saturating_sub(self.cycles)
+        }
+    }
+
     /// Advances `cycles` IOP cycles: frames go by while operational, each
     /// written to the HCCA (`ram`, the IOP's), its lists walked, raising
     /// SF. Without its DMA (`dma`, DPCR2's bit 27) it reaches no memory:

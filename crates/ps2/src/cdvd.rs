@@ -813,6 +813,16 @@ impl Cdvd {
         out
     }
 
+    /// The cycles that may pass (`advance`) with nothing the IOP sees: none
+    /// while reading.
+    pub fn quiet(&self) -> u64 {
+        match (self.read, self.busy) {
+            (Some(_), _) => 0,
+            (None, Some(wait)) => wait.saturating_sub(1),
+            (None, None) => u64::MAX,
+        }
+    }
+
     /// Advances the N command under way by `cycles` IOP cycles; the blocks
     /// read go to `blocks`. Returns whether the IOP should get a CDVD
     /// interrupt.

@@ -131,6 +131,10 @@ pub struct Ee {
     /// `chain` for other blocks.
     #[serde(skip)]
     fence: u32,
+    /// What compiled code had left (as `block_left` counts) where a jump
+    /// last landed: `Bus::stretch` needs to know when.
+    #[serde(skip)]
+    landed_left: u32,
     /// Cycles not yet counted in COP0's Count: it is ticked in bulk, before
     /// anything reads COP0 (its instructions, interrupts).
     unticked: u32,
@@ -262,6 +266,7 @@ impl Ee {
             block_left: 0,
             chain: 0,
             fence: 0,
+            landed_left: 0,
             poll: (0, 0),
             polling: false,
             intc_watch: false,
@@ -430,6 +435,11 @@ impl Ee {
     pub fn skip(&mut self, cycles: u64) {
         self.cycles += cycles;
         self.unticked += cycles as u32;
+    }
+
+    /// The cycles run and not counted there yet.
+    pub(crate) fn owed_ticks(&self) -> u32 {
+        self.unticked
     }
 
     /// Counts the cycles run so far in COP0's Count (and its timer
@@ -1063,6 +1073,10 @@ impl Ee {
             0x04 => {
                 let v = self.r32(rt);
                 self.cop0.write(rd, i & 0x7FF, v);
+                // What a stretch of slices was reckoned with.
+                if bus.stretch.on && matches!(rd as usize, cop0::COUNT | cop0::COMPARE | 25) {
+                    bus.reach();
+                }
             }
             0x08 => {
                 // BC0F, BC0T, BC0FL, BC0TL: on the DMA controller's condition.

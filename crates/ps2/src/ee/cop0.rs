@@ -109,6 +109,23 @@ impl Cop0 {
         self.interrupts_enabled() && self.regs[CAUSE] & self.regs[STATUS] & 0x8C00 != 0
     }
 
+    /// Whether an interrupt line Status lets through is up: taken as soon as
+    /// interrupts are enabled.
+    pub fn lines_up(&self) -> bool {
+        self.regs[CAUSE] & self.regs[STATUS] & 0x8C00 != 0
+    }
+
+    /// The cycles until Count reaches Compare, `ahead` of those counted.
+    pub fn until_compare(&self, ahead: u32) -> u64 {
+        let to = self.regs[COMPARE].wrapping_sub(self.regs[COUNT]).wrapping_sub(1);
+        u64::from(to.saturating_sub(ahead)) + 1
+    }
+
+    /// Whether the performance counters count.
+    pub fn times(&self) -> bool {
+        self.perf[0] >> 31 != 0
+    }
+
     /// Count runs at the CPU clock; reaching Compare raises IP7. The
     /// performance counters count too.
     pub fn tick(&mut self, cycles: u32) {

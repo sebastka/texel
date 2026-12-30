@@ -334,7 +334,9 @@ fn a_pile_of_primitives() {
             let blend = if matches!(kind, 1 | 2) { 0 } else { rand(2) << 6 };
             gs.write_reg(reg::PRIM, kind | blend);
             gs.write_reg(reg::RGBAQ, rand(1 << 32));
-            let size = [40, 100, 300, 5000][(rand(16) as usize).min(15) / 5];
+            // (The last: triangles the shader has as planes and edges, not
+            // as vertices.)
+            let size = [40, 100, 300, 5000, 40_000][rand(18) as usize / 4];
             let (x, y) = (rand(340 * 16), rand(240 * 16));
             // Flat in depth too: planes' rounding is another matter.
             let z = rand(1 << 16);
@@ -345,6 +347,69 @@ fn a_pile_of_primitives() {
             }
         }
         check(gs);
+    }
+}
+
+/// Strips, fans and triangles of their own, shaded, fogged and textured (by
+/// s, t and q, or u and v), small and huge: each colour's channels within a
+/// step or two of the software's, which rounds elsewhere.
+#[test]
+fn shaded_strips_and_fans() {
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    let mut rand = move |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % n
+    };
+    for by_uv in [0, 1 << 8] {
+        for (kind, reach) in [(3, 900), (4, 900), (5, 900), (4, 30_000)] {
+            let mut gs = gs();
+            // An 8×8 texture, each texel's channels near its neighbours'.
+            let texels: Vec<u64> = (0..32u64)
+                .map(|i| {
+                    let texel = |x: u64, y: u64| 0x8000_0000 | (0x60 + x) | (0x60 + y) << 8 | (0x70 - x) << 16;
+                    texel(i % 4 * 2, i / 4) | texel(i % 4 * 2 + 1, i / 4) << 32
+                })
+                .collect();
+            upload(&mut gs, 64, psm::CT32, 8, 8, &texels);
+            gs.write_reg(reg::TEX0_1, 64 | (1 << 14) | (3 << 26) | (3 << 30));
+            gs.write_reg(reg::XYOFFSET_1, (1024 * 16) | ((1024 * 16) << 32));
+            gs.write_reg(reg::FOGCOL, 0x20_4060);
+            // Shaded, textured, fogged.
+            gs.write_reg(reg::PRIM, kind | 1 << 3 | 1 << 4 | 1 << 5 | by_uv);
+            for _ in 0..30 {
+                gs.write_reg(
+                    reg::RGBAQ,
+                    (rand(1 << 32) & 0x7F7F_7F7F) | u64::from(1.0f32.to_bits()) << 32,
+                );
+                let st = |v: u64| u64::from((v as f32 / 64.0).to_bits());
+                gs.write_reg(reg::ST, st(rand(64)) | st(rand(64)) << 32);
+                gs.write_reg(reg::UV, rand(100) | rand(100) << 16);
+                let at = |v: u64| 1024 * 16 + 512 + v - reach / 2;
+                let (x, y) = (at(rand(reach)), at(rand(reach)));
+                gs.write_reg(reg::XYZF2, x | y << 16 | rand(1 << 24) << 32 | rand(256) << 56);
+            }
+            let Ok(mut gpu) = GpuGs::new_blocking() else {
+                eprintln!("skipped: no GPU");
+                return;
+            };
+            let recorded = gs.take_commands();
+            gpu.submit(&recorded.commands, &recorded.sets);
+            let vram = gpu.read_vram();
+            let far = |a: u32, b: u32| {
+                let (a, b) = (a.to_le_bytes(), b.to_le_bytes());
+                (0..4).any(|k| a[k].abs_diff(b[k]) > 2)
+            };
+            let drawn = gs.mem.words[..4096].iter().filter(|&&w| w != 0).count();
+            let differ = (0..4096).filter(|&i| far(vram[i], gs.mem.words[i])).count();
+            // (A texel's edge on a pixel may fall either way.)
+            assert!(drawn > 1000, "kind {kind}: {drawn} pixels drawn");
+            assert!(
+                differ <= drawn / 500,
+                "kind {kind}, uv {by_uv}, {reach}: {differ} of {drawn} differ"
+            );
+        }
     }
 }
 

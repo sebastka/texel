@@ -206,7 +206,8 @@ fn field(v: u32, lo: u32, n: u32) -> u32 {
 //
 // A primitive has a head of HEAD_WORDS words in `prims` (see prims.rs, which
 // writes them; short, for `draw` to look through a batch's):
-//   0      kind (0 rectangle, 1 triangle, 2 line) in bits 0-1; its register
+//   0      kind (0 rectangle, 1 triangle, 2 line, 3 triangle by its
+//          vertices) in bits 0-1; its register
 //          set's index from bit 2
 //   1-2    bounding box: x0 and y0, x1 and y1 (end excluded), 16 bits each
 //   3      where its body starts in `bodies`
@@ -217,12 +218,18 @@ fn field(v: u32, lo: u32, n: u32) -> u32 {
 //          row; of z, r g b a, s t q or u v, fog
 //   last   triangles: 3 edge values at (x0, y0), 3 steps per pixel, 3 per row
 //          lines: x0, y0, x1, y1 (i32, 1/16 pixels), steps (i32)
+// or, for kind 3 (all triangles but huge ones), three vertices, which a
+// strip's triangles share (where they have what, REG_CLUT's high half says):
+//   0      x and y before the offset (12.4), 16 bits each
+//   1      colour (the third's, without Gouraud shading)
+//   then   z; s, t and q, or u and v (16 bits each); fog
 // A register set is REG_WORDS words, after the heads (from job.b.x in a
 // draw), shared by consecutive primitives:
 //   0-15   registers (see REG_*)
 //   16-21  mipmap levels 1 to 6: base pointer, buffer width from bit 14
 //   22     where bodies have z, r, s or u, fog and what follows them: six
 //          bits each, 0 when the registers do not use it
+//   23     XYOFFSET's x and y, 16 bits each
 
 const HEAD_WORDS: u32 = 4u;
 const REG_WORDS: u32 = 24u;
@@ -242,8 +249,9 @@ const REG_TEXA: u32 = 11u;
 const REG_TA1: u32 = 12u;
 const REG_FOGCOL: u32 = 13u;
 const REG_FLAGS: u32 = 14u;  // bit 0: FBA, bit 1: COLCLAMP; TEX1: 2-4 MXL, 8 LCM, 9-10 L, 11 MMAG, 12-14 MMIN, 16-27 K
-const REG_CLUT: u32 = 15u;   // the CLUT slot
+const REG_CLUT: u32 = 15u;   // the CLUT slot; from bit 16, where vertices have z, s or u, fog, and their size, 4 bits each
 const REG_LAYOUT: u32 = 22u;
+const REG_OFFSET: u32 = 23u;
 
 fn head(p: u32, i: u32) -> u32 { return prims[p * HEAD_WORDS + i]; }
 fn bi(at: u32) -> i32 { return bitcast<i32>(bodies[at]); }
@@ -255,6 +263,24 @@ fn rw(p: u32, i: u32) -> u32 { return prims[job.b.x + (head(p, 0u) >> 2u) * REG_
 /// bounding box's corner.
 fn plane(at: u32, i: f32, j: f32) -> f32 {
     return bf(at) + bf(at + 1u) * i + bf(at + 2u) * j;
+}
+
+/// The vertices (kind 3) of the body at `at`, `size` words each, from the
+/// pixel (x, y), in 1/16 pixels: x of each, y of each.
+struct Corners { x: vec3<i32>, y: vec3<i32> }
+fn corners(at: u32, size: u32, offset: u32, x: i32, y: i32) -> Corners {
+    let v = vec3<u32>(bodies[at], bodies[at + size], bodies[at + 2u * size]);
+    return Corners(
+        vec3<i32>(v & vec3<u32>(0xFFFFu)) - i32(offset & 0xFFFFu) - x * 16,
+        vec3<i32>(v >> vec3<u32>(16u)) - i32(offset >> 16u) - y * 16,
+    );
+}
+
+/// The edges' values at the pixel `c` is from, each that of the edge across
+/// from its vertex: twice the area of the triangle it makes with the pixel.
+/// (They add up to the whole's.)
+fn edges(c: Corners) -> vec3<i32> {
+    return c.x.yzx * c.y.zxy - c.y.yzx * c.x.zxy;
 }
 
 /// floor((a * steps + (b - a) * n) / (16 * steps)): a line's pixel n.
@@ -364,7 +390,7 @@ fn texel(p: u32, level: u32, uu: i32, vv: i32) -> vec4<u32> {
             let csa = field(t1, 24u, 5u);
             var index = raw & 255u;
             if (bits_of(psm) == 4u) { index = (csa * 16u + raw) & 255u; }
-            let entry = cluts[rw(p, REG_CLUT) * 256u + index];
+            let entry = cluts[(rw(p, REG_CLUT) & 0xFFFFu) * 256u + index];
             if (cpsm == CT32 || cpsm == CT24) { c = entry; } else { c = expand16_texa(p, entry); }
         }
     }
@@ -634,7 +660,22 @@ fn mark(n: u32, left: i32, top: i32) {
     var w = vec3<i32>(0);
     var sx = vec3<i32>(0);
     var sy = vec3<i32>(0);
-    let at = head(p, 3u) + (rw(p, REG_LAYOUT) >> 24u);
+    var at = head(p, 3u);
+    if (kind == 3u) {
+        let c = corners(at, rw(p, REG_CLUT) >> 28u, rw(p, REG_OFFSET), left, top);
+        w = edges(c);
+        // Oriented so that the inside is positive.
+        let turn = select(1, -1, w.x + w.y + w.z < 0);
+        let dx = (c.x.zxy - c.x.yzx) * turn;
+        let dy = (c.y.zxy - c.y.yzx) * turn;
+        sx = dy * -16;
+        sy = dx * 16;
+        // The top-left rule: a left edge goes up, a top edge right.
+        let owned = (dy < vec3<i32>(0)) | ((dy == vec3<i32>(0)) & (dx > vec3<i32>(0)));
+        w = w * turn - select(vec3<i32>(1), vec3<i32>(0), owned);
+    } else {
+        at += rw(p, REG_LAYOUT) >> 24u;
+    }
     if (kind == 1u) {
         sx = vec3<i32>(bi(at + 3u), bi(at + 4u), bi(at + 5u));
         sy = vec3<i32>(bi(at + 6u), bi(at + 7u), bi(at + 8u));
@@ -670,6 +711,82 @@ fn mark(n: u32, left: i32, top: i32) {
         }
     }
 }
+
+/// Texels from s, t and q; and q.
+fn projected(p: u32, stq: vec3<f32>) -> vec3<f32> {
+    let q = select(stq.z, 1.0, stq.z == 0.0);
+    let t0 = rw(p, REG_TEX0);
+    let t1 = rw(p, REG_TEX0_HI);
+    let w = f32(1u << min(field(t0, 26u, 4u), 10u));
+    let h = f32(1u << min(field(t0, 30u, 2u) | (field(t1, 0u, 2u) << 2u), 10u));
+    return vec3<f32>(stq.x / q * w, stq.y / q * h, q);
+}
+
+fn rgba8(v: u32) -> vec4<f32> {
+    return vec4<f32>(f32(v & 0xFFu), f32((v >> 8u) & 0xFFu), f32((v >> 16u) & 0xFFu), f32(v >> 24u));
+}
+
+/// Shades a pixel that primitive `p` covers, a triangle by its vertices, at
+/// `a`: each attribute the first vertex's, and the others' differences from
+/// it by their weights (so exactly itself where the three are the same).
+fn shade_corners(p: u32, a: u32, x: i32, y: i32) {
+    let places = rw(p, REG_CLUT);
+    let size = places >> 28u;
+    let b = a + size;
+    let c = b + size;
+    let w = edges(corners(a, size, rw(p, REG_OFFSET), x, y));
+    let area = f32(w.x + w.y + w.z);
+    let u = f32(w.y) / area;
+    let v = f32(w.z) / area;
+    let prim = rw(p, REG_PRIM);
+    var z = 0u;
+    let z_at = field(places, 16u, 4u);
+    if (z_at != 0u) {
+        let za = bodies[a + z_at];
+        let zb = bodies[b + z_at];
+        let zc = bodies[c + z_at];
+        z = za;
+        if (zb != za || zc != za) {
+            let f = f32(za);
+            z = u32(clamp(f + (f32(zb) - f) * u + (f32(zc) - f) * v, 0.0, 4294967040.0));
+        }
+    }
+    var color: vec4<u32>;
+    let last = bodies[c + 1u];
+    if ((prim & 8u) != 0u) {
+        let f = rgba8(bodies[a + 1u]);
+        let mixed = f + (rgba8(bodies[b + 1u]) - f) * u + (rgba8(last) - f) * v;
+        color = vec4<u32>(clamp(mixed, vec4<f32>(0.0), vec4<f32>(255.0)));
+    } else {
+        color = vec4<u32>(last & 0xFFu, (last >> 8u) & 0xFFu, (last >> 16u) & 0xFFu, last >> 24u);
+    }
+    var tc = vec3<f32>(0.0, 0.0, 1.0);
+    let tex_at = field(places, 20u, 4u);
+    if (tex_at != 0u) {
+        if ((prim & 0x100u) != 0u) {
+            let uv = vec3<u32>(bodies[a + tex_at], bodies[b + tex_at], bodies[c + tex_at]);
+            let us = vec3<f32>(uv & vec3<u32>(0xFFFFu));
+            let vs = vec3<f32>(uv >> vec3<u32>(16u));
+            tc = vec3<f32>(
+                (us.x + (us.y - us.x) * u + (us.z - us.x) * v) / 16.0,
+                (vs.x + (vs.y - vs.x) * u + (vs.z - vs.x) * v) / 16.0,
+                1.0,
+            );
+        } else {
+            let f = stq(a + tex_at);
+            tc = projected(p, f + (stq(b + tex_at) - f) * u + (stq(c + tex_at) - f) * v);
+        }
+    }
+    var fog = 0u;
+    let fog_at = field(places, 24u, 4u);
+    if (fog_at != 0u) {
+        let f = f32(bodies[a + fog_at]);
+        fog = u32(max(f + (f32(bodies[b + fog_at]) - f) * u + (f32(bodies[c + fog_at]) - f) * v, 0.0));
+    }
+    shade(p, u32(x), u32(y), z, color, tc, fog);
+}
+
+fn stq(at: u32) -> vec3<f32> { return vec3<f32>(bf(at), bf(at + 1u), bf(at + 2u)); }
 
 @compute @workgroup_size(8, 8)
 fn draw(
@@ -707,6 +824,10 @@ fn draw(
         bits &= bits - 1u;
         let kind = head(p, 0u) & 3u;
         let body = head(p, 3u);
+        if (kind == 3u) {
+            shade_corners(p, body, x, y);
+            continue;
+        }
         let places = rw(p, REG_LAYOUT);
         // Rectangles and triangles: planes by pixel; lines: by position.
         let corner = head(p, 1u);
@@ -740,13 +861,7 @@ fn draw(
             if ((rw(p, REG_PRIM) & 0x100u) != 0u) {
                 tc = vec3<f32>(plane(at, i, j) / 16.0, plane(at + 3u, i, j) / 16.0, 1.0);
             } else {
-                var q = plane(at + 6u, i, j);
-                if (q == 0.0) { q = 1.0; }
-                let t0 = rw(p, REG_TEX0);
-                let t1 = rw(p, REG_TEX0_HI);
-                let w = f32(1u << min(field(t0, 26u, 4u), 10u));
-                let h = f32(1u << min(field(t0, 30u, 2u) | (field(t1, 0u, 2u) << 2u), 10u));
-                tc = vec3<f32>(plane(at, i, j) / q * w, plane(at + 3u, i, j) / q * h, q);
+                tc = projected(p, vec3<f32>(plane(at, i, j), plane(at + 3u, i, j), plane(at + 6u, i, j)));
             }
         }
         var fog = 0u;
