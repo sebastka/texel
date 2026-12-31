@@ -90,8 +90,9 @@ pub enum Ran {
     Spun,
 }
 
-/// PCs, a bit each (VU0's: a program goes on after a pause there alone).
-pub type Pcs = [u64; 8];
+/// PCs, a bit each: where a program goes on compiled, after a pause (VU0's)
+/// or a stop.
+pub type Pcs = [u64; 32];
 
 pub fn holds(pcs: &Pcs, pc: u32) -> bool {
     pcs.get(pc as usize / 64).is_some_and(|w| w >> (pc % 64) & 1 != 0)
@@ -105,7 +106,7 @@ struct Program {
     /// besides its start (where jumps through registers went).
     starts: Vec<u32>,
     entries: Vec<u32>,
-    /// `starts`, for a paused program to go on at (`VuJit::places`).
+    /// `starts`, for a program to go on at (`VuJit::places`).
     pcs: Pcs,
     /// The micro memory generation it was last found the same at.
     generation: u64,
@@ -148,6 +149,9 @@ impl Program {
 /// stopped it for the interpreter, which ran the rest, 2.5% of VU1's time).
 const ENTRIES: usize = 64;
 
+/// Places jumps went to kept for a program's versions (`Start::jumps`).
+const JUMPS: usize = 128;
+
 /// A program compiling in the background (`VuBackend::install_later`): the
 /// interpreter runs it meanwhile, or the version it replaces.
 struct Coming {
@@ -162,6 +166,22 @@ struct Coming {
 struct Start {
     runs: u32,
     programs: Vec<Program>,
+    /// VU1's: where jumps through registers stopped its versions, and the
+    /// instructions there (`known`).
+    jumps: Vec<(u32, u64)>,
+}
+
+impl Start {
+    /// Adds to `entries` the places jumps went to in any version, as long as
+    /// micro memory has the same instruction there: a version finds out in
+    /// one go what the others did, and what stopped it while it compiled.
+    fn known(&self, entries: &mut Vec<u32>, micro: &[u8]) {
+        for &(at, w) in &self.jumps {
+            if entries.len() < ENTRIES && !entries.contains(&at) && word(micro, at) == w {
+                entries.push(at);
+            }
+        }
+    }
 }
 
 /// Counters, for diagnostics.
@@ -292,7 +312,7 @@ impl VuJit {
         found.is_some()
     }
 
-    /// Where VU0's paused program (`vu.start`'s) may go on compiled: the
+    /// Where a program paused or stopped (`vu.start`'s) may go on compiled: the
     /// PCs of its blocks (None: it is not compiled).
     pub(crate) fn places(&mut self, start: u32, vu: &Vu) -> Option<Pcs> {
         self.find(start, vu)
@@ -352,6 +372,27 @@ impl VuJit {
             programs.insert(0, p);
             return Ran::Stopped;
         }
+        self.learn(start, at, vu);
+        Ran::Stopped
+    }
+
+    /// The program from `start` (its first version, as micro memory has it)
+    /// has no block at `at`, where it goes: compiled again with one, for the
+    /// next run.
+    pub(crate) fn learn(&mut self, start: u32, at: u32, vu: &Vu) {
+        let programs = &self.starts[start as usize].programs;
+        if !vu.is_vu0() && !programs[0].starts.contains(&at) {
+            let jumps = &mut self.starts[start as usize].jumps;
+            let jump = (at, word(&vu.micro, at));
+            if !jumps.contains(&jump) {
+                // (The latest: a game's other microcode had the others.)
+                if jumps.len() >= JUMPS {
+                    jumps.pop();
+                }
+                jumps.insert(0, jump);
+            }
+        }
+        let programs = &self.starts[start as usize].programs;
         let p = &programs[0];
         if !p.starts.contains(&at)
             && p.entries.len() < ENTRIES
@@ -360,6 +401,7 @@ impl VuJit {
         {
             let mut entries = p.entries.clone();
             entries.push(at);
+            self.starts[start as usize].known(&mut entries, &vu.micro);
             let qwords = (vu.data.len() / 16) as u32;
             if let Some(c) = compile(
                 &vu.micro,
@@ -372,7 +414,7 @@ impl VuJit {
                 p.sticky,
             ) {
                 let (mut program, module) = Program::new(c, entries, vu.micro_gen);
-                program.func = programs[0].func;
+                program.func = p.func;
                 if !vu.is_vu0()
                     && let Some(number) = self.backend.install_later(&module)
                 {
@@ -386,12 +428,11 @@ impl VuJit {
                 } else if let Some(func) = self.backend.install(&module) {
                     self.stats.compiled += 1;
                     let old = std::mem::replace(&mut program.func, func);
-                    programs[0] = program;
+                    self.starts[start as usize].programs[0] = program;
                     self.backend.release(old);
                 }
             }
         }
-        Ran::Stopped
     }
 
     /// Runs the program at `vu.pc` compiled, if it is (compiling it when
@@ -410,7 +451,9 @@ impl VuJit {
         }
         start.runs = 0;
         // It runs compiled the next time.
-        self.compile(pc, vu, Vec::new());
+        let mut entries = Vec::new();
+        start.known(&mut entries, &vu.micro);
+        self.compile(pc, vu, entries);
         None
     }
 

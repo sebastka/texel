@@ -1675,7 +1675,10 @@ impl Gen {
         let apart = offset_of!(crate::bus::Bus, vu0) + offset_of!(crate::vu::Vu, apart);
         self.code.local_get(BUS).mem(op::I32_LOAD, 2, field(apart));
         if !super::super::waits_for_vu0(i) {
-            self.code.i32_const(1).op(op::I32_AND);
+            // Beside a program that only waits (4), all but the writes that
+            // may wake it: of the VI registers.
+            let wakes = rs == 0x06 && (i >> 11) & 31 < 16;
+            self.code.i32_const(if wakes { 1 | 4 } else { 1 }).op(op::I32_AND);
         }
         self.code.op(op::I32_EQZ).hint(true).if_();
         let native = self.native(i);

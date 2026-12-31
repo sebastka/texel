@@ -99,6 +99,9 @@ impl VuSink for Direct<'_> {
         let at = at as usize & (self.vu.micro.len() - 1);
         self.vu.micro[at..at + 4].copy_from_slice(&word.to_le_bytes());
         self.vu.micro_gen += 1;
+        if self.vu.busy() {
+            self.vu.look();
+        }
     }
 
     fn micro_len(&self) -> u32 {

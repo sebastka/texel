@@ -335,6 +335,9 @@ impl Gif {
         let p = &mut self.paths[path];
         if p.nloop == 0 {
             self.packets[path] += 1;
+            // Each tag starts with a Q of 1 (EE User's Manual, 7.2.2): The
+            // Lost Frontier's copy of its picture to the screen counts on it.
+            self.q = 1f32.to_bits();
             if let Some(prim) = Self::tag(p, qword) {
                 gs.write_reg(reg::PRIM, prim);
             }
@@ -998,6 +1001,22 @@ mod tests {
         assert!(gif.idle(2));
         assert_eq!(gs.mem.read(0, 0, 1, 1, 1), 0x4030_2010);
         assert_eq!(gs.mem.read(0, 0, 1, 3, 3), 0);
+    }
+
+    /// A tag resets the Q an RGBAQ takes: 1 until the tag's first ST.
+    #[test]
+    fn tags_reset_q() {
+        let (mut gs, mut gif) = (Gs::default(), Gif::default());
+        let tag = |regs: u128, nreg: u128| 1 | nreg << 60 | regs << 64;
+        let q = |gs: &Gs| (gs.regs[usize::from(reg::RGBAQ)] >> 32) as u32;
+        for qword in [tag(0x12, 2), u128::from(0.25f32.to_bits()) << 64, 0] {
+            gif.write(1, qword, &mut gs);
+        }
+        assert_eq!(q(&gs), 0.25f32.to_bits());
+        for qword in [tag(0x1, 1), 0] {
+            gif.write(1, qword, &mut gs);
+        }
+        assert_eq!(q(&gs), 1f32.to_bits());
     }
 
     /// A REGLIST tag's PRIM field is ignored, PRE or not: PRIM stays as a

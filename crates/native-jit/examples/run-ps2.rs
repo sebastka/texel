@@ -7,7 +7,6 @@
 //! cargo run --release -p texel-native-jit --example run-ps2 -- BIOS DISC STATE [SECONDS]
 //! ```
 
-use std::ops::Not;
 use std::time::{Duration, Instant};
 
 use texel_ps2::Ps2;
@@ -39,7 +38,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         true,
     )?;
     ps2.load_state(&std::fs::read(state)?)?;
-    ps2.bus.gs.rendering = texel_ps2::gs::Rendering::Off;
+    // PICTURE=PATH: drawn in software, and each second's picture as PPM, to
+    // PATH.<second>.ppm.
+    let picture = std::env::var("PICTURE").ok();
+    if picture.is_none() {
+        ps2.bus.gs.rendering = texel_ps2::gs::Rendering::Off;
+    }
     if std::env::var_os("INTERPRET").is_none() {
         texel_native_jit::attach_ps2(&mut ps2)?;
         if std::env::var_os("VU1THREAD").is_some() {
@@ -56,14 +60,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             _ => {}
         }
     }
-    // WAITS=0: none skipped.
-    ps2.ee.waits.on = std::env::var("WAITS").is_ok_and(|v| v == "0").not();
-    ps2.iop_waits.on = ps2.ee.waits.on;
+    // WAITS=0: none skipped; WAITS=ee, WAITS=iop: that side's alone.
+    let waits = std::env::var("WAITS").unwrap_or("ee,iop".into());
+    ps2.ee.waits.on = waits.contains("ee");
+    ps2.iop_waits.on = waits.contains("iop");
     // SHADOW=1: what each compiled run of VU0 does otherwise than the
     // interpreter, on a copy.
     if std::env::var_os("SHADOW").is_some() {
         ps2.bus.vu0.shadow = Some(Vec::new());
     }
+    let before = [ps2.bus.vu0.steps, ps2.bus.vu1.steps];
     let (mut longest, mut total) = (Duration::ZERO, Duration::ZERO);
     for second in 1..=seconds {
         let mut spent = Duration::ZERO;
@@ -89,6 +95,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let hash = ps2.save_state().iter().fold(0xCBF2_9CE4_8422_2325_u64, |h, &b| {
             (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01B3)
         });
+        if let Some(path) = &picture {
+            let mut rgba = Vec::new();
+            let (w, h) = ps2.bus.gs.display(&mut rgba);
+            let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
+            out.extend(
+                rgba.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .take(w * h)
+                    .flat_map(|p| [p[0], p[1], p[2]]),
+            );
+            std::fs::write(format!("{path}.{second}.ppm"), out)?;
+        }
+        // DUMP=PATH: the machine as saved, each second, to PATH.<second>.
+        if let Ok(path) = std::env::var("DUMP") {
+            std::fs::write(format!("{path}.{second}"), ps2.save_state())?;
+        }
         println!("{second:3} s  {hash:016x}  {:6.1} fps", 50.0 / spent.as_secs_f64());
     }
     eprintln!(
@@ -102,9 +125,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(jit) = &ps2.ee.jit {
         eprintln!("EE {:?}", jit.stats);
     }
-    for vu in [&ps2.bus.vu0, &ps2.bus.vu1] {
+    for (vu, before) in [&ps2.bus.vu0, &ps2.bus.vu1].into_iter().zip(before) {
         if let Some(jit) = &vu.jit {
-            eprintln!("VU {:?}", jit.stats);
+            // (Its instructions, compiled or not.)
+            eprintln!("VU {:?} of {}", jit.stats, vu.steps.wrapping_sub(before));
         }
     }
     Ok(())

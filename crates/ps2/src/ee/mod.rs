@@ -1150,10 +1150,10 @@ impl Ee {
         // with their interlock bit, wait for it to end; others let it go
         // on a little, so an EE polling a VI register sees it move.
         let wait = waits_for_vu0(i);
-        if wait || bus.vu0.busy() {
+        if wait || bus.vu0.running() {
             self.beside_vu0(bus);
         }
-        if bus.vu0.busy() {
+        if bus.vu0.running() {
             let budget = if wait { crate::vu::MAX_STEPS } else { VU0_SLICE };
             bus.vu0.resume(budget, &mut bus.gif, &mut bus.gs);
         }
@@ -1170,7 +1170,12 @@ impl Ee {
             self.vu0_at = self.cycles;
         }
         if rs & 0x10 != 0 {
-            return self.vu0_macro(i, bus);
+            self.vu0_macro(i, bus);
+            if bus.vu0.busy() {
+                // (It may have written what the program waits for.)
+                bus.vu0.look();
+            }
+            return;
         }
         match rs {
             // QMFC2, CFC2, QMTC2, CTC2.

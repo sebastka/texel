@@ -41,10 +41,11 @@ pub const FRAME_CYCLES: u64 = EE_CLOCK / 60;
 const LINE_CYCLES: u64 = FRAME_CYCLES / 262;
 
 /// Slices (of 512 EE cycles) VU1's work writing an unmasked SIGNAL may run
-/// beside the EE before the EE waits for it (`Bus::advance`): 64 is about
-/// 0.1 ms of the console's time, well under the frame that broke Tony
-/// Hawk's Proving Ground (D179); THPS4 +6% in both browsers (D187).
-const SIGNAL_LATE: u32 = 64;
+/// beside the EE before the EE waits for it (`Bus::advance`): 256 is about
+/// 0.4 ms of the console's time, well under the frame that broke Tony
+/// Hawk's Proving Ground (D179), and less than the console's VU1 takes for
+/// Downhill Jam's work between two (D287).
+const SIGNAL_LATE: u32 = 256;
 
 /// The vertical blank starts with line 240.
 const VBLANK_START: u64 = LINE_CYCLES * 240;
@@ -524,7 +525,7 @@ impl Bus {
         let raised = self.gs.irq || self.vif0.irq || self.vif1.irq || self.vu0.t_stopped || self.intc.fresh != 0;
         if ipu
             || raised
-            || self.vu0.busy()
+            || self.vu0.running()
             || self.path3_paced && self.reg(GIF_BASE) & CHCR_STR != 0 && !self.path3_masked()
             || self.sif_moves()
             || self.vu1.t_enabled && self.vu1q.pending()
@@ -796,6 +797,7 @@ impl Bus {
             self.vu1.micro_gen += 1;
         } else if (0x1100_0000..0x1100_4000).contains(&pa) {
             self.vu0.micro_gen += 1;
+            self.vu0.look();
         }
         if let Some(link) = &mut self.iop_link
             && (0x1C00_0000..0x1C20_0000).contains(&pa)

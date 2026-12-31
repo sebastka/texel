@@ -852,11 +852,22 @@ pub struct Vu {
     /// fields here that a paused program goes on with.
     #[serde(skip)]
     lag: u64,
-    /// VU0, for the EE's compiled code: 1 while a program is paused, plus 2
-    /// while `lag` is not 0 (see `note`). At 0, a macro instruction or a
-    /// move has nothing to wait for.
+    /// VU0, for the EE's compiled code: 1 while a program is paused and may
+    /// go on, plus 2 while `lag` is not 0, plus 4 while one is `waiting`
+    /// (see `note`). At 0, a macro instruction or a move has nothing to
+    /// wait for.
     #[serde(skip)]
     pub(crate) apart: u32,
+    /// VU0's paused program goes round a loop of branches and NOPs, which
+    /// nothing but the EE writing a VI register (or its code) ends: there is
+    /// no use in letting it go on until then. Worked out from the rest
+    /// (`look`), so the same after a save state.
+    #[serde(skip)]
+    waiting: bool,
+    /// The first place a branch took the interpreter to, in `interpret_to`,
+    /// where no block starts.
+    #[serde(skip)]
+    landed: Option<u32>,
     /// Quadwords the running program sent the GIF (XGKICK).
     #[serde(skip)]
     kicked: u64,
@@ -1015,6 +1026,8 @@ impl Vu {
             paused: None,
             lag: 0,
             apart: 0,
+            waiting: false,
+            landed: None,
             kicked: 0,
             kick_on: 0,
             kick_addr: 0,
@@ -1128,19 +1141,76 @@ impl Vu {
         if self.is_vu0() {
             // (All of it: a paused program ended first counted its own.)
             self.lag = lag + (self.steps - before);
-            self.note();
+            self.look();
         }
     }
 
     /// Keeps `apart`.
     fn note(&mut self) {
-        self.apart = u32::from(self.paused.is_some()) | u32::from(self.lag != 0) << 1;
+        self.apart = u32::from(self.running()) | u32::from(self.lag != 0) << 1 | u32::from(self.waiting) << 2;
+    }
+
+    /// VU0: works out whether its paused program only waits for the EE
+    /// (`waiting`): as it pauses, and when what its loop reads is written.
+    pub(crate) fn look(&mut self) {
+        self.waiting = matches!(self.paused, Some((_, false))) && self.branch.is_none() && self.goes_round();
+        if self.waiting {
+            // It waits for longer than its pipeline takes: Q and P land,
+            // the last flags are seen.
+            self.finish();
+            self.flag_history = [self.flags(); 4];
+            self.flag_ready = [self.cycle; 4];
+        }
+        self.note();
+    }
+
+    /// Whether the program comes back to `pc` through branches that read VI
+    /// registers alone and NOPs (as `spins`), these registers as they are.
+    fn goes_round(&self) -> bool {
+        let (mut pc, mut branch) = (self.pc, None);
+        if self.vi_before.reg != 0 {
+            return false;
+        }
+        for _ in 0..16 {
+            if !spins(&self.micro, pc, pc) {
+                return false;
+            }
+            let at = pc as usize * 8;
+            let lower = u32::from_le_bytes(self.micro[at..at + 4].try_into().unwrap_or_default());
+            let next = (pc + 1) & self.wrap();
+            let after = std::mem::replace(&mut branch, self.goes_to(lower, next));
+            pc = after.map_or(next, |to| to & self.wrap());
+            if branch.is_none() && pc == self.pc {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Where a branch without a link goes, if it is one and is taken; `next`:
+    /// the instruction after it.
+    fn goes_to(&self, lower: u32, next: u32) -> Option<u32> {
+        let vi = |bit: u32| self.vi[(lower >> bit & 15) as usize];
+        let (it, is) = (vi(16) as i16, vi(11) as i16);
+        let to = next.wrapping_add_signed(((lower & 0x7FF) as i32) << 21 >> 21);
+        let taken = match lower >> 25 {
+            0x20 => true,
+            0x24 => return Some(u32::from(vi(11))),
+            0x28 => it == is,
+            0x29 => it != is,
+            0x2C => is < 0,
+            0x2D => is > 0,
+            0x2E => is <= 0,
+            0x2F => is >= 0,
+            _ => false,
+        };
+        taken.then_some(to)
     }
 
     /// VU0's paused program, from a save state.
     pub(crate) fn set_paused(&mut self, paused: Option<(u64, bool)>) {
         self.paused = paused;
-        self.note();
+        self.look();
     }
 
     /// VU0's pace, for a save state (format 15).
@@ -1174,7 +1244,7 @@ impl Vu {
             .map_or(PendingP::default(), |(value, at)| PendingP { on: 1, value, at });
         let (reg, value) = p.vi_before;
         self.vi_before = ViBefore { reg, value };
-        self.note();
+        self.look();
     }
 
     fn run_counted(&mut self, pc: u32, gif: &mut Gif, gs: &mut Gs) {
@@ -1287,7 +1357,30 @@ impl Vu {
             && self.kicks.is_none()
             && let Some(mut jit) = self.jit.take()
         {
-            let ran = jit.run(self, gif, gs);
+            let mut ran = jit.run(self, gif, gs);
+            // VU1's stopped (most often by a jump through a register to a
+            // place not compiled yet): the interpreter takes it to where a
+            // block starts, rather than to its end.
+            while ran == Some(crate::vu_jit::Ran::Stopped) && !self.is_vu0() {
+                let start = self.start;
+                let places = jit.places(start, self);
+                if places.is_none() {
+                    break;
+                }
+                let n = u64::from(self.run_n);
+                self.landed = None;
+                let on = self.interpret_to(n, false, MAX_STEPS, places.as_ref(), gif, gs);
+                if let Some(at) = self.landed.take() {
+                    jit.learn(start, at, self);
+                }
+                let Some(n) = on else {
+                    // It ended.
+                    self.jit = Some(jit);
+                    return;
+                };
+                self.run_n = n as u32;
+                ran = Some(jit.call(start, self, gif, gs));
+            }
             self.jit = Some(jit);
             match ran {
                 // Ended: as the interpreter ends.
@@ -1315,11 +1408,14 @@ impl Vu {
     /// VU0's paused program goes on, for `budget` instructions at most
     /// (`MAX_STEPS`: to its end, as an instruction waiting for VU0 does).
     pub fn resume(&mut self, budget: u64, gif: &mut Gif, gs: &mut Gs) {
+        if self.waiting {
+            return;
+        }
         if let Some((n, ending)) = self.paused.take() {
             let before = self.steps;
             self.go_on(n, ending, n.saturating_add(budget), gif, gs);
             self.lag += self.steps - before;
-            self.note();
+            self.look();
         }
     }
 
@@ -1380,6 +1476,12 @@ impl Vu {
         self.paused.is_some()
     }
 
+    /// Whether a paused program may go on: not one that only waits for the
+    /// EE (`waiting`).
+    pub fn running(&self) -> bool {
+        self.paused.is_some() && !self.waiting
+    }
+
     /// Q's last value lands, and P's.
     fn finish(&mut self) {
         // What the last instruction saw: the interpreter's alone (compiled
@@ -1425,7 +1527,9 @@ impl Vu {
     }
 
     /// As `interpret`, or until the program comes to one of `places` (not in
-    /// a delay slot): Some, the instruction it is at then.
+    /// a delay slot, nor with a packet to send): Some, the instruction it is
+    /// at then. VU1's runs one at least: it may have stopped at the place it
+    /// is at.
     fn interpret_to(
         &mut self,
         mut n: u64,
@@ -1437,10 +1541,12 @@ impl Vu {
     ) -> Option<u64> {
         let wrap = self.wrap();
         let mut ended = false;
+        let from = n;
         while n < limit {
             if let Some(p) = places
                 && self.branch.is_none()
                 && !ending
+                && (self.is_vu0() || n != from && self.kick_on == 0)
                 && crate::vu_jit::holds(p, self.pc)
             {
                 return Some(n);
@@ -1493,6 +1599,17 @@ impl Vu {
             }
             if let Some(target) = branch {
                 self.pc = target & wrap;
+                // Where compiled code could have gone on, had it a block
+                // there (after a branch in another's delay slot, which stops
+                // it).
+                if let Some(p) = places
+                    && self.landed.is_none()
+                    && self.branch.is_none()
+                    && !ending
+                    && !crate::vu_jit::holds(p, self.pc)
+                {
+                    self.landed = Some(self.pc);
+                }
                 // VU0 spinning, waiting for the EE: a loop back of
                 // branches and NOPs alone changes nothing, so it would go
                 // on until the EE writes a VI register. It pauses at once,
@@ -2152,7 +2269,12 @@ impl Vu {
     /// stays 1.0's).
     pub fn set_control(&mut self, reg: u32, v: u32) {
         match reg {
-            1..=15 => self.vi[reg as usize] = v as u16,
+            1..=15 => {
+                self.vi[reg as usize] = v as u16;
+                if self.busy() {
+                    self.look();
+                }
+            }
             16 => self.status = (self.status & 0x3F) | (v & 0xFC0),
             18 => self.clip = v & 0xFF_FFFF,
             20 => self.r = 0x3F80_0000 | (v & 0x7F_FFFF),
@@ -2566,6 +2688,62 @@ mod tests {
         assert_eq!(vu.vi[1], 0);
         assert_eq!(vu.vi[2], 6);
         assert_eq!(f32::from_bits(vu.q), 0.25);
+    }
+
+    /// VU0's program waiting for the EE in a loop of branches is left alone
+    /// until a register it reads lets it go on, or its code changes.
+    #[test]
+    fn vu0_waits_for_the_ee() {
+        let ibeq = |it: u32, is: u32, off: i32| (0x28 << 25) | (it << 16) | (is << 11) | (off as u32 & 0x7FF);
+        let iaddiu = |it: u32, is: u32, imm: u32| (0x08 << 25) | (it << 16) | (is << 11) | imm;
+        const NOP: u32 = 0x2FF;
+        const LNOP: u32 = 0x8000_033C;
+        let prog = [
+            // Until VI1 is not 0; then VI2 += 1, and again while VI3 is 0.
+            (NOP, ibeq(0, 1, -1)),
+            (NOP, LNOP),
+            (NOP, iaddiu(2, 2, 1)),
+            (NOP, iaddiu(1, 0, 0)),
+            (NOP, ibeq(0, 3, -5)),
+            (NOP, LNOP),
+            (NOP | 1 << 30, LNOP),
+            (NOP, LNOP),
+        ];
+        let (mut gif, mut gs) = (Gif::default(), Gs::default());
+        let mut vu = Vu::new(0);
+        for (k, (upper, lower)) in prog.into_iter().enumerate() {
+            vu.micro[8 * k..8 * k + 4].copy_from_slice(&lower.to_le_bytes());
+            vu.micro[8 * k + 4..8 * k + 8].copy_from_slice(&upper.to_le_bytes());
+        }
+        vu.run(0, &mut gif, &mut gs);
+        assert!(vu.busy() && !vu.running());
+        assert_eq!(vu.apart & 5, 4);
+        let steps = vu.steps;
+        vu.resume(256, &mut gif, &mut gs);
+        // Registers it does not read, or read as before: still waiting.
+        vu.set_control(5, 1);
+        vu.set_control(1, 0);
+        assert!(!vu.running());
+        assert_eq!(vu.steps, steps);
+        // A state loaded: worked out again.
+        let mut other = Vu::new(0);
+        (other.micro, other.pc, other.vi) = (vu.micro.clone(), vu.pc, vu.vi);
+        other.set_paused(vu.paused);
+        assert!(other.busy() && !other.running());
+        // Let on: one turn, and it waits again.
+        vu.set_control(1, 7);
+        assert!(vu.running());
+        assert_eq!(vu.apart & 5, 1);
+        vu.resume(256, &mut gif, &mut gs);
+        assert_eq!((vu.vi[1], vu.vi[2]), (0, 1));
+        assert!(vu.busy() && !vu.running());
+        // To its end.
+        vu.set_control(3, 1);
+        assert!(!vu.running(), "VI3 is not what it waits for");
+        vu.set_control(1, 7);
+        vu.resume(256, &mut gif, &mut gs);
+        assert!(!vu.busy());
+        assert_eq!(vu.vi[2], 2);
     }
 
     /// A conditional branch right after the instruction setting its

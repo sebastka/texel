@@ -2566,3 +2566,29 @@ Games wait in loops of their own for the frame's time to pass; such loops are fo
 - **An instruction of a look costs 256 cycles** in the accounts, not 128: compiled wait loops run at half a nanosecond a cycle, a look's instruction takes some 75, and there is more around it. With 128, R-Type Final and Ratchet & Clank, whose waits are short, lost 1%.
 - **Nothing else changes**: when the finder looks does not matter to what the console does. Ten games for 5 seconds, compiled, with VU1 in its thread and interpreted, are in the same state every second as with no wait skipped at all; the end states in Chromium are the same as before. A new test has a program that works, then waits, its credit spent.
 - **Measured**, over three seconds: cycles skipped in SSX 78 → 280 million, Kya 390 → 533, R-Type Final 56 → 133; instructions run for looks in Tony Hawk's Pro Skater 4 2.4 → 0.25 million, Need for Speed's demo 2.5 → 0.4, Kya 2.4 → 0.43. Frames per second in Firefox: Tony Hawk 69.6 → 74.4, Need for Speed 68.9 → 71.2, Kya 57.7 → 59.5; in Chromium Tony Hawk 76 → 83, Kya 62 → 66. SSX gains nothing: it waits for VU1 and the card meanwhile. The other games are the same.
+
+## D285. Each GIF tag starts with a Q of 1
+
+Jak and Daxter: The Lost Frontier showed its picture small in a corner, the rest black or stretched, in software and on the card alike. It copies its picture to the screen with a packet that sets colours (RGBAQ) before any texture coordinate. An RGBAQ takes the Q the GIF keeps from the last ST, and ours kept it from one tag to the next. "The initial value is 1.0, and the Q value is initialized whenever the GIFtag is read" (EE User's Manual, 7.2.2).
+
+- **Checks.** A new test. Of 30 games' pictures drawn in software, before and after D285 to D287, only this game's changes much; the glow around the sun in Jak and Daxter does very slightly at one moment, and a few pixels in Ratchet & Clank 3.
+
+## D286. A VU0 program that waits for the EE is left alone until the EE writes what it waits for
+
+Twenty games were brought into play for the first time to be timed. Ratchet & Clank 3 and Deadlocked were at 29 and 37 frames per second in Firefox. Two fifths of their EE instructions are one loop that hands work to a VU0 program running beside it: it writes a few vectors, sets a VI register, and VU0, which goes round a loop of branches until then, takes them. While a VU0 program was paused, every one of those moves left the EE's compiled code to let VU0 go on, for one turn of a loop that changes nothing.
+
+- **Waiting is recognised** (`Vu::look`, `goes_round`): as a program pauses, whether its branches, with the VI registers as they are, come back to where it is through NOPs alone. Such a program is not run (`Vu::running`) until the EE writes a VI register, runs a macro instruction or writes VU0's code. The EE's compiled moves to and from VU0's other registers go on without leaving their block, and a stretch of slices is no longer cut for it.
+- **Time.** The turns of the loop are no longer counted as VU0's work, so these games' clocks differ slightly from before. As it waits, its pipeline is taken to have emptied (Q landed, the flags seen), as it has on the console after a few turns.
+- **The same in a room**: it is worked out from the state alone, and again when a state is loaded.
+- **Checks.** 30 games, 3 seconds each: the machine's state is the same every second with the EE compiled and interpreted. A new test follows a program from one wait to the next and to its end.
+- **Measured**, frames per second, Firefox and Chromium: Ratchet & Clank 2 53 → 74 and 57 → 83, Ratchet & Clank 3 29 → 43 and 32 → 51, Deadlocked 37 → 52 and 39 → 62.
+
+## D287. VU1's programs go back to compiled code after a stop; SIGNAL may be 256 slices late
+
+A compiled VU1 program stops where a jump through a register goes to a place it has no block for, or at a branch in another branch's delay slot. The interpreter then ran it to its end, thousands of instructions at some twenty times the cost: 29% of Killzone's VU1 instructions, 5% of Downhill Jam's.
+
+- **The interpreter takes it to the next block** and compiled code goes on from there, as VU0's programs already did (`Vu::run_here`, `interpret_to`). Not with an XGKICK's packet still to send, which blocks do not expect; and one instruction at least, as a program may stop at the very start of a block.
+- **Places are learnt together** (`Start::jumps`, `VuJit::learn`). Each jump's target had the program compiled again, one at a time, and a game that changes its microcode learnt them again for each version. A version now starts with the places the others found, where micro memory has the same instruction. Killzone compiles 318 programs in 3 seconds instead of 847, Tekken 5 30 instead of 87. The place reached after a branch in a delay slot is learnt too.
+- **SIGNAL.** Downhill Jam waits on 15 interrupts a frame that VU1's work raises, and the EE waited for that work 64 slices (0.1 ms of the console's time) after queueing it (D187). VU1 runs some 177,000 instructions between two, far longer. It is 256 slices now, 0.4 ms, still well under the frame that broke Proving Ground (D179).
+- **Checks.** 30 games end in the same state with VU1 interpreted and as before the change (the SIGNAL's delay aside), and 20,000 random programs too. The pictures are the same.
+- **Measured**, frames per second, Firefox and Chromium: Tekken 5 59 → 69 and 63.5 → 77.5, Downhill Jam 31 → 40.5 and 34.5 → 44 (of which the SIGNAL's delay 10%). Killzone's VU1 time 12.3 → 11.7 ms in Firefox; it waits elsewhere. The other games are the same.

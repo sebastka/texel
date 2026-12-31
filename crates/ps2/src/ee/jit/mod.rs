@@ -1067,7 +1067,7 @@ impl Ee {
     /// In a stretch of slices, after an instruction: it goes on only while
     /// no interrupt can be pending where a slice would end, nor VU0 run.
     fn may_interrupt(&mut self, bus: &mut Bus) {
-        if bus.stretch.on && (bus.vu0.busy() || self.cop0.lines_up()) {
+        if bus.stretch.on && (bus.vu0.running() || self.cop0.lines_up()) {
             bus.reach();
         }
     }

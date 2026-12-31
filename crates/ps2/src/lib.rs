@@ -738,7 +738,7 @@ impl Ps2 {
     fn end_slice(&mut self) {
         self.ee.beside_vu0(&mut self.bus);
         // VU0 running (a paused program) goes on beside the EE.
-        if self.bus.vu0.busy() {
+        if self.bus.vu0.running() {
             let bus = &mut self.bus;
             bus.vu0.resume(ee::VU0_SLICE, &mut bus.gif, &mut bus.gs);
         }
