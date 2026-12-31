@@ -94,10 +94,16 @@ fn names_of(console: Platform) -> Names {
 }
 
 /// Whether cached details are recent enough; a cached "nothing found"
-/// expires sooner.
+/// expires sooner. Those with an IGDB page but not its name were kept before
+/// names were compared, and may be another game's: they are looked up again.
 fn details_fresh(path: &std::path::Path) -> bool {
-    let nothing = std::fs::read(path).is_ok_and(|b| b == b"null");
-    fresh(path, if nothing { NOTHING_TTL } else { DETAILS_TTL })
+    let kept = std::fs::read(path).ok();
+    let kept = kept.and_then(|b| serde_json::from_slice::<Option<Details>>(&b).ok());
+    match kept {
+        Some(Some(d)) => (d.igdb_url.is_none() || d.igdb_name.is_some()) && fresh(path, DETAILS_TTL),
+        Some(None) => fresh(path, NOTHING_TTL),
+        None => false,
+    }
 }
 
 /// What is known about a game, merged from Wikipedia/Wikidata and IGDB.
@@ -120,7 +126,9 @@ pub struct Details {
     pub rating: Option<f64>,
     pub wikipedia_url: Option<String>,
     pub igdb_url: Option<String>,
-    /// A source failed (Wikidata rate-limits): shown, but not cached, so
+    /// What IGDB calls the game.
+    pub igdb_name: Option<String>,
+    /// A source failed (Wikimedia's rate limits): shown, but not cached, so
     /// that the next request tries again.
     #[serde(skip)]
     pub partial: bool,
@@ -152,7 +160,10 @@ impl Details {
         self.release_date = self.release_date.or(other.release_date);
         self.rating = self.rating.or(other.rating);
         self.wikipedia_url = self.wikipedia_url.or(other.wikipedia_url);
-        self.igdb_url = self.igdb_url.or(other.igdb_url);
+        if self.igdb_url.is_none() {
+            self.igdb_url = other.igdb_url;
+            self.igdb_name = other.igdb_name;
+        }
         self.partial |= other.partial;
         self
     }
@@ -172,6 +183,11 @@ struct Token {
 
 #[derive(Deserialize)]
 struct IgdbGame {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    alternative_names: Vec<Named>,
+    game_type: Option<GameType>,
     summary: Option<String>,
     first_release_date: Option<i64>,
     total_rating: Option<f64>,
@@ -180,6 +196,12 @@ struct IgdbGame {
     genres: Vec<Named>,
     #[serde(default)]
     involved_companies: Vec<Involved>,
+}
+
+#[derive(Deserialize)]
+struct GameType {
+    #[serde(rename = "type", default)]
+    name: String,
 }
 
 #[derive(Deserialize)]
@@ -231,27 +253,28 @@ impl Igdb {
 
     async fn search(&self, http: &reqwest::Client, platform: Names, title: &str) -> anyhow::Result<Option<Details>> {
         let escaped = title.replace('\\', "").replace('"', "\\\"");
-        self.query(
-            http,
-            &format!("search \"{escaped}\"; where platforms = ({});", platform.igdb),
-        )
-        .await
+        let filter = format!("search \"{escaped}\"; where platforms = ({});", platform.igdb);
+        // IGDB answers with whatever resembles the title, a mod or a sequel
+        // before the game at times.
+        let games = self.query(http, &filter, 20).await?;
+        Ok(best_match(title, games).map(Details::from))
     }
 
     /// A game given by its slug (a game's YAML file).
     async fn by_slug(&self, http: &reqwest::Client, slug: &str) -> anyhow::Result<Option<Details>> {
         // Slugs are checked: lowercase letters, digits and dashes.
-        self.query(http, &format!("where slug = \"{slug}\";")).await
+        let games = self.query(http, &format!("where slug = \"{slug}\";"), 1).await?;
+        Ok(games.into_iter().next().map(Details::from))
     }
 
-    async fn query(&self, http: &reqwest::Client, filter: &str) -> anyhow::Result<Option<Details>> {
+    async fn query(&self, http: &reqwest::Client, filter: &str, limit: u32) -> anyhow::Result<Vec<IgdbGame>> {
         let token = self.token(http).await?;
         let query = format!(
-            "{filter} fields summary,first_release_date,total_rating,url,genres.name,\
+            "{filter} fields name,alternative_names.name,game_type.type,summary,first_release_date,total_rating,url,genres.name,\
              involved_companies.company.name,involved_companies.developer,involved_companies.publisher; \
-             limit 1;"
+             limit {limit};"
         );
-        let games: Vec<IgdbGame> = http
+        Ok(http
             .post("https://api.igdb.com/v4/games")
             .header("Client-ID", &self.client_id)
             .bearer_auth(token)
@@ -260,28 +283,58 @@ impl Igdb {
             .await?
             .error_for_status()?
             .json()
-            .await?;
-        Ok(games.into_iter().next().map(|g| {
-            let companies = |f: fn(&Involved) -> bool| {
-                g.involved_companies
-                    .iter()
-                    .filter(|c| f(c))
-                    .map(|c| c.company.name.clone())
-                    .collect()
-            };
-            Details {
-                summary_source: g.summary.as_ref().map(|_| "IGDB".to_owned()),
-                summary: g.summary.clone(),
-                genres: g.genres.iter().map(|n| n.name.clone()).collect(),
-                developers: companies(|c| c.developer),
-                publishers: companies(|c| c.publisher),
-                release_date: g.first_release_date.map(format_date),
-                rating: g.total_rating.map(|r| (r * 10.0).round() / 10.0),
-                igdb_url: g.url.clone(),
-                ..Details::default()
-            }
-        }))
+            .await?)
     }
+}
+
+impl From<IgdbGame> for Details {
+    fn from(g: IgdbGame) -> Self {
+        let companies = |f: fn(&Involved) -> bool| {
+            g.involved_companies
+                .iter()
+                .filter(|c| f(c))
+                .map(|c| c.company.name.clone())
+                .collect()
+        };
+        Self {
+            summary_source: g.summary.as_ref().map(|_| "IGDB".to_owned()),
+            genres: g.genres.iter().map(|n| n.name.clone()).collect(),
+            developers: companies(|c| c.developer),
+            publishers: companies(|c| c.publisher),
+            release_date: g.first_release_date.map(format_date),
+            rating: g.total_rating.map(|r| (r * 10.0).round() / 10.0),
+            summary: g.summary,
+            igdb_url: g.url,
+            igdb_name: Some(g.name),
+            ..Self::default()
+        }
+    }
+}
+
+/// The game of this title among IGDB's answers, if any is: by its name, else
+/// by another it goes by, compared as articles' titles are. What players made
+/// of a game (mods, forks) and what is added to one are not it.
+fn best_match(title: &str, games: Vec<IgdbGame>) -> Option<IgdbGame> {
+    let wanted = wikipedia::words(title);
+    let mut best: Option<(f64, IgdbGame)> = None;
+    for g in games {
+        let kind = g.game_type.as_ref().map(|t| t.name.to_lowercase()).unwrap_or_default();
+        if ["mod", "fork", "update", "dlc"].contains(&kind.as_str()) {
+            continue;
+        }
+        let other = g.alternative_names.iter();
+        let other = other
+            .filter_map(|n| wikipedia::coverage(&wanted, &n.name))
+            .reduce(f64::max);
+        // Its own name first, between two that match as well.
+        let own = wikipedia::coverage(&wanted, &g.name).map(|s| s + 0.01);
+        if let Some(score) = own.into_iter().chain(other).reduce(f64::max)
+            && best.as_ref().is_none_or(|(s, _)| score > *s)
+        {
+            best = Some((score, g));
+        }
+    }
+    best.map(|(_, g)| g)
 }
 
 /// Unix seconds → YYYY-MM-DD (UTC).
@@ -426,12 +479,13 @@ pub async fn details(
     for e in [wiki.as_ref().err(), igdb.as_ref().err()].into_iter().flatten() {
         tracing::warn!(title, error = %e, "game details lookup failed");
     }
-    if wiki.is_err() && !matches!(igdb, Ok(Some(_))) {
-        // Rate-limited, or offline: keep what the cache has, retry later.
+    let igdb = igdb.ok().flatten();
+    let Ok(wiki) = wiki else {
+        // Rate-limited, or offline: retried later, nothing kept meanwhile.
         set_failed(title, true);
-        return cached(catalog, console, title, overrides).await;
-    }
-    let details = match (wiki.ok().flatten(), igdb.ok().flatten()) {
+        return without_wikipedia(cached(catalog, console, title, overrides).await, igdb);
+    };
+    let details = match (wiki, igdb) {
         (Some(w), Some(i)) => Some(w.merge(i)),
         (w, i) => w.or(i),
     };
@@ -443,6 +497,16 @@ pub async fn details(
     }
     let _ = write_atomic(&path, &serde_json::to_vec(&details).unwrap_or_default()).await;
     details
+}
+
+/// What to show of a game when Wikipedia refused: what was kept, if that came
+/// from Wikipedia; else what IGDB says now, which is only part of it.
+fn without_wikipedia(kept: Option<Details>, igdb: Option<Details>) -> Option<Details> {
+    let complete = kept.as_ref().is_some_and(|d| d.wikipedia_url.is_some());
+    match igdb {
+        Some(i) if !complete => Some(Details { partial: true, ..i }),
+        _ => kept,
+    }
 }
 
 /// Whether to look a game's details up again: none kept, or old ones, and
@@ -1091,6 +1155,84 @@ mod tests {
             ["Bomberman - Party Edition", "Bomberman"]
         );
         assert_eq!(search_titles("Sitting Ducks"), ["Sitting Ducks"]);
+    }
+
+    /// IGDB's answer, as it sends it: names and types.
+    fn igdb(games: &[(&str, &str, &[&str])]) -> Vec<IgdbGame> {
+        let games: Vec<_> = games
+            .iter()
+            .enumerate()
+            .map(|(i, (name, kind, others))| {
+                let others: Vec<_> = others
+                    .iter()
+                    .map(|n| serde_json::json!({ "id": 1, "name": n }))
+                    .collect();
+                serde_json::json!({
+                    "id": i, "name": name, "url": format!("https://igdb/{i}"),
+                    "game_type": { "id": 0, "type": kind }, "alternative_names": others,
+                })
+            })
+            .collect();
+        serde_json::from_value(games.into()).unwrap()
+    }
+
+    #[test]
+    fn igdb_answers_are_compared_by_name() {
+        let found = |title: &str, games: &[(&str, &str, &[&str])]| best_match(title, igdb(games)).map(|g| g.name);
+        let waker = "The Legend of Zelda: The Wind Waker";
+        let with_mod: &[(&str, &str, &[&str])] = &[
+            ("The Legend of Zelda: The Wind Waker Multiplayer", "Mod", &[waker]),
+            (waker, "Main Game", &[]),
+        ];
+        assert_eq!(found("The Legend of Zelda - The Wind Waker", with_mod).unwrap(), waker);
+        assert!(found("The Legend of Zelda - The Wind Waker", &with_mod[..1]).is_none());
+        // Sequels, listed first or alone.
+        let sequel: &[(&str, &str, &[&str])] = &[
+            ("Super Mario 64 2", "Main Game", &[]),
+            ("Super Mario 64", "Main Game", &[]),
+        ];
+        assert_eq!(found("Super Mario 64", sequel).unwrap(), "Super Mario 64");
+        assert!(found("Super Mario 64", &sequel[..1]).is_none());
+        assert!(found("Daxter", &[("Jak and Daxter: The Lost Frontier", "Main Game", &[])]).is_none());
+        // Another name does, after the game's own.
+        let ports: &[(&str, &str, &[&str])] = &[
+            ("Virtua Fighter PC", "Port", &["Virtua Fighter"]),
+            ("Virtua Fighter", "Main Game", &[]),
+        ];
+        assert_eq!(found("Virtua Fighter", ports).unwrap(), "Virtua Fighter");
+        assert_eq!(found("Virtua Fighter", &ports[..1]).unwrap(), "Virtua Fighter PC");
+    }
+
+    #[test]
+    fn igdb_alone_is_partial_when_wikipedia_refuses() {
+        let from = |wikipedia: bool, summary: &str| Details {
+            summary: Some(summary.to_owned()),
+            wikipedia_url: wikipedia.then(String::new),
+            ..Details::default()
+        };
+        let shown = without_wikipedia(None, Some(from(false, "new"))).unwrap();
+        assert!(shown.partial && shown.summary.as_deref() == Some("new"));
+        let shown = without_wikipedia(Some(from(false, "old")), Some(from(false, "new"))).unwrap();
+        assert!(shown.partial && shown.summary.as_deref() == Some("new"));
+        let shown = without_wikipedia(Some(from(true, "old")), Some(from(false, "new"))).unwrap();
+        assert_eq!(shown.summary.as_deref(), Some("old"));
+        assert!(without_wikipedia(Some(from(false, "old")), None).is_some());
+        assert!(without_wikipedia(None, None).is_none());
+    }
+
+    #[test]
+    fn details_kept_before_names_were_compared_are_looked_up_again() {
+        let path = std::env::temp_dir().join(format!("texel-details-{}.json", std::process::id()));
+        let fresh = |json: &str| {
+            std::fs::write(&path, json).unwrap();
+            details_fresh(&path)
+        };
+        assert!(!fresh(r#"{"summary":"a mod","igdbUrl":"https://igdb/1"}"#));
+        assert!(fresh(r#"{"igdbUrl":"https://igdb/1","igdbName":"Daxter"}"#));
+        assert!(fresh(r#"{"wikipediaUrl":"https://wikipedia/1"}"#));
+        assert!(fresh("null"));
+        std::fs::remove_file(&path).unwrap();
+        assert!(!details_fresh(&path));
     }
 
     #[test]

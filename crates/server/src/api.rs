@@ -805,7 +805,7 @@ struct GameDetailJson {
     details_pending: bool,
 }
 
-/// How long a cartridge's page waits for its details.
+/// How long a game's page waits for its details.
 const DETAILS_WAIT: std::time::Duration = std::time::Duration::from_millis(1500);
 
 async fn game_detail(State(state): AppStateRef, viewer: Viewer, Path(id): Path<String>) -> Response {
@@ -823,13 +823,14 @@ async fn game_detail(State(state): AppStateRef, viewer: Viewer, Path(id): Path<S
         (Vec::new(), None, None)
     };
     let mut details_pending = false;
+    let catalog = state.catalog();
     // (A homebrew game's title finds others'.)
     let details = if !g.looked_up(game.identity.name.as_deref()) || kind == Some(Kind::Homebrew) {
         None
-    } else if g.console.is_cartridge() {
-        // Nobody looked it up beforehand, as discs are, and Wikipedia may
-        // take its time or refuse: the page does not wait for it long.
-        let (catalog, state, g, identity) = (state.catalog(), state.clone(), g.clone(), game.identity.clone());
+    } else {
+        // Wikipedia may take its time or refuse, and nobody looks cartridges
+        // up beforehand, as discs are: the page does not wait for it long.
+        let (catalog, state, g, identity) = (catalog.clone(), state.clone(), g.clone(), game.identity.clone());
         let lookup = tokio::spawn(async move {
             let (igdb, overrides) = (state.igdb.as_ref(), g.overrides.as_ref());
             details::details(&catalog, igdb, g.console, &identity.title, &identity.tags, overrides).await
@@ -841,16 +842,13 @@ async fn game_detail(State(state): AppStateRef, viewer: Viewer, Path(id): Path<S
                 None
             }
         }
-    } else {
-        details::details(
-            &state.catalog(),
-            state.igdb.as_ref(),
-            g.console,
-            &game.identity.title,
-            &game.identity.tags,
-            g.overrides.as_ref(),
-        )
-        .await
+    };
+    let details = match details {
+        // What was kept from before, meanwhile.
+        None if details_pending => {
+            details::cached(&catalog, g.console, &game.identity.title, g.overrides.as_ref()).await
+        }
+        found => found,
     };
     let details = match (details, facts) {
         (Some(found), Some(facts)) => Some(found.or(facts)),

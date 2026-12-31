@@ -2704,6 +2704,25 @@ The title screen ran at 42 to 45 frames per second in Firefox, on a fast desktop
 - **Checks.** Headless Chromium with made-up gamepads, 54 checks over both consoles, on what the page sends to the emulator: the usual players, a gamepad given, players swapped, one dropped and back, a third, an unknown one, its set-up, Home, rumble, a room begun and over. A unit test of the application's players, and the application in a virtual desktop with two virtual controllers. Not tried with two real ones.
 - **Left out**: the multitap, for three players and more.
 
+## D298: the PlayStation's compiler, smaller blocks (2026-12-31)
+
+- **What it is.** The R3000's blocks, which PlayStation games and the PS2's IOP run on, got what D280 gave the EE's. A way out only says where to and how; the registers, the cycles and the jump to the next block are written once, at the block's end. An instruction that ends the block in the interpreter is handed over at one place too.
+- **More is compiled**: ADD, ADDI and SUB (the interpreter takes over when they overflow), the multiplier's and divider's instructions, with their waits.
+- **On the PlayStation**, the cycles known when compiling are added up then, no longer instruction by instruction; the CPU's cycles are kept as a difference to the pending ones; RAM is tried first, then the scratchpad.
+- **The second copy of the registers**, which only the save states' format needed, is gone. The format is the same.
+- **Measured**, milliseconds a frame of emulation without drawing, medians of three runs, old and new alternated:
+
+| Game | Firefox before | Firefox after | Chromium before | Chromium after |
+| --- | --- | --- | --- | --- |
+| Spyro | 4.25 | 2.93 | 3.72 | 2.78 |
+| Tekken 3 | 5.24 | 4.53 | 4.91 | 4.33 |
+| Crash Team Racing | 5.13 | 4.46 | 4.66 | 4.19 |
+| Crash Bandicoot | 3.31 | 2.94 | 3.04 | 2.82 |
+
+- **The PlayStation 2** gains little: Jak's title 2.4% in Firefox and 1.9% in Chromium, Pro Skater 4 1%, others within the noise. Natively 0.4 to 1.1% fewer instructions, but Pro Skater 4 takes 3.9% longer, as it does with the IOP interpreted, where none of this runs: probably where the program's loops land in memory.
+- **Tried and dropped**: one function a module for the instructions a PlayStation block goes on after (I/O loads, the GTE's): nothing in Firefox, 1 to 2% slower in Chromium.
+- **Checks.** The PS2's state is the same each second in 13 games, the IOP compiled and interpreted; four PlayStation games end with the same checksum. A new test runs random programs, compiled and interpreted, on both machines (`crates/native-jit/tests/r3000.rs`); it runs until compiled code has run enough, as an unoptimised build compiles late.
+
 ## D300: more consoles than two, by brand (2026-12-31)
 
 - **What it is.** The library lists twelve consoles: Sony's (PlayStation, PlayStation 2, PSP), Nintendo's (NES, Super Nintendo, Nintendo 64, GameCube), Sega's (SG-1000, Master System, Mega Drive, Saturn, Dreamcast). A button in the header chooses the brand; its consoles are the tabs of the Games and BIOS pages. The ten new ones are listed only: no emulator, no Play button, no memory cards.
@@ -2716,3 +2735,12 @@ The title screen ran at 42 to 45 frames per second in Firefox, on a fast desktop
 - **Icons of our own** for the brands (four shapes, a directional pad, a ringed planet): the companies' logos are trademarks.
 - **RVZ and WIA** images keep a disc's content, not its bytes: identified by the header they hold, and marked as converted, not verified.
 - **Checks.** Against a real library: all 20 discs identified, and the 77 Saturn and Dreamcast tracks up to 400 MB match Redump; larger tracks and the PSP's images were not hashed. 98% of the NES's releases match No-Intro. Headless Chromium on a made-up library (brands by mouse and keyboard, tabs, both pages for discs and cartridges, a phone's width, a visitor) and on the real one. Not tried in Firefox.
+
+## D301: a refused look-up is not an answer (2026-12-31)
+
+- **What went wrong.** When Wikipedia refused a search (429) and IGDB answered, IGDB's answer was kept for 30 days as if Wikipedia had nothing. IGDB was asked for one game and taken at its word: a multiplayer mod for The Wind Waker, the cancelled Super Mario 64 2 for Super Mario 64, The Lost Frontier's page for Daxter.
+- **Refused is partial.** What IGDB says is shown, not kept, and the game is looked up again 15 minutes later at the earliest. Details kept from Wikipedia before are shown rather than IGDB's alone.
+- **IGDB's answers are compared by name**: twenty are asked for, with the other names each goes by, and compared as articles' titles are (a number the title lacks rules a sequel out). Mods, forks, updates and downloadable content are left out. When none matches, there is no IGDB page rather than another game's.
+- **Kept details correct themselves.** IGDB's name for the game is now kept with its page. Details with a page and no name date from before: they are shown, and looked up again, one game at a time.
+- **A disc's page waits 1.5 s for them**, as a cartridge's did (D300), then shows what was kept and asks again.
+- **Checks.** Unit tests on answers made up in IGDB's format, with the games above. Not tried against IGDB itself, which needs a login.
