@@ -11,8 +11,11 @@ export const PLATFORMS: { id: Platform; name: string; brand: Brand }[] = [
   { id: "ps2", name: "PlayStation 2", brand: "sony" },
   { id: "psp", name: "PSP", brand: "sony" },
   { id: "nes", name: "NES", brand: "nintendo" },
+  { id: "gb", name: "Game Boy", brand: "nintendo" },
   { id: "snes", name: "Super Nintendo", brand: "nintendo" },
   { id: "n64", name: "Nintendo 64", brand: "nintendo" },
+  { id: "gbc", name: "Game Boy Color", brand: "nintendo" },
+  { id: "gba", name: "Game Boy Advance", brand: "nintendo" },
   { id: "gamecube", name: "GameCube", brand: "nintendo" },
   { id: "sg1000", name: "SG-1000", brand: "sega" },
   { id: "mastersystem", name: "Master System", brand: "sega" },
@@ -42,7 +45,7 @@ const BRANDS: { id: Brand; name: string; icon: string }[] = [
 export const isConsole = (p: Platform): p is Console => p === "ps1" || p === "ps2";
 
 /** Whether its games are cartridges: listed by title, checked against No-Intro. */
-export const isCartridges = (p: Platform): p is Cartridges => ["nes", "snes", "n64", "sg1000", "mastersystem", "megadrive"].includes(p);
+export const isCartridges = (p: Platform): p is Cartridges => ["nes", "gb", "snes", "n64", "gbc", "gba", "sg1000", "mastersystem", "megadrive"].includes(p);
 
 export const isPlatform = (s: string | undefined): s is Platform => PLATFORMS.some((p) => p.id === s);
 

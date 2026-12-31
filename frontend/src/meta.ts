@@ -49,6 +49,9 @@ const TAG_NOTES: Record<string, string> = {
   Beta: "A pre-release version.",
   Proto: "A prototype.",
   Unl: "Unlicensed: made without the console maker's approval. Many were sold all the same.",
+  "SGB Enhanced": "Has colours or a frame of its own when played on a Super Nintendo, through the Super Game Boy.",
+  "GB Compatible": "A Game Boy Color game that also runs on the first Game Boy.",
+  "Rumble Version": "The cartridge has a motor that makes it shake.",
   Aftermarket: "Made after the console's time.",
   Pirate: "A pirated cartridge.",
   "Bad dump": "Known to be damaged or incomplete.",
@@ -78,7 +81,9 @@ export function parseTags(tags: string[]): Tags {
     } else if (/^(Europe|USA|Japan|Asia|Korea|World|Australia|Canada|Brazil|Germany|France|Spain|Italy|UK|Netherlands|Sweden|Scandinavia|Russia|China|Taiwan|New Zealand|Hong Kong|Argentina|Unknown)(, .+)*$/.test(tag)) {
       out.regions.push(...parts);
     } else {
-      out.other.push({ tag, note: TAG_NOTES[tag] ?? null });
+      // "SGB Enhanced, GB Compatible" is two of them.
+      const notes = [tag, ...parts].map((p) => TAG_NOTES[p]).filter((n) => n);
+      out.other.push({ tag, note: [...new Set(notes)].join(" ") || null });
     }
   }
   // Single-language releases have no language tag: infer it.

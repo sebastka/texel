@@ -1225,6 +1225,12 @@ function fact(label: string, value: Child | string[] | null | undefined) {
   return h("div.fact", {}, h("dt", {}, label), h("dd", {}, text));
 }
 
+/** Why a game has no description: none was found, or none could be looked for. */
+const noDescription = (g: GameDetail) =>
+  g.detailsRefused
+    ? "No description yet: Wikipedia takes no more questions from this server for now. Texel asks again when this page is opened in some 15 minutes."
+    : "No description found for this game.";
+
 /** Seconds before asking again for details still being looked up. */
 const ASK_AGAIN = [3, 6, 12];
 
@@ -1264,7 +1270,7 @@ async function renderGame(id: string) {
         ...d.summary.split(/\n+/).map((p) => h("p", {}, p)),
         h("p.source", {}, "From ", d.wikipediaUrl && d.summarySource === "Wikipedia" ? external(d.wikipediaUrl, "Wikipedia") : (d.summarySource ?? "?"), d.summarySource === "Wikipedia" ? " (CC BY-SA)" : ""),
       )
-    : pending ?? h("p.muted", {}, byHobbyist ? "Made with the Net Yaroze, Sony's PlayStation kit for hobbyists (1997)." : "No description found for this game.");
+    : pending ?? h("p.muted", {}, byHobbyist ? "Made with the Net Yaroze, Sony's PlayStation kit for hobbyists (1997)." : noDescription(g));
   const overridesError = g.overridesError
     ? h("p.warn-text", {}, `The game's YAML file is not used: ${g.overridesError}`)
     : null;
@@ -1345,7 +1351,7 @@ async function renderGame(id: string) {
       if (!now || now.detailsPending) continue;
       if (document.body.contains(pending)) {
         if (now.details?.summary) void renderGame(id);
-        else pending.textContent = "No description found for this game.";
+        else pending.textContent = noDescription(now);
       }
       return;
     }

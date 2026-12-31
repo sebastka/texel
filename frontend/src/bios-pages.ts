@@ -112,6 +112,18 @@ export const BIOS_PAGES: Record<Platform, BiosPage> = {
     ],
     regions: CARTRIDGE_REGIONS,
   },
+  gb: {
+    cards: [
+      [
+        "What it is",
+        "The Game Boy has a tiny one, 256 bytes, called its boot ROM: it scrolls Nintendo's logo down the screen, checks that the cartridge has the same logo, and starts the game.",
+        "Games run without it: an emulator needs it only to start as the console does.",
+      ],
+      ["Versions", "The first Japanese consoles, those sold after, and the Game Boy Pocket have one each. The Super Game Boy, which plays these games on a Super Nintendo, has its own."],
+      NO_INTRO_BIOS,
+    ],
+    regions: CARTRIDGE_REGIONS,
+  },
   snes: {
     cards: [
       [
@@ -131,6 +143,28 @@ export const BIOS_PAGES: Record<Platform, BiosPage> = {
         "Emulators usually do its work themselves.",
       ],
       ["Regions", "One for North America and Japan, one for Europe, and one for Brazil."],
+      NO_INTRO_BIOS,
+    ],
+    regions: CARTRIDGE_REGIONS,
+  },
+  gbc: {
+    cards: [
+      [
+        "What it is",
+        "The Game Boy Color's boot ROM, 2 KiB: it shows the logo in colours, checks the cartridge and starts it. It also gives colours to the games of the first Game Boy, chosen by the game or by the buttons held.",
+        "Games run without it: an emulator needs it only to start as the console does, and for those colours.",
+      ],
+      NO_INTRO_BIOS,
+    ],
+    regions: CARTRIDGE_REGIONS,
+  },
+  gba: {
+    cards: [
+      [
+        "What it is",
+        "The Game Boy Advance's firmware, 16 KiB: it shows the logo and starts the cartridge, then stays there for the games, which call its functions (divisions, unpacking of pictures, sound).",
+        "An emulator needs it, or a replacement that does the same.",
+      ],
       NO_INTRO_BIOS,
     ],
     regions: CARTRIDGE_REGIONS,

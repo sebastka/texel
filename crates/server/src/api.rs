@@ -803,6 +803,8 @@ struct GameDetailJson {
     versions: Vec<VersionJson>,
     /// Its details are still being looked up: worth asking again.
     details_pending: bool,
+    /// Wikipedia refused the last search: tried again some minutes later.
+    details_refused: bool,
 }
 
 /// How long a game's page waits for its details.
@@ -850,6 +852,7 @@ async fn game_detail(State(state): AppStateRef, viewer: Viewer, Path(id): Path<S
         }
         found => found,
     };
+    let details_refused = details::failed_recently(&game.identity.title);
     let details = match (details, facts) {
         (Some(found), Some(facts)) => Some(found.or(facts)),
         (found, facts) => found.or(facts),
@@ -899,6 +902,7 @@ async fn game_detail(State(state): AppStateRef, viewer: Viewer, Path(id): Path<S
         overrides_error: g.overrides_error.clone(),
         versions,
         details_pending,
+        details_refused,
     })
     .into_response()
 }

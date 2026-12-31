@@ -95,6 +95,17 @@ pub struct Config {
     )]
     pub nes_games: Vec<PathBuf>,
 
+    /// Game Boy cartridges (read-only; listed, not played): `.gb`,
+    /// zipped or not; and their `[BIOS]` files. Several directories: as for
+    /// `--ps1-bios`.
+    #[arg(
+        long,
+        env = "TEXEL_GB_GAMES",
+        value_delimiter = ':',
+        default_value = "/library/gb/games"
+    )]
+    pub gb_games: Vec<PathBuf>,
+
     /// Super Nintendo cartridges (read-only; listed, not played): `.sfc`, `.smc`,
     /// zipped or not; and their `[BIOS]` files. Several directories: as for
     /// `--ps1-bios`.
@@ -116,6 +127,28 @@ pub struct Config {
         default_value = "/library/n64/games"
     )]
     pub n64_games: Vec<PathBuf>,
+
+    /// Game Boy Color cartridges (read-only; listed, not played): `.gbc`,
+    /// zipped or not; and their `[BIOS]` files. Several directories: as for
+    /// `--ps1-bios`.
+    #[arg(
+        long,
+        env = "TEXEL_GBC_GAMES",
+        value_delimiter = ':',
+        default_value = "/library/gbc/games"
+    )]
+    pub gbc_games: Vec<PathBuf>,
+
+    /// Game Boy Advance cartridges (read-only; listed, not played): `.gba`,
+    /// zipped or not; and their `[BIOS]` files. Several directories: as for
+    /// `--ps1-bios`.
+    #[arg(
+        long,
+        env = "TEXEL_GBA_GAMES",
+        value_delimiter = ':',
+        default_value = "/library/gba/games"
+    )]
+    pub gba_games: Vec<PathBuf>,
 
     /// SG-1000 cartridges (read-only; listed, not played): `.sg`, `.sc`, `.sf`,
     /// zipped or not; and their `[BIOS]` files. Several directories: as for
@@ -445,6 +478,11 @@ impl Config {
                 games: listed(&self.nes_games),
             },
             Root {
+                console: Platform::Gb,
+                bios: Vec::new(),
+                games: listed(&self.gb_games),
+            },
+            Root {
                 console: Platform::Snes,
                 bios: Vec::new(),
                 games: listed(&self.snes_games),
@@ -453,6 +491,16 @@ impl Config {
                 console: Platform::N64,
                 bios: Vec::new(),
                 games: listed(&self.n64_games),
+            },
+            Root {
+                console: Platform::Gbc,
+                bios: Vec::new(),
+                games: listed(&self.gbc_games),
+            },
+            Root {
+                console: Platform::Gba,
+                bios: Vec::new(),
+                games: listed(&self.gba_games),
             },
             Root {
                 console: Platform::GameCube,

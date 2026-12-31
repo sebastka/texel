@@ -13,8 +13,11 @@ pub enum Platform {
     Ps2,
     Psp,
     Nes,
+    Gb,
     Snes,
     N64,
+    Gbc,
+    Gba,
     GameCube,
     Sg1000,
     MasterSystem,
@@ -39,13 +42,16 @@ impl PartialEq<Console> for Platform {
 }
 
 impl Platform {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 15] = [
         Self::Ps1,
         Self::Ps2,
         Self::Psp,
         Self::Nes,
+        Self::Gb,
         Self::Snes,
         Self::N64,
+        Self::Gbc,
+        Self::Gba,
         Self::GameCube,
         Self::Sg1000,
         Self::MasterSystem,
@@ -62,7 +68,15 @@ impl Platform {
     pub fn is_cartridge(self) -> bool {
         matches!(
             self,
-            Self::Nes | Self::Snes | Self::N64 | Self::Sg1000 | Self::MasterSystem | Self::MegaDrive
+            Self::Nes
+                | Self::Gb
+                | Self::Snes
+                | Self::N64
+                | Self::Gbc
+                | Self::Gba
+                | Self::Sg1000
+                | Self::MasterSystem
+                | Self::MegaDrive
         )
     }
 
@@ -82,8 +96,11 @@ impl Platform {
             Self::Ps2 => "ps2",
             Self::Psp => "psp",
             Self::Nes => "nes",
+            Self::Gb => "gb",
             Self::Snes => "snes",
             Self::N64 => "n64",
+            Self::Gbc => "gbc",
+            Self::Gba => "gba",
             Self::GameCube => "gamecube",
             Self::Sg1000 => "sg1000",
             Self::MasterSystem => "mastersystem",
@@ -99,8 +116,11 @@ impl Platform {
             Self::Ps2 => "PlayStation 2",
             Self::Psp => "PlayStation Portable",
             Self::Nes => "NES",
+            Self::Gb => "Game Boy",
             Self::Snes => "Super Nintendo",
             Self::N64 => "Nintendo 64",
+            Self::Gbc => "Game Boy Color",
+            Self::Gba => "Game Boy Advance",
             Self::GameCube => "GameCube",
             Self::Sg1000 => "SG-1000",
             Self::MasterSystem => "Master System",
@@ -131,6 +151,9 @@ impl Platform {
             // (With its header: without it, `.unh`, nothing says what the
             // cartridge was made of.)
             Self::Nes => extension == "nes",
+            Self::Gb => extension == "gb",
+            Self::Gbc => extension == "gbc",
+            Self::Gba => extension == "gba",
             Self::Snes => matches!(extension, "sfc" | "smc"),
             Self::N64 => matches!(extension, "z64" | "n64" | "v64"),
             // (`sc`: the SC-3000, the same as a computer; `sf`: its disks.)

@@ -27,6 +27,18 @@ fn thumbnails(console: Platform) -> (&'static str, &'static str) {
             "https://raw.githubusercontent.com/libretro-thumbnails/Nintendo_-_Nintendo_Entertainment_System/master",
             "nes",
         ),
+        Platform::Gb => (
+            "https://raw.githubusercontent.com/libretro-thumbnails/Nintendo_-_Game_Boy/master",
+            "gb",
+        ),
+        Platform::Gbc => (
+            "https://raw.githubusercontent.com/libretro-thumbnails/Nintendo_-_Game_Boy_Color/master",
+            "gbc",
+        ),
+        Platform::Gba => (
+            "https://raw.githubusercontent.com/libretro-thumbnails/Nintendo_-_Game_Boy_Advance/master",
+            "gba",
+        ),
         Platform::Snes => (
             "https://raw.githubusercontent.com/libretro-thumbnails/Nintendo_-_Super_Nintendo_Entertainment_System/master",
             "snes",

@@ -7,7 +7,7 @@ export type Console = "ps1" | "ps2";
 /** The console a game or a BIOS belongs to: emulated, or listed only. */
 export type Platform = Console | "psp" | "gamecube" | "saturn" | "dreamcast" | Cartridges;
 /** A console of cartridges: they are listed by title, apart from the discs. */
-export type Cartridges = "nes" | "snes" | "n64" | "sg1000" | "mastersystem" | "megadrive";
+export type Cartridges = "nes" | "gb" | "snes" | "n64" | "gbc" | "gba" | "sg1000" | "mastersystem" | "megadrive";
 /** What was sold; prototypes and demos; homebrew and pirated games. */
 export type CartridgeKind = "release" | "prototype" | "homebrew";
 
@@ -144,6 +144,8 @@ export interface GameDetail extends Game {
   versions: { id: string; tags: string[]; verified: boolean | null }[];
   /** Its details are still being looked up. */
   detailsPending: boolean;
+  /** Wikipedia refused the last search. */
+  detailsRefused: boolean;
 }
 
 /** A request the server refused: its status, and its message. */

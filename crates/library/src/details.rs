@@ -50,6 +50,21 @@ fn names_of(console: Platform) -> Names {
             igdb: 18,
             name: "Nintendo Entertainment System",
         },
+        Platform::Gb => Names {
+            wikidata: "Q186437",
+            igdb: 33,
+            name: "Game Boy",
+        },
+        Platform::Gbc => Names {
+            wikidata: "Q203992",
+            igdb: 22,
+            name: "Game Boy Color",
+        },
+        Platform::Gba => Names {
+            wikidata: "Q188642",
+            igdb: 24,
+            name: "Game Boy Advance",
+        },
         Platform::Snes => Names {
             wikidata: "Q183259",
             igdb: 19,

@@ -69,6 +69,9 @@ macro_rules! cartridges {
 pub fn sources(platform: Platform) -> Sources {
     match platform {
         Platform::Nes => cartridges!("nes", "Nintendo%20-%20Nintendo%20Entertainment%20System"),
+        Platform::Gb => cartridges!("gb", "Nintendo%20-%20Game%20Boy"),
+        Platform::Gbc => cartridges!("gbc", "Nintendo%20-%20Game%20Boy%20Color"),
+        Platform::Gba => cartridges!("gba", "Nintendo%20-%20Game%20Boy%20Advance"),
         Platform::Snes => cartridges!("snes", "Nintendo%20-%20Super%20Nintendo%20Entertainment%20System"),
         Platform::N64 => cartridges!("n64", "Nintendo%20-%20Nintendo%2064"),
         Platform::Sg1000 => cartridges!("sg1000", "Sega%20-%20SG-1000"),
