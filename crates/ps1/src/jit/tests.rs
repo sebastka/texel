@@ -7,9 +7,20 @@ use crate::bus::Bus;
 use crate::cpu::Cpu;
 
 fn check(pc: u32, words: &[u32], icache: bool) -> u32 {
+    // The IOP's too, going on in one another or not.
+    for slots in [None, Some(0x1000)] {
+        validate(pc, words, icache, true, slots);
+    }
+    validate(pc, words, icache, false, Some(0x1000));
+    validate(pc, words, icache, false, None)
+}
+
+fn validate(pc: u32, words: &[u32], icache: bool, flat: bool, slots: Option<u32>) -> u32 {
     let cpu = Cpu::new();
     let bus = Bus::new(vec![0; 512 * 1024].into_boxed_slice());
-    let layout = Layout::new(&cpu, &bus);
+    let mut layout = Layout::new(&cpu, &bus);
+    layout.flat = flat;
+    layout.slots = slots;
     let ram = (pc & 0x1fff_ffff < 0x0080_0000).then_some((pc & 0x1f_ffff, (pc & 0x1f_ffff) + 4 * words.len() as u32));
     let c = compile(pc, words, icache, ram, 7, &layout).expect("a block");
     let mut v = wasmparser::Validator::new();

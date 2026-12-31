@@ -92,6 +92,17 @@ fn scratch<T: Default + serde::Serialize, S: serde::Serializer>(_: &T, s: S) -> 
     T::default().serialize(s)
 }
 
+/// Saves the registers twice: the save states' format has a second copy
+/// (it once held the current instruction's writes).
+fn twice<S: serde::Serializer>(regs: &[u32; 32], s: S) -> Result<S::Ok, S::Error> {
+    serde::Serialize::serialize(&(regs, regs), s)
+}
+
+fn first_of_two<'de, D: serde::Deserializer<'de>>(d: D) -> Result<[u32; 32], D::Error> {
+    let (regs, _): ([u32; 32], [u32; 32]) = serde::Deserialize::deserialize(d)?;
+    Ok(regs)
+}
+
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Cpu {
     pub pc: u32,
@@ -99,10 +110,8 @@ pub struct Cpu {
     /// Address of the instruction being executed, for EPC.
     #[serde(serialize_with = "scratch")]
     pub(crate) current_pc: u32,
+    #[serde(serialize_with = "twice", deserialize_with = "first_of_two")]
     pub(crate) regs: [u32; 32],
-    /// The same as `regs` between instructions: kept for the save states'
-    /// format (it once held the current instruction's writes).
-    pub(crate) out_regs: [u32; 32],
     /// Pending load: register and value, applied after the next instruction.
     pub(crate) load: (usize, u32),
     /// The load landing after the current instruction (the delay slot: the
@@ -113,8 +122,8 @@ pub struct Cpu {
     landing: (usize, u32),
     #[serde(skip)]
     wrote: usize,
-    hi: u32,
-    lo: u32,
+    pub(crate) hi: u32,
+    pub(crate) lo: u32,
     pub(crate) branch: bool,
     #[serde(serialize_with = "scratch")]
     pub(crate) delay_slot: bool,
@@ -151,7 +160,7 @@ pub struct Cpu {
     #[serde(serialize_with = "scratch")]
     extra: u32,
     /// When the multiplier/divider and the GTE have their results ready.
-    hilo_ready: u64,
+    pub(crate) hilo_ready: u64,
     gte_ready: u64,
     /// Instruction cache: per 16-byte line, the tag (physical address >> 12)
     /// plus one, 0 when invalid.
@@ -220,7 +229,6 @@ impl Cpu {
             ("next_pc", format!("{:08x}", self.next_pc)),
             ("current_pc", format!("{:08x}", self.current_pc)),
             ("regs", format!("{:08x?}", self.regs)),
-            ("out_regs", format!("{:08x?}", self.out_regs)),
             ("load", format!("{:?}", self.load)),
             ("hi/lo", format!("{:08x} {:08x}", self.hi, self.lo)),
             ("branch", format!("{}", self.branch)),
@@ -256,7 +264,6 @@ impl Cpu {
             next_pc: RESET_PC.wrapping_add(4),
             current_pc: RESET_PC,
             regs: [0; 32],
-            out_regs: [0; 32],
             load: (0, 0),
             landing: (0, 0),
             wrote: 0,
@@ -342,7 +349,6 @@ impl Cpu {
     pub fn set_reg_now(&mut self, i: usize, v: u32) {
         if i != 0 {
             self.regs[i] = v;
-            self.out_regs[i] = v;
         }
     }
 
@@ -370,7 +376,6 @@ impl Cpu {
     fn set_reg(&mut self, i: usize, v: u32) {
         if i != 0 {
             self.regs[i] = v;
-            self.out_regs[i] = v;
         }
         self.wrote = i;
     }
@@ -381,7 +386,6 @@ impl Cpu {
         let (reg, val) = std::mem::take(&mut self.landing);
         if reg != 0 && reg != self.wrote {
             self.regs[reg] = val;
-            self.out_regs[reg] = val;
         }
     }
 
@@ -565,7 +569,6 @@ impl Cpu {
         let (reg, val) = std::mem::take(&mut self.load);
         if reg != 0 {
             self.regs[reg] = val;
-            self.out_regs[reg] = val;
         }
         self.pc = handler;
         self.next_pc = handler.wrapping_add(4);
