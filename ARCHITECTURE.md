@@ -104,7 +104,7 @@ The player runs a console in workers:
 - **VU1 worker** (`vu1-worker.ts`, PS2): VU1 and VIF1 run beside the EE, fed through pipes in `SharedArrayBuffer`s, when the page is cross-origin isolated and the machine has four cores or more (D57).
 - **Compiling worker** (`warm-worker.ts`, PS2): compiles the EE code that runs most in large functions and has the browser optimise them before the emulation uses them, on machines with four cores or more (D272). In Firefox, VU programs are optimised there too while they already run; VU1's worker has one of its own (D276).
 
-Controllers come from the keyboard and the Gamepad API (`input.ts`, `gamepad.ts`), with a set-up for pads the browser does not know (`gamepad-ui.ts`). The mouse can be the right stick (`mouse.ts`; `mouse.rs` and `mousecapture.cpp` in the desktop app; D262). In a room, everyone runs the game in step: input is delayed by a few frames, measured from the round trips; every 120 frames the machines' checksums are compared, and a member who differs gets the state of the one with the controls (D16, D46).
+Controllers come from the keyboard and the Gamepad API (`input.ts`, `gamepad.ts`), with a set-up for pads the browser does not know (`gamepad-ui.ts`). Which of the console's two players each device plays as is `seats.ts` (`pads.rs` in the desktop app; D297). The mouse can be the right stick (`mouse.ts`; `mouse.rs` and `mousecapture.cpp` in the desktop app; D262). In a room, everyone runs the game in step: input is delayed by a few frames, measured from the round trips; every 120 frames the machines' checksums are compared, and a member who differs gets the state of the one with the controls (D16, D46).
 
 ## The desktop app
 

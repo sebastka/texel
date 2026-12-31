@@ -881,7 +881,90 @@ table.tracks td {
   color: var(--accent);
 }
 
-/* --- Gamepad setup ------------------------------------------------------------------ */
+/* --- Players and gamepads ----------------------------------------------------------- */
+
+/* A box a player, side by side: their devices, a line each. */
+.players-panel {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr));
+  gap: 12px 28px;
+  width: min(100%, 960px);
+  padding: 12px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+.players-panel[hidden] {
+  display: none;
+}
+
+.players-panel h3,
+.players-panel p {
+  margin: 0;
+}
+
+.player-box {
+  display: grid;
+  gap: 8px;
+  align-content: start;
+  justify-items: start;
+}
+
+.player-devices {
+  display: grid;
+  gap: 8px;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.player-device {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.player-device > span {
+  flex: 1 1 10rem;
+  overflow-wrap: anywhere;
+}
+
+.players-foot {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.players-foot p {
+  flex: 1 1 20rem;
+}
+
+/* Over the picture's top, a few seconds: a gamepad came or dropped out. */
+.pad-note {
+  position: absolute;
+  z-index: 2;
+  inset: 12px 0 auto;
+  width: fit-content;
+  max-width: calc(100% - 24px);
+  margin: 0 auto;
+  padding: 6px 14px;
+  border-radius: 6px;
+  background: rgb(0 0 0 / 75%);
+  color: #fff;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.2s;
+}
+
+.pad-note.shown {
+  opacity: 1;
+}
 
 .pad-chip.warn {
   color: var(--warn);

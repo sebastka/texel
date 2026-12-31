@@ -84,7 +84,7 @@ FormCard.FormCardPage {
 
     FormCard.FormHeader {
         maximumWidth: page.wide
-        title: i18nc("@title:group", "Keyboard and Mouse (Port 1)")
+        title: i18nc("@title:group", "Keyboard and Mouse")
     }
     FormCard.FormCard {
         maximumWidth: page.wide
@@ -166,7 +166,8 @@ FormCard.FormCardPage {
             FormCard.FormCard {
                 maximumWidth: page.wide
                 FormCard.FormTextDelegate {
-                    text: controller.modelData.port === null ? i18n("Not playing: both ports are taken") : i18n("Plays on port %1", controller.modelData.port + 1)
+                    text: controller.modelData.port === null ? i18n("Not playing: both players have a controller") : i18n("Plays as player %1", controller.modelData.port + 1)
+                    description: i18n("The game's menu, in its settings, gives it to the other player")
                 }
                 FormCard.FormButtonDelegate {
                     id: buttons

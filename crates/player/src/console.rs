@@ -503,7 +503,7 @@ pub fn run(
     mut game: Game,
     from: &Receiver<Do>,
     video: &Handle,
-    keys: &Mutex<[Pad; 2]>,
+    keys: &Mutex<Pad>,
     mouse: &Mutex<Mouse>,
     events: &(dyn Fn(Event) + Send + Sync),
 ) -> Result<(), String> {
@@ -578,6 +578,7 @@ pub fn run(
                     if session.is_none() {
                         machine.in_room(true, video)?;
                     }
+                    pads::together(true);
                     session = Some(Session::new(room, matches!(machine, Machine::Ps2(_)), out));
                     (paused, fast) = (false, false);
                     if let Some(s) = &mut sound {
@@ -692,6 +693,7 @@ pub fn run(
             // The room is gone: a host plays on, alone.
             if !s.started() {
                 session = None;
+                pads::together(false);
                 rewinds.clear();
                 status = None;
                 machine.in_room(false, video)?;
@@ -713,8 +715,9 @@ pub fn run(
         }
         let show = !hurry || shown.elapsed() >= FAST_SHOWS_EVERY;
         let held = |port: usize, machine: &Machine, plays: usize| {
-            let mut pad = pads::held(port).with(lock(keys)[port]);
-            if port == 0 {
+            let mut pad = pads::held(port);
+            if port == pads::keyboard() {
+                pad = pad.with(*lock(keys));
                 let [x, y] = lock(mouse).take(Instant::now());
                 pad = pad.with(Pad {
                     axes: [128, 128, x, y],

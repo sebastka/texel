@@ -131,7 +131,7 @@ enum Do {
 pub struct Player {
     to: Sender<Do>,
     video: video::Handle,
-    keys: Arc<Mutex<[pads::Pad; 2]>>,
+    keys: Arc<Mutex<pads::Pad>>,
     mouse: Arc<Mutex<mouse::Mouse>>,
     console: Option<std::thread::JoinHandle<()>>,
 }
@@ -143,7 +143,7 @@ impl Player {
         let events: Arc<dyn Fn(Event) + Send + Sync> = Arc::new(events);
         let (to, from) = channel();
         let video = video::Handle::spawn(game.console);
-        let keys = Arc::<Mutex<[pads::Pad; 2]>>::default();
+        let keys = Arc::<Mutex<pads::Pad>>::default();
         let mouse = Arc::<Mutex<mouse::Mouse>>::default();
         let (draw, inputs, moves) = (video.clone(), keys.clone(), mouse.clone());
         let console = std::thread::Builder::new()
@@ -183,15 +183,13 @@ impl Player {
         self.video.resize(size);
     }
 
-    /// What is held on the keyboard, for controller `port`: added to its
-    /// controller's.
-    pub fn keys(&self, port: usize, pad: pads::Pad) {
-        if let Some(p) = lock(&self.keys).get_mut(port) {
-            *p = pad;
-        }
+    /// What is held on the keyboard: its player's (`pads::keyboard`), with
+    /// what is held on their controller.
+    pub fn keys(&self, pad: pads::Pad) {
+        *lock(&self.keys) = pad;
     }
 
-    /// The mouse moved, in pixels: the first controller's right stick.
+    /// The mouse moved, in pixels: the right stick of the keyboard's player.
     pub fn mouse_moved(&self, dx: f32, dy: f32) {
         lock(&self.mouse).moved(dx, dy);
     }

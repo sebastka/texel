@@ -186,6 +186,8 @@ impl Hand {
 /// A controller plugged in.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Controller {
+    /// This one's, while it is plugged in.
+    pub id: u32,
     /// The same for every controller of its kind.
     pub kind: String,
     pub name: String,
@@ -246,6 +248,8 @@ fn stick(v: i16) -> u8 {
 
 struct Plugged {
     id: SDL_JoystickID,
+    /// The player's it is: the first's (0), the second's.
+    seat: Option<usize>,
     gamepad: usize,
     kind: String,
     name: String,
@@ -253,14 +257,26 @@ struct Plugged {
     hand: Hand,
 }
 
-type Listener = Box<dyn Fn(Move) + Send>;
+/// What is told of controllers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Heard {
+    Move(Move),
+    /// One was plugged in, or dropped out: its name, the port it plays on.
+    Came(String, Option<usize>),
+    Left(String, Option<usize>),
+}
+
+type Listener = Box<dyn Fn(Heard) + Send>;
 
 #[derive(Default)]
 struct State {
     plugged: Vec<Plugged>,
-    /// The kinds chosen for the ports; the others come in the order they
-    /// were plugged in.
-    chosen: [Option<String>; 2],
+    /// The kinds and players of those that dropped out, the latest last.
+    left: Vec<(String, usize)>,
+    /// The port the keyboard and the mouse play on.
+    keyboard: usize,
+    /// In a room: one player here, on what is port 0 here.
+    together: bool,
     mappings: HashMap<String, Mapping>,
     /// What the ports' controllers are to rumble: weak and strong motor.
     rumble: [(u8, u8); 2],
@@ -271,22 +287,36 @@ struct State {
 }
 
 impl State {
-    fn on_port(&self) -> [Option<usize>; 2] {
-        let mut ports = [None; 2];
-        for (port, kind) in self.chosen.iter().enumerate() {
-            let taken = ports;
-            ports[port] = kind.as_ref().and_then(|k| {
-                (0..self.plugged.len()).find(|i| self.plugged[*i].kind == *k && !taken.contains(&Some(*i)))
-            });
+    /// The port of a controller, by its place in `plugged`.
+    fn port(&self, i: usize) -> Option<usize> {
+        if self.together {
+            return (i == 0).then_some(0);
         }
-        for i in 0..self.plugged.len() {
-            if !ports.contains(&Some(i))
-                && let Some(free) = ports.iter_mut().find(|p| p.is_none())
-            {
-                *free = Some(i);
-            }
+        self.plugged[i].seat
+    }
+
+    /// One comes: to the player it had before it dropped out, else to one
+    /// without. The others keep theirs.
+    fn seat_for(&mut self, kind: &str) -> Option<usize> {
+        let free = |port: &usize| self.plugged.iter().all(|p| p.seat != Some(*port));
+        let first = (0..2).find(free);
+        let back = self.left.iter().rposition(|(k, _)| k == kind);
+        let had = back.map(|i| self.left[i].1).filter(free);
+        if let Some(i) = back {
+            self.left.remove(i);
         }
-        ports
+        had.or(first)
+    }
+
+    /// A game starts: the keyboard and the first controller are the first
+    /// player's, the second controller the second's.
+    fn usual_seats(&mut self) {
+        self.keyboard = 0;
+        self.together = false;
+        self.left.clear();
+        for (i, p) in self.plugged.iter_mut().enumerate() {
+            p.seat = (i < 2).then_some(i);
+        }
     }
 }
 
@@ -302,22 +332,41 @@ fn with<T>(f: impl FnOnce(&mut State) -> T) -> T {
 /// The controllers plugged in.
 pub fn plugged() -> Vec<Controller> {
     with(|s| {
-        let ports = s.on_port();
         s.plugged
             .iter()
             .enumerate()
             .map(|(i, p)| Controller {
+                id: p.id.0,
                 kind: p.kind.clone(),
                 name: p.name.clone(),
-                port: ports.iter().position(|q| *q == Some(i)),
+                port: s.port(i),
             })
             .collect()
     })
 }
 
-/// Which kind of controller plays on each port (None: any).
-pub fn choose(ports: [Option<String>; 2]) {
-    with(|s| s.chosen = ports);
+/// Gives a controller to a player, for this game (two may play as one).
+pub fn give(id: u32, port: usize) {
+    with(|s| {
+        if let Some(p) = s.plugged.iter_mut().find(|p| p.id.0 == id) {
+            p.seat = Some(port.min(1));
+        }
+    });
+}
+
+/// Gives the keyboard and the mouse to a player, for this game.
+pub fn give_keyboard(port: usize) {
+    with(|s| s.keyboard = port.min(1));
+}
+
+/// The port the keyboard and the mouse play on.
+pub fn keyboard() -> usize {
+    with(|s| if s.together { 0 } else { s.keyboard })
+}
+
+/// In a room: one player here, whose controller is the first one.
+pub(crate) fn together(on: bool) {
+    with(|s| s.together = on);
 }
 
 /// The buttons' places on a kind of controller (None: the usual ones).
@@ -328,8 +377,9 @@ pub fn map(kind: &str, mapping: Option<Mapping>) {
     });
 }
 
-/// What controllers do in menus is told to `f`, from their thread.
-pub fn listen(f: impl Fn(Move) + Send + 'static) {
+/// What controllers do in menus, and which come and go, is told to `f`,
+/// from their thread.
+pub fn listen(f: impl Fn(Heard) + Send + 'static) {
     *lock(&LISTENER) = Some(Box::new(f));
     start();
 }
@@ -352,18 +402,21 @@ pub fn in_game(on: bool) {
     });
 }
 
-/// What is held on a port's controller, in the game.
+/// What is held on a port's controllers, in the game.
 pub fn held(port: usize) -> Pad {
     with(|s| {
         if !s.in_game {
             return Pad::default();
         }
-        let Some(p) = s.on_port().get(port).copied().flatten().map(|i| &s.plugged[i]) else {
-            return Pad::default();
-        };
         let usual = usual();
-        let held = p.held.without(&p.hand.stale);
-        held.pad(s.mappings.get(&p.kind).unwrap_or(&usual))
+        (0..s.plugged.len())
+            .filter(|&i| s.port(i) == Some(port))
+            .map(|i| {
+                let p = &s.plugged[i];
+                let held = p.held.without(&p.hand.stale);
+                held.pad(s.mappings.get(&p.kind).unwrap_or(&usual))
+            })
+            .fold(Pad::default(), Pad::with)
     })
 }
 
@@ -427,7 +480,10 @@ pub(crate) struct Playing;
 
 impl Playing {
     pub fn new() -> Self {
-        with(|s| s.playing += 1);
+        with(|s| {
+            s.usual_seats();
+            s.playing += 1;
+        });
         Self
     }
 }
@@ -490,13 +546,16 @@ fn watch() {
             let ids = gamepads();
             let mut state = lock(&STATE);
             let s = state.get_or_insert_default();
-            s.plugged.retain(|p| {
-                let here = ids.contains(&p.id);
-                if !here {
-                    SDL_CloseGamepad(p.gamepad as *mut SDL_Gamepad);
+            let mut heard = Vec::new();
+            while let Some(i) = s.plugged.iter().position(|p| !ids.contains(&p.id)) {
+                let port = s.port(i);
+                let p = s.plugged.remove(i);
+                SDL_CloseGamepad(p.gamepad as *mut SDL_Gamepad);
+                if let Some(seat) = p.seat {
+                    s.left.push((p.kind, seat));
                 }
-                here
-            });
+                heard.push(Heard::Left(p.name, port));
+            }
             for id in ids {
                 if s.plugged.iter().any(|p| p.id == id) {
                     continue;
@@ -507,20 +566,24 @@ fn watch() {
                 }
                 let name = SDL_GetGamepadName(gamepad);
                 let guid = SDL_GetGamepadGUIDForID(id);
+                let kind: String = guid.data.iter().map(|b| format!("{b:02x}")).collect();
+                let name = if name.is_null() {
+                    "Controller".into()
+                } else {
+                    CStr::from_ptr(name).to_string_lossy().into_owned()
+                };
+                let seat = s.seat_for(&kind);
                 s.plugged.push(Plugged {
                     id,
+                    seat,
                     gamepad: gamepad as usize,
-                    kind: guid.data.iter().map(|b| format!("{b:02x}")).collect(),
-                    name: if name.is_null() {
-                        "Controller".into()
-                    } else {
-                        CStr::from_ptr(name).to_string_lossy().into_owned()
-                    },
+                    kind,
+                    name: name.clone(),
                     held: Held::default(),
                     hand: Hand::default(),
                 });
+                heard.push(Heard::Came(name, s.port(s.plugged.len() - 1)));
             }
-            let mut moves = Vec::new();
             let menus = !s.in_game;
             for p in &mut s.plugged {
                 let gamepad = p.gamepad as *mut SDL_Gamepad;
@@ -547,19 +610,22 @@ fn watch() {
                         *s = 0;
                     }
                 }
-                moves.extend(p.hand.moves(&p.held, menus, Instant::now()));
+                heard.extend(
+                    p.hand
+                        .moves(&p.held, menus, Instant::now())
+                        .into_iter()
+                        .map(Heard::Move),
+                );
             }
             // Rumble lasts two seconds at most: asked again meanwhile.
             let again = rumbled.elapsed() > Duration::from_secs(1);
             if again {
                 rumbled = Instant::now();
             }
-            let ports = s.on_port();
             for port in 0..2 {
                 let want = s.rumble[port];
-                if (want != rumbling[port] || (again && want != (0, 0)))
-                    && let Some(i) = ports[port]
-                {
+                let asked = want != rumbling[port] || (again && want != (0, 0));
+                for i in (0..s.plugged.len()).filter(|&i| asked && s.port(i) == Some(port)) {
                     let gamepad = s.plugged[i].gamepad as *mut SDL_Gamepad;
                     let level = |v: u8| u16::from(v) * 257;
                     SDL_RumbleGamepad(gamepad, level(want.1), level(want.0), 2000);
@@ -568,10 +634,10 @@ fn watch() {
             }
             let pause = if s.playing > 0 { 2 } else { 30 };
             drop(state);
-            if !moves.is_empty()
+            if !heard.is_empty()
                 && let Some(f) = &*lock(&LISTENER)
             {
-                moves.into_iter().for_each(f);
+                heard.into_iter().for_each(f);
             }
             std::thread::sleep(Duration::from_millis(pause));
         }
@@ -613,24 +679,42 @@ mod tests {
     }
 
     #[test]
-    fn ports_go_to_those_chosen_then_in_order() {
-        let plugged = |id, kind: &str| Plugged {
+    fn controllers_keep_their_players() {
+        let plugged = |id, kind: &str, seat| Plugged {
             id: SDL_JoystickID(id),
+            seat,
             gamepad: 0,
             kind: kind.into(),
             name: String::new(),
             held: Held::default(),
             hand: Hand::default(),
         };
-        let mut s = State {
-            plugged: vec![plugged(1, "a"), plugged(2, "b"), plugged(3, "b")],
-            ..State::default()
+        let mut s = State::default();
+        let come = |s: &mut State, id, kind: &str| {
+            let seat = s.seat_for(kind);
+            s.plugged.push(plugged(id, kind, seat));
+            seat
         };
-        assert_eq!(s.on_port(), [Some(0), Some(1)]);
-        s.chosen = [Some("b".into()), None];
-        assert_eq!(s.on_port(), [Some(1), Some(0)]);
-        s.chosen = [Some("b".into()), Some("b".into())];
-        assert_eq!(s.on_port(), [Some(1), Some(2)]);
+        assert_eq!(come(&mut s, 1, "a"), Some(0));
+        assert_eq!(come(&mut s, 2, "b"), Some(1));
+        assert_eq!(come(&mut s, 3, "b"), None);
+        // The first drops out: the second is still the second player's.
+        let p = s.plugged.remove(0);
+        s.left.push((p.kind, p.seat.unwrap()));
+        assert_eq!(s.port(0), Some(1));
+        // Back, it is the first's again.
+        assert_eq!(come(&mut s, 4, "a"), Some(0));
+        // Both, dropped, find their own again, whichever comes first.
+        s.plugged.clear();
+        s.left = vec![("a".into(), 0), ("b".into(), 1)];
+        assert_eq!(come(&mut s, 5, "b"), Some(1));
+        assert_eq!(come(&mut s, 6, "a"), Some(0));
+        // In a room, the first plays, alone.
+        s.together = true;
+        assert_eq!([s.port(0), s.port(1)], [Some(0), None]);
+        // Another game: in order.
+        s.usual_seats();
+        assert_eq!([s.port(0), s.port(1)], [Some(0), Some(1)]);
     }
 
     #[test]

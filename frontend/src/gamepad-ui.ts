@@ -1,6 +1,8 @@
-// The gamepad chip of the player's toolbar, and the dialog that sets up a
-// gamepad's layout one control at a time.
+// The Players panel of the player's toolbar (who plays with what), and the
+// dialog that sets up a gamepad's layout one control at a time.
 
+import type { Input } from "./input";
+import { hasMouse } from "./mouse";
 import { Learner, mappingFor, padName, saveMapping, savedMapping } from "./gamepad";
 
 function node<K extends keyof HTMLElementTagNameMap>(tag: K, cls: string, text = ""): HTMLElementTagNameMap[K] {
@@ -10,45 +12,157 @@ function node<K extends keyof HTMLElementTagNameMap>(tag: K, cls: string, text =
   return e;
 }
 
-function firstPad(): Gamepad | null {
-  // Missing on insecure origins (plain http, but for localhost).
-  return (navigator.getGamepads?.() ?? []).find((p): p is Gamepad => p !== null && p.connected) ?? null;
+/** What the panel needs of the game being played. */
+export interface PlayersOf {
+  readonly input: Input;
+  /** Game input stops while a gamepad is being set up. */
+  inputSuspended: boolean;
+  readonly analogModes: readonly [boolean, boolean];
+  pressAnalog(port: number): void;
+  seatsChanged(): void;
+}
+
+/** A line of the panel: a device, and what can be done with it. */
+function device(name: string, note: string, ...actions: HTMLButtonElement[]): HTMLElement {
+  const line = node("li", "player-device");
+  const text = node("span", "", name);
+  if (note) text.append(" ", node("span", "muted small", note));
+  line.append(text, ...actions);
+  return line;
 }
 
 /**
- * A toolbar button showing the first gamepad: its name, or a warning when
- * the browser does not know its layout and none was set up. Clicking it
- * opens the setup dialog. `suspend` stops game input while it is open.
+ * The Players button of the player's toolbar, and its panel: what each of
+ * the two players here plays with, to change it, and to set up a gamepad's
+ * layout. `analog`: the console's controllers have an Analog button worth
+ * showing (PlayStation).
  */
-export function gamepadChip(suspend: (on: boolean) => void): HTMLButtonElement {
-  const chip = node("button", "ghost pad-chip");
-  chip.hidden = true;
-  const refresh = () => {
-    if (!chip.isConnected) {
-      clearInterval(timer);
+export function playersPanel(playing: () => PlayersOf | null, analog: boolean) {
+  const panel = node("div", "players-panel");
+  panel.hidden = true;
+  const button = node("button", "ghost pad-chip");
+  /** What is shown, to draw it again only once it changes. */
+  let shown = "";
+
+  const action = (key: string, text: string, title: string, run: () => void) => {
+    const b = node("button", "ghost small-button", text);
+    b.dataset.key = key;
+    b.title = title;
+    b.addEventListener("click", () => {
+      run();
+      playing()?.seatsChanged();
+      refresh();
+    });
+    return b;
+  };
+
+  const draw = (p: PlayersOf, pads: Gamepad[]) => {
+    const { input } = p;
+    const { seats } = input;
+    const setup = (pad: Gamepad) =>
+      action(
+        `setup-${pad.index}`,
+        mappingFor(pad).known ? "Buttons" : "Set up",
+        "Records where this gamepad's buttons and sticks are, one at a time",
+        () => openSetup(pad, (on) => (p.inputSuspended = on), refresh),
+      );
+    const layout = (pad: Gamepad) => {
+      const { known, custom } = mappingFor(pad);
+      return known ? (custom ? "your own layout" : "") : "unknown to the browser: its buttons may be wrong";
+    };
+    const mouse = hasMouse() ? "Keyboard and mouse" : "Keyboard";
+
+    if (input.together) {
+      const list = node("ul", "player-devices");
+      list.append(device(mouse, ""), ...pads.slice(0, 1).map((pad) => device(padName(pad), layout(pad), setup(pad))));
+      const box = node("section", "player-box");
+      box.append(node("h3", "", "You"), list);
+      panel.replaceChildren(
+        box,
+        node("p", "muted", "In a room, one player a computer: the keyboard, the mouse and the first gamepad all play the controller you hold."),
+      );
       return;
     }
-    const pad = firstPad();
-    chip.hidden = !pad;
-    if (!pad) return;
-    const { known, custom } = mappingFor(pad);
-    chip.classList.toggle("warn", !known);
-    chip.textContent = known ? `Gamepad: ${padName(pad)}${custom ? " (custom)" : ""}` : "Set up gamepad";
-    chip.title = !known
-      ? `${padName(pad)}: the browser does not know its layout, so buttons may be wrong. Click to set it up.`
-      : custom
-        ? "Uses the layout you set up. Click to change it."
-        : "Uses the browser's standard layout. Click to set up another one.";
+
+    const give = (key: string, name: string, to: 0 | 1, run: () => void) =>
+      action(`${key}-${to}`, `Give to player ${to + 1}`, `${name} plays as player ${to + 1}`, run);
+    const padLine = (pad: Gamepad) => {
+      const seat = seats.of(pad.index);
+      const others = ([0, 1] as const).filter((to) => to !== seat);
+      const gives = others.map((to) => give(`pad-${pad.index}`, padName(pad), to, () => seats.give(pad.index, to)));
+      return device(padName(pad), layout(pad), setup(pad), ...gives);
+    };
+    const boxes = ([0, 1] as const).map((seat) => {
+      const box = node("section", "player-box");
+      const list = node("ul", "player-devices");
+      if (seats.keyboard === seat) {
+        const to = seat === 0 ? 1 : 0;
+        list.append(device(mouse, "", give("keyboard", mouse, to, () => (seats.keyboard = to))));
+      }
+      list.append(...pads.filter((pad) => seats.of(pad.index) === seat).map(padLine));
+      if (!list.childElementCount) list.append(node("li", "muted", "Nothing to play with yet: connect a gamepad and press a button on it."));
+      const title = node("h3", "", `Player ${seat + 1}`);
+      box.append(title, list);
+      if (analog) {
+        const on = p.analogModes[seat];
+        const b = action(`analog-${seat}`, `Analog: ${on ? "on" : "off"}`, `The Analog button of player ${seat + 1}'s controller`, () => p.pressAnalog(seat));
+        b.setAttribute("aria-pressed", String(on));
+        b.classList.add("toggle");
+        box.append(b);
+      }
+      return box;
+    });
+    const spare = pads.filter((pad) => seats.of(pad.index) === null);
+    panel.replaceChildren(...boxes);
+    if (spare.length) {
+      const box = node("section", "player-box");
+      const list = node("ul", "player-devices");
+      list.append(...spare.map(padLine));
+      box.append(node("h3", "", "Not playing"), list);
+      panel.append(box);
+    }
+    const foot = node("div", "players-foot");
+    foot.append(
+      node("p", "muted", "For two players on this screen. Each game starts with the keyboard and the first gamepad for player 1, the second gamepad for player 2."),
+      action("swap", "Swap the players", "Each player gets the other's devices", () => seats.swap()),
+    );
+    panel.append(foot);
+  };
+
+  const refresh = () => {
+    const p = playing();
+    const pads = p?.input.gamepads() ?? [];
+    const unknown = pads.some((pad) => !mappingFor(pad).known);
+    button.classList.toggle("warn", unknown);
+    button.textContent = unknown ? "Set up gamepad" : "Players";
+    button.title = unknown
+      ? "The browser does not know a gamepad's layout, so its buttons may be wrong. Click to set it up."
+      : "Two players on this screen: who plays with the keyboard, and with which gamepad.";
+    button.setAttribute("aria-expanded", String(!panel.hidden));
+    if (panel.hidden || !p) return;
+    const now = JSON.stringify([
+      p.input.together,
+      p.input.seats.keyboard,
+      p.analogModes,
+      pads.map((pad) => [pad.index, pad.id, p.input.seats.of(pad.index), mappingFor(pad).known, mappingFor(pad).custom]),
+    ]);
+    if (now === shown) return;
+    shown = now;
+    const key = panel.contains(document.activeElement) ? (document.activeElement as HTMLElement).dataset.key : undefined;
+    draw(p, pads);
+    if (key) panel.querySelector<HTMLElement>(`[data-key="${key}"]`)?.focus();
   };
   // Browsers only reveal gamepads once a button is pressed: keep checking.
-  const timer = setInterval(refresh, 1000);
-  window.addEventListener("gamepadconnected", refresh);
-  window.addEventListener("gamepaddisconnected", refresh);
-  chip.addEventListener("click", () => {
-    const pad = firstPad();
-    if (pad) openSetup(pad, suspend, refresh);
+  const timer = setInterval(() => {
+    if (button.isConnected) refresh();
+    else clearInterval(timer);
+  }, 500);
+  button.addEventListener("click", () => {
+    panel.hidden = !panel.hidden;
+    refresh();
   });
-  return chip;
+  refresh();
+  return { button, panel };
 }
 
 function openSetup(pad: Gamepad, suspend: (on: boolean) => void, onClose: () => void) {

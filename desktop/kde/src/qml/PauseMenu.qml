@@ -13,6 +13,23 @@ FocusScope {
     readonly property var game: player.info.game ?? {}
     readonly property var own: player.info.settings ?? {}
     property var settings: ({})
+    /// Who plays with what, on this computer: the controllers, and the
+    /// keyboard's player.
+    property var controllers: []
+    property int keyboard: 0
+
+    function refreshPlayers(): void {
+        const now = Backend.call("controllers") ?? [];
+        // (Not drawn again for nothing: a list may be open.)
+        if (JSON.stringify(now) !== JSON.stringify(controllers)) {
+            controllers = now;
+        }
+        keyboard = Backend.call("keyboard") ?? 0;
+    }
+    function give(id: var, port: int): void {
+        Backend.call("give", {id: id, port: port});
+        refreshPlayers();
+    }
 
     /// In a room: beside the game, which goes on.
     readonly property bool together: player.together
@@ -49,11 +66,20 @@ FocusScope {
     onVisibleChanged: {
         if (visible) {
             settings = Backend.call("settings");
+            refreshPlayers();
             tabs.currentIndex = together ? 1 : 0;
             resume.forceActiveFocus();
         }
     }
     Keys.onEscapePressed: player.closeMenu()
+
+    // Controllers come and go.
+    Timer {
+        interval: 1000
+        repeat: true
+        running: menu.visible && !menu.together
+        onTriggered: menu.refreshPlayers()
+    }
 
     Shortcut {
         enabled: menu.visible
@@ -298,9 +324,39 @@ FocusScope {
                             }
                         }
                         Controls.Button {
-                            text: i18nc("@action:button The PlayStation controller's", "Press the Analog Button")
+                            text: menu.together ? i18nc("@action:button The PlayStation controller's", "Press the Analog Button") : i18nc("@action:button The PlayStation controller's", "Press Player 1's Analog Button")
                             visible: menu.game.console === "ps1"
                             onClicked: Backend.call("analog", {port: 0})
+                        }
+                        Controls.Button {
+                            text: i18nc("@action:button The PlayStation controller's", "Press Player 2's Analog Button")
+                            visible: menu.game.console === "ps1" && !menu.together
+                            onClicked: Backend.call("analog", {port: 1})
+                        }
+                        Kirigami.Separator {
+                            Kirigami.FormData.isSection: true
+                            Kirigami.FormData.label: i18nc("@title:group", "Players")
+                            // In a room, one player a computer.
+                            visible: !menu.together
+                        }
+                        Controls.ComboBox {
+                            Kirigami.FormData.label: i18nc("@label:listbox", "Keyboard and mouse:")
+                            visible: !menu.together
+                            model: [i18n("Player 1"), i18n("Player 2")]
+                            currentIndex: menu.keyboard
+                            onActivated: i => menu.give(null, i)
+                        }
+                        // (Last: one plugged in now is added at the end.)
+                        Repeater {
+                            model: menu.together ? [] : menu.controllers
+                            delegate: Controls.ComboBox {
+                                required property var modelData
+                                Kirigami.FormData.label: i18nc("@label:listbox %1: a controller's name", "%1:", modelData.name)
+                                model: [i18n("Player 1"), i18n("Player 2")]
+                                currentIndex: modelData.port ?? -1
+                                displayText: currentIndex < 0 ? i18nc("@item:inlistbox A controller", "Not playing") : currentText
+                                onActivated: i => menu.give(modelData.id, i)
+                            }
                         }
                     }
                 }

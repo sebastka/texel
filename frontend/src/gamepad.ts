@@ -104,7 +104,7 @@ export function mappingFor(pad: Gamepad): { mapping: Mapping; known: boolean; cu
 
 /** "Sony PLAYSTATION(R)3 Controller (STANDARD GAMEPAD Vendor: 054c …)" or
  * "054c-0268-Sony PLAYSTATION(R)3 Controller" → "Sony PLAYSTATION(R)3 Controller". */
-export function padName(pad: Gamepad): string {
+export function padName(pad: Pick<Gamepad, "id">): string {
   return pad.id.replace(/^[0-9a-f]{1,4}-[0-9a-f]{1,4}-/i, "").replace(/\s*\(.*?Vendor.*\)\s*$/i, "").trim() || "Gamepad";
 }
 

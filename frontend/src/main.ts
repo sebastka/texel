@@ -38,7 +38,7 @@ import {
 import { controlsView } from "./controls";
 import { showBuild } from "./build";
 import { h, type Child } from "./dom";
-import { gamepadChip } from "./gamepad-ui";
+import { playersPanel } from "./gamepad-ui";
 import { hasMouse, SPEEDS } from "./mouse";
 import { Player, chosenMicrophones, isSingStar, microphoneDevices, type MicrophoneChoice } from "./player";
 import type { NetStatus, Slots } from "./protocol";
@@ -2132,6 +2132,7 @@ function renderPlayer(id: string, biosId: string, roomGame = false, cards: Slots
     "",
   );
   const controls = playerControls("ps1");
+  const players = playersPanel(() => player, true);
   const resolution = h(
     "button.ghost",
     {
@@ -2312,9 +2313,7 @@ function renderPlayer(id: string, biosId: string, roomGame = false, cards: Slots
               "div.player-buttons",
               {},
               ...(discPicker ? [discPicker] : []),
-              gamepadChip((on) => {
-                if (player) player.inputSuspended = on;
-              }),
+              players.button,
               pause,
               fast,
               reset,
@@ -2333,6 +2332,7 @@ function renderPlayer(id: string, biosId: string, roomGame = false, cards: Slots
               ...(quit ? [quit] : []),
             ),
           ),
+          players.panel,
           statesPanel,
           screen,
         ),
@@ -2441,6 +2441,7 @@ function renderConsole(biosId: string, game?: Game, cards: Slots | null = null, 
   const disc = game ? discToggle() : null;
   fast.hidden = guest;
   const controls = playerControls(platform);
+  const players = playersPanel(() => player, platform === "ps1");
   // Save states, for games (they are kept per disc).
   const states = game ? stateControls(() => game.id, () => biosId, ps2BiosList, guest) : null;
   // SingStar: its microphones, one a player.
@@ -2487,9 +2488,7 @@ function renderConsole(biosId: string, game?: Game, cards: Slots | null = null, 
             h(
               "div.player-buttons",
               {},
-              gamepadChip((on) => {
-                if (player) player.inputSuspended = on;
-              }),
+              players.button,
               pause,
               fast,
               ...(states ? [states.button] : []),
@@ -2503,6 +2502,7 @@ function renderConsole(biosId: string, game?: Game, cards: Slots | null = null, 
               ...(quit ? [quit] : []),
             ),
           ),
+          players.panel,
           ...(states ? [states.panel] : []),
           ...(mics ? [mics.panel] : []),
           ...(game ? [] : [consoleCards(platform, biosId, cards ?? [null, null])]),
@@ -2779,6 +2779,7 @@ async function renderLocalPlayer(disc: LocalDisc, files: DiscFiles, roomGame: bo
   const webgpu = webgpuToggle(platform);
   fast.hidden = guest;
   const controls = playerControls(platform);
+  const players = playersPanel(() => player, platform === "ps1");
   const states = saveId
     ? stateControls(() => saveId, () => serverBios(choice), libraryBiosOf(platform), guest)
     : localStateControls(disc.hash, () => choice, guest);
@@ -2850,9 +2851,7 @@ async function renderLocalPlayer(disc: LocalDisc, files: DiscFiles, roomGame: bo
             h(
               "div.player-buttons",
               {},
-              gamepadChip((on) => {
-                if (player) player.inputSuspended = on;
-              }),
+              players.button,
               pause,
               fast,
               states.button,
@@ -2866,6 +2865,7 @@ async function renderLocalPlayer(disc: LocalDisc, files: DiscFiles, roomGame: bo
               quit,
             ),
           ),
+          players.panel,
           states.panel,
           ...(mics ? [mics.panel] : []),
           screen,

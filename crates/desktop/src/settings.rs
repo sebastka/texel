@@ -28,8 +28,6 @@ pub struct Settings {
     pub full_screen: bool,
     /// Pause when the window is no longer the active one.
     pub pause_in_background: bool,
-    /// The kind of controller chosen for each port.
-    pub ports: [Option<String>; 2],
     /// The mouse is the right stick, and how fast it goes.
     pub mouse: bool,
     pub mouse_speed: f32,
@@ -52,7 +50,6 @@ impl Default for Settings {
             precise: true,
             full_screen: false,
             pause_in_background: true,
-            ports: [None, None],
             mouse: false,
             mouse_speed: 1.0,
             mappings: BTreeMap::new(),
@@ -108,7 +105,6 @@ impl Settings {
 
     /// Tells the player which controllers play, and how.
     pub(crate) fn controllers(&self) {
-        pads::choose(self.ports.clone());
         for (kind, m) in &self.mappings {
             pads::map(kind, m.as_slice().try_into().ok());
         }

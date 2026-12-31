@@ -5,6 +5,7 @@ import { Button } from "./buttons";
 import { mappingFor, pressed, stick, CONTROLS } from "./gamepad";
 import type { Mouse } from "./mouse";
 import type { Axes } from "./protocol";
+import { Seats } from "./seats";
 
 export { Button };
 
@@ -71,6 +72,11 @@ function presses(e: KeyboardEvent): boolean {
 export class Input {
   /** The keys held, by `KeyboardEvent.code`. */
   private readonly keys = new Set<string>();
+  /** Who plays with what. */
+  readonly seats = new Seats();
+  /** In a room: one player here, whichever they are there. The keyboard,
+   * the mouse and the first gamepad are theirs, as port 1's. */
+  together = false;
   /** The game is paused, and a key may resume it. */
   paused: () => boolean = () => false;
   /** Called on a key press that resumes it. */
@@ -115,25 +121,43 @@ export class Input {
   }
 
   /** Buttons held on the gamepads (a bit each, the Home button too; not the
-   * sticks, which may rest off centre), one mask a pad. */
+   * sticks, which may rest off centre), one mask a pad, by its index. */
   held(): number[] {
-    return this.gamepads().map((pad) => {
+    const held: number[] = [0, 0, 0, 0];
+    for (const pad of this.gamepads()) {
       const { mapping } = mappingFor(pad);
-      return CONTROLS.reduce((m, c, i) => (pressed(pad, mapping.buttons[c.name]) ? m | (1 << i) : m), 0);
+      held[pad.index] = CONTROLS.reduce((m, c, i) => (pressed(pad, mapping.buttons[c.name]) ? m | (1 << i) : m), 0);
+    }
+    return held;
+  }
+
+  /** The gamepads connected. */
+  gamepads(): Gamepad[] {
+    // Missing on insecure origins (plain http, but for localhost).
+    const pads = (navigator.getGamepads?.() ?? []).filter((p): p is Gamepad => p !== null && p.connected);
+    this.seats.update(pads);
+    return pads;
+  }
+
+  /** The keyboard's port, which the mouse plays on too. */
+  get keyboard(): 0 | 1 {
+    return this.together ? 0 : this.seats.keyboard;
+  }
+
+  /** The gamepads playing, with their ports. */
+  private playing(): [Gamepad, 0 | 1][] {
+    const pads = this.gamepads();
+    if (this.together) return pads.slice(0, 1).map((p) => [p, 0]);
+    return pads.flatMap((p): [Gamepad, 0 | 1][] => {
+      const seat = this.seats.of(p.index);
+      return seat === null ? [] : [[p, seat]];
     });
   }
 
-  /** Gamepads, in port order. */
-  gamepads(): Gamepad[] {
-    // Missing on insecure origins (plain http, but for localhost).
-    return (navigator.getGamepads?.() ?? []).filter((p): p is Gamepad => p !== null && p.connected).slice(0, 2);
-  }
-
   /**
-   * Buttons and sticks of each port: keyboard, mouse and first gamepad on
-   * 1, second gamepad on 2. In digital mode, the left stick also drives the
-   * d-pad, as there is nothing else to read it. `pads`: false leaves the
-   * gamepads out.
+   * Buttons and sticks of each port, from the devices of its player. In
+   * digital mode, the left stick also drives the d-pad, as there is nothing
+   * else to read it. `pads`: false leaves the gamepads out.
    */
   poll(analog: [boolean, boolean], pads = true): { buttons: [number, number]; axes: [Axes, Axes]; home: [boolean, boolean] } {
     const buttons: [number, number] = [0, 0];
@@ -141,30 +165,31 @@ export class Input {
       [0, 0, 0, 0],
       [0, 0, 0, 0],
     ];
-    for (const code of this.keys) buttons[0] |= KEYS[code] ?? 0;
+    const own = this.keyboard;
+    for (const code of this.keys) buttons[own] |= KEYS[code] ?? 0;
     const { down, stick: right } = this.mouse.take();
-    for (const b of down) buttons[0] |= MOUSE_BUTTONS[b] ?? 0;
+    for (const b of down) buttons[own] |= MOUSE_BUTTONS[b] ?? 0;
     const [up, left, back, forth] = STICK_KEYS.map((k) => Number(this.keys.has(k))) as [number, number, number, number];
     const [x, y] = [forth - left, back - up];
     // As far to the corners as to the sides: a stick moves in a circle.
     const far = Math.max(1, Math.hypot(x, y));
-    sticks[0] = [x / far, y / far, ...right];
+    sticks[own] = [x / far, y / far, ...right];
     const home: [boolean, boolean] = [false, false];
-    (pads ? this.gamepads() : []).forEach((pad, i) => {
+    for (const [pad, i] of pads ? this.playing() : []) {
       // The pad's layout: set up by the user, else the browser's standard one.
       const { mapping } = mappingFor(pad);
       let mask = 0;
       for (const c of CONTROLS) {
         if (c.bit !== null && pressed(pad, mapping.buttons[c.name])) mask |= c.bit;
       }
-      home[i] = pressed(pad, mapping.buttons.analog);
+      home[i] ||= pressed(pad, mapping.buttons.analog);
       (["lx", "ly", "rx", "ry"] as const).forEach((n, k) => {
         // The keyboard's or the pad's, whichever is pushed further.
         const v = stick(pad, mapping.sticks[n]);
-        if (Math.abs(v) > Math.abs(sticks[i]![k]!)) sticks[i]![k] = v;
+        if (Math.abs(v) > Math.abs(sticks[i][k]!)) sticks[i][k] = v;
       });
-      buttons[i] = (buttons[i] ?? 0) | mask;
-    });
+      buttons[i] |= mask;
+    }
     sticks.forEach(([lx, ly], i) => {
       if (analog[i]) return;
       if (lx < -0.5) buttons[i]! |= Button.Left;
@@ -175,9 +200,13 @@ export class Input {
     return { buttons, axes: sticks.map((s) => s.map(byte)) as [Axes, Axes], home };
   }
 
-  /** Drives a gamepad's motors (0-1 each), when it has any. */
+  /** Drives the motors (0-1 each) of a port's gamepads, when they have any. */
   rumble(port: number, small: number, large: number) {
-    const actuator = this.gamepads()[port]?.vibrationActuator;
+    for (const [pad, seat] of this.playing()) if (seat === port) this.shake(pad, small, large);
+  }
+
+  private shake(pad: Gamepad, small: number, large: number) {
+    const actuator = pad.vibrationActuator;
     if (!actuator) return;
     if (small === 0 && large === 0) void actuator.reset().catch(() => undefined);
     else

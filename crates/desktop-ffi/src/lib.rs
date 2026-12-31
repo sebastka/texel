@@ -16,7 +16,8 @@ use raw_window_handle::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use texel_desktop::player::netplay::Half;
-use texel_desktop::player::{self, Heap, Window, pads};
+use texel_desktop::player::pads::{self, Heard};
+use texel_desktop::player::{self, Heap, Window};
 use texel_desktop::{App, Console, Entry, GameSettings, Options, Places, Playing, Settings};
 
 /// The consoles live where their compiled code can reach them.
@@ -208,6 +209,13 @@ enum Request {
     },
 
     Controllers,
+    /// The player who has the keyboard and the mouse: 0 or 1.
+    Keyboard,
+    /// Gives a controller (none: the keyboard and the mouse) to a player.
+    Give {
+        id: Option<u32>,
+        port: usize,
+    },
     /// A control held now on a kind of controller, and its name.
     Pressed {
         kind: String,
@@ -458,6 +466,7 @@ impl Texel {
                     let map = app.settings().mappings.get(&c.kind).cloned();
                     let map = map.unwrap_or_else(|| pads::usual().to_vec());
                     json!({
+                        "id": c.id,
                         "kind": c.kind,
                         "name": c.name,
                         "port": c.port,
@@ -469,6 +478,14 @@ impl Texel {
                     })
                 })
                 .collect()),
+            Request::Keyboard => Ok(json!(pads::keyboard())),
+            Request::Give { id, port } => {
+                match id {
+                    Some(id) => pads::give(id, port),
+                    None => pads::give_keyboard(port),
+                }
+                Ok(Value::Null)
+            }
             Request::Pressed { kind } => Ok(match pads::pressed(&kind) {
                 Some(c) => json!({"control": c, "name": pads::name(c)}),
                 None => Value::Null,
@@ -651,9 +668,14 @@ pub unsafe extern "C" fn texel_open(
     match app {
         Ok(app) => {
             let moves = tell.clone();
-            pads::listen(move |m| {
-                let m = format!("{m:?}").to_lowercase();
-                moves.tell(&json!({"event": "pad", "move": m}));
+            pads::listen(move |h| {
+                moves.tell(&match h {
+                    Heard::Move(m) => json!({"event": "pad", "move": format!("{m:?}").to_lowercase()}),
+                    Heard::Came(name, port) => json!({"event": "controller", "here": true, "name": name, "port": port}),
+                    Heard::Left(name, port) => {
+                        json!({"event": "controller", "here": false, "name": name, "port": port})
+                    }
+                });
             });
             Box::into_raw(Box::new(Texel {
                 app,
@@ -827,7 +849,7 @@ pub unsafe extern "C" fn texel_key(texel: *const Texel, code: u32, pressed: bool
     let mut keys = lock(&texel.keys);
     let taken = keys.key(code, pressed);
     if taken && let Some(p) = &*lock(&texel.playing) {
-        p.player.keys(0, keys.pad());
+        p.player.keys(keys.pad());
     }
     taken
 }
@@ -846,7 +868,7 @@ pub unsafe extern "C" fn texel_keys_up(texel: *const Texel) {
     };
     lock(&texel.keys).clear();
     if let Some(p) = &*lock(&texel.playing) {
-        p.player.keys(0, pads::Pad::default());
+        p.player.keys(pads::Pad::default());
         p.player.mouse_rests();
     }
 }

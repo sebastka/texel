@@ -202,6 +202,13 @@ Kirigami.ApplicationWindow {
             case "pad":
                 Pad.move(data.move);
                 break;
+            case "controller":
+                // Whose it is matters while they play.
+                if (root.player?.playing) {
+                    const known = data.port !== null && !root.player.together;
+                    root.player.say(data.here ? known ? i18n("%1 connected: player %2", data.name, data.port + 1) : i18n("%1 connected", data.name) : known ? i18n("%1 disconnected: it was player %2's", data.name, data.port + 1) : i18n("%1 disconnected", data.name));
+                }
+                break;
             case "roomGame":
                 if (data.title) {
                     root.follow(data.title);

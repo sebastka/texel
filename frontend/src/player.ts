@@ -7,6 +7,7 @@ import { record, recordGame, recordGameEnd, recordLog, recordNet, recordStats } 
 import type { DiscKept } from "./disc-reader";
 import { h } from "./dom";
 import { Input } from "./input";
+import type { Seat } from "./seats";
 import type { DiscFiles } from "./local-disc";
 import { Mouse } from "./mouse";
 import type { CodeSet, FromWorker, LocalStart, NetStatus, Ports, RoomSnapshot, Slots, SplitView, StartMessage, ToWorker } from "./protocol";
@@ -100,7 +101,7 @@ export class Player {
   private readonly worker: Worker;
   /** The mouse, as the right stick. */
   readonly mouse: Mouse;
-  private readonly input: Input;
+  readonly input: Input;
   private audio: AudioContext | null = null;
   /** The microphones SingStar's adapter records (the first player's, the
    * second's), once allowed, and what records them. */
@@ -117,6 +118,8 @@ export class Player {
   private analog: [boolean, boolean] = [false, false];
   /** The port played on from here: in a room, not always the first. */
   private mine = 0;
+  /** In a room: the ports held here (they rumble). */
+  private holds: [boolean, boolean] = [false, false];
   /** Over the picture while the mouse is to be captured. */
   private readonly mouseOver = h("div.mouse-over", { hidden: true }, "Click the picture to play with the mouse. Escape lets it go.");
   /** Rumble, re-sent periodically: gamepad effects have a duration. */
@@ -128,6 +131,9 @@ export class Player {
   private paused = false;
   /** Over the picture while paused: how to resume, and a click does. */
   private readonly pausedOver: HTMLButtonElement;
+  /** A gamepad came or dropped out: said over the picture for a while. */
+  private readonly padNote = h("div.pad-note", { role: "status" });
+  private padNoteTimer = 0;
   /** Over the picture while the game waits for the server to give its
    * disc: why, and since when. */
   private readonly waitingOver = h("div.paused-over.waiting-over", { role: "status", hidden: true });
@@ -173,6 +179,7 @@ export class Player {
     this.input = new Input(this.mouse);
     this.input.paused = () => this.paused && !this.inputSuspended;
     this.input.onResume = () => this.togglePause();
+    this.input.seats.onChange = (pad, seat, here) => this.showPadNote(pad, seat, here);
     const over = document.createElement("button");
     over.className = "paused-over";
     over.hidden = true;
@@ -364,7 +371,7 @@ export class Player {
 
   /** The canvas the game is seen on, from now on. */
   private show(canvas: HTMLCanvasElement) {
-    this.screen.replaceChildren(canvas, this.mouseOver, this.pausedOver, this.waitingOver);
+    this.screen.replaceChildren(canvas, this.mouseOver, this.pausedOver, this.waitingOver, this.padNote);
     this.showMouse();
     this.resize?.disconnect();
     this.resize?.observe(canvas);
@@ -461,8 +468,8 @@ export class Player {
       case "pad":
         this.analog[msg.port] = msg.analog;
         this.rumble[msg.port] = [msg.small, msg.large];
-        this.input.rumble(msg.port, msg.small, msg.large);
-        if (msg.port === this.mine) this.showAnalog();
+        this.shake(msg.port);
+        if (msg.port === this.shownPort) this.showAnalog();
         break;
       case "state-saved":
         this.cb.onStatus(`Saved to slot ${msg.slot}`);
@@ -499,7 +506,9 @@ export class Player {
         break;
       case "net":
         recordNet(msg.status);
-        this.mine = msg.status.state === "ended" ? 0 : Math.max(0, msg.status.ports.findIndex((p) => p.includes(msg.status.me)));
+        this.input.together = msg.status.state !== "ended";
+        this.holds = msg.status.ports.map((p) => p.includes(msg.status.me)) as [boolean, boolean];
+        this.mine = Math.max(0, this.holds.indexOf(true));
         this.showAnalog();
         this.cb.onNet?.(msg.status);
         break;
@@ -531,8 +540,9 @@ export class Player {
 
   private pollInput = () => {
     this.pollResume();
-    // The first gamepad's and the keyboard's port is the one held.
-    const polled = this.input.poll([this.analog[this.mine]!, this.analog[1]], !this.padsUntilReleased);
+    // In a room, what plays here is polled as port 1: the one held there.
+    const modes: [boolean, boolean] = this.input.together ? [this.analog[this.mine]!, false] : this.analog;
+    const polled = this.input.poll(modes, !this.padsUntilReleased);
     const { buttons, axes, home } = this.inputSuspended
       ? {
           buttons: [0, 0] as [number, number],
@@ -562,15 +572,51 @@ export class Player {
     if (now - this.rumbleAt > 800) {
       this.rumbleAt = now;
       this.rumble.forEach(([small, large], port) => {
-        if (small || large) this.input.rumble(port, small, large);
+        if (small || large) this.shake(port);
       });
     }
     this.raf = requestAnimationFrame(this.pollInput);
   };
 
+  /** Rumbles as a port's controller is asked to: in a room, only here if
+   * it is held here. */
+  private shake(port: number) {
+    const [small, large] = this.rumble[port]!;
+    if (!this.input.together) this.input.rumble(port, small, large);
+    else if (this.holds[port]) this.input.rumble(0, small, large);
+  }
+
+  private showPadNote(pad: string, seat: Seat, here: boolean) {
+    const player = seat === null ? "" : `player ${seat + 1}`;
+    this.padNote.textContent = this.input.together
+      ? `${pad} ${here ? "connected" : "disconnected"}`
+      : here
+        ? `${pad} connected: ${player || "it does not play yet, as both players have a gamepad. Click Players to give it to one"}`
+        : `${pad} disconnected${player ? `: it was ${player}'s` : ""}`;
+    this.padNote.classList.add("shown");
+    clearTimeout(this.padNoteTimer);
+    this.padNoteTimer = window.setTimeout(() => this.padNote.classList.remove("shown"), 5000);
+  }
+
+  /** The port whose mode the toolbar shows: the keyboard's, or in a room
+   * the one held. */
+  private get shownPort(): number {
+    return this.input.together ? this.mine : this.input.keyboard;
+  }
+
+  /** Whether each port's controller has its sticks on. */
+  get analogModes(): readonly [boolean, boolean] {
+    return this.analog;
+  }
+
+  /** The devices' players changed. */
+  seatsChanged() {
+    this.showAnalog();
+  }
+
   /** Tells whether the controller here has its sticks, when that changes. */
   private showAnalog() {
-    const analog = this.analog[this.mine]!;
+    const analog = this.analog[this.shownPort]!;
     if (analog === this.analogShown) return;
     this.analogShown = analog;
     this.cb.onAnalog(analog);
@@ -588,8 +634,8 @@ export class Player {
     this.showMouse();
   }
 
-  /** The controller's Analog button. */
-  pressAnalog(port = 0) {
+  /** A controller's Analog button (the keyboard's, unless said). */
+  pressAnalog(port: number = this.input.keyboard) {
     this.send({ type: "analog-button", port });
   }
 
@@ -803,6 +849,7 @@ export class Player {
     cancelAnimationFrame(this.raf);
     this.rumble.forEach((_, port) => this.input.rumble(port, 0, 0));
     this.resize?.disconnect();
+    clearTimeout(this.padNoteTimer);
     this.input.dispose();
     this.mouse.dispose();
     keepScreenOn(false);

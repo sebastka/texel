@@ -68,13 +68,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .iter()
             .filter(|(_, at)| (*at..at + 0.1).contains(&now))
             .fold(0, |m, (b, _)| m | b);
-        player.keys(
-            0,
-            pads::Pad {
-                buttons: held,
-                ..pads::Pad::default()
-            },
-        );
+        player.keys(pads::Pad {
+            buttons: held,
+            ..pads::Pad::default()
+        });
         std::thread::sleep(Duration::from_millis(10));
     }
     let (to, from) = channel();
