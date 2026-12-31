@@ -3,33 +3,72 @@
 //!
 //!     cargo run --release -p texel-gb --example survey -- SECONDS OUT ROM...
 //!
-//! Start and A are pressed now and then, to get past the title.
+//! Start, A and B are pressed now and then, to get past the title. Half-way, the
+//! game is also continued from a save state in another console, which must do
+//! the same. The checksum is the whole console's at the end, to compare two
+//! builds. With `SURVEY_COLOR=1`, all games run in a Game Boy Color.
 
 use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
-use texel_gb::{HEIGHT, Header, System, WIDTH, button};
+use texel_gb::{HEIGHT, Header, Model, System, WIDTH, button};
+
+fn buttons(frame: u32) -> u8 {
+    match frame % 240 {
+        120..126 => button::START,
+        160..166 => button::A,
+        200..206 => button::B,
+        _ => 0,
+    }
+}
+
+/// Whether a console given `s`'s state goes on as `s` does, for two seconds
+/// (`s` itself stays where it is).
+fn state_holds(s: &System, rom: &[u8], frame: u32) -> Result<bool, String> {
+    let state = s.save_state();
+    let mut ends = [0; 2];
+    for (n, end) in ends.iter_mut().enumerate() {
+        let mut other = System::new(rom, s.model(), None).map_err(|e| e.to_string())?;
+        // (The second has run something else before.)
+        (0..n * 90).for_each(|_| other.run_frame());
+        other.load_state(&state).map_err(|e| e.to_string())?;
+        for f in frame..frame + 120 {
+            other.set_buttons(buttons(f));
+            other.run_frame();
+        }
+        *end = other.state_checksum();
+    }
+    Ok(ends[0] == ends[1])
+}
 
 fn run(path: &Path, seconds: u32, out: &Path) -> Result<String, String> {
     let rom = std::fs::read(path).map_err(|e| e.to_string())?;
     let header = Header::read(&rom).map_err(|e| e.to_string())?;
-    let mut s = System::new(&rom, System::model_for(&header), None).map_err(|e| e.to_string())?;
-    let start = Instant::now();
+    let color = std::env::var_os("SURVEY_COLOR").is_some();
+    let model = if color { Model::Cgb } else { System::model_for(&header) };
+    let mut s = System::new(&rom, model, None).map_err(|e| e.to_string())?;
+    let mut start = Instant::now();
+    let mut holds = true;
     let (mut loud, mut changes, mut shown) = (0i16, 0, false);
     let mut last = Vec::new();
+    let mut changed = 0;
     for f in 0..seconds * 60 {
-        s.set_buttons(match f % 240 {
-            120..126 => button::START,
-            180..186 => button::A,
-            _ => 0,
-        });
+        if f == seconds * 30 {
+            let before = Instant::now();
+            holds = state_holds(&s, &rom, f)?;
+            start += before.elapsed();
+        }
+        s.set_buttons(buttons(f));
         s.run_frame();
         loud = s.take_audio().iter().fold(loud, |l, v| l.max(v.saturating_abs()));
         if f % 30 == 0 {
             let now = s.raw_frame().to_vec();
-            changes += u32::from(now != last);
+            if now != last {
+                changes += 1;
+                changed = f;
+            }
             shown |= now.iter().any(|v| *v != now[0]);
             last = now;
         }
@@ -45,16 +84,19 @@ fn run(path: &Path, seconds: u32, out: &Path) -> Result<String, String> {
         .map_err(|e| e.to_string())?;
     let flag = match (shown, changes, s.is_locked()) {
         (_, _, true) => "LOCKED",
+        _ if !holds => "STATE",
         (false, ..) => "BLANK",
         (_, ..3, _) => "STILL",
+        _ if changed < seconds * 30 => "STUCK",
         _ if loud == 0 => "SILENT",
         _ => "ok",
     };
     Ok(format!(
-        "{flag}\t{:?}\t{:.0}x\tpc {:04X}\t{}",
+        "{flag}\t{:?}\t{:.1}x\tpc {:04X}\t{:08x}\t{}",
         header.chip,
         f64::from(seconds) / took,
         s.debug_pc(),
+        s.state_checksum(),
         header.title
     ))
 }

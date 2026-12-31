@@ -355,7 +355,10 @@ impl System {
             cpu: &self.cpu,
             bus: &self.bus,
         };
-        postcard::to_extend(&state, out).unwrap_or_default()
+        let mut out = postcard::to_extend(&state, out).unwrap_or_default();
+        // (Came after the format: older states end here.)
+        out.extend(self.bus.apu.charge());
+        out
     }
 
     /// One of the same game; of either console, which this one then is.
@@ -370,7 +373,8 @@ impl System {
         if version != STATE_VERSION {
             return Err(Error::BadState(format!("format {version}, not {STATE_VERSION}")));
         }
-        let mut state: State = postcard::from_bytes(rest).map_err(|e| Error::BadState(e.to_string()))?;
+        let (mut state, charge): (State, _) =
+            postcard::take_from_bytes(rest).map_err(|e| Error::BadState(e.to_string()))?;
         if state.rom != self.rom_hash {
             return Err(Error::StateMismatch);
         }
@@ -388,6 +392,7 @@ impl System {
             state.bus.boot = std::mem::take(&mut self.bus.boot);
         }
         state.bus.apu.synth = std::mem::take(&mut self.bus.apu.synth);
+        state.bus.apu.settle(charge.try_into().ok());
         state.bus.cart.written = true;
         (self.cpu, self.bus) = (state.cpu, state.bus);
         Ok(())

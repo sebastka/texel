@@ -4,6 +4,7 @@
 
 use std::sync::OnceLock;
 
+use crate::apu::STEP;
 use crate::{AUDIO_RATE, CLOCK};
 
 const TAPS: usize = 16;
@@ -78,9 +79,9 @@ impl Synth {
                 self.level[c] += by;
                 let v = self.level[c] - self.held[c];
                 self.held[c] = self.level[c] - v * 0.996;
-                // Four channels, 15 steps each, 8 volumes: 480.
+                // Four channels, 15 levels each, 8 volumes: 480.
                 self.out
-                    .push((v * (24_000.0 / 480.0)).clamp(-32_768.0, 32_767.0) as i16);
+                    .push((v * (24_000.0 / (480 * STEP) as f32)).clamp(-32_768.0, 32_767.0) as i16);
             }
         }
     }

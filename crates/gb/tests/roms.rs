@@ -414,3 +414,37 @@ fn headers() {
     assert_eq!(Header::read(&rom), Err(texel_gb::Error::Chip("MBC7")));
     assert_eq!(Header::read(&rom[..100]), Err(texel_gb::Error::NotARom));
 }
+
+/// Speech by the volume alone, of a channel that is on and silent.
+#[test]
+fn volume_is_heard() {
+    // NR52, NR51, then NR12 (the converter: on, or not); then the volume up
+    // and down, some 500 times a second.
+    let code = |converter: u8| -> Vec<u8> {
+        let mut code = vec![
+            0x3E, 0x80, 0xE0, 0x26, 0x3E, 0xFF, 0xE0, 0x25, 0x3E, converter, 0xE0, 0x12,
+        ];
+        // wait: DEC B; JR NZ, wait; XOR 0x77; LDH (NR50), A; JR wait
+        code.extend([0xAF, 0x05, 0x20, 0xFD, 0xEE, 0x77, 0xE0, 0x24, 0x18, 0xF7]);
+        code
+    };
+    let loudest = |converter: u8, state: bool| {
+        let mut rom = small();
+        let code = code(converter);
+        rom[0x150..0x150 + code.len()].copy_from_slice(&code);
+        let mut s = System::new(&rom, Model::Dmg, None).unwrap();
+        (0..60).for_each(|_| s.run_frame());
+        if state {
+            // An older state, without the converters' charge.
+            let kept = s.save_state();
+            s.load_state(&kept[..kept.len() - 4]).unwrap();
+        }
+        s.take_audio();
+        (0..60).for_each(|_| s.run_frame());
+        s.take_audio().iter().map(|v| v.unsigned_abs()).max().unwrap()
+    };
+    assert!(loudest(0xF0, false) > 1000, "{}", loudest(0xF0, false));
+    assert_eq!(loudest(0xF0, true), loudest(0xF0, false));
+    // (The boot leaves the others off.)
+    assert_eq!(loudest(0x00, false), 0);
+}

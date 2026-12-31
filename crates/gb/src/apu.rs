@@ -181,6 +181,11 @@ impl Noise {
     }
 }
 
+/// Of the channels' 15 levels, in what the synthesiser is given.
+pub const STEP: i32 = 16;
+/// See `Apu::up`: each part of it takes 2 ms.
+const UP: u8 = 8;
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Apu {
     cgb: bool,
@@ -201,6 +206,12 @@ pub struct Apu {
     now: u32,
     /// What each channel gives, left and right.
     levels: [[i32; 2]; 4],
+    /// How far each channel's converter is up, of `UP`: on, it gives a level
+    /// even for silence, and a change of volume is then heard (the speech in
+    /// Chessmaster). It comes and goes over some milliseconds. (Kept apart in
+    /// save states: see `charge`.)
+    #[serde(skip)]
+    up: [u8; 4],
     #[serde(skip)]
     pub synth: Synth,
 }
@@ -229,7 +240,7 @@ impl Apu {
             self.write(reg, v);
         }
         self.s1.envelope.volume = 0;
-        self.hear_all();
+        self.settle(None);
         self.synth = Synth::default();
     }
 
@@ -240,6 +251,31 @@ impl Apu {
         }
     }
 
+    fn converters(&self) -> [bool; 4] {
+        [
+            self.s1.envelope.dac(),
+            self.s2.envelope.dac(),
+            self.wave.dac,
+            self.noise.envelope.dac(),
+        ]
+    }
+
+    /// The converters' charge, for a save state.
+    pub fn charge(&self) -> [u8; 4] {
+        self.up
+    }
+
+    /// As after a while, or with the charge of a save state; without a sound.
+    pub fn settle(&mut self, charge: Option<[u8; 4]>) {
+        self.up = match charge {
+            Some(c) => c.map(|v| v.min(UP)),
+            None => self.converters().map(|on| if on { UP } else { 0 }),
+        };
+        let synth = std::mem::take(&mut self.synth);
+        self.hear_all();
+        self.synth = synth;
+    }
+
     /// The levels as they are, `at` clocks after `now`.
     fn hear(&mut self, channel: usize, at: u32) {
         let v = i32::from(match channel {
@@ -248,6 +284,7 @@ impl Apu {
             2 => self.wave.output(),
             _ => self.noise.output(),
         });
+        let v = STEP * v - STEP * 15 / 2 * i32::from(self.up[channel]) / i32::from(UP);
         let side = |on: u8, volume: u8| {
             if on >> channel & 1 != 0 {
                 v * (i32::from(volume & 7) + 1)
@@ -331,7 +368,12 @@ impl Apu {
     /// The divider's step, 512 times a second.
     pub fn divider(&mut self) {
         self.catch_up();
+        let converters = self.converters();
+        for (up, on) in self.up.iter_mut().zip(converters) {
+            *up = if on { (*up + 1).min(UP) } else { up.saturating_sub(1) };
+        }
         if !self.power {
+            self.hear_all();
             return;
         }
         let step = self.step;

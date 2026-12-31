@@ -201,9 +201,7 @@ impl Bus {
 
     /// The parts with a clock of their own, whatever the processor's.
     fn others(&mut self, clocks: u32) {
-        for _ in 0..clocks {
-            self.if_ |= self.ppu.dot();
-        }
+        self.if_ |= self.ppu.pass(clocks);
         self.apu.pass(clocks);
         self.cart.pass(clocks);
         self.clocks += clocks;

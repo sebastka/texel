@@ -10,8 +10,12 @@ const LINE: u16 = 456;
 /// before.
 const SCAN: u16 = 1;
 const DRAW: u16 = 81;
+/// From where nothing more happens on the lines after the picture.
+const SETTLED: u16 = 9;
 /// Where the first line starts once the screen is turned on.
 const TURNED_ON: u16 = 5;
+/// Pixels from a line's end where the end of its mode is not in sight.
+const NEAR: i32 = 12;
 /// Dots between the end of the drawing's mode and the last pixel's.
 const ENDS: i32 = 5;
 
@@ -182,8 +186,60 @@ impl Ppu {
         self.on()
     }
 
+    /// Goes on by `dots`, a few. The interrupts asked for, as `dot`.
+    pub fn pass(&mut self, dots: u32) -> u8 {
+        if !self.on() {
+            return 0;
+        }
+        // Most of the time, nothing of what the rest of the console sees
+        // changes from a dot to the next: looked at once for all.
+        let end = self.dot + dots as u16;
+        let picture = self.line < 144;
+        if picture && self.drawing {
+            // (Near its end, the line's mode changes: see `dots_left`.)
+            if self.dot <= DRAW || i32::from(self.x) + dots as i32 >= WIDTH as i32 - NEAR {
+                return self.each(dots);
+            }
+            self.reach_window();
+            for _ in 0..dots {
+                self.pixel();
+            }
+        } else if picture && self.dot < DRAW {
+            if self.dot <= SCAN || end > DRAW {
+                return self.each(dots);
+            }
+            self.reach_window();
+            // (Every other dot.)
+            if !self.first {
+                for dot in (self.dot | 1..end).step_by(2) {
+                    self.scan(usize::from((dot - SCAN) / 2));
+                }
+            }
+        } else {
+            // From a line's last pixel to its end, and between frames.
+            if self.dot <= if picture { DRAW } else { SETTLED } || end >= LINE {
+                return self.each(dots);
+            }
+            if picture {
+                self.reach_window();
+            }
+        }
+        self.dot = end;
+        self.check_irq()
+    }
+
+    fn each(&mut self, dots: u32) -> u8 {
+        (0..dots).fold(0, |irq, _| irq | self.dot())
+    }
+
+    fn reach_window(&mut self) {
+        if self.lcdc & 0x20 != 0 && self.wy == self.line {
+            self.window_reached = true;
+        }
+    }
+
     /// Goes on by a dot. The interrupts asked for: VBlank (1), STAT (2).
-    pub fn dot(&mut self) -> u8 {
+    fn dot(&mut self) -> u8 {
         if !self.on() {
             return 0;
         }
@@ -215,9 +271,7 @@ impl Ppu {
                 }
                 _ => {}
             }
-            if self.lcdc & 0x20 != 0 && self.wy == self.line {
-                self.window_reached = true;
-            }
+            self.reach_window();
             if (SCAN..DRAW).contains(&self.dot) {
                 if self.dot & 1 != 0 && !self.first {
                     self.scan(usize::from((self.dot - SCAN) / 2));
@@ -268,7 +322,7 @@ impl Ppu {
                     self.ly = 0;
                 }
                 (153, 5) => self.compared = None,
-                (153, 9) => self.compared = Some(0),
+                (153, SETTLED) => self.compared = Some(0),
                 (line, SCAN) => self.compared = Some(line),
                 _ => {}
             }
@@ -372,7 +426,7 @@ impl Ppu {
     /// Dots until the line's last pixel is out, once near.
     fn dots_left(&self) -> i32 {
         let mut left = WIDTH as i32 - i32::from(self.x);
-        if left > 12 {
+        if left > NEAR {
             return left;
         }
         // Of the tile under way: pixels gone, which are the fetcher's steps.
