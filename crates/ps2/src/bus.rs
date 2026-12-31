@@ -1730,14 +1730,16 @@ impl Bus {
                     self.d_stat |= 1 << 14;
                     return;
                 }
+                if ch == 1 && self.vif1_tags(base, chcr) {
+                    continue;
+                }
                 let tadr = self.reg(base + TADR);
                 let tag = if ch == 8 {
                     self.spr_dest_tag()
                 } else {
                     self.chain_tag(ch)
                 };
-                // VIF1's words in the tag, and its data right behind (nearly
-                // every tag: Colin McRae Rally 2005 has 20,000 a frame).
+                // VIF1's words in the tag, and its data right behind.
                 if ch == 1 && chcr & CHCR_TTE != 0 {
                     let (madr, qwc) = (self.reg(base + MADR), self.qwc(base));
                     if qwc != 0
@@ -1995,6 +1997,12 @@ impl Bus {
             self.vif1(&words);
             self.vif1_words = words;
         }
+        self.vif1_stall(base, madr, qwc);
+    }
+
+    /// After `qwc` quadwords from `madr` were given to VIF1: if it stalled,
+    /// what its FIFO cannot hold is still to transfer.
+    fn vif1_stall(&mut self, base: u32, madr: u32, qwc: u32) {
         if self.vif1.stalled {
             // (Its FIFO was empty: what it holds is what it did not take.)
             let untaken = self.vif1.held.len();
@@ -2009,6 +2017,81 @@ impl Bus {
                 self.regs.insert(base + QWC, back);
             }
         }
+    }
+
+    /// VIF1's chain, from its next tag on: the tags with little data (CNT,
+    /// NEXT, REF, REFS), one after the other, as `chain_tag` and `vif1_run`
+    /// would take each, their words queued for VU1 in one go. Games send
+    /// thousands of them a frame (007: Nightfire 11,000, a matrix or a few
+    /// registers each). False: the next is not one of them.
+    fn vif1_tags(&mut self, base: u32, chcr: u32) -> bool {
+        const MOST: u32 = 32;
+        if chcr & CHCR_TTE == 0
+            || !self.vif1_takes_runs()
+            || !self.vif1.at_start()
+            || self.tag_watch.is_some()
+            || self.mfifo_drain() == Some(1)
+        {
+            return false;
+        }
+        let mut words = std::mem::take(&mut self.vif1_words);
+        words.clear();
+        let mut tadr = self.reg(base + TADR);
+        // The last tag taken, its data's place and size, and the next one's.
+        let mut last = None;
+        while words.len() < 2048 && self.vif1.at_start() {
+            let ram = |at: u32, qwc: u32| {
+                let from = Self::dma_address(at) as usize;
+                (at & 0x8000_0000 == 0)
+                    .then(|| self.ram.get(from..from + 16 * qwc as usize))
+                    .flatten()
+            };
+            let Some(tag) = ram(tadr, 1) else { break };
+            let [lo, addr, a, b] = std::array::from_fn(|k| {
+                u32::from_le_bytes([tag[4 * k], tag[4 * k + 1], tag[4 * k + 2], tag[4 * k + 3]])
+            });
+            let (qwc, addr) = (lo & 0xFFFF, addr & 0xFFFF_FFF0);
+            // (Not with its IRQ bit, which may end the chain.)
+            if !(1..=MOST).contains(&qwc) || lo >> 31 != 0 {
+                break;
+            }
+            let after = tadr.wrapping_add(16);
+            let (madr, next) = match (lo >> 28) & 7 {
+                1 => (after, after.wrapping_add(16 * qwc)),
+                2 => (after, addr),
+                3 | 4 => (addr, after),
+                _ => break,
+            };
+            let Some(data) = ram(madr, qwc) else { break };
+            // The tag's first half, which VIF1 does not get, as NOPs: its
+            // words' places in their quadwords stay right (`Vif::qpos`).
+            let start = words.len() + 2;
+            words.extend([0, 0, a, b]);
+            for q in data.as_chunks::<16>().0 {
+                words.extend(bytemuck::cast::<[u8; 16], [u32; 4]>(*q));
+            }
+            self.vif1.qpos = 2;
+            self.vif1.dma_source = madr;
+            let took = self.vu1q.vif1_part(&mut self.vif1, &mut self.vu1, &words[start..]);
+            last = Some((lo, madr, qwc));
+            tadr = next;
+            if self.vif1.stalled || self.vif1.path3_released {
+                self.vif1.held.extend_from_slice(&words[start + took..]);
+                words.truncate(start + took);
+                break;
+            }
+        }
+        self.vu1q.vif1_taken(&words);
+        self.vif1_words = words;
+        let Some((lo, madr, qwc)) = last else { return false };
+        self.regs.insert(base, (chcr & 0xFFFF) | (lo & 0xFFFF_0000));
+        self.chain_end[1] = false;
+        self.regs.insert(base + MADR, madr.wrapping_add(16 * qwc));
+        self.regs.insert(base + QWC, 0);
+        self.regs.insert(base + TADR, tadr);
+        self.vif1_released();
+        self.vif1_stall(base, madr, qwc);
+        true
     }
 
     /// Whether VIF1 takes its quadwords in one go (`vif1_run`): not

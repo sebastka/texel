@@ -1094,13 +1094,45 @@ impl Vu1Queue {
         vif.held.extend_from_slice(&words[took..]);
         self.unseen |= took > 0;
         if self.backend.is_some() && took > 0 {
-            self.begin();
-            self.ops.align(op::VIF);
-            self.ops.elements(op::VIF, 0, 0, 0, &[], took as u32);
-            // (Little-endian here as everywhere this runs.)
-            self.ops.put(bytemuck::cast_slice(&words[..took]));
-            self.end();
+            self.vif_words(&words[..took]);
         }
+    }
+
+    /// `vif1`'s words a piece at a time: `vif` takes them, and those it took
+    /// go to the engine in one go, later (`vif1_taken`), before anything else
+    /// is queued. How many it took; the caller keeps the rest (`Vif::held`).
+    pub fn vif1_part(&mut self, vif: &mut Vif, vu: &mut Vu, words: &[u32]) -> usize {
+        let took = vif.write(words, &mut self.feed(vu));
+        self.unseen |= took > 0;
+        took
+    }
+
+    pub fn vif1_taken(&mut self, words: &[u32]) {
+        if self.backend.is_some() && !words.is_empty() {
+            self.vif_words(words);
+        }
+    }
+
+    /// Words for the engine's VIF1.
+    fn vif_words(&mut self, words: &[u32]) {
+        self.begin();
+        self.ops.align(op::VIF);
+        self.ops.elements(op::VIF, 0, 0, 0, &[], words.len() as u32);
+        // (Little-endian here as everywhere this runs.)
+        if words.len() <= 40 {
+            // In pieces of known sizes: Firefox copies the others by a call
+            // out of WebAssembly, far longer than the copy.
+            let (fours, rest) = words.as_chunks::<4>();
+            for q in fours {
+                self.ops.put(&bytemuck::cast::<[u32; 4], [u8; 16]>(*q));
+            }
+            for w in rest {
+                self.ops.put(&w.to_le_bytes());
+            }
+        } else {
+            self.ops.put(bytemuck::cast_slice(words));
+        }
+        self.end();
     }
 
     /// Runs VU1 on `backend` from now on (None: here), from the state of
@@ -1161,6 +1193,14 @@ impl Vu1Queue {
     /// (Behind words held by a stall: left as it is.)
     pub fn vif1_tag(&mut self, vif: &mut Vif) {
         if !vif.held.is_empty() || vif.qpos == 2 {
+            return;
+        }
+        // Usually nothing is under way, and the list at a quadword's start:
+        // NOPs for the first half say the same, and VIF1's words stay in
+        // one run (Nightfire has 12,000 tags a frame).
+        if self.backend.is_some() && vif.at_start() {
+            vif.qpos = 2;
+            self.vif_words(&[0; 2]);
             return;
         }
         vif.qpos = 2;

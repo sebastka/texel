@@ -287,6 +287,11 @@ impl Vif {
         }
     }
 
+    /// At a quadword's start, the next word a code: no code's data under way.
+    pub fn at_start(&self) -> bool {
+        self.qpos == 0 && matches!(self.pending, Pending::None)
+    }
+
     /// Feeds words to the VIF: those it took (all, unless a code with its
     /// IRQ bit stalled it: the rest are for after the stall, see `held`).
     pub fn write(&mut self, words: &[u32], vu: &mut impl VuSink) -> usize {
@@ -299,6 +304,12 @@ impl Vif {
                     i += nops;
                     self.code = words[i - 1];
                     self.qpos = ((usize::from(self.qpos) + nops) % 4) as u8;
+                    continue;
+                }
+                let n = self.counted(words, i, vu);
+                if n > 0 {
+                    i += n;
+                    self.qpos = ((usize::from(self.qpos) + n) % 4) as u8;
                     continue;
                 }
             }
@@ -336,6 +347,44 @@ impl Vif {
             self.check_stall();
         }
         i
+    }
+
+    /// An UNPACK at word `at` whose vectors are only counted (`VuSink::values`)
+    /// and are all in `words`: done in one step, as `command` and
+    /// `unpack_words` would. The words used; 0: not such a one.
+    fn counted(&mut self, words: &[u32], at: usize, vu: &mut impl VuSink) -> usize {
+        let w = words[at];
+        // (0x60 to 0x7F, without the IRQ bit.)
+        if w >> 29 != 3 || self.wl > self.cl || self.mode == 2 || self.watch.is_some() || vu.values() {
+            return 0;
+        }
+        let (elements, bits) = Self::format_of(w);
+        if bits == 4 {
+            return 0;
+        }
+        let size = if bits == 5 { 2 } else { elements * bits / 8 };
+        let n = match (w >> 16) & 0xFF {
+            0 => 256,
+            n => n,
+        };
+        let end = at + 1 + (n * size).div_ceil(4) as usize;
+        if end > words.len() {
+            return 0;
+        }
+        self.code = w;
+        let tops = if w & 0x8000 != 0 && self.index == 1 {
+            self.tops
+        } else {
+            0
+        };
+        self.addr = ((w & 0x3FF) + tops) & 0x3FF;
+        self.written = n;
+        self.bytes.clear();
+        if bits == 32 {
+            let third = if elements == 4 { Third::At(at + 3) } else { Third::Any };
+            vu.unpacked(words, at + 1..end, third);
+        }
+        end - at
     }
 
     /// What the VIF's FIFO holds, in words (VIF0's 8 quadwords, VIF1's
@@ -630,7 +679,11 @@ impl Vif {
     /// The unpack's format: elements per vector and bits per element
     /// (V4-5: 4 elements in 16 bits).
     fn format(&self) -> (u32, u32) {
-        let cmd = (self.code >> 24) & 0x7F;
+        Self::format_of(self.code)
+    }
+
+    fn format_of(code: u32) -> (u32, u32) {
+        let cmd = (code >> 24) & 0x7F;
         let vl = cmd & 3;
         let vn = (cmd >> 2) & 3;
         if vn == 3 && vl == 3 { (4, 5) } else { (vn + 1, 32 >> vl) }
@@ -1359,6 +1412,76 @@ mod tests {
         feed(&mut vif, &mut vu, &[0x6205_0000]);
         assert_eq!(vif.read_reg(0).map(|stat| stat & 3), Some(1));
         assert_eq!(vif.read_reg(0x60), Some(5));
+    }
+
+    /// A sink that takes no values: VIF1's with VU1 in a thread. It keeps the
+    /// words that may be registers' numbers.
+    #[derive(Default)]
+    struct Counting(Vec<u32>);
+
+    impl VuSink for Counting {
+        fn write_lanes(&mut self, _: u32, _: [Option<u32>; 4]) {}
+        fn write_micro(&mut self, _: u32, _: u32) {}
+        fn micro_len(&self) -> u32 {
+            0x4000
+        }
+        fn start(&mut self, _: Option<u32>, _: u16, _: Option<u16>) {}
+        fn direct(&mut self, _: u128) {}
+        fn values(&self) -> bool {
+            false
+        }
+        fn unpacked(&mut self, words: &[u32], range: std::ops::Range<usize>, third: Third) {
+            match third {
+                Third::At(first) => self.0.extend((first..range.end).step_by(4).map(|k| words[k])),
+                Third::Any => self.0.extend(&words[range]),
+            }
+        }
+    }
+
+    /// UNPACKs only counted, in one step (`Vif::counted`), leave VIF1 as
+    /// the general way does (taken with a diagnostic watching), however the
+    /// words are cut.
+    #[test]
+    fn counted_unpacks_are_the_general_ones() {
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut rand = move |n: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 20) as u32 % n
+        };
+        for round in 0..400 {
+            let mut words = Vec::new();
+            for _ in 0..12 {
+                let num = if rand(20) == 0 { 0 } else { rand(12) + 1 };
+                match rand(6) {
+                    0 => words.push(0),
+                    1 => words.push(0x0100_0000 | (rand(3) + 1) << 8 | (rand(3) + 1)),
+                    2 => words.push(0x0500_0000 | rand(4)),
+                    _ => {
+                        // Any format but the undefined ones.
+                        let kind = [0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 15][rand(13) as usize];
+                        words.push(0x6000_0000 | kind << 24 | rand(2) << 28 | num << 16 | rand(0x400) | rand(2) << 15);
+                    }
+                }
+                words.extend((0..rand(60)).map(|_| rand(0x100)));
+            }
+            let size = if rand(2) == 0 {
+                words.len()
+            } else {
+                rand(40) as usize + 1
+            };
+            let [counted, general] = [false, true].map(|watched| {
+                let (mut vif, mut sink) = (Vif::new(1), Counting::default());
+                (vif.base, vif.ofst, vif.tops) = (0x100, 0x80, 0x180);
+                // Out of VU1's memory: it sees nothing.
+                vif.watch = watched.then_some((0x1_0000, 0x1_0000));
+                let taken: usize = words.chunks(size).map(|part| vif.write(part, &mut sink)).sum();
+                vif.watch = None;
+                (taken, postcard::to_stdvec(&vif).expect("to memory"), vif.qpos, sink.0)
+            });
+            assert!(counted == general, "round {round}: differs");
+        }
     }
 
     /// V3's w: the next element, or 0 when the vector ends its quadword

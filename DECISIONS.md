@@ -2723,6 +2723,25 @@ The title screen ran at 42 to 45 frames per second in Firefox, on a fast desktop
 - **Tried and dropped**: one function a module for the instructions a PlayStation block goes on after (I/O loads, the GTE's): nothing in Firefox, 1 to 2% slower in Chromium.
 - **Checks.** The PS2's state is the same each second in 13 games, the IOP compiled and interpreted; four PlayStation games end with the same checksum. A new test runs random programs, compiled and interpreted, on both machines (`crates/native-jit/tests/r3000.rs`); it runs until compiled code has run enough, as an unoptimised build compiles late.
 
+## D299: VIF1's small lists taken many at a time (2026-12-31)
+
+- **What it is.** 007: Nightfire's outdoor views are held back by the emulation worker, not by VU1's or the GS's. The game sends VIF1 12,600 DMA tags a frame, 9,000 of them pointing to a few quadwords elsewhere in memory. Each went through the general way: 17% of the worker's time, in instructions, not in waits for memory.
+- **Tags with at most 32 quadwords are taken in a loop of their own** (`Bus::vif1_tags`): CNT, NEXT, REF and REFS without the IRQ bit, from RAM. The channel's registers are written once at the end, and the words queued for VU1 in one go. A stall, or path 3 let go, ends the loop at that tag, with the registers as they would be there.
+- **An UNPACK that is only counted** (VU1 in its thread), whose data is all there, is done in one step (`Vif::counted`). The first half of a tag's quadword goes to VU1's thread as two NOPs, so that its words stay in one run.
+- **Measured**, the emulation worker's milliseconds a frame, medians of three runs, old and new alternated:
+
+| Scene | Firefox before | Firefox after | Chromium before | Chromium after |
+| --- | --- | --- | --- | --- |
+| Castle view | 13.30 | 12.30 | 11.20 | 10.62 |
+| Road | 13.20 | 12.26 | 11.30 | 10.72 |
+| Gate, before the guards | 12.00 | 11.36 | 10.20 | 9.92 |
+| Gate, guards firing | 11.38 | 10.83 | 9.96 | 9.40 |
+| Skyrail arena | 6.41 | 6.33 | 6.21 | 6.32 |
+
+- **Elsewhere**: Kya 6.5% faster in Firefox and 7.5% in Chromium, Colin McRae Rally 2005 1.1% and 2.7%; Ratchet and Pro Skater 4 within 1%; Jak 1 2.1% slower in Firefox and 1.7% faster in Chromium, taken for noise.
+- **Tried and dropped**: leaving out the search for the GS's signals in UNPACKed data gained nothing. The IOP in a thread of its own is slower here too, as in D143.
+- **Checks.** The machine's state is the same each second in 13 games and three scenes of Nightfire, with VU1 in its thread or not, the IOP compiled or interpreted. D282's random lists test the loop, a new test compares counted UNPACKs with the general way.
+
 ## D300: more consoles than two, by brand (2026-12-31)
 
 - **What it is.** The library lists twelve consoles: Sony's (PlayStation, PlayStation 2, PSP), Nintendo's (NES, Super Nintendo, Nintendo 64, GameCube), Sega's (SG-1000, Master System, Mega Drive, Saturn, Dreamcast). A button in the header chooses the brand; its consoles are the tabs of the Games and BIOS pages. The ten new ones are listed only: no emulator, no Play button, no memory cards.
@@ -2744,3 +2763,10 @@ The title screen ran at 42 to 45 frames per second in Firefox, on a fast desktop
 - **Kept details correct themselves.** IGDB's name for the game is now kept with its page. Details with a page and no name date from before: they are shown, and looked up again, one game at a time.
 - **A disc's page waits 1.5 s for them**, as a cartridge's did (D300), then shows what was kept and asks again.
 - **Checks.** Unit tests on answers made up in IGDB's format, with the games above. Not tried against IGDB itself, which needs a login.
+
+## D302: the Game Boys (2026-12-31)
+
+- **Three more consoles of cartridges**, listed as D300's are: Game Boy, Game Boy Color and Game Boy Advance, among Nintendo's in the order they came out. No emulator.
+- **Their boot ROMs** are on the BIOS pages, from the files No-Intro names `[BIOS]`.
+- **"No description found" was said when Wikipedia had refused** (429). The page now says that it did, and that Texel tries again.
+- **Checks.** On a real library: 2,180 Game Boy and 2,464 Game Boy Color games, 1,370 and 1,356 releases by title, all but two of each known to No-Intro. The Game Boy Advance was not tried with files.
