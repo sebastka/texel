@@ -1,6 +1,6 @@
 // The consoles the library lists, by brand, and the header's brand button.
 
-import type { Cartridges, Console, Platform } from "./api";
+import type { Cartridges, DiscConsole, Platform } from "./api";
 import { h } from "./dom";
 import { dropdown } from "./menu";
 
@@ -41,8 +41,8 @@ const BRANDS: { id: Brand; name: string; icon: string }[] = [
   },
 ];
 
-/** Whether Texel emulates it: its games are played, and have memory cards. */
-export const isConsole = (p: Platform): p is Console => p === "ps1" || p === "ps2";
+/** Whether its games are discs Texel plays, with memory cards and a BIOS. */
+export const isDiscConsole = (p: Platform): p is DiscConsole => p === "ps1" || p === "ps2";
 
 /** Whether its games are cartridges: listed by title, checked against No-Intro. */
 export const isCartridges = (p: Platform): p is Cartridges => ["nes", "gb", "snes", "n64", "gbc", "gba", "sg1000", "mastersystem", "megadrive"].includes(p);

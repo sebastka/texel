@@ -6,7 +6,7 @@
 // key of its save states, and what a room's members compare to know they
 // chose the same disc. The files stay on the computer.
 
-import { api, type Console } from "./api";
+import { api, type DiscConsole } from "./api";
 import type { ArchiveContents, DiscInfo, DiscReply, DiscRequest } from "./disc-worker";
 import * as store from "./local-store";
 import { type LocalDisc, sha256 } from "./local-store";
@@ -192,7 +192,7 @@ export async function identify(d: DiscFiles): Promise<DiscInfo> {
  * apart). */
 export async function describe(d: DiscFiles): Promise<LocalDisc> {
   const [info, hash] = await Promise.all([identify(d), hashDisc(d)]);
-  const console: Console = info.ps2 ? "ps2" : "ps1";
+  const console: DiscConsole = info.ps2 ? "ps2" : "ps1";
   const named = info.serial ? await api.catalog(console, info.serial).catch(() => null) : null;
   const file = d.archive ? d.files[0]!.name : (d.names[0] ?? "");
   const fileTitle = base(file)

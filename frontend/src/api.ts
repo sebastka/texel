@@ -2,8 +2,10 @@
 
 import type { Theme } from "./theme";
 
-/** A console Texel emulates. */
-export type Console = "ps1" | "ps2";
+/** A console with discs, memory cards and a BIOS. */
+export type DiscConsole = "ps1" | "ps2";
+/** A console Texel emulates (the Game Boys: not yet from the library). */
+export type Console = DiscConsole | "gb" | "gbc";
 /** The console a game or a BIOS belongs to: emulated, or listed only. */
 export type Platform = Console | "psp" | "gamecube" | "saturn" | "dreamcast" | Cartridges;
 /** A console of cartridges: they are listed by title, apart from the discs. */
@@ -344,7 +346,7 @@ export interface CardSave {
 export interface Card {
   id: number;
   name: string;
-  console: Console;
+  console: DiscConsole;
   /** Unix seconds. */
   createdAt: number;
   updatedAt: number;
@@ -418,17 +420,17 @@ export const api = {
   authConfig: () => json<AuthConfig>("/api/auth/config"),
   /** The open-source BIOSes (for visitors too, when they are allowed). */
   openBios: () => json<Bios[]>("/api/bios/open"),
-  catalog: (console: Console, serial: string) =>
+  catalog: (console: DiscConsole, serial: string) =>
     json<CatalogEntry>(`/api/catalog/${console}/${encodeURIComponent(serial)}`),
   /** A serial's picture (its cover: "boxart"), for discs from computers. */
   /** A serial's Redump name, tags and details (a disc from the computer). */
-  catalogDetails: (console: Console, serial: string) =>
+  catalogDetails: (console: DiscConsole, serial: string) =>
     json<CatalogEntry & { details: Details | null }>(`/api/catalog/${console}/${encodeURIComponent(serial)}/details`),
   /** The BIOS and memory cards a game, or a disc from the computer
    * (`serial-<serial>`, `disc-<hash>`), was last played with. */
   lastUsed: (id: string) =>
     json<{ lastBios: string | null; lastCards: [number | null, number | null] }>(`/api/games/${encodeURIComponent(id)}/last`),
-  catalogImage: (console: Console, serial: string, kind: "boxart" | "title" | "snap" = "boxart") =>
+  catalogImage: (console: DiscConsole, serial: string, kind: "boxart" | "title" | "snap" = "boxart") =>
     `/api/catalog/${console}/${encodeURIComponent(serial)}/images/${kind}`,
   /** A PlayStation serial's LibCrypt data (Redump's), when the serial
    * tells it; null otherwise. */
@@ -437,7 +439,7 @@ export const api = {
     return r?.ok ? new Uint8Array(await r.arrayBuffer()) : null;
   },
   /** A PlayStation serial's codes; `build`: the disc's build hash. */
-  catalogCodes: (console: Console, serial: string, build: string | null | undefined) =>
+  catalogCodes: (console: DiscConsole, serial: string, build: string | null | undefined) =>
     json<GameCodes>(
       `/api/catalog/${console}/${encodeURIComponent(serial)}/codes${build ? `?build=${encodeURIComponent(build)}` : ""}`,
     ),
@@ -460,9 +462,9 @@ export const api = {
   /** The user's memory cards (of a console), with their saves. */
   /** The user's cards (`user`: another user's, for administrators, as for
    * the calls below). */
-  cards: (console?: Console, user?: number) => json<Card[]>(`/api/cards${owner(user, console ? { console } : {})}`),
+  cards: (console?: DiscConsole, user?: number) => json<Card[]>(`/api/cards${owner(user, console ? { console } : {})}`),
   /** A new card, formatted. */
-  createCard: (console: Console, name: string, user?: number) => send<Card>("POST", `/api/cards${owner(user)}`, { console, name }),
+  createCard: (console: DiscConsole, name: string, user?: number) => send<Card>("POST", `/api/cards${owner(user)}`, { console, name }),
   renameCard: (id: number, name: string, user?: number) => send("PATCH", `/api/cards/${id}${owner(user)}`, { name }),
   deleteCard: (id: number, user?: number) => send("DELETE", `/api/cards/${id}${owner(user)}`),
   deleteSave: (card: number, save: string, user?: number) =>

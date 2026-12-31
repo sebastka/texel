@@ -4,14 +4,14 @@
 // a save, copy or move it to another card, download or replace a card.
 // Administrators see and manage anyone's, the same way (`owner`).
 
-import { ApiError, api, type Card, type CardSave, type Console } from "./api";
+import { ApiError, api, type Card, type CardSave, type DiscConsole } from "./api";
 import { h } from "./dom";
 import { localCardsSection } from "./local-page";
 import { animate } from "./save-icon";
 import * as store from "./local-store";
 import type { Shell } from "./main";
 
-const CONSOLE_NAMES: Record<Console, string> = { ps1: "PlayStation", ps2: "PlayStation 2" };
+const CONSOLE_NAMES: Record<DiscConsole, string> = { ps1: "PlayStation", ps2: "PlayStation 2" };
 
 export function size(bytes: number): string {
   return bytes >= 1024 * 1024 ? `${(bytes / 1024 / 1024).toFixed(1)} MB` : `${Math.round(bytes / 1024)} KB`;
@@ -77,7 +77,7 @@ export function confirmButton(label: string, run: () => void): HTMLElement {
 
 /** `owner`: another user's cards (administrators). */
 /** A visitor's memory cards: those kept in this browser. */
-async function renderBrowserCards(shell: Shell, platform: Console) {
+async function renderBrowserCards(shell: Shell, platform: DiscConsole) {
   const status = h("p.error", { hidden: true, role: "alert" });
   const fail = (e: unknown) => {
     status.textContent = e instanceof Error ? e.message : String(e);
@@ -103,7 +103,7 @@ async function renderBrowserCards(shell: Shell, platform: Console) {
   );
 }
 
-export async function renderCards(shell: Shell, platform: Console, owner?: number) {
+export async function renderCards(shell: Shell, platform: DiscConsole, owner?: number) {
   const me = shell.me();
   if (!me) return renderBrowserCards(shell, platform);
   const user = owner !== undefined && owner !== me?.id ? owner : undefined;

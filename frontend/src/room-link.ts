@@ -8,6 +8,7 @@
 // as datagrams, over a WebTransport session next to the WebSocket: they
 // come sooner when packets are lost (see the server's webtransport.rs).
 
+import type { DiscConsole } from "./api";
 import { record, recordRoom, TOLD } from "./diagnostics";
 import { type PeerStatus, Peers } from "./peers";
 import { type ChatLine, type CodeSet, type Ports, type RoomSnapshot, type SplitView, sharedNow } from "./protocol";
@@ -35,7 +36,7 @@ export interface RoomGame {
 /** A local disc, as a room describes it to its members (the server keeps
  * these fields only). */
 export interface LocalIdentity {
-  console: "ps1" | "ps2";
+  console: DiscConsole;
   title: string | null;
   serial: string | null;
   size: number;

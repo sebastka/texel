@@ -5,7 +5,7 @@
 // memory cards kept in this browser with import and export. Discs and BIOS
 // files never leave the computer (see local-store.ts).
 
-import { api, type Bios, type CardSave, type Console } from "./api";
+import { api, type Bios, type CardSave, type DiscConsole } from "./api";
 import { confirmButton, savesList, size } from "./cards";
 import { h } from "./dom";
 import { assemble, chooseFiles, describe, type DiscFiles, openArchive } from "./local-disc";
@@ -16,17 +16,17 @@ import { biosName } from "./meta";
 /** What these need from main.ts. */
 export interface LocalShell {
   /** The library's BIOSes (signed-in users), by console. */
-  libraryBios: (c: Console) => Bios[];
+  libraryBios: (c: DiscConsole) => Bios[];
   /** Plays a disc, its files open. */
   play: (disc: LocalDisc, files: DiscFiles) => void;
 }
 
 /** A card image's size: the PlayStation's, the PS2's (with its ECC). */
-export const CARD_SIZE: Record<Console, number> = { ps1: 128 * 1024, ps2: 8_650_752 };
+export const CARD_SIZE: Record<DiscConsole, number> = { ps1: 128 * 1024, ps2: 8_650_752 };
 /** A BIOS image's size. */
-const BIOS_SIZE: Record<Console, number> = { ps1: 512 * 1024, ps2: 4 * 1024 * 1024 };
-const CARD_EXT: Record<Console, string> = { ps1: ".mcd", ps2: ".ps2" };
-const CONSOLE_NAME: Record<Console, string> = { ps1: "PlayStation", ps2: "PlayStation 2" };
+const BIOS_SIZE: Record<DiscConsole, number> = { ps1: 512 * 1024, ps2: 4 * 1024 * 1024 };
+const CARD_EXT: Record<DiscConsole, string> = { ps1: ".mcd", ps2: ".ps2" };
+const CONSOLE_NAME: Record<DiscConsole, string> = { ps1: "PlayStation", ps2: "PlayStation 2" };
 
 /** A BIOS choice, as kept: `server:<id>` (the server's, open-source or the
  * library's) or `local:<hash>` (the player's own file). */
@@ -43,11 +43,11 @@ export function openBioses(): Promise<Bios[]> {
   return openBios;
 }
 
-const DEFAULT_KEY = (c: Console) => `texel.localBios.${c}`;
+const DEFAULT_KEY = (c: DiscConsole) => `texel.localBios.${c}`;
 
 /** The BIOS choices for a console: the server's (open-source, and the
  * library's for users), then the player's own. */
-export async function biosChoices(shell: Pick<LocalShell, "libraryBios">, c: Console): Promise<{ value: BiosChoice; label: string }[]> {
+export async function biosChoices(shell: Pick<LocalShell, "libraryBios">, c: DiscConsole): Promise<{ value: BiosChoice; label: string }[]> {
   const open = (await openBioses()).filter((b) => b.console === c);
   const library = shell.libraryBios(c).filter((b) => !open.some((o) => o.id === b.id));
   const own = (await store.all("bioses").catch(() => [])).filter((b) => b.console === c);
@@ -71,7 +71,7 @@ export async function biosFor(shell: Pick<LocalShell, "libraryBios">, disc: Loca
   return [disc.bios, fallback].find((c) => c && choices.includes(c)) ?? choices[0] ?? null;
 }
 
-function rememberBios(c: Console, choice: BiosChoice) {
+function rememberBios(c: DiscConsole, choice: BiosChoice) {
   try {
     localStorage.setItem(DEFAULT_KEY(c), choice);
   } catch {
@@ -87,7 +87,7 @@ export function cardsOf(disc: LocalDisc, cards: LocalCard[]): [string | null, st
 
 /** A local disc's cover (its serial's, from the server), hidden when
  * there is none. */
-export function coverImage(platform: Console, serial: string): HTMLElement {
+export function coverImage(platform: DiscConsole, serial: string): HTMLElement {
   const img = h("img.local-cover", { src: api.catalogImage(platform, serial), alt: "", loading: "lazy" }) as HTMLImageElement;
   // (No picture: a 204, an error for an <img> too.)
   img.onerror = () => img.remove();
@@ -139,10 +139,10 @@ function chooseOne(accept: string): Promise<File | null> {
 }
 
 /** Adds a BIOS file of the player's own (its console from its size). */
-export async function addBios(expect?: Console): Promise<store.LocalBios | null> {
+export async function addBios(expect?: DiscConsole): Promise<store.LocalBios | null> {
   const file = await chooseOne(".bin,.rom,.bios,*");
   if (!file) return null;
-  const console = (Object.keys(BIOS_SIZE) as Console[]).find((c) => BIOS_SIZE[c] === file.size);
+  const console = (Object.keys(BIOS_SIZE) as DiscConsole[]).find((c) => BIOS_SIZE[c] === file.size);
   if (!console || (expect && console !== expect)) {
     throw new Error(
       `${file.name} is not a ${expect ? CONSOLE_NAME[expect] : "PlayStation or PlayStation 2"} BIOS: ` +
@@ -157,7 +157,7 @@ export async function addBios(expect?: Console): Promise<store.LocalBios | null>
 }
 
 /** A fresh memory card kept in the browser. */
-export async function newCard(c: Console, name?: string): Promise<LocalCard> {
+export async function newCard(c: DiscConsole, name?: string): Promise<LocalCard> {
   const count = (await store.all("cards")).filter((x) => x.console === c).length;
   const card: LocalCard = { id: crypto.randomUUID(), name: name ?? `Memory card ${count + 1}`, console: c, bytes: null, updatedAt: Date.now() };
   await store.put("cards", card);
@@ -210,7 +210,7 @@ async function keepDisc(disc: LocalDisc) {
 }
 
 /** The discs chosen in this browser for a console, last played first. */
-export async function localDiscs(c: Console): Promise<LocalDisc[]> {
+export async function localDiscs(c: DiscConsole): Promise<LocalDisc[]> {
   return (await store.all("discs").catch(() => [] as LocalDisc[]))
     .filter((d) => d.console === c)
     .sort((a, b) => (b.playedAt ?? b.addedAt) - (a.playedAt ?? a.addedAt));
@@ -277,7 +277,7 @@ export async function forgetDisc(d: LocalDisc) {
 /** The BIOS page's part: the BIOS files of the player's own kept in this
  * browser, with "Add a BIOS file…"; and with `showOpen` the server's
  * open-source BIOSes (visitors', who see no library). */
-export function localBiosSection(c: Console, fail: (e: unknown) => void, changed: () => void = () => undefined, showOpen = true) {
+export function localBiosSection(c: DiscConsole, fail: (e: unknown) => void, changed: () => void = () => undefined, showOpen = true) {
   const list = h("div.local-list");
   const refresh = async (): Promise<void> => {
     const own = (await store.all("bioses")).filter((b) => b.console === c);
@@ -331,7 +331,7 @@ export function localBiosSection(c: Console, fail: (e: unknown) => void, changed
  * saves (copied, moved, deleted), new ones, import and export; `extra`,
  * actions of a card's row (a user's "Copy to my account"). */
 export function localCardsSection(
-  c: Console,
+  c: DiscConsole,
   fail: (e: unknown) => void,
   changed: () => void = () => undefined,
   extra: (k: LocalCard) => Node | null = () => null,

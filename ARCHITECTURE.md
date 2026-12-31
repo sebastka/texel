@@ -97,7 +97,7 @@ The emulators run entirely in the browser, or in the desktop app: the server ser
 
 ## The web app
 
-`frontend` is a single-page app without a framework (`dom.ts`'s small `h()`): the library (`main.ts`), the BIOS page, memory cards (`cards.ts`), accounts and administration, rooms (`room.ts`, `netplay.ts`), and the player (`player.ts`).
+`frontend` is a single-page app without a framework (`dom.ts`'s small `h()`): the library (`main.ts`), the BIOS page, memory cards (`cards.ts`), accounts and administration, rooms (`room.ts`, `netplay.ts`), and the player (`player.ts`). What playing a console needs (its sound's rate, sticks, WebGPU) is in one table (`consoles.ts`); what the worker asks of its emulator, with what only some have (discs, memory cards, sticks) optional, in `machine.ts` (D304).
 
 The player runs a console in workers:
 

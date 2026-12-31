@@ -1,7 +1,8 @@
 // The player: owns the emulator worker, the canvas, audio and input.
 
-import { api, type Console, type GameDetail } from "./api";
+import { api, type Console, type DiscConsole, type GameDetail } from "./api";
 import { createRing } from "./audio";
+import { TRAITS } from "./consoles";
 import workletUrl from "./audio-worklet.ts?worker&url";
 import { record, recordGame, recordGameEnd, recordLog, recordNet, recordStats } from "./diagnostics";
 import type { DiscKept } from "./disc-reader";
@@ -13,7 +14,7 @@ import { Mouse } from "./mouse";
 import type { CodeSet, FromWorker, LocalStart, NetStatus, Ports, RoomSnapshot, Slots, SplitView, StartMessage, ToWorker } from "./protocol";
 import { keepScreenOn } from "./wake";
 
-interface Callbacks {
+export interface Callbacks {
   onStatus: (s: string) => void;
   /** A save state slot was written. */
   onStateSaved?: (slot: number) => void;
@@ -198,31 +199,18 @@ export class Player {
     this.worker.postMessage(msg, transfer);
   }
 
-  /** Starts a game with the user's memory `cards`; with `room`, as that
-   * netplay room's game (a guest then gets the host's cards). */
-  async start(biosId: string, game: GameDetail, cards: Slots, room: RoomSnapshot | null = null, codes: CodeSet | null = null) {
-    await this.launch({
-      console: "ps1",
-      biosId,
-      gameId: game.id,
-      cards,
-      cue: game.cue,
-      files: game.files,
-      sbi: game.sbi,
-      room,
-      codes,
-    }, false, game.title);
-  }
-
-  /** The cheat and patch codes enabled from now on. */
-  setCodes(set: CodeSet | null) {
-    this.send({ type: "codes", set: set ?? { codes: [], overclock: 100, ramMiB: 2, wide: false, noGteWidescreen: false } });
-  }
-
-  /** A console: its BIOS, to its menu, or for the PS2 with a game's disc
-   * (booted directly); with the user's memory `cards`, in `room` (a PS2
-   * game). */
-  async startConsole(platform: Console, biosId: string, cards: Slots, game?: GameDetail, room: RoomSnapshot | null = null) {
+  /** Starts a game (its console's `biosId`, if it has any), or without
+   * one, a console to its BIOS's menu. With the user's memory `cards`; with
+   * `room`, as that netplay room's game (a guest then gets the host's
+   * cards). */
+  async start(
+    platform: Console,
+    biosId: string,
+    game: GameDetail | null,
+    cards: Slots,
+    room: RoomSnapshot | null = null,
+    codes: CodeSet | null = null,
+  ) {
     await this.launch(
       {
         console: platform,
@@ -231,13 +219,18 @@ export class Player {
         cards,
         cue: game?.cue ?? null,
         files: game?.files ?? [],
-        sbi: false,
+        sbi: game?.sbi ?? false,
         room,
-        codes: null,
+        codes,
       },
       platform === "ps2" && !!game && isSingStar(game),
       game?.title ?? null,
     );
+  }
+
+  /** The cheat and patch codes enabled from now on. */
+  setCodes(set: CodeSet | null) {
+    this.send({ type: "codes", set: set ?? { codes: [], overclock: 100, ramMiB: 2, wide: false, noGteWidescreen: false } });
   }
 
   /** A disc from the player's computer (`disc`), with the BIOS `biosId`
@@ -246,7 +239,7 @@ export class Player {
    * a user's on the server (`saves`: the disc's save id, see api.lastUsed,
    * and the cards' ids). */
   async startLocal(
-    platform: Console,
+    platform: DiscConsole,
     biosId: string,
     disc: DiscFiles,
     local: Omit<LocalStart, "files" | "archive" | "sbi">,
@@ -310,8 +303,7 @@ export class Player {
     if (crossOriginIsolated) {
       try {
         ring = createRing();
-        // The PlayStation's SPU makes 44.1 kHz, the PS2's SPU2 48 kHz.
-        this.audio = new AudioContext({ sampleRate: what.console === "ps2" ? 48_000 : 44_100, latencyHint: "interactive" });
+        this.audio = new AudioContext({ sampleRate: TRAITS[what.console].soundRate, latencyHint: "interactive" });
         await this.audio.audioWorklet.addModule(workletUrl);
         const node = new AudioWorkletNode(this.audio, "ring-player", {
           outputChannelCount: [2],

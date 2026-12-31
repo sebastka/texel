@@ -5,10 +5,11 @@ import { applyTheme, cachedTheme, modeToggle, themeOf } from "./theme";
 import { renderAccount, renderLink, renderRegister, renderSignIn } from "./account";
 import { accountMenu } from "./account-menu";
 import { parseAdminTab, renderAdmin } from "./admin";
-import { api, gameRegion, image, type Bios, type CartridgeCounts, type CartridgeKind, type Cartridges, type CartridgeTitle, type Console, type Firmware, type Game, type GameDetail, type GameListItem, type Platform, type SaveState, type User } from "./api";
+import { api, gameRegion, image, type Bios, type CartridgeCounts, type CartridgeKind, type Cartridges, type CartridgeTitle, type Console, type DiscConsole, type Firmware, type Game, type GameDetail, type GameListItem, type Platform, type SaveState, type User } from "./api";
 import { BIOS_PAGES } from "./bios-pages";
 import { renderCards } from "./cards";
-import { PLATFORMS, brandMenu, brandOf, isCartridges, isConsole, isPlatform, platformName, type Brand } from "./platforms";
+import { TRAITS } from "./consoles";
+import { PLATFORMS, brandMenu, brandOf, isCartridges, isDiscConsole, isPlatform, platformName, type Brand } from "./platforms";
 import { codesPanel } from "./codes";
 import type { CodeSet } from "./protocol";
 import {
@@ -43,7 +44,7 @@ import { showBuild } from "./build";
 import { h, type Child } from "./dom";
 import { playersPanel } from "./gamepad-ui";
 import { hasMouse, SPEEDS } from "./mouse";
-import { Player, chosenMicrophones, isSingStar, microphoneDevices, type MicrophoneChoice } from "./player";
+import { type Callbacks, Player, chosenMicrophones, isSingStar, microphoneDevices, type MicrophoneChoice } from "./player";
 import type { NetStatus, Slots } from "./protocol";
 import { cardSlots, parseSlots, slotsParam } from "./card-slots";
 import { reportChip } from "./diagnostics";
@@ -315,7 +316,7 @@ function external(href: string, text: string) {
 }
 
 /** The console last shown among those emulated, for the memory cards. */
-let shownConsole: Console = "ps1";
+let shownConsole: DiscConsole = "ps1";
 /** The console tab last shown, for the header's links; and in each brand. */
 let shownPlatform: Platform = "ps1";
 const lastOf: Record<Brand, Platform> = { sony: "ps1", nintendo: "nes", sega: "megadrive" };
@@ -324,7 +325,7 @@ const PLATFORM_KEY = "texel.platform";
 function show(p: Platform) {
   shownPlatform = p;
   lastOf[brandOf(p)] = p;
-  if (isConsole(p)) shownConsole = p;
+  if (isDiscConsole(p)) shownConsole = p;
   try {
     localStorage.setItem(PLATFORM_KEY, p);
   } catch {
@@ -354,11 +355,11 @@ const KINDS: { kind: CartridgeKind; name: string; title: string }[] = [
 const kindHash = (p: Platform, k: CartridgeKind) => `#/games/${p}${k === "release" ? "" : `/${k}`}`;
 const gamesHash = () => (yarozeShown ? "#/games/yaroze" : isCartridges(shownPlatform) ? kindHash(shownPlatform, kindShown) : `#/games/${shownPlatform}`);
 
-const parseConsole = (s: string | undefined): Console => (isPlatform(s) && isConsole(s) ? s : shownConsole);
-/** Visitors have their own discs only: of the consoles emulated. */
+const parseConsole = (s: string | undefined): DiscConsole => (isPlatform(s) && isDiscConsole(s) ? s : shownConsole);
+/** Visitors have their own discs only. */
 const parsePlatform = (s: string | undefined): Platform => {
   const p = isPlatform(s) ? s : shownPlatform;
-  return me ? p : isConsole(p) ? p : shownConsole;
+  return me ? p : isDiscConsole(p) ? p : shownConsole;
 };
 
 export type Page = "games" | "bios" | "cards" | "join" | "admin" | "account";
@@ -448,7 +449,7 @@ export interface Shell {
   stopPlayer: () => void;
   /** One tab per console, under a page's title. */
   /** `suffix`: after the console in the tabs' links (another user's cards: `/<id>`). */
-  consoleTabs: (page: "cards", active: Console, count: (c: Console) => number, suffix?: string) => HTMLElement;
+  consoleTabs: (page: "cards", active: DiscConsole, count: (c: DiscConsole) => number, suffix?: string) => HTMLElement;
 }
 
 const shell: Shell = {
@@ -470,14 +471,14 @@ const shell: Shell = {
   },
   games: () => games,
   stopPlayer,
-  consoleTabs: (page, active, count, suffix) => consoleTabs(page, active, (p) => (isConsole(p) ? count(p) : null), suffix),
+  consoleTabs: (page, active, count, suffix) => consoleTabs(page, active, (p) => (isDiscConsole(p) ? count(p) : null), suffix),
 };
 
 /** One tab per console of the same brand, under a page's title:
  * `#/games/ps2`, `#/bios/ps1`... Where only consoles that play have
  * something (memory cards, a visitor's own discs): those. */
 function consoleTabs(page: "games" | "bios" | "cards", active: Platform, count: ((p: Platform) => number | null) | null, suffix = "") {
-  const shown = PLATFORMS.filter((p) => p.brand === brandOf(active) && ((me && page !== "cards") || isConsole(p.id)));
+  const shown = PLATFORMS.filter((p) => p.brand === brandOf(active) && ((me && page !== "cards") || isDiscConsole(p.id)));
   return h(
     "nav.subtabs",
     { "aria-label": "Console" },
@@ -714,7 +715,7 @@ function defaultBios(game?: Game): Bios | undefined {
 
 /** A disc from this computer, listed with the library's games. */
 interface LocalItem extends GameListItem {
-  console: Console;
+  console: DiscConsole;
   local: LocalDisc;
 }
 const isLocal = (g: Game): g is LocalItem => "local" in g;
@@ -722,7 +723,7 @@ const isLocal = (g: Game): g is LocalItem => "local" in g;
 type CatalogDetails = Awaited<ReturnType<typeof api.catalogDetails>>;
 /** What the catalog says of a serial (name, tags, details), once a page load. */
 const catalogCache = new Map<string, Promise<CatalogDetails | null>>();
-function catalogOf(c: Console, serial: string): Promise<CatalogDetails | null> {
+function catalogOf(c: DiscConsole, serial: string): Promise<CatalogDetails | null> {
   const key = `${c}/${serial}`;
   let found = catalogCache.get(key);
   if (!found) {
@@ -878,7 +879,7 @@ function renderGames(platform: Platform = parsePlatform(undefined), kind: Cartri
   const all = () => [...locals, ...listed];
   const addError = h("p.error", { hidden: true, role: "alert" });
   const add =
-    isConsole(platform) && (me || visitorsAllowed)
+    isDiscConsole(platform) && (me || visitorsAllowed)
       ? addDiscButton({ play: (disc, files) => playLocal(disc, files) }, (e) => {
           addError.textContent = e instanceof Error ? e.message : String(e);
           addError.hidden = false;
@@ -950,7 +951,7 @@ function renderGames(platform: Platform = parsePlatform(undefined), kind: Cartri
     const total = all().length;
     count.textContent = `${shown.length} of ${total} game${total === 1 ? "" : "s"}`;
     if (!shown.length) {
-      const none = !isConsole(platform)
+      const none = !isDiscConsole(platform)
         ? `No games in the library's ${platform}/games/ directory.`
         : me
         ? `No games in the library's ${platform}/games/ directory, nor from this computer.`
@@ -1049,7 +1050,7 @@ function renderGames(platform: Platform = parsePlatform(undefined), kind: Cartri
     tbody,
   );
   fill();
-  if (isConsole(platform)) void localDiscs(platform).then(async (discs) => {
+  if (isDiscConsole(platform)) void localDiscs(platform).then(async (discs) => {
     if (!discs.length) return;
     locals = discs.map((d) => localItem(d, null));
     fill();
@@ -1073,7 +1074,7 @@ function renderGames(platform: Platform = parsePlatform(undefined), kind: Cartri
       filterBar,
       platform === "ps2"
         ? h("p.muted.small.console-note", {}, "The PlayStation 2 emulator is in progress: many games do not get far yet.")
-        : !isConsole(platform)
+        : !isDiscConsole(platform)
           ? h("p.muted.small.console-note", {}, `Listed only: Texel does not emulate the ${platformName(platform)} yet.`)
           : null,
       table,
@@ -1257,7 +1258,7 @@ async function renderGame(id: string) {
   const sources = [
     d?.wikipediaUrl ? external(d.wikipediaUrl, "Wikipedia") : null,
     d?.igdbUrl ? external(d.igdbUrl, "IGDB") : null,
-    byHobbyist || cartridge ? null : external(`http://redump.org/discs/quicksearch/${encodeURIComponent((isConsole(g.console) && g.serial) || g.title)}/`, "Redump"),
+    byHobbyist || cartridge ? null : external(`http://redump.org/discs/quicksearch/${encodeURIComponent((isDiscConsole(g.console) && g.serial) || g.title)}/`, "Redump"),
     // From the game's YAML file.
     ...Object.entries(g.links).map(([name, url]) => external(url, name)),
   ].filter((x): x is HTMLAnchorElement => x !== null);
@@ -1329,7 +1330,7 @@ async function renderGame(id: string) {
               : null,
           ),
           fact("Serial", g.serial),
-          fact(isConsole(g.console) ? "Volume" : "Name on the disc", g.volumeId),
+          fact(isDiscConsole(g.console) ? "Volume" : "Name on the disc", g.volumeId),
           fact("Versions", g.versions.length > 1 ? versionsList(g) : null),
           fact(cartridge ? "No-Intro name" : "Redump name", g.name),
           fact("Image", `${g.files.length} file${g.files.length > 1 ? "s" : ""}, ${formatSize(size)} · ${g.path}`),
@@ -1395,7 +1396,7 @@ async function renderLocalGame(hash: string) {
   const sources = [
     det?.wikipediaUrl ? external(det.wikipediaUrl, "Wikipedia") : null,
     det?.igdbUrl ? external(det.igdbUrl, "IGDB") : null,
-    external(`http://redump.org/discs/quicksearch/${encodeURIComponent((isConsole(g.console) && g.serial) || g.title)}/`, "Redump"),
+    external(`http://redump.org/discs/quicksearch/${encodeURIComponent((isDiscConsole(g.console) && g.serial) || g.title)}/`, "Redump"),
   ].filter((x): x is HTMLAnchorElement => x !== null);
   const description = det?.summary
     ? h(
@@ -1547,10 +1548,10 @@ async function browserStates(d: LocalDisc, saveId: string, fail: (e: unknown) =>
   return line;
 }
 
-/** Of a console Texel emulates. */
-const isPlayable = (g: GameDetail): g is GameDetail & { console: Console } => isConsole(g.console);
+/** A disc of a console Texel emulates. */
+const isPlayable = (g: GameDetail): g is GameDetail & { console: DiscConsole } => isDiscConsole(g.console);
 
-function playSection(g: GameDetail & { console: Console }) {
+function playSection(g: GameDetail & { console: DiscConsole }) {
   const list = biosesFor(g);
   const preferred = preferredBios(list);
   // The game's own BIOS (last started with, or its save states'), else the usual choice.
@@ -1737,10 +1738,10 @@ function renderBios(platform: Platform = parsePlatform(undefined)) {
   const page = BIOS_PAGES[platform];
   const list = biosesOf(platform);
   // (The BIOS a game starts with.)
-  const preferred = isConsole(platform) ? preferredBios(list) : new Map<Bios["region"], Bios>();
+  const preferred = isDiscConsole(platform) ? preferredBios(list) : new Map<Bios["region"], Bios>();
   const kinds = ["Console", "PSP", "OpenBIOS", "OpenPS2BIOS", "Other"] as const;
   const kindTitles: Record<(typeof kinds)[number], string> = {
-    Console: isConsole(platform) ? "Console BIOSes, dumped from Sony hardware" : platform === "snes" ? "Chips and other hardware" : "Console BIOSes",
+    Console: isDiscConsole(platform) ? "Console BIOSes, dumped from Sony hardware" : platform === "snes" ? "Chips and other hardware" : "Console BIOSes",
     PSP: "PSP",
     OpenBIOS: "OpenBIOS",
     OpenPS2BIOS: "OpenPS2BIOS",
@@ -1764,7 +1765,7 @@ function renderBios(platform: Platform = parsePlatform(undefined)) {
     const isPreferred = preferred.get(b.region)?.id === b.id;
     const n = biosGames(b, games);
     // The version has its own column.
-    const known = isConsole(platform) ? retail.join(", ") : (b.model ?? "").replace(/ \([A-Z]+ Revision [^)]*\)$/, "");
+    const known = isDiscConsole(platform) ? retail.join(", ") : (b.model ?? "").replace(/ \([A-Z]+ Revision [^)]*\)$/, "");
     const file = isCartridges(platform) ? cartridgeBiosName(b) : biosFileName(b.file);
     const name = b.variant ?? (isCartridges(platform) ? file : known || file);
     const defaultBadge = isPreferred
@@ -1862,14 +1863,14 @@ function renderBios(platform: Platform = parsePlatform(undefined)) {
           )
         : null,
       platform === "ps2" && firmwareList.length ? firmwareTable(firmwareList) : null,
-      ...(isConsole(platform) && (me || visitorsAllowed) ? localBios(platform) : []),
+      ...(isDiscConsole(platform) && (me || visitorsAllowed) ? localBios(platform) : []),
     ),
   );
 }
 
 /** The BIOS page's files from this computer (and, for visitors, the
  * server's open-source BIOSes, which are theirs too). */
-function localBios(platform: Console): Node[] {
+function localBios(platform: DiscConsole): Node[] {
   const error = h("p.error", { hidden: true, role: "alert" });
   const section = localBiosSection(
     platform,
@@ -2060,11 +2061,12 @@ function fastToggle() {
   return button;
 }
 
-/** The controls of a player's page: their drawing, the mouse's toggle for
- * its bar and how fast it goes, the Analog button; `analog`: whether the
- * game has the sticks (a PlayStation 2 game nearly always does). */
+/** The controls of a player's page: their drawing, and for its bar, on a
+ * console whose controller has sticks, the Analog button and the mouse's
+ * toggle (with how fast it goes). */
 function playerControls(platform: Console) {
-  const { view, show } = controlsView(platform === "ps2");
+  const { sticks } = TRAITS[platform];
+  const { view, show } = controlsView(sticks === "always");
   const analog = h(
     "button.ghost.toggle",
     {
@@ -2109,8 +2111,7 @@ function playerControls(platform: Console) {
     show({ mouse: on });
   };
   return {
-    analog,
-    mouse,
+    buttons: [...(sticks === "button" ? [analog] : []), ...(sticks === "none" ? [] : [mouse])],
     drawing: h("div", {}, view, speedRow),
     /** Once the player is there. */
     showMouse,
@@ -2239,6 +2240,149 @@ function showStatus(status: HTMLElement, text: string, error = text.startsWith("
   status.classList.toggle("error", error);
 }
 
+/** What a player's page has of its own (see `playerPage`). */
+interface PageParts {
+  platform: Console;
+  /** The header's tab, and what plays, named beside it. */
+  tab: Page | null;
+  now: HTMLElement;
+  /** A room's guest: the host runs the game. */
+  guest: boolean;
+  quit: HTMLElement | null;
+  /** The bar's buttons: before the common ones, after them, and those of
+   * the picture. */
+  first?: Node[];
+  actions?: Node[];
+  picture?: Node[];
+  /** Panels the bar opens, over the screen. */
+  panels?: Node[];
+  /** Under the controls' drawing. */
+  notes: (Node | string)[];
+  /** Sections under the controls. */
+  below?: Node[];
+  on?: Partial<Callbacks>;
+}
+
+/** A player's page, whatever plays: the screen under a bar with what every
+ * console has, the room's chat beside it, the controls below; and its
+ * player, not started yet. */
+function playerPage(parts: PageParts) {
+  const { platform, guest } = parts;
+  const traits = TRAITS[platform];
+  const status = h("span.status", {}, "Starting…");
+  const screen = h("div.screen");
+  const pause = h("button.ghost", { onclick: () => player?.togglePause() }, "Pause");
+  const full = h("button.ghost", { onclick: () => void screen.requestFullscreen() }, "Fullscreen");
+  const fast = fastToggle();
+  fast.hidden = guest;
+  const webgpu = traits.webgpu ? webgpuToggle(platform) : null;
+  const controls = playerControls(platform);
+  const players = playersPanel(() => player, traits.sticks === "button");
+  // In a room: its chat beside the screen, and what would break the
+  // members' sync locked.
+  const side = h("aside.room-side", { hidden: true, "aria-label": "Room chat" }, h("h2", {}, "Chat"));
+  let pageLock: (inRoom: boolean, locked: boolean) => void = () => undefined;
+  const lock = () => {
+    const inRoom = !!room && room.state !== "ended";
+    if (inRoom !== !side.hidden) {
+      side.hidden = !inRoom;
+      bar.dock(inRoom ? side : null);
+    }
+    if (inRoom && player?.fast) fast.click();
+    fast.disabled = inRoom;
+    pageLock(inRoom, guest || (inRoom && room!.members.size > 1));
+  };
+  app.replaceChildren(
+    header(parts.tab, parts.now),
+    h(
+      "main.player",
+      {},
+      h(
+        "div.player-body",
+        {},
+        h(
+          "div.player-stage",
+          {},
+          // Controls get their own bar, which wraps on narrow screens.
+          h(
+            "div.player-bar",
+            {},
+            status,
+            h(
+              "div.player-buttons",
+              {},
+              ...(parts.first ?? []),
+              players.button,
+              pause,
+              fast,
+              ...(parts.actions ?? []),
+              ...controls.buttons,
+              ...(webgpu ? [webgpu.button] : []),
+              ...(parts.picture ?? []),
+              full,
+              reportChip,
+              ...(parts.quit ? [parts.quit] : []),
+            ),
+          ),
+          players.panel,
+          ...(parts.panels ?? []),
+          screen,
+        ),
+        side,
+        h(
+          "details.controls",
+          { open: true },
+          h("summary", {}, "Controls"),
+          controls.drawing,
+          h("p.controls-notes", {}, ...parts.notes),
+        ),
+        ...(parts.below ?? []),
+      ),
+    ),
+  );
+  const made = new Player(screen, {
+    ...parts.on,
+    onStatus: (s) => showStatus(status, s),
+    onPause: (p) => (pause.textContent = p ? "Resume" : "Pause"),
+    onAnalog: controls.onAnalog,
+    onDrawing: (onGpu, precise) => {
+      webgpu?.drawing(onGpu);
+      parts.on?.onDrawing?.(onGpu, precise);
+    },
+    onNet: (s) => {
+      roomNet = s;
+      if (room && s.state !== "ended") {
+        room.ports = s.ports;
+        room.assigned = s.assigned;
+      }
+      renderBar();
+    },
+    onNetOut: (data, datagram) => {
+      if (!datagram) room?.send(data);
+      else if (typeof data !== "string") room?.sendDatagram(data);
+    },
+  });
+  player = made;
+  controls.showMouse();
+  onRoomChange = lock;
+  lock();
+  return {
+    player: made,
+    screen,
+    fail: (e: unknown) => showStatus(status, String(e), true),
+    lock,
+    /** What else to lock in a room (`inRoom`), or once others are in it, or
+     * for a guest (`locked`); from now on. */
+    onLock: (f: typeof pageLock) => {
+      pageLock = f;
+      lock();
+    },
+  };
+}
+
+/** The keys of save states, for the controls' notes. */
+const stateKeys = () => [h("span.keycap-inline", {}, "F5"), " saves a state to slot 1, ", h("span.keycap-inline", {}, "F9"), " loads it. "];
+
 /** A PlayStation game in the player, with the user's memory `cards` (the
  * game's last ones when not given); `roomGame`: the room's, for a guest
  * (the host's game becomes the room's when it starts one in a room). */
@@ -2253,9 +2397,6 @@ function renderPlayer(id: string, biosId: string, roomGame = false, cards: Slots
   }
   // A guest runs the room's game; a host's game becomes the room's.
   const guest = roomGame && !!room && !room.isHost;
-  const status = h("span.status", {}, "Starting…");
-  const screen = h("div.screen");
-  const pause = h("button.ghost", { onclick: () => player?.togglePause() }, "Pause");
   const smooth = h(
     "button.ghost.toggle",
     {
@@ -2266,8 +2407,6 @@ function renderPlayer(id: string, biosId: string, roomGame = false, cards: Slots
     },
     "",
   );
-  const controls = playerControls("ps1");
-  const players = playersPanel(() => player, true);
   const resolution = h(
     "button.ghost",
     {
@@ -2320,7 +2459,7 @@ function renderPlayer(id: string, biosId: string, roomGame = false, cards: Slots
   let codesWide = false;
   const setWide = (on: boolean) => {
     showToggle(wide, "Widescreen", on);
-    screen.classList.toggle("wide", on || codesWide);
+    page.screen.classList.toggle("wide", on || codesWide);
   };
   // Cheat and patch codes: a section under the controls, when the game has
   // some (the game stays in view while they are chosen).
@@ -2359,7 +2498,7 @@ function renderPlayer(id: string, biosId: string, roomGame = false, cards: Slots
     codesSlot.replaceChildren(codesUi.panel);
     codesButton.hidden = false;
     codesSection.hidden = false;
-    lock();
+    page.lock();
   };
   const showCodes = (set: CodeSet | null) => {
     codesWide = !!set?.wide;
@@ -2367,37 +2506,10 @@ function renderPlayer(id: string, biosId: string, roomGame = false, cards: Slots
     if (set?.noGteWidescreen && player?.widescreen) setWide(player.setWidescreen(false));
     else setWide(player?.widescreen ?? false);
   };
-  const fast = fastToggle();
-  const webgpu = webgpuToggle("ps1");
   const disc = discToggle();
-  fast.hidden = guest;
   // The disc in the drive, which changes with multi-disc games.
   let current = id;
   playing = { game: id, bios: biosId };
-  // In a room, what would break the members' sync is locked: anything once
-  // others are in; changing discs, widescreen and fast-forward as soon as
-  // a room is open.
-  // In a room: its chat beside the screen.
-  const side = h("aside.room-side", { hidden: true, "aria-label": "Room chat" }, h("h2", {}, "Chat"));
-  const lock = () => {
-    const inRoom = !!room && room.state !== "ended";
-    if (inRoom !== !side.hidden) {
-      side.hidden = !inRoom;
-      bar.dock(inRoom ? side : null);
-    }
-    const locked = guest || (inRoom && room!.members.size > 1);
-    reset.disabled = locked;
-    statesButton.disabled = locked;
-    if (inRoom && player?.fast) fast.click();
-    fast.disabled = inRoom;
-    if (inRoom && player?.widescreen) setWide(player.setWidescreen(false));
-    wide.disabled = inRoom;
-    // Codes change the game: the room's are the host's, as it started it.
-    codesUi?.lock(inRoom);
-    if (locked) statesPanel.hidden = true;
-    if (discPicker) discPicker.disabled = inRoom;
-  };
-  const full = h("button.ghost", { onclick: () => void screen.requestFullscreen() }, "Fullscreen");
   // Save states: a panel of slots under the header.
   const { panel: statesPanel, button: statesButton, render: renderStates } = stateControls(
     () => current,
@@ -2428,104 +2540,48 @@ function renderPlayer(id: string, biosId: string, roomGame = false, cards: Slots
   // A guest stays in the room (out of its game); a guest without an
   // account has nowhere else to go.
   const quit = guest && !me ? null : h("a.button.ghost", { href: guest ? `#/games/ps1` : `#/game/${id}` }, "Quit");
-  app.replaceChildren(
-    header(null, now),
-    h(
-      "main.player",
-      {},
-      h(
-        "div.player-body",
-        {},
-        h(
-          "div.player-stage",
-          {},
-          // Controls get their own bar, which wraps on narrow screens.
-          h(
-            "div.player-bar",
-            {},
-            status,
-            h(
-              "div.player-buttons",
-              {},
-              ...(discPicker ? [discPicker] : []),
-              players.button,
-              pause,
-              fast,
-              reset,
-              statesButton,
-              codesButton,
-              controls.analog,
-              controls.mouse,
-              webgpu.button,
-              disc.button,
-              resolution,
-              precise,
-              wide,
-              smooth,
-              full,
-              reportChip,
-              ...(quit ? [quit] : []),
-            ),
-          ),
-          players.panel,
-          statesPanel,
-          screen,
-        ),
-        side,
-        h(
-          "details.controls",
-          { open: true },
-          h("summary", {}, "Controls"),
-          controls.drawing,
-          h(
-            "p.controls-notes",
-            {},
-            h("span.keycap-inline", {}, "F5"),
-            " saves a state to slot 1, ",
-            h("span.keycap-inline", {}, "F9"),
-            " loads it. Gamepads work too, with the standard layout; their Home button is the Analog button.",
-          ),
-        ),
-        codesSection,
-      ),
-    ),
-  );
-  player = new Player(screen, {
-    onStatus: (s) => showStatus(status, s),
-    onPause: (p) => (pause.textContent = p ? "Resume" : "Pause"),
-    onStateSaved: () => {
-      if (!statesPanel.hidden) void renderStates();
-    },
-    onDrawing: (onGpu, shown) => {
-      webgpu.drawing(onGpu);
-      precise.disabled = !shown;
-      precise.title = shown ? preciseTitle : `${preciseTitle} Not available here: it needs WebGPU, or a spare processor core for drawing.`;
-    },
-    onDiscKept: disc.kept,
-    onCodesRefused: (refused) => codesUi?.refused(refused),
-    onAnalog: controls.onAnalog,
-    onNet: (s) => {
-      roomNet = s;
-      if (room && s.state !== "ended") {
-        room.ports = s.ports;
-        room.assigned = s.assigned;
-      }
-      renderBar();
-    },
-    onNetOut: (data, datagram) => {
-      if (!datagram) room?.send(data);
-      else if (typeof data !== "string") room?.sendDatagram(data);
+  const page = playerPage({
+    platform: "ps1",
+    tab: null,
+    now,
+    guest,
+    quit,
+    first: discPicker ? [discPicker] : [],
+    actions: [reset, statesButton, codesButton],
+    picture: [disc.button, resolution, precise, wide, smooth],
+    panels: [statesPanel],
+    notes: [...stateKeys(), "Gamepads work too, with the standard layout; their Home button is the Analog button."],
+    below: [codesSection],
+    on: {
+      onStateSaved: () => {
+        if (!statesPanel.hidden) void renderStates();
+      },
+      onDrawing: (_, shown) => {
+        precise.disabled = !shown;
+        precise.title = shown ? preciseTitle : `${preciseTitle} Not available here: it needs WebGPU, or a spare processor core for drawing.`;
+      },
+      onDiscKept: disc.kept,
+      onCodesRefused: (refused) => codesUi?.refused(refused),
     },
   });
-  controls.showMouse();
-  onRoomChange = lock;
-  lock();
-  setSmooth(player.smooth);
-  setResolution(player.scale);
-  showToggle(precise, "Precise", player.precise);
+  // In a room, what would break the members' sync is locked: anything once
+  // others are in; changing discs and widescreen as soon as a room is open.
+  page.onLock((inRoom, locked) => {
+    reset.disabled = locked;
+    statesButton.disabled = locked;
+    if (inRoom && player?.widescreen) setWide(player.setWidescreen(false));
+    wide.disabled = inRoom;
+    // Codes change the game: the room's are the host's, as it started it.
+    codesUi?.lock(inRoom);
+    if (locked) statesPanel.hidden = true;
+    if (discPicker) discPicker.disabled = inRoom;
+  });
+  const started = page.player;
+  setSmooth(started.smooth);
+  setResolution(started.scale);
+  showToggle(precise, "Precise", started.precise);
   // In a room, everyone plays the game as it is.
-  setWide(room ? player.setWidescreen(false) : player.widescreen);
-  const started = player;
+  setWide(room ? started.setWidescreen(false) : started.widescreen);
   void api.game(id).then(
     async (g) => {
       // A guest without an account has no library to name the game from.
@@ -2539,19 +2595,19 @@ function renderPlayer(id: string, biosId: string, roomGame = false, cards: Slots
         // The host's codes, as everyone's; its cards come with its state.
         const set = room.game?.codes ?? null;
         showCodes(set);
-        return started.start(biosId, g, [null, null], room.snapshot(), set);
+        return started.start("ps1", biosId, g, [null, null], room.snapshot(), set);
       }
       // The game's codes: none enabled when it starts.
       await loadCodes(id);
       if (player !== started) return;
-      const done = started.start(biosId, g, cards ?? g.lastCards);
+      const done = started.start("ps1", biosId, g, cards ?? g.lastCards);
       // A host's game is the room's: everyone follows (see the room's
       // `game` event), with the codes it enables meanwhile (before others
       // are in: then they are locked).
       if (room?.isHost && room.state === "open") room.load({ game: id, bios: biosId, codes: null });
       return done;
     },
-    (e: unknown) => showStatus(status, String(e), true),
+    page.fail,
   );
 }
 
@@ -2563,21 +2619,12 @@ function renderConsole(biosId: string, game?: Game, cards: Slots | null = null, 
   stopPlayer();
   const bios = [...biosList, ...ps2BiosList].find((b) => b.id === biosId);
   const played = game?.console ?? bios?.console ?? "ps2";
-  const platform: Console = isConsole(played) ? played : "ps2";
+  const platform: DiscConsole = isDiscConsole(played) ? played : "ps2";
   show(platform);
   const consoleName = platform === "ps1" ? "PlayStation" : "PlayStation 2";
   document.title = `${game ? shownTitle(game.title) : consoleName} · Texel`;
   const guest = roomGame && !!room && !room.isHost;
-  const status = h("span.status", {}, "Starting…");
-  const screen = h("div.screen");
-  const pause = h("button.ghost", { onclick: () => player?.togglePause() }, "Pause");
-  const full = h("button.ghost", { onclick: () => void screen.requestFullscreen() }, "Fullscreen");
-  const fast = fastToggle();
-  const webgpu = webgpuToggle(platform);
   const disc = game ? discToggle() : null;
-  fast.hidden = guest;
-  const controls = playerControls(platform);
-  const players = playersPanel(() => player, platform === "ps1");
   // Save states, for games (they are kept per disc).
   const states = game ? stateControls(() => game.id, () => biosId, ps2BiosList, guest) : null;
   // SingStar: its microphones, one a player.
@@ -2585,122 +2632,52 @@ function renderConsole(biosId: string, game?: Game, cards: Slots | null = null, 
   // A game is what a room can play: opening one while it runs makes it
   // the room's.
   playing = game ? { game: game.id, bios: biosId } : null;
-  // In a room: its chat beside the screen, and what would break the
-  // members' sync locked.
-  const side = h("aside.room-side", { hidden: true, "aria-label": "Room chat" }, h("h2", {}, "Chat"));
-  const lock = () => {
-    const inRoom = !!room && room.state !== "ended";
-    if (inRoom !== !side.hidden) {
-      side.hidden = !inRoom;
-      bar.dock(inRoom ? side : null);
-    }
-    const locked = guest || (inRoom && room!.members.size > 1);
-    if (states) {
-      states.button.disabled = locked;
-      if (locked) states.panel.hidden = true;
-    }
-    if (inRoom && player?.fast) fast.click();
-    fast.disabled = inRoom;
-  };
   // A guest stays in the room (out of its game); a guest without an
   // account has nowhere else to go.
   const quit =
     guest && !me ? null : h("a.button.ghost", { href: guest ? `#/games/${platform}` : game ? `#/game/${game.id}` : `#/bios/${platform}` }, "Quit");
-  app.replaceChildren(
-    header(null, h("span.now", {}, game ? shownTitle(game.title) : bios ? biosName(bios) : consoleName)),
-    h(
-      "main.player",
-      {},
-      h(
-        "div.player-body",
-        {},
-        h(
-          "div.player-stage",
-          {},
-          h(
-            "div.player-bar",
-            {},
-            status,
-            h(
-              "div.player-buttons",
-              {},
-              players.button,
-              pause,
-              fast,
-              ...(states ? [states.button] : []),
-              ...(mics ? [mics.button] : []),
-              ...(platform === "ps1" ? [controls.analog] : []),
-              controls.mouse,
-              webgpu.button,
-              ...(disc ? [disc.button] : []),
-              full,
-              reportChip,
-              ...(quit ? [quit] : []),
-            ),
-          ),
-          players.panel,
-          ...(states ? [states.panel] : []),
-          ...(mics ? [mics.panel] : []),
-          ...(game ? [] : [consoleCards(platform, biosId, cards ?? [null, null])]),
-          screen,
-        ),
-        side,
-        h(
-          "details.controls",
-          { open: true },
-          h("summary", {}, "Controls"),
-          controls.drawing,
-          platform === "ps2"
-            ? h(
-                "p.controls-notes",
-                {},
-                "The PlayStation 2 is in progress: its browser runs, and games start, but many do not get far yet. ",
-                ...(game
-                  ? [h("span.keycap-inline", {}, "F5"), " saves a state to slot 1, ", h("span.keycap-inline", {}, "F9"), " loads it. "]
-                  : []),
-                "Gamepads work too, with the standard layout: their sticks are the DualShock 2's, pressed in for L3 and R3, " +
-                  "and their Home button is the Analog button. Buttons read as fully pressed (games asking how hard get 255).",
-              )
-            : h(
-                "p.controls-notes",
-                {},
-                "Without a disc, the PlayStation starts to its menu: its memory card manager and CD player. " +
-                  "Gamepads work too, with the standard layout.",
-              ),
-        ),
-      ),
-    ),
-  );
-  player = new Player(screen, {
-    onStatus: (s) => showStatus(status, s),
-    onPause: (p) => (pause.textContent = p ? "Resume" : "Pause"),
-    onStateSaved: () => {
-      if (states && !states.panel.hidden) void states.render();
-    },
-    onAnalog: controls.onAnalog,
-    onDrawing: (onGpu) => webgpu.drawing(onGpu),
-    onDiscKept: (kept) => disc?.kept(kept),
-    onNet: (s) => {
-      roomNet = s;
-      if (room && s.state !== "ended") {
-        room.ports = s.ports;
-        room.assigned = s.assigned;
-      }
-      renderBar();
-    },
-    onNetOut: (data, datagram) => {
-      if (!datagram) room?.send(data);
-      else if (typeof data !== "string") room?.sendDatagram(data);
+  const page = playerPage({
+    platform,
+    tab: null,
+    now: h("span.now", {}, game ? shownTitle(game.title) : bios ? biosName(bios) : consoleName),
+    guest,
+    quit,
+    actions: [...(states ? [states.button] : []), ...(mics ? [mics.button] : [])],
+    picture: disc ? [disc.button] : [],
+    panels: [
+      ...(states ? [states.panel] : []),
+      ...(mics ? [mics.panel] : []),
+      ...(game ? [] : [consoleCards(platform, biosId, cards ?? [null, null])]),
+    ],
+    notes:
+      platform === "ps2"
+        ? [
+            "The PlayStation 2 is in progress: its browser runs, and games start, but many do not get far yet. ",
+            ...(game ? stateKeys() : []),
+            "Gamepads work too, with the standard layout: their sticks are the DualShock 2's, pressed in for L3 and R3, " +
+              "and their Home button is the Analog button. Buttons read as fully pressed (games asking how hard get 255).",
+          ]
+        : [
+            "Without a disc, the PlayStation starts to its menu: its memory card manager and CD player. " +
+              "Gamepads work too, with the standard layout.",
+          ],
+    on: {
+      onStateSaved: () => {
+        if (states && !states.panel.hidden) void states.render();
+      },
+      onDiscKept: (kept) => disc?.kept(kept),
     },
   });
-  controls.showMouse();
-  onRoomChange = lock;
-  lock();
+  page.onLock((_, locked) => {
+    if (!states) return;
+    states.button.disabled = locked;
+    if (locked) states.panel.hidden = true;
+  });
+  const p = page.player;
   if (!game) {
-    void player.startConsole(platform, biosId, cards ?? [null, null]);
+    void p.start(platform, biosId, null, cards ?? [null, null]);
     return;
   }
-  const p = player;
   mics?.attach(p);
   void api.game(game.id).then(
     (detail) => {
@@ -2708,15 +2685,15 @@ function renderConsole(biosId: string, game?: Game, cards: Slots | null = null, 
       if (guest && room) {
         // The host's game: its cards come with its state.
         attach(room);
-        return p.startConsole(platform, biosId, [null, null], detail, room.snapshot());
+        return p.start(platform, biosId, detail, [null, null], room.snapshot());
       }
-      const done = p.startConsole(platform, biosId, cards ?? detail.lastCards, detail);
+      const done = p.start(platform, biosId, detail, cards ?? detail.lastCards);
       // A host's game is the room's: everyone follows (see the room's
       // `game` event).
       if (room?.isHost && room.state === "open") room.load({ game: game.id, bios: biosId, codes: null });
       return done;
     },
-    (e: unknown) => showStatus(status, `Cannot load the game: ${String(e)}`, true),
+    (e: unknown) => page.fail(`Cannot load the game: ${String(e)}`),
   );
 }
 
@@ -2907,20 +2884,10 @@ async function renderLocalPlayer(disc: LocalDisc, files: DiscFiles, roomGame: bo
   // A user's memory cards and states are on the server (a guest's: the
   // host's, none kept).
   const saveId = me && !guest ? localSaveId(disc) : null;
-  const status = h("span.status", {}, "Starting…");
-  const screen = h("div.screen");
-  const pause = h("button.ghost", { onclick: () => player?.togglePause() }, "Pause");
-  const full = h("button.ghost", { onclick: () => void screen.requestFullscreen() }, "Fullscreen");
-  const fast = fastToggle();
-  const webgpu = webgpuToggle(platform);
-  fast.hidden = guest;
-  const controls = playerControls(platform);
-  const players = playersPanel(() => player, platform === "ps1");
   const states = saveId
     ? stateControls(() => saveId, () => serverBios(choice), libraryBiosOf(platform), guest)
     : localStateControls(disc.hash, () => choice, guest);
   const mics = platform === "ps2" && isSingStar({ title: disc.title }) ? microphonePanel() : null;
-  const side = h("aside.room-side", { hidden: true, "aria-label": "Room chat" }, h("h2", {}, "Chat"));
   // Cheat and patch codes, by the disc's serial and build (the server's
   // codes, as a library game's); a guest plays with the host's.
   let codesUi: ReturnType<typeof codesPanel> | null = null;
@@ -2949,124 +2916,56 @@ async function renderLocalPlayer(disc: LocalDisc, files: DiscFiles, roomGame: bo
         codesSlot.replaceChildren(codesUi.panel);
         codesButton.hidden = false;
         codesSection.hidden = false;
-        lock();
+        page.lock();
       },
       () => undefined,
     );
   }
-  const lock = () => {
-    const inRoom = !!room && room.state !== "ended";
-    if (inRoom !== !side.hidden) {
-      side.hidden = !inRoom;
-      bar.dock(inRoom ? side : null);
-    }
-    const locked = guest || (inRoom && room!.members.size > 1);
+  const quit = h("a.button.ghost", { href: guest ? "#/room" : `#/game/local-${disc.hash}` }, "Quit");
+  let cardIds: [string | null, string | null] = [null, null];
+  const page = playerPage({
+    platform,
+    tab: "games",
+    now: h("span.now", {}, shownTitle(disc.title)),
+    guest,
+    quit,
+    actions: [states.button, codesButton, ...(mics ? [mics.button] : [])],
+    panels: [states.panel, ...(mics ? [mics.panel] : [])],
+    notes: [
+      saveId
+        ? "This disc is read from your computer as the game runs; its memory cards and save states are kept by the server. "
+        : "This disc is read from your computer as the game runs; its memory cards and save states stay in this browser. ",
+      ...stateKeys(),
+      "Gamepads work too, with the standard layout.",
+    ],
+    below: [codesSection],
+    on: {
+      onStateSaved: () => {
+        if (!states.panel.hidden) void states.render();
+      },
+      onCodesRefused: (refused) => codesUi?.refused(refused),
+      onLocalState: (slot, state, shot) =>
+        local.put("states", { key: `${disc.hash}/${slot}`, disc: disc.hash, slot, state, shot, bios: choice, savedAt: Date.now() }),
+      onCardWritten: (slot, data) => {
+        const id = cardIds[slot];
+        if (id) void local.update("cards", id, (c) => ((c.bytes = data), (c.updatedAt = Date.now())));
+      },
+    },
+  });
+  page.onLock((inRoom, locked) => {
     states.button.disabled = locked;
     if (locked) states.panel.hidden = true;
-    if (inRoom && player?.fast) fast.click();
-    fast.disabled = inRoom;
     // Codes change the game: the room's are the host's, as it started it.
     codesUi?.lock(inRoom);
-  };
-  const quit = h("a.button.ghost", { href: guest ? "#/room" : `#/game/local-${disc.hash}` }, "Quit");
-  app.replaceChildren(
-    header("games", h("span.now", {}, shownTitle(disc.title))),
-    h(
-      "main.player",
-      {},
-      h(
-        "div.player-body",
-        {},
-        h(
-          "div.player-stage",
-          {},
-          h(
-            "div.player-bar",
-            {},
-            status,
-            h(
-              "div.player-buttons",
-              {},
-              players.button,
-              pause,
-              fast,
-              states.button,
-              codesButton,
-              ...(mics ? [mics.button] : []),
-              ...(platform === "ps1" ? [controls.analog] : []),
-              controls.mouse,
-              webgpu.button,
-              full,
-              reportChip,
-              quit,
-            ),
-          ),
-          players.panel,
-          states.panel,
-          ...(mics ? [mics.panel] : []),
-          screen,
-        ),
-        side,
-        h(
-          "details.controls",
-          { open: true },
-          h("summary", {}, "Controls"),
-          controls.drawing,
-          h(
-            "p.controls-notes",
-            {},
-            saveId
-              ? "This disc is read from your computer as the game runs; its memory cards and save states are kept by the server. "
-              : "This disc is read from your computer as the game runs; its memory cards and save states stay in this browser. ",
-            h("span.keycap-inline", {}, "F5"),
-            " saves a state to slot 1, ",
-            h("span.keycap-inline", {}, "F9"),
-            " loads it. Gamepads work too, with the standard layout.",
-          ),
-        ),
-        codesSection,
-      ),
-    ),
-  );
+  });
+  const p = page.player;
+  mics?.attach(p);
   // The memory cards: a user's on the server, as last chosen on the disc's
   // page; a visitor's in this browser, the disc's own choice (guests get
   // the host's).
   const serverCards: Slots | null = saveId ? ((await api.lastUsed(saveId).catch(() => null))?.lastCards ?? [null, null]) : null;
-  const cardIds: [string | null, string | null] = guest || saveId ? [null, null] : cardsOf(disc, await local.all("cards").catch(() => []));
+  if (!guest && !saveId) cardIds = cardsOf(disc, await local.all("cards").catch(() => []));
   const cards = await Promise.all(cardIds.map((id) => (id ? local.get("cards", id).catch(() => undefined) : Promise.resolve(undefined))));
-  const p = new Player(screen, {
-    onStatus: (s) => showStatus(status, s),
-    onPause: (paused) => (pause.textContent = paused ? "Resume" : "Pause"),
-    onStateSaved: () => {
-      if (!states.panel.hidden) void states.render();
-    },
-    onAnalog: controls.onAnalog,
-    onDrawing: (onGpu) => webgpu.drawing(onGpu),
-    onCodesRefused: (refused) => codesUi?.refused(refused),
-    onLocalState: (slot, state, shot) =>
-      local.put("states", { key: `${disc.hash}/${slot}`, disc: disc.hash, slot, state, shot, bios: choice, savedAt: Date.now() }),
-    onCardWritten: (slot, data) => {
-      const id = cardIds[slot];
-      if (id) void local.update("cards", id, (c) => ((c.bytes = data), (c.updatedAt = Date.now())));
-    },
-    onNet: (s) => {
-      roomNet = s;
-      if (room && s.state !== "ended") {
-        room.ports = s.ports;
-        room.assigned = s.assigned;
-      }
-      renderBar();
-    },
-    onNetOut: (data, datagram) => {
-      if (!datagram) room?.send(data);
-      else if (typeof data !== "string") room?.sendDatagram(data);
-    },
-  });
-  player = p;
-  mics?.attach(p);
-  controls.showMouse();
-  onRoomChange = lock;
-  lock();
   try {
     const bios = await biosStart(choice);
     if (player !== p) return;
@@ -3088,12 +2987,12 @@ async function renderLocalPlayer(disc: LocalDisc, files: DiscFiles, roomGame: bo
     // A host's game is the room's: everyone chooses their copy.
     if (room?.isHost && room.state === "open") room.load(playing);
   } catch (e) {
-    showStatus(status, String(e), true);
+    page.fail(e);
   }
 }
 
 /** The library's BIOSes of a console (users'; none for visitors). */
-const libraryBiosOf = (c: Console): Bios[] => (c === "ps1" ? biosList : ps2BiosList);
+const libraryBiosOf = (c: DiscConsole): Bios[] => (c === "ps1" ? biosList : ps2BiosList);
 
 /** The room plays a disc each member supplies: this member's copy, from
  * this browser's discs or chosen now, and the BIOS. */
@@ -3180,7 +3079,7 @@ function renderRoomLocal(game: RoomGame & { local: LocalIdentity }) {
 /** The memory cards a console started without a disc gets: the user's
  * (its menu then manages their saves), or blank ones, not kept. Changing
  * restarts the console. */
-function consoleCards(platform: Console, biosId: string, cards: Slots): HTMLElement {
+function consoleCards(platform: DiscConsole, biosId: string, cards: Slots): HTMLElement {
   const slots = cardSlots(platform, cards, null, () => {
     void slots.value().then((s) => (location.hash = `#/console/${biosId}/${slotsParam(s)}`));
   });
@@ -3210,7 +3109,7 @@ async function load() {
   [all, games, firmwareList, cartridgeCounts] = await Promise.all([api.bios(), api.games(), api.firmware(), api.cartridgeCounts()]);
   biosList = all.filter((b) => b.console === "ps1");
   ps2BiosList = all.filter((b) => b.console === "ps2");
-  listedBios = all.filter((b) => !isConsole(b.console));
+  listedBios = all.filter((b) => !isDiscConsole(b.console));
 }
 
 /** Pages open without an account: signing in, registering, joining a room
@@ -3260,7 +3159,7 @@ function route() {
     renderAccount(shell);
   } else if (view === "game" && id) void renderGame(id);
   // (Of a console without an emulator: nothing to play.)
-  else if (view === "play" && id && games.some((g) => g.id === id && !isConsole(g.console))) void renderGame(id);
+  else if (view === "play" && id && games.some((g) => g.id === id && !isDiscConsole(g.console))) void renderGame(id);
   else if (view === "play" && id) renderPlayer(id, extra ?? defaultBios()?.id ?? "", false, parseSlots(more));
   else if (view === "console" && id) renderConsole(id, undefined, parseSlots(extra));
   else if (view === "bios") renderBios(parsePlatform(id));

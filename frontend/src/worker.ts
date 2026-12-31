@@ -6,6 +6,8 @@ import init, { Emulator } from "./wasm/texel_web.js";
 // Types only: the PS2's module is imported when a PS2 session starts.
 import type { Ps2Emulator } from "./wasm/texel_web_ps2.js";
 import { Downsampler, RING_FRAMES, Ring } from "./audio";
+import { TRAITS } from "./consoles";
+import type { Machine } from "./machine";
 import type { FromDrawer, ToDrawer } from "./draw-worker";
 import { GS_DATA_BYTES, OPS_BYTES, Pipe, RECORDS_BYTES, Vu1Link } from "./vu1-pipe";
 import { GsClient } from "./gs-client";
@@ -41,7 +43,12 @@ const MEMCARD_SLOTS = [0, 1];
  * save, so that closing the page loses nothing. */
 const CARDS_EVERY_MS = 2000;
 
-let emu: Emulator | null = null;
+/** The console that runs, whichever it is; and as what it is, for what only
+ * the PlayStation's or the PS2's module does. */
+let emu: Machine | null = null;
+let ps1: Emulator | null = null;
+let ps2: Ps2Emulator | null = null;
+let traits = TRAITS.ps1;
 /** Drawing on the PS2's GS on the GPU: frames go to the canvas through
  * WebGPU. (The PlayStation's scaled drawing on the GPU is the drawing
  * worker's: `drawerGpu`.) */
@@ -55,8 +62,6 @@ let gsPaint: Worker | null = null;
 /** What is compiled to WebAssembly (the PS2's EE and VUs, the PlayStation's
  * CPU), for the player's status; null: all interpreted. */
 let compiled: string | null = null;
-/** A PS2 game's disc is in the drive (inserted by its own path). */
-let ps2Disc = false;
 let ring: Ring | null = null;
 /** SingStar's microphones (PS2): the ring the page records into, and its
  * rate. */
@@ -65,8 +70,6 @@ let microphoneRate = 48_000;
 /** In a room: the microphones at netplay's rate, sent with the inputs
  * rather than given to the console here. */
 let roomSound: Downsampler | null = null;
-/** The PS2's module runs (no rollback, its own state saving). */
-let ps2Running = false;
 /** The PS2 module's gzip (see netplay's states), once it is loaded. */
 let ps2Gzip: { gzip: (d: Uint8Array) => Uint8Array; gunzip: (d: Uint8Array) => Uint8Array } | null = null;
 /** Paints pictures drawn here (software, without a drawing worker). */
@@ -131,6 +134,8 @@ let ownCards = false;
  * the room's messages that came before. */
 let pendingRoom: RoomSnapshot | null = null;
 let netQueue: (string | ArrayBuffer)[] = [];
+/** The codes chosen before the emulator was ready. */
+let pendingCodes: CodeSet | null = null;
 let paused = false;
 /** No frame runs: the GS is changing hands (see `switchPs2`). */
 let held = false;
@@ -164,7 +169,8 @@ const inStep = () => net !== null && (net.lockstep || net.waiting);
 function joinRoom(room: RoomSnapshot) {
   net?.close();
   net = new Session(room, {
-    emu: () => emu,
+    // (Rooms play the consoles whose modules have what the session asks.)
+    emu: () => ps1 ?? (ps2 as unknown as Emulator | null),
     runFrame,
     spent: (ms) => (spentMs += ms),
     status: (status) => post({ type: "net", status }),
@@ -186,7 +192,7 @@ function joinRoom(room: RoomSnapshot) {
       roomSound.push(sung);
       return roomSound.take(frames);
     },
-  }, ps2Running);
+  }, ps2 !== null);
   // Rollback keeps the machine every frame: VRAM drawn here, where it is
   // read (the core fetches it before then).
   updateDeferral();
@@ -315,7 +321,42 @@ function useGsClient(ps2emu: Ps2Emulator, client: GsClient) {
 }
 
 async function start(msg: StartMessage) {
+  traits = TRAITS[msg.console];
+  switch (msg.console) {
+    case "ps1":
+    case "ps2":
+      emu = await startDiscConsole(msg);
+      break;
+    default:
+      throw new Error("this console is not played yet");
+  }
+  if (pendingCodes?.codes.length) applyCodes(emu, pendingCodes);
+  canvas = msg.canvas;
+  if (drawerStarted) {
+    await drawerStarted;
+    ps1?.setDrawingElsewhere(true);
+  } else if (!gpu && !gsPaint) {
+    // On the GPU, the canvas is WebGPU's: no 2D context. (With the GS
+    // worker, it is that worker's.)
+    painter = makePainter(canvas);
+  }
+  smooth = msg.smooth;
+  ring = msg.audio ? new Ring(msg.audio) : null;
+  chosenScale = autoScale = msg.scale;
+  emu.setResolutionScale?.(msg.scale);
+  post({ type: "started", pal: emu.isPal, bios: emu.biosInfo?.() ?? "", ...drawing() });
+  if (msg.room) pendingRoom = msg.room;
+  if (pendingRoom) joinRoom(pendingRoom);
+  pendingRoom = null;
+  nextFrameAt = performance.now();
+  statsAt = nextFrameAt;
+  schedule(0);
+}
+
+/** A PlayStation or a PS2: its BIOS, its disc if any, its memory cards. */
+async function startDiscConsole(msg: StartMessage): Promise<Machine> {
   biosId = msg.biosId;
+  gameId = msg.gameId;
   localFiles = msg.local?.files ?? null;
   localKept = msg.local?.kept ?? [false, false];
   localArchive = null;
@@ -333,7 +374,7 @@ async function start(msg: StartMessage) {
     localArchive = opened;
   }
   // What is known and kept of the server's disc, while the BIOS comes.
-  disc = msg.gameId && !localFiles ? serverDisc(msg.gameId, msg.files) : null;
+  disc = gameId && !localFiles ? serverDisc(gameId, msg.files) : null;
   // A guest's game goes on from the host's: nothing leads to its first read.
   if (msg.room !== null && msg.room.me !== msg.room.host) disc?.jumped(null);
   const discOpen = disc?.open();
@@ -341,92 +382,11 @@ async function start(msg: StartMessage) {
   const bios = msg.local?.bios ?? (await fetchBytes(`/api/bios/${encodeURIComponent(msg.biosId)}/data`));
   if (!bios) throw new Error("BIOS not found");
   await discOpen;
-  if (msg.console === "ps2") {
-    // Its own module, with the PlayStation's interface where they overlap.
-    const ps2 = await import("./wasm/texel_web_ps2.js");
-    await ps2.default();
-    ps2Gzip = ps2;
-    // The GS on the GPU: in a worker of its own where there are cores to
-    // spare (setting primitives up and drawing them take a sixth of the
-    // emulation worker's time), else here.
-    let onGpu: Ps2Emulator | null = null;
-    if (msg.webgpu && (await webgpu())) {
-      if (navigator.hardwareConcurrency >= 4) {
-        try {
-          gsClient = await GsClient.start(msg.canvas);
-        } catch (e) {
-          gsPaint = (e as { worker?: Worker }).worker ?? null;
-          gpuFailed(e);
-        }
-      } else onGpu = await ps2.Ps2Emulator.withGpu(bios, msg.canvas, picturesCopied()).catch(gpuFailed);
-    }
-    gpu = onGpu;
-    const ps2emu = onGpu ?? new ps2.Ps2Emulator(bios);
-    if (gsClient) useGsClient(ps2emu, gsClient);
-    // The EE's code compiled to WebAssembly as it runs; interpreted if this
-    // browser will not make modules.
-    try {
-      // What runs most, compiled again in larger functions by a worker of its
-      // own, where there are cores to spare (warm-worker.ts).
-      if (navigator.hardwareConcurrency >= 4) {
-        const warmer = new Warmer();
-        ps2.setWarmer(warmer.compile);
-        if (optimisesLate) ps2.setVuWarmer(warmer.optimise);
-      }
-      ps2emu.setCompiler(true);
-      ps2emu.setVuCompiler(true);
-      compiled = "EE and VUs compiled";
-    } catch (e) {
-      console.warn("The EE's and VUs' compilers are not available, interpreting:", e);
-    }
-    useVu1Worker(ps2emu, await loadVu1Worker(gsClient));
-    emu = ps2emu as unknown as Emulator;
-    gameId = null;
-    if (msg.gameId || localFiles) {
-      // Its disc; its memory cards below, as the PlayStation's. (readFile
-      // reads the game's.)
-      gameId = msg.gameId;
-      ps2Disc = true;
-      ps2emu.insertDisc(
-        msg.cue ?? undefined,
-        msg.files.map((f) => f.name),
-        Float64Array.from(msg.files.map((f) => f.size)),
-        readFile,
-      );
-    }
-    ps2Running = true;
-    if (msg.singstar) ps2emu.plugMicrophones(true);
-    if (msg.microphones) {
-      microphones = new Ring(msg.microphones);
-      microphoneRate = msg.microphoneRate;
-    }
-  } else {
-    ps1Memory = (await init()).memory;
-    emu = new Emulator(bios);
-    // The scaled picture drawn in another worker: on the GPU, where the
-    // browser has WebGPU, else in software where there are cores to spare
-    // (the canvas is then that worker's). Started now, while the disc and
-    // the cards load.
-    const onGpu = msg.webgpu && (await webgpu());
-    if (onGpu || navigator.hardwareConcurrency >= 3) {
-      drawerStarted = openDrawer(msg.canvas, onGpu).then(useDrawer);
-      // Awaited below, once the disc and cards are in (it fails there).
-      drawerStarted.catch(() => {});
-    }
-    // The CPU's code compiled to WebAssembly as it runs (it runs exactly as
-    // interpreted: netplay peers may differ); interpreted if this browser
-    // will not make modules.
-    try {
-      emu.setCompiler(true);
-      compiled = "CPU compiled";
-    } catch (e) {
-      console.warn("The CPU's compiler is not available, interpreting:", e);
-    }
-    gameId = msg.gameId;
-  }
-  if ((gameId || localFiles) && !ps2Disc) {
-    const sbi = localFiles ? msg.local?.sbi : gameId && msg.sbi ? await fetchSbi(gameId) : null;
-    emu.insertDisc(
+  const machine: Machine = msg.console === "ps2" ? (ps2 = await startPs2(msg, bios)) : (ps1 = await startPs1(msg, bios));
+  if (gameId || localFiles) {
+    // LibCrypt's data (the PlayStation's).
+    const sbi = !ps1 ? null : localFiles ? msg.local?.sbi : gameId && msg.sbi ? await fetchSbi(gameId) : null;
+    machine.insertDisc?.(
       msg.cue ?? undefined,
       msg.files.map((f) => f.name),
       Float64Array.from(msg.files.map((f) => f.size)),
@@ -434,8 +394,13 @@ async function start(msg: StartMessage) {
       sbi ?? undefined,
     );
   }
+  if (msg.singstar) ps2?.plugMicrophones(true);
+  if (ps2 && msg.microphones) {
+    microphones = new Ring(msg.microphones);
+    microphoneRate = msg.microphoneRate;
+  }
   // Codes from the start (a netplay room's, for everyone the same).
-  if (msg.codes) applyCodes(msg.codes);
+  if (msg.codes) applyCodes(machine, msg.codes);
   // A guest gets the host's memory cards with the game's state.
   const guest = msg.room !== null && msg.room.me !== msg.room.host;
   ownCards = !guest;
@@ -444,34 +409,82 @@ async function start(msg: StartMessage) {
     // The browser's cards, for a visitor's disc from their computer (a
     // user's, with a save id, has the server's).
     if (msg.local && !msg.gameId) {
-      emu.insertMemoryCard(slot, msg.local.cards[slot] ?? undefined);
+      machine.insertMemoryCard?.(slot, msg.local.cards[slot] ?? undefined);
       continue;
     }
     const id = cards[slot];
     const card = id !== null && id !== undefined ? await fetchBytes(cardUrl(id)) : null;
     if (id !== null && id !== undefined && !card) throw new Error(`memory card ${slot + 1} not found`);
-    emu.insertMemoryCard(slot, card ?? undefined);
+    machine.insertMemoryCard?.(slot, card ?? undefined);
   }
-  canvas = msg.canvas;
-  if (drawerStarted) {
-    await drawerStarted;
-    emu.setDrawingElsewhere(true);
-  } else if (!gpu && !gsPaint) {
-    // On the GPU, the canvas is WebGPU's: no 2D context. (With the GS
-    // worker, it is that worker's.)
-    painter = makePainter(canvas);
+  return machine;
+}
+
+async function startPs1(msg: StartMessage, bios: Uint8Array): Promise<Emulator> {
+  ps1Memory = (await init()).memory;
+  const made = new Emulator(bios);
+  // The scaled picture drawn in another worker: on the GPU, where the
+  // browser has WebGPU, else in software where there are cores to spare
+  // (the canvas is then that worker's). Started now, while the disc and
+  // the cards load.
+  const onGpu = msg.webgpu && (await webgpu());
+  if (onGpu || navigator.hardwareConcurrency >= 3) {
+    drawerStarted = openDrawer(msg.canvas, onGpu).then(useDrawer);
+    // Awaited by `start`, once the disc and cards are in (it fails there).
+    drawerStarted.catch(() => {});
   }
-  smooth = msg.smooth;
-  ring = msg.audio ? new Ring(msg.audio) : null;
-  chosenScale = autoScale = msg.scale;
-  emu.setResolutionScale(msg.scale);
-  post({ type: "started", pal: emu.isPal, bios: emu.biosInfo(), ...drawing() });
-  if (msg.room) pendingRoom = msg.room;
-  if (pendingRoom) joinRoom(pendingRoom);
-  pendingRoom = null;
-  nextFrameAt = performance.now();
-  statsAt = nextFrameAt;
-  schedule(0);
+  // The CPU's code compiled to WebAssembly as it runs (it runs exactly as
+  // interpreted: netplay peers may differ); interpreted if this browser
+  // will not make modules.
+  try {
+    made.setCompiler(true);
+    compiled = "CPU compiled";
+  } catch (e) {
+    console.warn("The CPU's compiler is not available, interpreting:", e);
+  }
+  return made;
+}
+
+async function startPs2(msg: StartMessage, bios: Uint8Array): Promise<Ps2Emulator> {
+  // Its own module, with the PlayStation's interface where they overlap.
+  const module = await import("./wasm/texel_web_ps2.js");
+  await module.default();
+  ps2Gzip = module;
+  // The GS on the GPU: in a worker of its own where there are cores to
+  // spare (setting primitives up and drawing them take a sixth of the
+  // emulation worker's time), else here.
+  let onGpu: Ps2Emulator | null = null;
+  if (msg.webgpu && (await webgpu())) {
+    if (navigator.hardwareConcurrency >= 4) {
+      try {
+        gsClient = await GsClient.start(msg.canvas);
+      } catch (e) {
+        gsPaint = (e as { worker?: Worker }).worker ?? null;
+        gpuFailed(e);
+      }
+    } else onGpu = await module.Ps2Emulator.withGpu(bios, msg.canvas, picturesCopied()).catch(gpuFailed);
+  }
+  gpu = onGpu;
+  const made = onGpu ?? new module.Ps2Emulator(bios);
+  if (gsClient) useGsClient(made, gsClient);
+  // The EE's code compiled to WebAssembly as it runs; interpreted if this
+  // browser will not make modules.
+  try {
+    // What runs most, compiled again in larger functions by a worker of its
+    // own, where there are cores to spare (warm-worker.ts).
+    if (navigator.hardwareConcurrency >= 4) {
+      const warmer = new Warmer();
+      module.setWarmer(warmer.compile);
+      if (optimisesLate) module.setVuWarmer(warmer.optimise);
+    }
+    made.setCompiler(true);
+    made.setVuCompiler(true);
+    compiled = "EE and VUs compiled";
+  } catch (e) {
+    console.warn("The EE's and VUs' compilers are not available, interpreting:", e);
+  }
+  useVu1Worker(made, await loadVu1Worker(gsClient));
+  return made;
 }
 
 /** What draws now, for the page. */
@@ -491,8 +504,9 @@ const SWITCH_MS = 5_000;
 async function switchRenderer(on: boolean, next: OffscreenCanvas) {
   if (!emu) throw new Error("the game has not started yet");
   if (on && !(await webgpu())) throw new Error("this browser gives no graphics card to WebGPU");
-  if (ps2Running) await switchPs2(emu as unknown as Ps2Emulator, on, next);
-  else await switchPs1(emu, on, next);
+  if (ps2) await switchPs2(ps2, on, next);
+  else if (ps1) await switchPs1(ps1, on, next);
+  else throw new Error("this console is not drawn with WebGPU");
   canvas = next;
   // At the resolution chosen: it was lowered for what drew before.
   behindFor = roomFor = holdUntil = 0;
@@ -587,19 +601,14 @@ function schedule(ms: number) {
 const FAST_SLICE_MS = 15;
 
 function frameInterval(): number {
-  return 1000 / (emu?.isPal ? 49.76 : 59.83);
+  return 1000 / (emu?.isPal ? traits.palRate : traits.rate);
 }
 
-/** Applies cheat and patch codes (the PlayStation's: the PS2's module has
+/** Applies cheat and patch codes (the PlayStation's: the others have
  * none): their settings first (CPU speed, RAM size), then the codes;
  * those refused are reported. */
-function applyCodes(set: CodeSet | null) {
-  const e = emu as {
-    setCodes?: (codes: string) => string;
-    setOverclock?: (percent: number) => void;
-    setRamSize?: (mib: number) => void;
-  } | null;
-  if (!e?.setCodes) return;
+function applyCodes(e: Machine, set: CodeSet | null) {
+  if (!e.setCodes) return;
   e.setOverclock?.(set?.overclock ?? 100);
   e.setRamSize?.(set?.ramMiB ?? 2);
   // A code a block: its activation and name, then its lines.
@@ -697,7 +706,7 @@ function advance(): boolean {
   for (const port of [0, 1]) {
     const a = local.axes[port]!;
     emu?.setButtons(port, local.buttons[port]!);
-    emu?.setAxes(port, a[0], a[1], a[2], a[3]);
+    emu?.setAxes?.(port, a[0], a[1], a[2], a[3]);
   }
   runFrame();
   return true;
@@ -709,8 +718,8 @@ const padState = ["", ""];
 function reportPads() {
   if (!emu) return;
   for (const port of [0, 1]) {
-    const analog = emu.isAnalog(port);
-    const rumble = emu.rumble(port);
+    const analog = emu.isAnalog?.(port) ?? false;
+    const rumble = emu.rumble?.(port) ?? 0;
     const key = `${analog}:${rumble}`;
     if (key === padState[port]) continue;
     padState[port] = key;
@@ -735,7 +744,7 @@ function runFrame() {
   // inputs (`takeSound`), for every member's console the same.
   if (microphones && !inStep()) {
     const sung = microphones.drain();
-    if (sung.length) (emu as unknown as Ps2Emulator).microphoneSamples(microphoneRate, sung);
+    if (sung.length) ps2?.microphoneSamples(microphoneRate, sung);
   }
   const samples = emu.takeAudio();
   // Without audio playing, samples would pile up: drop them; so does
@@ -783,15 +792,15 @@ function draw() {
     return;
   }
   if (!emu) return;
-  if (drawer) {
-    drawings.push((emu as Emulator).takeDrawing().buffer as ArrayBuffer);
+  if (drawer && ps1) {
+    drawings.push(ps1.takeDrawing().buffer as ArrayBuffer);
     sendDrawings();
     return;
   }
   if (!painter) return;
   // The PlayStation's 15-bit picture, unconverted, where the painter takes
   // it (WebGL); else RGBA (the PS2's pictures, 24-bit ones, a 2D canvas).
-  const layout = painter.takes15 && ps1Memory ? (emu as Emulator).picture() : undefined;
+  const layout = painter.takes15 && ps1Memory ? ps1?.picture() : undefined;
   if (layout && ps1Memory) painter.paint15(ps1Memory.buffer, layout, viewport, smooth, hidden);
   else painter.paint(emu.frame() as Uint8ClampedArray<ArrayBuffer>, emu.frameWidth, emu.frameHeight, viewport, smooth, hidden);
 }
@@ -872,11 +881,10 @@ function fromDrawer(msg: FromDrawer) {
  * worker is up (it answers fetches from then on).
  */
 function updateDeferral() {
-  const e = emu as { setDrawingDeferred?: (fetch?: (commands: Uint8Array) => Uint16Array) => void } | null;
   const want = drawer !== null && (net === null || net.ended) && typeof SharedArrayBuffer !== "undefined" && scope.crossOriginIsolated;
-  if (!e?.setDrawingDeferred || want === deferred) return;
+  if (!ps1 || want === deferred) return;
   if (want) vramShared ??= new SharedArrayBuffer(8 + 2 * VRAM_PIXELS);
-  e.setDrawingDeferred(want ? fetchVram : undefined);
+  ps1.setDrawingDeferred(want ? fetchVram : undefined);
   deferred = want;
 }
 
@@ -947,7 +955,7 @@ function adaptScale() {
 
 function setAutoScale(scale: number) {
   autoScale = scale;
-  emu?.setResolutionScale(scale);
+  emu?.setResolutionScale?.(scale);
   emuMs = 0;
   drawMs = 0;
   post({ type: "auto-scale", scale, chosen: chosenScale });
@@ -955,8 +963,7 @@ function setAutoScale(scale: number) {
 
 async function saveState(slot: number) {
   if (!emu || (!gameId && !localFiles)) return;
-  // Taken between frames, so the state and the screenshot match (the
-  // PS2's is a promise, its GS memory read back from the GPU).
+  // Taken between frames, so the state and the screenshot match.
   const state = await emu.saveState();
   if (vramLost) throw new Error("not saved: the drawing worker lost the game's VRAM");
   const shot = await screenshot();
@@ -1009,14 +1016,14 @@ async function uploadCards() {
   for (const slot of MEMCARD_SLOTS) {
     // A visitor's disc from their computer: its kept cards go to the page.
     if (localFiles && !gameId) {
-      const data = emu.takeWrittenMemoryCard(slot);
+      const data = emu.takeWrittenMemoryCard?.(slot);
       if (data && localKept[slot]) {
         scope.postMessage({ type: "card-written", slot, data } satisfies FromWorker, [data.buffer]);
         post({ type: "saved", slot });
       }
       continue;
     }
-    const data = emu.takeWrittenMemoryCard(slot) ?? unsaved[slot];
+    const data = emu.takeWrittenMemoryCard?.(slot) ?? unsaved[slot];
     const id = cards[slot];
     // A blank card is not kept.
     if (!data || id === null || id === undefined) continue;
@@ -1053,7 +1060,7 @@ scope.onmessage = (e: MessageEvent<ToWorker>) => {
     case "analog-button":
       if (net?.lockstep || net?.waiting) net.pressAnalog();
       else {
-        emu?.pressAnalogButton(msg.port);
+        emu?.pressAnalogButton?.(msg.port);
         reportPads();
       }
       break;
@@ -1081,14 +1088,15 @@ scope.onmessage = (e: MessageEvent<ToWorker>) => {
       nextFrameAt = performance.now();
       break;
     case "codes":
-      applyCodes(msg.set);
+      // Before the emulator is ready: once it is.
+      if (emu) applyCodes(emu, msg.set);
+      else pendingCodes = msg.set;
       break;
     case "precise":
-      // The PlayStation's only (the PS2's module has none).
-      (emu as { setPreciseGeometry?: (on: boolean) => void } | null)?.setPreciseGeometry?.(msg.on && preciseShown());
+      emu?.setPreciseGeometry?.(msg.on && preciseShown());
       break;
     case "widescreen":
-      (emu as { setWidescreen?: (on: boolean) => void } | null)?.setWidescreen?.(msg.on);
+      emu?.setWidescreen?.(msg.on);
       break;
     case "fast":
       fast = msg.on;
@@ -1119,7 +1127,7 @@ scope.onmessage = (e: MessageEvent<ToWorker>) => {
       loadState(msg.slot, msg.data).catch((err: unknown) => post({ type: "error", message: String(err) }));
       break;
     case "swap":
-      if (!emu) break;
+      if (!emu?.openLid) break;
       void saveMemoryCards();
       emu.openLid();
       void disc?.close();
@@ -1132,7 +1140,7 @@ scope.onmessage = (e: MessageEvent<ToWorker>) => {
       ]).then(([sbi]) => {
         if (!emu) return;
         gameId = msg.gameId;
-        emu.insertDisc(
+        emu.insertDisc?.(
           msg.cue ?? undefined,
           msg.files.map((f) => f.name),
           Float64Array.from(msg.files.map((f) => f.size)),
@@ -1153,7 +1161,7 @@ scope.onmessage = (e: MessageEvent<ToWorker>) => {
     case "scale":
       chosenScale = autoScale = msg.scale;
       holdUntil = 0;
-      emu?.setResolutionScale(msg.scale);
+      emu?.setResolutionScale?.(msg.scale);
       post({ type: "auto-scale", scale: msg.scale, chosen: msg.scale });
       break;
     case "webgpu":

@@ -1,7 +1,7 @@
 // Choosing the memory cards a game (or a console) starts with: one of the
 // user's cards of that console per slot, or a blank card, not kept.
 
-import { api, type Card, type Console } from "./api";
+import { api, type Card, type DiscConsole } from "./api";
 import { h } from "./dom";
 import type { Slots } from "./protocol";
 
@@ -32,7 +32,7 @@ const NEW = "new";
  * starts). Without `newName`, the menus show `initial` as it is (a console
  * running with those cards).
  */
-export function cardSlots(console: Console, initial: Slots, newName: string | null, onChange?: () => void): CardSlots {
+export function cardSlots(console: DiscConsole, initial: Slots, newName: string | null, onChange?: () => void): CardSlots {
   const menus = [0, 1].map((slot) =>
     h("select.card-slot", { "aria-label": `Memory card ${slot + 1}`, onchange: () => onChange?.() }),
   ) as [HTMLSelectElement, HTMLSelectElement];

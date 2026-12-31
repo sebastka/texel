@@ -3,14 +3,14 @@
 // handles, to open them again), BIOS files of their own, memory cards and
 // save states. Nothing of it goes to the server.
 
-import type { Console } from "./api";
+import type { DiscConsole } from "./api";
 import type { LocalArchive } from "./protocol";
 
 /** A disc chosen on this computer: its identity (see local-disc.ts). */
 export interface LocalDisc {
   /** SHA-256 of its size and of the start and end of its files (hex). */
   hash: string;
-  console: Console;
+  console: DiscConsole;
   /** Redump's title when the server knows the serial, else the volume's
    * name or the file's. */
   title: string;
@@ -49,7 +49,7 @@ export interface LocalBios {
   /** SHA-256 of its bytes (hex). */
   hash: string;
   name: string;
-  console: Console;
+  console: DiscConsole;
   bytes: Uint8Array;
   addedAt: number;
 }
@@ -58,7 +58,7 @@ export interface LocalBios {
 export interface LocalCard {
   id: string;
   name: string;
-  console: Console;
+  console: DiscConsole;
   /** Its image; null until a game first writes it (a fresh card). */
   bytes: Uint8Array | null;
   updatedAt: number;

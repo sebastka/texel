@@ -1,5 +1,6 @@
 // Messages between the page and the emulator worker.
 
+import type { Console } from "./api";
 import type { DiscKept } from "./disc-reader";
 
 /** A file of a disc image; `version`: of the server's file, for its blocks'
@@ -12,11 +13,12 @@ export interface DiscFile {
 
 export interface StartMessage {
   type: "start";
-  /** Which emulator: the PS2's is a module of its own, loaded on demand. */
-  console: "ps1" | "ps2";
+  /** Which emulator: each is a module of its own, loaded on demand. */
+  console: Console;
+  /** (Empty: a console without one.) */
   biosId: string;
   gameId: string | null;
-  /** The user's memory cards to insert, in slots 1 and 2 (null: a blank
+  /** (Of a console that has them.) The user's memory cards to insert, in slots 1 and 2 (null: a blank
    * card, not kept). */
   cards: Slots;
   cue: string | null;
