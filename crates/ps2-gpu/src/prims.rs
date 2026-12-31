@@ -7,7 +7,7 @@
 //! primitives mostly share (stored once, see `GpuGs::submit`). The same
 //! setup as the software GS's draw.rs, so that both draw the same pixels.
 
-use texel_ps2::gs::{DrawRegs, Vertex, Window};
+use texel_ps2::gs::{DrawRegs, StripTriangle, StripVertex, Vertex, Window};
 
 pub const HEAD_WORDS: usize = 4;
 /// The longest body.
@@ -283,6 +283,8 @@ struct Corners {
     /// A vertex's words.
     size: u8,
     by_uv: bool,
+    /// It is the first words of a `StripVertex`.
+    whole: bool,
 }
 
 /// The longest vertex.
@@ -290,7 +292,12 @@ pub const CORNER_WORDS: usize = 7;
 
 /// Triangles are sent as their vertices when these are apart by less, in 1/16
 /// pixels: the shader's edges stay within 30 bits.
-const NEAR: i32 = 1 << 14;
+const NEAR: i32 = StripTriangle::NEAR;
+
+/// Words `Context::write_corner` writes, of which the vertex is the first.
+pub const STRIP_WORDS: usize = 8;
+/// Room it needs past a strip's triangle.
+pub const STRIP_ROOM: usize = 3 * STRIP_WORDS;
 
 impl Corners {
     fn new(prim: u32, z: bool) -> Self {
@@ -307,6 +314,7 @@ impl Corners {
             fog: words(prim & 0x20 != 0, 1),
             size,
             by_uv,
+            whole: z && prim & 0x10 != 0 && !by_uv,
         }
     }
 
@@ -599,6 +607,55 @@ impl Context {
         set[0] = prim;
         set[REG_LAYOUT] = self.layout(prim).word();
         set
+    }
+
+    pub fn idle(&self) -> bool {
+        self.idle
+    }
+
+    /// The words of a triangle's vertex.
+    pub fn corner(&self) -> usize {
+        self.corners.size.into()
+    }
+
+    /// The shape of a strip's triangle sent by its vertices.
+    #[inline]
+    pub fn strip(&self, bbox: [i32; 4]) -> Shape {
+        Shape {
+            prim: self.regs[0],
+            kind: KIND_CORNERS,
+            bbox,
+            len: 3 * self.corner(),
+            corner: self.corner(),
+            uv: [(0.0, 0.0); 2],
+        }
+    }
+
+    /// Writes a strip's vertex into `to` from `at` (`STRIP_WORDS` there,
+    /// those past the vertex anything).
+    #[inline]
+    pub fn write_corner(&self, v: &StripVertex, to: &mut [u32], at: usize) {
+        let to: &mut [u32; STRIP_WORDS] = (&mut to[at..at + STRIP_WORDS]).try_into().expect("STRIP_WORDS words");
+        if self.corners.whole {
+            *to = v.0;
+        } else {
+            let vertex = Vertex::from(v);
+            self.corners
+                .write(&vertex, to.first_chunk_mut().expect("CORNER_WORDS words"));
+        }
+    }
+
+    /// Whether a small triangle covers a pixel's centre.
+    pub fn meets_pixels(&self, v: &[StripVertex; 3], bbox: [i32; 4]) -> bool {
+        let p = v.each_ref().map(|v| {
+            (
+                (v.0[0] & 0xFFFF) as i32 - self.e.ofx,
+                (v.0[0] >> 16) as i32 - self.e.ofy,
+            )
+        });
+        // (Those further apart are `shape`'s to look at.)
+        let apart = |a: i32, b: i32, c: i32| a.max(b).max(c) - a.min(b).min(c);
+        apart(p[0].0, p[1].0, p[2].0) >= NEAR || apart(p[0].1, p[1].1, p[2].1) >= NEAR || covers_any(p, bbox)
     }
 
     fn layout(&self, prim: u32) -> &Layout {
@@ -1066,7 +1123,7 @@ fn line_pixel(a: (i32, i32), b: (i32, i32), n: i32, steps: i32) -> (i32, i32) {
 
 /// Triangles in a box of at most as many pixels are looked at pixel by
 /// pixel: many of a detailed model's cover none.
-const TINY: i32 = 4;
+const TINY: i32 = StripTriangle::TINY;
 
 fn triangle(c: &Context, v: &[Vertex], body: &mut Body, s: &mut Shape) -> Option<()> {
     let e = &c.e;
@@ -1162,24 +1219,11 @@ fn corners(
     body: &mut Body,
     s: &mut Shape,
 ) -> Option<()> {
-    let edge = |a: (i32, i32), b: (i32, i32), c: (i32, i32)| (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0);
-    let area = edge(p[0], p[1], p[2]);
-    if area == 0 {
+    if edge(p[0], p[1], p[2]) == 0 {
         return None;
     }
-    if (bbox[2] - bbox[0]) * (bbox[3] - bbox[1]) <= TINY {
-        // (As the shader's `mark`.)
-        let sign = area.signum();
-        let covered = |x: i32, y: i32| {
-            [(1, 2), (2, 0), (0, 1)].into_iter().all(|(i, j)| {
-                let (dx, dy) = ((p[j].0 - p[i].0) * sign, (p[j].1 - p[i].1) * sign);
-                let bias = if (dy == 0 && dx > 0) || dy < 0 { 0 } else { -1 };
-                edge(p[i], p[j], (x * 16, y * 16)) * sign + bias >= 0
-            })
-        };
-        if !(bbox[1]..bbox[3]).any(|y| (bbox[0]..bbox[2]).any(|x| covered(x, y))) {
-            return None;
-        }
+    if (bbox[2] - bbox[0]) * (bbox[3] - bbox[1]) <= TINY && !covers_any(p, bbox) {
+        return None;
     }
     s.kind = KIND_CORNERS;
     s.bbox = bbox;
@@ -1190,6 +1234,36 @@ fn corners(
         c.corners.write(v, to.try_into().expect("CORNER_WORDS words"));
     }
     Some(())
+}
+
+/// Twice the area of a triangle whose vertices are less than `NEAR` apart.
+fn edge(a: (i32, i32), b: (i32, i32), c: (i32, i32)) -> i32 {
+    (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0)
+}
+
+/// Whether such a triangle covers any pixel of `bbox` (as the shader's
+/// `mark`).
+fn covers_any(p: [(i32, i32); 3], bbox: [i32; 4]) -> bool {
+    let sign = edge(p[0], p[1], p[2]).signum();
+    // Each edge at the first pixel, and its change by pixel and by row.
+    let edges = [(1, 2), (2, 0), (0, 1)].map(|(i, j)| {
+        let (dx, dy): (i32, i32) = ((p[j].0 - p[i].0) * sign, (p[j].1 - p[i].1) * sign);
+        let bias = if (dy == 0 && dx > 0) || dy < 0 { 0 } else { -1 };
+        let at = dx * (bbox[1] * 16 - p[i].1) - dy * (bbox[0] * 16 - p[i].0) + bias;
+        (at, -16 * dy, 16 * dx)
+    });
+    (0..bbox[3] - bbox[1]).any(|y| {
+        (0..bbox[2] - bbox[0]).any(|x| {
+            // (No sign bit in any.)
+            (edges.iter()).fold(0, |all, (at, across, down)| all | (at + across * x + down * y)) >= 0
+        })
+    })
+}
+
+/// The head of a strip's triangle, as `Shape::head`.
+#[inline]
+pub fn strip_head(t: &StripTriangle, set: u32, body: u32) -> [u32; HEAD_WORDS] {
+    [KIND_CORNERS | set << 2, t.area[0], t.area[1], body]
 }
 
 /// A group's planes over a triangle, from its values at the vertices.

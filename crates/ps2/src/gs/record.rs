@@ -11,6 +11,9 @@ pub enum Rendering {
     #[default]
     Software,
     Record,
+    /// Recorded, for a renderer that takes the commands as they come
+    /// (`Gs::recorded`): most strips as `Strips`, their vertices once.
+    Stream,
     Both,
     Off,
 }
@@ -21,7 +24,146 @@ impl Rendering {
     }
 
     pub fn records(self) -> bool {
-        matches!(self, Rendering::Record | Rendering::Both)
+        matches!(self, Rendering::Record | Rendering::Stream | Rendering::Both)
+    }
+}
+
+/// What a GS recorded since `Gs::clear_commands`, where it is.
+#[derive(Clone, Copy)]
+pub struct Recorded<'a> {
+    pub commands: &'a [Command],
+    /// The register sets the draws index.
+    pub sets: &'a [DrawRegs],
+    pub strips: &'a Strips,
+}
+
+/// The triangles of the strips recorded (`Rendering::Stream`): what games
+/// draw is nearly all strips, each triangle two vertices of the one before
+/// and a new one.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Strips {
+    pub vertices: Vec<StripVertex>,
+    pub triangles: Vec<StripTriangle>,
+}
+
+/// A vertex as the GPU takes it when all of it is used: x and y (16 bits
+/// each), colour, z, s, t, q, fog; then u and v (16 bits each).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct StripVertex(pub [u32; 8]);
+
+impl From<&Vertex> for StripVertex {
+    fn from(v: &Vertex) -> Self {
+        Self([
+            v.x & 0xFFFF | v.y << 16,
+            u32::from_le_bytes(v.rgba),
+            v.z,
+            v.s.to_bits(),
+            v.t.to_bits(),
+            v.q.to_bits(),
+            v.fog.into(),
+            v.u & 0xFFFF | v.v << 16,
+        ])
+    }
+}
+
+impl From<&StripVertex> for Vertex {
+    fn from(StripVertex([xy, rgba, z, s, t, q, fog, uv]): &StripVertex) -> Self {
+        Self {
+            x: xy & 0xFFFF,
+            y: xy >> 16,
+            z: *z,
+            fog: *fog as u8,
+            rgba: rgba.to_le_bytes(),
+            s: f32::from_bits(*s),
+            t: f32::from_bits(*t),
+            q: f32::from_bits(*q),
+            u: uv & 0xFFFF,
+            v: uv >> 16,
+        }
+    }
+}
+
+/// A strip's triangle, with a surface and in the scissor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StripTriangle {
+    /// Its last vertex, the two before being its others; with `FEW` and
+    /// `FAR`.
+    pub last: u32,
+    /// The pixels it may cover (`Window::bounds`): x0 and y0, then x1 and y1
+    /// (excluded), 16 bits each.
+    pub area: [u32; 2],
+}
+
+impl StripTriangle {
+    /// Its area is `TINY` pixels at most: it may cover none.
+    pub const FEW: u32 = 1 << 31;
+    /// Its vertices may be `NEAR` or more apart, in 1/16 pixels.
+    pub const FAR: u32 = 1 << 30;
+    pub const TINY: i32 = 4;
+    pub const NEAR: i32 = 1 << 14;
+
+    pub fn bbox(&self) -> [i32; 4] {
+        let [a, b] = self.area;
+        [a & 0xFFFF, a >> 16, b & 0xFFFF, b >> 16].map(|v| v as i32)
+    }
+}
+
+impl Strips {
+    pub fn clear(&mut self) {
+        self.vertices.clear();
+        self.triangles.clear();
+    }
+
+    /// The triangle of the last three vertices, the last of them at `last`,
+    /// if it draws anything (`Window::covers`).
+    #[inline(always)]
+    pub(super) fn triangle(&mut self, last: usize, [a, b, c]: [Corner; 3], w: &Window) {
+        let (x0, x1) = (a.px.min(b.px).min(c.px), a.px.max(b.px).max(c.px));
+        let (y0, y1) = (a.py.min(b.py).min(c.py), a.py.max(b.py).max(c.py));
+        let Some([ax, ay, bx, by]) = w.clipped([x0, y0, x1, y1]) else {
+            return;
+        };
+        // (In whole pixels, so that a few near ones count as far: the
+        // renderer looks at those again.)
+        let far = x1 - x0 >= StripTriangle::NEAR / 16 - 1 || y1 - y0 >= StripTriangle::NEAR / 16 - 1;
+        let flat = if far {
+            let d = |p: i32, q: i32| i64::from(p - q);
+            d(b.x, a.x) * d(c.y, a.y) == d(b.y, a.y) * d(c.x, a.x)
+        } else {
+            (b.x - a.x) * (c.y - a.y) == (b.y - a.y) * (c.x - a.x)
+        };
+        if flat {
+            return;
+        }
+        let few = (bx - ax) * (by - ay) <= StripTriangle::TINY;
+        self.triangles.push(StripTriangle {
+            last: last as u32 | if few { StripTriangle::FEW } else { 0 } | if far { StripTriangle::FAR } else { 0 },
+            area: [ax as u32 | (ay as u32) << 16, bx as u32 | (by as u32) << 16],
+        });
+    }
+}
+
+/// Where a strip's vertex is: in 1/16 pixels as the game gave it, and the
+/// first pixel whose centre is at it or after.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Corner {
+    x: i32,
+    y: i32,
+    px: i32,
+    py: i32,
+}
+
+impl Corner {
+    #[inline(always)]
+    pub fn new(xy: u32, w: &Window) -> Self {
+        let (x, y) = ((xy & 0xFFFF) as i32, (xy >> 16) as i32);
+        Self {
+            x,
+            y,
+            px: (x - w.ofx + 15) >> 4,
+            py: (y - w.ofy + 15) >> 4,
+        }
     }
 }
 
@@ -30,9 +172,40 @@ impl Rendering {
 pub struct Recording {
     pub commands: Vec<Command>,
     pub sets: Vec<DrawRegs>,
+    pub strips: Strips,
 }
 
 impl Recording {
+    pub fn recorded(&self) -> Recorded<'_> {
+        Recorded {
+            commands: &self.commands,
+            sets: &self.sets,
+            strips: &self.strips,
+        }
+    }
+
+    /// The commands with the strips' triangles as draws of their own, as
+    /// `Rendering::Record` has them.
+    pub fn single_draws(&self) -> Vec<Command> {
+        let mut out = Vec::new();
+        for c in &self.commands {
+            let Command::Strip { regs, first, count } = c else {
+                out.push(c.clone());
+                continue;
+            };
+            for t in &self.strips.triangles[*first as usize..(first + count) as usize] {
+                let last = (t.last & !(StripTriangle::FEW | StripTriangle::FAR)) as usize;
+                let vertices: Vec<Vertex> = self.strips.vertices[last - 2..=last].iter().map(Vertex::from).collect();
+                out.push(Command::Draw {
+                    kind: 4,
+                    regs: *regs,
+                    vertices: Vertices::new(&vertices),
+                });
+            }
+        }
+        out
+    }
+
     /// A draw's registers (`Command::Draw`'s `regs`).
     pub fn regs(&self, index: u32) -> &DrawRegs {
         &self.sets[index as usize]
@@ -78,6 +251,8 @@ impl Recording {
                     }
                     out.extend_from_slice(&b[..7 + vertices.len() * VERTEX_BYTES]);
                 }
+                // (Only of a GS whose commands are taken where they are.)
+                Command::Strip { .. } => debug_assert!(false, "a strip in a recording"),
                 Command::Pixels {
                     bp,
                     bw,
@@ -456,6 +631,9 @@ pub enum Command {
         regs: u32,
         vertices: Vertices,
     },
+    /// Triangles of strips (`Strips::triangles`), `count` from `first` on,
+    /// with the same registers.
+    Strip { regs: u32, first: u32, count: u32 },
     /// Pixels written by a host to local transfer, in raster order over a
     /// rectangle, from pixel `first` of it: `count` of them, packed as they
     /// came, `bits(psm)` bits each from the words' low bits up (a 4-bit
@@ -600,11 +778,6 @@ impl Gs {
         }
     }
 
-    /// Commands recorded so far (diagnostics).
-    pub fn recorded(&self) -> usize {
-        self.commands.len()
-    }
-
     /// The commands recorded since the last call, and the register sets
     /// their draws index.
     pub fn take_commands(&mut self) -> Recording {
@@ -612,6 +785,7 @@ impl Gs {
         Recording {
             commands: std::mem::take(&mut self.commands),
             sets: std::mem::take(&mut self.draw_sets),
+            strips: std::mem::take(&mut self.strips),
         }
     }
 
@@ -641,8 +815,23 @@ impl Gs {
         &self.commands
     }
 
+    /// The same, with the strips (`Rendering::Stream`).
+    pub fn recorded(&self) -> Recorded<'_> {
+        Recorded {
+            commands: &self.commands,
+            sets: &self.draw_sets,
+            strips: &self.strips,
+        }
+    }
+
+    /// How much was recorded: commands, a strip's triangles each as one.
+    pub fn pending(&self) -> usize {
+        self.commands.len() + self.strips.triangles.len()
+    }
+
     pub fn clear_commands(&mut self) {
         self.commands.clear();
+        self.strips.clear();
         self.draw_sets.clear();
         self.sets_current = false;
     }

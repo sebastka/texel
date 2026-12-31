@@ -10,10 +10,13 @@ mod privileged;
 mod record;
 
 pub use privileged::{CSR_VSINT, Privileged, REG_NAMES};
-pub use record::{Command, DrawRegs, Recording, Rendering, Vertices, Window};
+pub use record::{
+    Command, DrawRegs, Recorded, Recording, Rendering, StripTriangle, StripVertex, Strips, Vertices, Window,
+};
 
 use mem::{Memory, bits, psm};
 use privileged::{CSR_FINISH, CSR_SIGNAL};
+use record::Corner;
 
 /// General register addresses.
 pub mod reg {
@@ -208,6 +211,8 @@ pub struct Gs {
     pub rendering: Rendering,
     #[serde(skip)]
     commands: Vec<Command>,
+    #[serde(skip)]
+    strips: Strips,
     /// The register sets recorded draws index (see `Command::Draw`), and
     /// whether the last one is still the registers' state (no register a
     /// draw depends on written since).
@@ -331,6 +336,7 @@ impl Default for Gs {
             drawn: 0,
             rendering: Rendering::Software,
             commands: Vec::new(),
+            strips: Strips::default(),
             draw_sets: Vec::new(),
             sets_current: false,
             window: Window::default(),
@@ -546,6 +552,10 @@ impl Gs {
     /// at a time: most of what games draw comes so. `q` is the path's.
     pub(crate) fn packed_vertices(&mut self, quadwords: &[[u8; 16]], with_fog: bool, q: &mut u32) {
         let fog = field(self.regs[reg::FOG as usize], 56, 8) as u8;
+        if self.rendering == Rendering::Stream && field(self.regs[reg::PRIM as usize], 0, 3) == 4 {
+            self.packed_strip(quadwords, with_fog, q);
+            return;
+        }
         for [st, rgba, xyz] in quadwords.as_chunks::<3>().0 {
             let st = u128::from_le_bytes(*st);
             let xyz = u128::from_le_bytes(*xyz);
@@ -579,6 +589,102 @@ impl Gs {
             };
             self.push_vertex(v, kick);
         }
+    }
+
+    /// `packed_vertices` of a strip, recorded as `Strips`.
+    fn packed_strip(&mut self, quadwords: &[[u8; 16]], with_fog: bool, q: &mut u32) {
+        let vertices = quadwords.as_chunks::<3>().0;
+        let Some([st, rgba, _]) = vertices.last() else { return };
+        let fog = field(self.regs[reg::FOG as usize], 56, 8);
+        let uv = field(self.regs[reg::UV as usize], 0, 14) | field(self.regs[reg::UV as usize], 16, 14) << 16;
+        let mut queued = self.vertices.get().len().min(2);
+        // (The registers of a strip that draws nothing are not recorded.)
+        let draws = (vertices.iter().skip(2 - queued)).any(|[_, _, xyz]| xyz[13] & 0x80 == 0);
+        let regs = if draws { self.draw_set() } else { 0 };
+        let w = self.window;
+        let strips = &mut self.strips;
+        let first = strips.triangles.len();
+        strips.vertices.reserve(vertices.len() + 2);
+        strips
+            .vertices
+            .extend(self.vertices.get().iter().map(StripVertex::from));
+        let mut corners = [Corner::default(); 2];
+        for (to, v) in corners[2 - queued..].iter_mut().zip(self.vertices.get()) {
+            *to = Corner::new(v.x & 0xFFFF | v.y << 16, &w);
+        }
+        // XYZ2's and XYZ3's last values (or XYZF2's and XYZF3's).
+        let mut last = [None; 2];
+        for [st, rgba, xyz] in vertices {
+            let (st, xyz) = (st.as_chunks::<4>().0, xyz.as_chunks::<4>().0);
+            let of = |b: &[[u8; 4]], k: usize| u32::from_le_bytes(b[k]);
+            let xy = of(xyz, 0) & 0xFFFF | of(xyz, 1) << 16;
+            let (z, w3) = (of(xyz, 2), of(xyz, 3));
+            let (z, f) = if with_fog {
+                (z >> 4 & 0xFF_FFFF, w3 >> 4 & 0xFF)
+            } else {
+                (z, fog)
+            };
+            strips.vertices.push(StripVertex([
+                xy,
+                u32::from_le_bytes([rgba[0], rgba[4], rgba[8], rgba[12]]),
+                z,
+                of(st, 0),
+                of(st, 1),
+                of(st, 2),
+                f,
+                uv,
+            ]));
+            let kick = w3 & 1 << 15 == 0;
+            last[usize::from(kick)] =
+                Some(u64::from(xy) | u64::from(z) << 32 | u64::from(if with_fog { f } else { 0 }) << 56);
+            let corner = Corner::new(xy, &w);
+            if queued < 2 {
+                queued += 1;
+            } else if kick {
+                self.drawn += 1;
+                strips.triangle(strips.vertices.len() - 1, [corners[0], corners[1], corner], &w);
+            }
+            corners = [corners[1], corner];
+        }
+        // The registers, the path's Q and the vertices queued, as one at a
+        // time leaves them.
+        let mut queue = Queue::default();
+        let n = strips.vertices.len();
+        for v in &strips.vertices[n - queued..] {
+            queue.push(Vertex::from(v), 3);
+        }
+        let count = (strips.triangles.len() - first) as u32;
+        self.vertices = queue;
+        let st = u128::from_le_bytes(*st);
+        *q = (st >> 64) as u32;
+        self.q = f32::from_bits(*q);
+        self.regs[reg::ST as usize] = st as u64;
+        self.regs[reg::RGBAQ as usize] =
+            u64::from(u32::from_le_bytes([rgba[0], rgba[4], rgba[8], rgba[12]])) | u64::from(*q) << 32;
+        let to = if with_fog {
+            [reg::XYZF3, reg::XYZF2]
+        } else {
+            [reg::XYZ3, reg::XYZ2]
+        };
+        for (r, v) in to.into_iter().zip(last) {
+            if let Some(v) = v {
+                self.regs[r as usize] = v;
+            }
+        }
+        if count == 0 {
+            return;
+        }
+        if let Some(Command::Strip { regs: r, count: c, .. }) = self.commands.last_mut()
+            && *r == regs
+        {
+            *c += count;
+            return;
+        }
+        self.commands.push(Command::Strip {
+            regs,
+            first: first as u32,
+            count,
+        });
     }
 
     /// Vertices of a register list of UV and XYZ2 pairs, a pair a quadword.

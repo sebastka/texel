@@ -119,7 +119,7 @@ impl Gif {
     }
 
     /// Quadwords on a path, as bytes (from VU1's engine).
-    pub(crate) fn write_bytes(&mut self, path: usize, bytes: &[u8], gs: &mut Gs) {
+    pub fn write_bytes(&mut self, path: usize, bytes: &[u8], gs: &mut Gs) {
         if self.forward.is_none()
             && let Some(c) = self.capture.as_mut()
         {
@@ -534,7 +534,7 @@ impl Gif {
                         reg::FRAME_1 | reg::XYOFFSET_1 | reg::TEX0_1 | reg::TEX2_1 | reg::ZBUF_1 | reg::TEST_1
                     )
                 {
-                    log.push((self.path, r, q as u64, gs.recorded()));
+                    log.push((self.path, r, q as u64, gs.commands().len()));
                 }
                 gs.write_reg(r, q as u64);
             }
@@ -542,7 +542,7 @@ impl Gif {
             // TEX0 in a packed list: logged with the context (diagnostics).
             0x6 => {
                 if let Some(log) = self.context_log.as_mut() {
-                    log.push((self.path, reg::TEX0_1, q as u64, gs.recorded()));
+                    log.push((self.path, reg::TEX0_1, q as u64, gs.commands().len()));
                 }
                 gs.write_reg(desc, q as u64);
             }
@@ -913,7 +913,8 @@ mod tests {
                 let prim = u128::from(rand(8)) | 0x10;
                 q.push(nloop | 1 << 46 | prim << 47 | format << 58 | nreg << 60 | regs << 64);
                 // Positions about the screen, near each other at times.
-                let mut at = || u128::from(rand(3) * 4096 + rand(64) * [1, 16][rand(2) as usize]);
+                let mut at =
+                    || u128::from([0, 4096, 8192, 50_000][rand(4) as usize] + rand(64) * [1, 16][rand(2) as usize]);
                 let mut xy = || (at(), at());
                 for _ in 0..nloop {
                     if format == 0 {
@@ -931,9 +932,10 @@ mod tests {
                 }
             }
             let bytes: Vec<u8> = q.iter().flat_map(|q| q.to_le_bytes()).collect();
-            let run = |sizes: &mut dyn FnMut() -> usize, bulk: bool| {
+            let (record, stream) = (crate::gs::Rendering::Record, crate::gs::Rendering::Stream);
+            let run = |sizes: &mut dyn FnMut() -> usize, bulk: bool, rendering| {
                 let (mut gif, mut gs) = (Gif::default(), Gs::default());
-                gs.rendering = crate::gs::Rendering::Record;
+                gs.rendering = rendering;
                 let mut at = 0;
                 while at < q.len() {
                     let n = sizes().min(q.len() - at);
@@ -950,20 +952,25 @@ mod tests {
                 );
                 (state, gs.take_commands())
             };
-            let one = run(&mut || 1, false);
-            let all = run(&mut || usize::MAX, true);
+            let one = run(&mut || 1, false, record);
+            let all = run(&mut || usize::MAX, true, record);
+            let strips = run(&mut || usize::MAX, true, stream);
             let mut k = round;
-            let some = run(
-                &mut || {
-                    k = (k * 5 + 3) % 17;
-                    k + 1
-                },
-                true,
-            );
-            for (bulk, how) in [(all, "all"), (some, "some")] {
+            let mut sizes = || {
+                k = (k * 5 + 3) % 17;
+                k + 1
+            };
+            let some = run(&mut sizes, true, record);
+            let some_strips = run(&mut sizes, true, stream);
+            for (bulk, how) in [
+                (all, "all"),
+                (some, "some"),
+                (strips, "all (strips)"),
+                (some_strips, "some (strips)"),
+            ] {
                 assert!(one.0 == bulk.0, "round {round}, {how} at once: the state differs");
                 assert!(
-                    one.1.commands == bulk.1.commands && one.1.sets == bulk.1.sets,
+                    one.1.commands == bulk.1.single_draws() && one.1.sets == bulk.1.sets,
                     "round {round}, {how} at once: the draws differ"
                 );
             }

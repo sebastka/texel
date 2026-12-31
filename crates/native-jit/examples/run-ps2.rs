@@ -7,6 +7,7 @@
 //! cargo run --release -p texel-native-jit --example run-ps2 -- BIOS DISC STATE [SECONDS]
 //! ```
 
+use std::ops::Not;
 use std::time::{Duration, Instant};
 
 use texel_ps2::Ps2;
@@ -55,8 +56,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             _ => {}
         }
     }
-    ps2.ee.waits.on = true;
-    ps2.iop_waits.on = true;
+    // WAITS=0: none skipped.
+    ps2.ee.waits.on = std::env::var("WAITS").is_ok_and(|v| v == "0").not();
+    ps2.iop_waits.on = ps2.ee.waits.on;
     // SHADOW=1: what each compiled run of VU0 does otherwise than the
     // interpreter, on a copy.
     if std::env::var_os("SHADOW").is_some() {
@@ -96,6 +98,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for (what, _) in ps2.bus.vu0.shadow.iter().flatten() {
         eprintln!("VU0 {what}");
     }
+    eprintln!("Waits {:?}", ps2.ee.waits.stats);
     if let Some(jit) = &ps2.ee.jit {
         eprintln!("EE {:?}", jit.stats);
     }

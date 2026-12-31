@@ -49,12 +49,21 @@ const PROBE_SLICES: u32 = 5;
 /// What an instruction run for a look or a settling costs, in the EE's
 /// cycles it would have run instead: an interpreted, logged step against
 /// compiled code. Looks are for waits that skip more than they cost.
-const STEP_COST: i64 = 128;
+const STEP_COST: i64 = 256;
 /// The account of cycles skipped less looks' costs, at most either way
 /// (and at first, full).
 const CREDIT: i64 = 1 << 24;
 /// Slices between two looks while they cost more than they skip.
 const POOR_EVERY: u32 = 4096;
+/// Anchors kept of waits that paid (`Waits::known`), slices a look at one
+/// lasts, the most their accounts hold (cycles), what a look takes from it
+/// (one never reached again is forgotten after some frames), and how many
+/// go before a look anywhere.
+const KNOWN: usize = 4;
+const KNOWN_SLICES: u32 = 3;
+const KNOWN_CREDIT: i64 = 1 << 20;
+const KNOWN_LOOK: i64 = 512;
+const KNOWN_LOOKS: u32 = 40;
 /// The time checked ahead, at most, in cycles.
 const MAX_AHEAD: u64 = 1 << 16;
 /// Cause's interrupt lines in use: INTC, DMAC, Count.
@@ -346,8 +355,11 @@ struct Wait {
 /// A look for a wait: a place the EE went through, whether it comes back.
 struct Probe {
     anchor: u32,
-    sp: u32,
+    /// The stack pointer when it was there first.
+    sp: Option<u32>,
     slices: u32,
+    /// It has not been there yet (and must be twice).
+    first: bool,
 }
 
 /// Slices an interrupted wait's anchor is looked out for: its handler's time.
@@ -392,6 +404,19 @@ pub struct Waits {
     charged: u64,
     /// The last look was put off for want of credit.
     put_off: bool,
+    /// Anchors of waits that skipped more than they cost, and each's account
+    /// (kept while not below zero). Games wait in the same places frame after
+    /// frame: they are looked at instead of anywhere, but for a few looks,
+    /// and credit or not. Looks in vain are nearly all that waits cost (some
+    /// 450 steps each), and a game that works for half a frame has spent its
+    /// credit on them when its wait comes.
+    known: Vec<(u32, i64)>,
+    /// The steps run up to the last wait's end or look in vain.
+    accounted: u64,
+    /// The one looked at last, and how many looks were at one since one
+    /// anywhere.
+    turn: usize,
+    known_looks: u32,
     /// Diagnostics: cycles skipped, waits found, passes tried in vain,
     /// instructions run for trying and settling.
     pub stats: Stats,
@@ -468,6 +493,48 @@ impl Waits {
             .map(|k| &self.counts[(self.latest + n - k) % n])
             .find(|c| c.0 <= cycle)
             .map_or(0, |c| c.1[timer])
+    }
+
+    /// A wait at `anchor` skipped `cycles` (none: it was not one), for the
+    /// steps run since the last one.
+    fn paid(&mut self, anchor: u32, cycles: u64) {
+        let steps = self.stats.steps - self.accounted;
+        self.accounted = self.stats.steps;
+        let gain = cycles as i64 - steps as i64 * STEP_COST;
+        if let Some(k) = self.known.iter().position(|k| k.0 == anchor) {
+            let account = &mut self.known[k].1;
+            *account = (*account + gain).min(KNOWN_CREDIT);
+            if *account < 0 {
+                self.known.remove(k);
+            }
+        } else if gain > 0 {
+            if self.known.len() == KNOWN {
+                self.known.remove(0);
+            }
+            self.known.push((anchor, gain.min(KNOWN_CREDIT)));
+        }
+    }
+
+    /// A look where a wait paid, if it is time for one.
+    fn look_at_known(&mut self) -> bool {
+        if self.known.is_empty() || self.known_looks == KNOWN_LOOKS {
+            self.known_looks = 0;
+            return false;
+        }
+        self.known_looks += 1;
+        self.turn = (self.turn + 1) % self.known.len();
+        let known = &mut self.known[self.turn];
+        known.1 -= KNOWN_LOOK;
+        self.probe = Some(Probe {
+            anchor: known.0,
+            sp: None,
+            slices: KNOWN_SLICES,
+            first: true,
+        });
+        if known.1 < 0 {
+            self.known.remove(self.turn);
+        }
+        true
     }
 
     /// The steps run since the last time, against the credit.
@@ -712,12 +779,13 @@ impl Ee {
 
     /// Runs from the anchor back to it. `None` if it does not come back, or
     /// does what a wait does not; the memory it wrote is for the caller to
-    /// undo.
-    fn pass(&mut self, bus: &mut Bus, log: &mut Log, known: &[(u32, u32, u64)]) -> Option<()> {
+    /// undo. In `most` steps: as many as the first pass had, for one that
+    /// must go as it did (out of the loop, it would go on for long).
+    fn pass(&mut self, bus: &mut Bus, log: &mut Log, known: &[(u32, u32, u64)], most: u32) -> Option<()> {
         let (anchor, sp) = (self.pc, self.r32(29));
         self.flush_ticks();
         let perf = self.cop0.perf;
-        while log.steps < MAX_PASS {
+        while log.steps < most {
             if !self.pass_step(bus, log, known) {
                 return None;
             }
@@ -784,8 +852,15 @@ impl Ee {
             if self.waits.refused.len() > 4096 {
                 self.waits.refused.clear();
             }
+            self.waits.paid(anchor, 0);
             let set = self.waits.refused.entry(anchor).or_insert((0, 1 << 17));
-            set.1 = (set.1 * 2).min(1 << 32);
+            // (Not for long where a wait paid.)
+            let most = if self.waits.known.iter().any(|k| k.0 == anchor) {
+                18
+            } else {
+                32
+            };
+            set.1 = (set.1 * 2).min(1 << most);
             set.0 = now + set.1;
         }
         found
@@ -795,7 +870,7 @@ impl Ee {
     /// their times): the same machine, in a wait. Memory is left as it was.
     fn verify(&mut self, bus: &mut Bus, start: &Regs) -> Option<Wait> {
         let mut first = Log::default();
-        let one = self.pass(bus, &mut first, &[]);
+        let one = self.pass(bus, &mut first, &[], MAX_PASS);
         // Nothing changed, not even looking at the time: it never will.
         if one.is_some()
             && !first.timed
@@ -924,7 +999,7 @@ impl Ee {
             counters: Some(counters.clone()),
             ..Log::default()
         };
-        let ran = self.pass(bus, &mut log, &first.registers);
+        let ran = self.pass(bus, &mut log, &first.registers, first.steps);
         let regs = self.regs();
         let memory: Vec<u128> = first.memory.iter().map(|m| load(bus, m.0)).collect();
         // It may have gone elsewhere.
@@ -991,7 +1066,7 @@ impl Ee {
         for _ in 0..DEPTH {
             logs.push(Log::default());
             let log = logs.last_mut()?;
-            self.pass(bus, log, &first.registers)?;
+            self.pass(bus, log, &first.registers, first.steps)?;
             if log.path != first.path || !log.memory.iter().zip(&first.memory).all(|(a, b)| a.0 == b.0) {
                 return None;
             }
@@ -1098,6 +1173,7 @@ impl Ee {
             store(bus, quad, u128::from_le_bytes(v));
         }
         self.cop0.regs[cop0::CAUSE] = self.cop0.regs[cop0::CAUSE] & !LINES | lines;
+        self.waits.paid(w.regs.pc, now - w.regs.cycles);
         // Soon again, if it waits on.
         self.waits.rest = 0;
         // (No time read, nothing changed or counted by its passes.)
@@ -1132,12 +1208,16 @@ impl Ee {
             if let Some(ended) = &w.ended {
                 w.probe = Some(Probe {
                     anchor: ended.regs.pc,
-                    sp: ended.regs.gpr[29] as u32,
+                    sp: Some(ended.regs.gpr[29] as u32),
                     slices: BACK_WITHIN,
+                    first: false,
                 });
                 return;
             }
-            if w.spent > CREDIT && !w.put_off {
+            if w.look_at_known() {
+                return;
+            }
+            if w.spent > CREDIT && !w.put_off && w.known.is_empty() {
                 w.put_off = true;
                 w.rest = POOR_EVERY;
                 return;
@@ -1145,8 +1225,9 @@ impl Ee {
             w.put_off = false;
             w.probe = Some(Probe {
                 anchor: 0,
-                sp: 0,
+                sp: None,
                 slices: PROBE_SLICES,
+                first: false,
             });
         }
     }
@@ -1184,10 +1265,14 @@ impl Ee {
             return false;
         };
         if p.anchor == 0 {
-            (p.anchor, p.sp) = (pc, sp);
+            (p.anchor, p.sp) = (pc, Some(sp));
             return false;
         }
-        if p.anchor != pc || p.sp != sp {
+        if p.anchor != pc {
+            return false;
+        }
+        // (A known one: there for the first time, maybe.)
+        if *p.sp.get_or_insert(sp) != sp || std::mem::take(&mut p.first) {
             return false;
         }
         // Not with an interrupt about to be taken, in a delay slot...: at
@@ -1322,6 +1407,39 @@ mod tests {
         check(&[&start[..], &before, &out(9)].concat(), true, |_, _, _| {});
         let after = [read, since, test, read, i(0x05, 6, 0, -4), 0];
         check(&[&start[..], &after, &out(10)].concat(), true, |_, _, _| {});
+    }
+
+    /// Work, then a wait, again and again, the credit spent: the wait is
+    /// skipped all the same once it is known, and work costs few looks.
+    #[test]
+    fn a_known_wait_without_credit() {
+        let code = [
+            // 30,000 passes of numbers going anywhere.
+            i(0x0D, 0, 8, 30_000),
+            r(0x21, 17, 18, 17),
+            r(0x26, 18, 17, 18),
+            i(0x09, 8, 8, -1),
+            i(0x05, 8, 0, -4),
+            i(0x09, 18, 18, 7),
+            // Until 6 × 65,536 cycles later.
+            MFC0_COUNT | 3 << 16,
+            i(0x0F, 0, 5, 6),
+            MFC0_COUNT | 2 << 16,
+            r(0x23, 2, 3, 4),
+            r(0x2B, 4, 5, 6),
+            i(0x05, 6, 0, -4),
+            0,
+            i(0x04, 0, 0, -14),
+            0,
+        ];
+        let poor = |k: u32, ee: &mut Ee, _: &mut Bus| {
+            if k >= 1000 {
+                ee.waits.spent = 2 * CREDIT;
+            }
+        };
+        let (a, b) = (run(&code, false, 8000, poor), run(&code, true, 8000, poor));
+        assert_eq!((&a.0, a.1, &a.2), (&b.0, b.1, &b.2));
+        assert!(b.3 > 8000 * 512 / 2, "{} skipped", b.3);
     }
 
     /// The time passed added to a clock in memory until a flag comes, the

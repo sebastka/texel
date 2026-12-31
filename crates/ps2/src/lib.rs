@@ -249,7 +249,7 @@ impl Ps2 {
     /// The GIF and GS from `gs_state` (a GS that records, for the GPU).
     pub fn read_gs_state(bytes: &[u8]) -> Result<(gif::Gif, gs::Gs), String> {
         let (gif, mut gs): (gif::Gif, gs::Gs) = postcard::from_bytes(bytes).map_err(|e| e.to_string())?;
-        gs.rendering = gs::Rendering::Record;
+        gs.rendering = gs::Rendering::Stream;
         Ok((gif, gs))
     }
 

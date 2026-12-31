@@ -14,7 +14,7 @@ pub mod prims;
 /// For surface targets (a browser's canvas, say).
 pub use wgpu;
 
-use texel_ps2::gs::{Command, DrawRegs, Privileged};
+use texel_ps2::gs::{Command, DrawRegs, Privileged, Recorded, StripTriangle, Vertex};
 use wgpu::util::DeviceExt;
 
 use std::sync::{Arc, Mutex};
@@ -116,8 +116,7 @@ struct Open {
     batch: Batch,
     /// The registers of the last draws, a few of them: games go back and
     /// forth between textures. Replaced in turn.
-    known: Vec<Known>,
-    turn: usize,
+    known: KnownSets,
     /// Words of `GpuGs::bodies` used.
     bodies: usize,
 }
@@ -136,6 +135,74 @@ struct Known {
 
 /// How many are kept.
 const KNOWN: usize = 8;
+
+#[derive(Default)]
+struct KnownSets {
+    sets: Vec<Known>,
+    turn: usize,
+}
+
+impl KnownSets {
+    /// Where these registers are, with this CLUT slot: worked out if they
+    /// were not, for batch `number`.
+    fn find(&mut self, set: &DrawRegs, clut: u32, number: u64) -> usize {
+        if let Some(at) = self.sets.iter().position(|k| k.clut == clut && k.regs == *set) {
+            return at;
+        }
+        let new = Known {
+            regs: *set,
+            clut,
+            context: prims::Context::new(set, clut),
+            stored: None,
+            seen: (number, Seen::default()),
+        };
+        if self.sets.len() < KNOWN {
+            self.sets.push(new);
+            return self.sets.len() - 1;
+        }
+        self.turn = (self.turn + 1) % KNOWN;
+        self.sets[self.turn] = new;
+        self.turn
+    }
+}
+
+impl Known {
+    /// The register set for primitives whose PRIM is `prim`: after the
+    /// primitives, each stored once while its registers are known.
+    #[inline]
+    fn store(&mut self, prim: u32, sets: &mut Vec<u32>) -> u32 {
+        match self.stored {
+            Some((p, at)) if p == prim => at,
+            _ => {
+                let at = (sets.len() / REG_WORDS) as u32;
+                sets.extend_from_slice(&self.context.set(prim));
+                self.stored = Some((prim, at));
+                at
+            }
+        }
+    }
+}
+
+/// Room for a primitive's body in `bodies`, `used` words of them in use.
+#[inline]
+fn room(bodies: &mut Vec<u32>, used: usize) -> &mut prims::Body {
+    if bodies.len() < used + BODY_WORDS {
+        bodies.resize((2 * bodies.len()).max(1 << 16), 0);
+    }
+    (&mut bodies[used..used + BODY_WORDS])
+        .try_into()
+        .expect("BODY_WORDS words")
+}
+
+/// Where a batch goes when a primitive ends it, and what for.
+struct Lists<'a> {
+    /// The primitive's number in the list: the next batch's first.
+    first: u32,
+    dispatches: &'a mut Vec<Dispatch>,
+    data: &'a mut Vec<u32>,
+    batches: &'a mut u64,
+    ended: &'a mut [u64; 4],
+}
 
 /// Buffers to write through, mapped again once the GPU has read them: in
 /// Firefox, `write_buffer` took a fifth of the GS worker's time.
@@ -339,17 +406,16 @@ impl GpuGs {
         }
     }
 
-    /// Runs commands recorded by the software GS, in order, with the
-    /// register sets their draws index (`Gs::draw_sets`).
-    pub fn submit(&mut self, commands: &[Command], draw_sets: &[DrawRegs]) {
-        self.feed(commands, draw_sets);
+    /// Runs commands recorded by the software GS, in order.
+    pub fn submit(&mut self, recorded: Recorded) {
+        self.feed(recorded);
         self.finish();
     }
 
     /// Takes a piece of a list of commands: `finish` draws them all. Commands
     /// taken a few at a time stay in the processor's cache; a frame's are
     /// megabytes.
-    pub fn feed(&mut self, commands: &[Command], draw_sets: &[DrawRegs]) {
+    pub fn feed(&mut self, recorded: Recorded) {
         let mut prims = std::mem::take(&mut self.prims);
         let mut sets = std::mem::take(&mut self.sets);
         let mut data = std::mem::take(&mut self.data);
@@ -358,124 +424,41 @@ impl GpuGs {
         let Open {
             mut batch,
             mut known,
-            mut turn,
             bodies: mut used,
         } = std::mem::take(&mut self.open);
         // The register set last looked up in this piece, and where it is of
         // those known.
         let mut current: Option<(u32, u32)> = None;
         let mut now = 0;
-        for command in commands {
+        for command in recorded.commands {
+            // The registers' context, again only when they change.
+            if let Command::Draw { regs, .. } | Command::Strip { regs, .. } = command
+                && current != Some((*regs, self.clut_slot))
+            {
+                let Some(set) = recorded.sets.get(*regs as usize) else {
+                    continue;
+                };
+                now = known.find(set, self.clut_slot, batch.number);
+                current = Some((*regs, self.clut_slot));
+            }
             match command {
-                Command::Draw { kind, regs, vertices } => {
-                    // The registers' context, again only when they change.
-                    if current != Some((*regs, self.clut_slot)) {
-                        let Some(set) = draw_sets.get(*regs as usize) else {
-                            continue;
-                        };
-                        let clut = self.clut_slot;
-                        now = known
-                            .iter()
-                            .position(|k| k.clut == clut && k.regs == *set)
-                            .unwrap_or_else(|| {
-                                let new = Known {
-                                    regs: *set,
-                                    clut,
-                                    context: prims::Context::new(set, clut),
-                                    stored: None,
-                                    seen: (batch.number, Seen::default()),
-                                };
-                                if known.len() < KNOWN {
-                                    known.push(new);
-                                    return known.len() - 1;
-                                }
-                                turn = (turn + 1) % KNOWN;
-                                known[turn] = new;
-                                turn
-                            });
-                        current = Some((*regs, self.clut_slot));
-                    }
-                    let Known {
-                        context: c,
-                        stored,
-                        seen: (seen_in, seen),
-                        ..
-                    } = &mut known[now];
-                    let c = &*c;
+                Command::Draw { kind, vertices, .. } => {
+                    let k = &mut known.sets[now];
                     // The record's body straight into the list, which counts
                     // it only when something is covered.
-                    if bodies.len() < used + BODY_WORDS {
-                        bodies.resize((2 * bodies.len()).max(1 << 16), 0);
-                    }
-                    let body = (&mut bodies[used..used + BODY_WORDS])
-                        .try_into()
-                        .expect("BODY_WORDS words");
-                    let Some(shape) = prims::shape(*kind, c, vertices, body) else {
+                    let body = room(&mut bodies, used);
+                    let Some(shape) = prims::shape(*kind, &k.context, vertices, body) else {
                         continue;
                     };
-                    let mut prim = shape.prim;
-                    // Where the batch has the same registers' draws already,
-                    // it can do nothing they did not: only counted.
-                    if batch.count < BATCH
-                        && *seen_in == batch.number
-                        && seen.has(&shape.bbox)
-                        && match seen.reads {
-                            Reads::Apart => true,
-                            Reads::Itself(r) => prims::harmless(c, &shape) == Some(r),
-                        }
-                    {
-                        batch.count(&shape.bbox);
-                    } else {
-                        let mut p = prims::memory(*kind, c, vertices, &shape);
-                        prim = p.prim;
-                        let mut why = if batch.count == BATCH {
-                            Some(3)
-                        } else {
-                            batch.conflicts(&p)
-                        };
-                        let mut whole = true;
-                        if matches!(why, Some(0 | 1)) {
-                            // Its texture's memory is in the way: what it
-                            // samples may not be.
-                            p.reads = p.reads.and_then(|r| prims::sampled(c, vertices, &shape, &r));
-                            whole = false;
-                            why = batch.conflicts(&p);
-                        }
-                        if let Some(why) = why {
-                            self.ended[why] += 1;
-                            batch.flush(&mut dispatches, &mut data, &mut self.batches);
-                        }
-                        if batch.count == 0 {
-                            batch.first = (prims.len() / HEAD_WORDS) as u32;
-                        }
-                        batch.add(&p);
-                        if whole {
-                            let reads = if p.touches_itself() {
-                                prims::harmless(c, &shape).map(Reads::Itself)
-                            } else {
-                                Some(Reads::Apart)
-                            };
-                            if let Some(reads) = reads {
-                                if *seen_in != batch.number {
-                                    *seen = Seen::default();
-                                    *seen_in = batch.number;
-                                }
-                                seen.add(&p.bbox, reads);
-                            }
-                        }
-                    }
-                    // Register sets after the primitives, each stored once
-                    // while its registers are known; its index above the
-                    // kind's two bits.
-                    let set = match *stored {
-                        Some((p, at)) if p == prim => at,
-                        _ => {
-                            let at = (sets.len() / REG_WORDS) as u32;
-                            sets.extend_from_slice(&c.set(prim));
-                            *stored = Some((prim, at));
-                            at
-                        }
+                    let mut to = Lists {
+                        first: (prims.len() / HEAD_WORDS) as u32,
+                        dispatches: &mut dispatches,
+                        data: &mut data,
+                        batches: &mut self.batches,
+                        ended: &mut self.ended,
                     };
+                    let prim = batch.place(*kind, k, vertices, &shape, &mut to);
+                    let set = k.store(prim, &mut sets);
                     // A strip's triangle starts with the last two vertices of
                     // the one before: only the third is added then.
                     // (Word by word, and a copy of one size: browsers do the
@@ -496,6 +479,96 @@ impl GpuGs {
                     prims.extend_from_slice(&shape.head(set, at as u32));
                     used = end;
                     self.primitives += 1;
+                }
+                Command::Strip { first, count, .. } => {
+                    let k = &mut known.sets[now];
+                    if k.context.idle() {
+                        continue;
+                    }
+                    let all = &recorded.strips.triangles;
+                    let Some(triangles) = all.get(*first as usize..(first + count) as usize) else {
+                        continue;
+                    };
+                    let size = k.context.corner();
+                    // The last vertex written, at the end of the bodies after
+                    // the two before it; and the register set of triangles
+                    // the batch only counts, once known.
+                    let mut written = None;
+                    let mut plain = None;
+                    for t in triangles {
+                        let last = (t.last & !(StripTriangle::FEW | StripTriangle::FAR)) as usize;
+                        let Some(v) = (recorded.strips.vertices.get(last - 2..)).and_then(|v| v.first_chunk::<3>())
+                        else {
+                            continue;
+                        };
+                        let bbox = t.bbox();
+                        if t.last & StripTriangle::FEW != 0 && !k.context.meets_pixels(v, bbox) {
+                            continue;
+                        }
+                        let near = t.last & StripTriangle::FAR == 0;
+                        if bodies.len() < used + BODY_WORDS + prims::STRIP_ROOM {
+                            bodies.resize((2 * bodies.len()).max(1 << 16), 0);
+                        }
+                        let set = match plain {
+                            Some(set) if near && batch.has(k, &bbox) => {
+                                batch.count(&bbox);
+                                set
+                            }
+                            _ => {
+                                let vertices = v.each_ref().map(Vertex::from);
+                                let shape = if near {
+                                    k.context.strip(bbox)
+                                } else {
+                                    let Some(shape) = prims::shape(4, &k.context, &vertices, room(&mut bodies, used))
+                                    else {
+                                        continue;
+                                    };
+                                    shape
+                                };
+                                let mut to = Lists {
+                                    first: (prims.len() / HEAD_WORDS) as u32,
+                                    dispatches: &mut dispatches,
+                                    data: &mut data,
+                                    batches: &mut self.batches,
+                                    ended: &mut self.ended,
+                                };
+                                let prim = batch.place(4, k, &vertices, &shape, &mut to);
+                                let set = k.store(prim, &mut sets);
+                                if !near {
+                                    prims.extend_from_slice(&shape.head(set, used as u32));
+                                    used += shape.len;
+                                    self.primitives += 1;
+                                    (written, plain) = (None, None);
+                                    continue;
+                                }
+                                plain = (prim == shape.prim).then_some(set);
+                                set
+                            }
+                        };
+                        // The vertices not there yet: one, or two after one
+                        // that draws nothing.
+                        let mut new = match written {
+                            Some(w) if w + 1 == last => 1,
+                            Some(w) if w + 2 == last => 2,
+                            _ => 3,
+                        };
+                        if new == 3 && used >= 2 * size {
+                            // A strip going on in another command, perhaps.
+                            let mut two = [0; 2 * prims::STRIP_WORDS];
+                            k.context.write_corner(&v[0], &mut two, 0);
+                            k.context.write_corner(&v[1], &mut two, size);
+                            if bodies[used - 2 * size..used] == two[..2 * size] {
+                                new = 1;
+                            }
+                        }
+                        for v in &v[3 - new..] {
+                            k.context.write_corner(v, &mut bodies, used);
+                            used += size;
+                        }
+                        written = Some(last);
+                        prims.extend_from_slice(&prims::strip_head(t, set, (used - 3 * size) as u32));
+                        self.primitives += 1;
+                    }
                 }
                 Command::Pixels {
                     bp,
@@ -591,7 +664,6 @@ impl GpuGs {
         self.open = Open {
             batch,
             known,
-            turn,
             bodies: used,
         };
     }
@@ -604,7 +676,7 @@ impl GpuGs {
         let mut open = std::mem::take(&mut self.open);
         open.batch.flush(&mut dispatches, &mut data, &mut self.batches);
         // The registers stay known, not where the list had them.
-        open.known.iter_mut().for_each(|k| k.stored = None);
+        open.known.sets.iter_mut().for_each(|k| k.stored = None);
         self.open = Open {
             batch: Batch {
                 written: open.batch.written,
@@ -612,7 +684,6 @@ impl GpuGs {
                 ..Default::default()
             },
             known: open.known,
-            turn: open.turn,
             bodies: 0,
         };
         if !dispatches.is_empty() {
@@ -1228,6 +1299,13 @@ impl Default for Seen {
     }
 }
 
+/// The cell of 64×32 pixels an area is in (its row and column), if in one.
+#[inline]
+fn one_cell(bbox: &[i32; 4]) -> Option<(usize, usize)> {
+    let [x0, y0, x1, y1] = *bbox;
+    ((x0 ^ (x1 - 1)) >> 6 == 0 && (y0 ^ (y1 - 1)) >> 5 == 0).then_some((y0 as usize >> 5 & 63, x0 as usize >> 6 & 31))
+}
+
 impl Seen {
     /// A covered area's rows of cells, and its columns' bits.
     fn cells(bbox: &[i32; 4]) -> (std::ops::RangeInclusive<usize>, u32) {
@@ -1237,9 +1315,13 @@ impl Seen {
         ((y0 as usize >> 5 & 63)..=((y1 - 1) as usize >> 5 & 63), columns)
     }
 
+    #[inline]
     fn has(&self, bbox: &[i32; 4]) -> bool {
         if !self.any {
             return false;
+        }
+        if let Some((row, column)) = one_cell(bbox) {
+            return self.rows[row] >> column & 1 != 0;
         }
         let (rows, columns) = Self::cells(bbox);
         self.rows[rows].iter().all(|r| r & columns == columns)
@@ -1283,6 +1365,71 @@ impl Batch {
         } else {
             None
         }
+    }
+
+    /// Whether the batch has draws of these registers over all of `bbox`,
+    /// apart from what they read: one more does nothing they did not, and is
+    /// only counted.
+    #[inline]
+    fn has(&self, k: &Known, bbox: &[i32; 4]) -> bool {
+        let (number, seen) = &k.seen;
+        self.count < BATCH && *number == self.number && seen.reads == Reads::Apart && seen.has(bbox)
+    }
+
+    /// A primitive more: the batch ends first if it must wait for it. Its
+    /// PRIM, as `prims::memory` leaves it.
+    fn place(&mut self, kind: u32, k: &mut Known, v: &[Vertex], shape: &prims::Shape, to: &mut Lists) -> u32 {
+        let c = &k.context;
+        // Where the batch has the same registers' draws already, it can do
+        // nothing they did not: only counted.
+        let (seen_in, seen) = &mut k.seen;
+        if self.count < BATCH
+            && *seen_in == self.number
+            && seen.has(&shape.bbox)
+            && match seen.reads {
+                Reads::Apart => true,
+                Reads::Itself(r) => prims::harmless(c, shape) == Some(r),
+            }
+        {
+            self.count(&shape.bbox);
+            return shape.prim;
+        }
+        let mut p = prims::memory(kind, c, v, shape);
+        let mut why = if self.count == BATCH {
+            Some(3)
+        } else {
+            self.conflicts(&p)
+        };
+        let mut whole = true;
+        if matches!(why, Some(0 | 1)) {
+            // Its texture's memory is in the way: what it samples may not be.
+            p.reads = p.reads.and_then(|r| prims::sampled(c, v, shape, &r));
+            whole = false;
+            why = self.conflicts(&p);
+        }
+        if let Some(why) = why {
+            to.ended[why] += 1;
+            self.flush(to.dispatches, to.data, to.batches);
+        }
+        if self.count == 0 {
+            self.first = to.first;
+        }
+        self.add(&p);
+        if whole {
+            let reads = if p.touches_itself() {
+                prims::harmless(c, shape).map(Reads::Itself)
+            } else {
+                Some(Reads::Apart)
+            };
+            if let Some(reads) = reads {
+                if *seen_in != self.number {
+                    *seen = Seen::default();
+                    *seen_in = self.number;
+                }
+                seen.add(&p.bbox, reads);
+            }
+        }
+        p.prim
     }
 
     fn writes(&self, pages: &Pages) -> bool {
@@ -1385,9 +1532,20 @@ struct Tiles {
 
 impl Tiles {
     /// The batch's primitive `n` covers `bbox`.
+    #[inline]
     fn add(&mut self, bbox: &[i32; 4], n: usize) {
         if self.runs.is_empty() {
             self.runs.resize(64 * 32, 0);
+        }
+        // Most are in one.
+        if let Some((row, column)) = one_cell(bbox)
+            && let Some(runs) = self.runs.get_mut(row << 5 | column)
+        {
+            if *runs == 0 {
+                self.used.push((row << 5 | column) as u32);
+            }
+            *runs |= 1 << (n / 32);
+            return;
         }
         let [x0, y0, x1, y1] = bbox.map(|v| v as usize);
         let bit = 1 << (n / 32);

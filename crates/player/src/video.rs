@@ -269,7 +269,7 @@ enum Renderer {
 
 fn recording() -> Box<Gs> {
     let mut gs = Box::<Gs>::default();
-    gs.rendering = Rendering::Record;
+    gs.rendering = Rendering::Stream;
     gs
 }
 
@@ -303,8 +303,8 @@ impl Renderer {
         *privileged = regs;
         let mut fed = 0;
         let mut after = |gs: &mut Gs| {
-            if gs.commands().len() >= DRAWS_AT_ONCE {
-                gpu.feed(gs.commands(), gs.draw_sets());
+            if gs.pending() >= DRAWS_AT_ONCE {
+                gpu.feed(gs.recorded());
                 gs.clear_commands();
                 fed += 1;
                 if fed == PIECES_AT_ONCE {
@@ -317,7 +317,7 @@ impl Renderer {
         if let Err(e) = texel_ps2::vu1q::replay_forwarded(stream, gif, gs, &mut direct, &mut after) {
             tracing::error!(error = e, "drawing");
         }
-        gpu.submit(gs.commands(), gs.draw_sets());
+        gpu.submit(gs.recorded());
         gs.clear_commands();
     }
 

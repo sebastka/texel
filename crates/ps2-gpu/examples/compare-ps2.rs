@@ -88,9 +88,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             bytes.clear();
             texel_ps2::gs::Recording::encode(&recorded.commands, &recorded.sets, &mut bytes);
             decoded.decode(&bytes).ok_or("a recording that does not decode")?;
-            gpu.submit(&decoded.commands, &decoded.sets);
+            gpu.submit(decoded.recorded());
         } else {
-            gpu.submit(&recorded.commands, &recorded.sets);
+            gpu.submit(recorded.recorded());
         }
         if frame % 60 != 0 {
             continue;

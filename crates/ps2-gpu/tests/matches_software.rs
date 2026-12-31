@@ -2,8 +2,9 @@
 //! software GS in `Both` mode, replays its commands on the GPU, and compares
 //! the whole GS memory. Without a GPU adapter, the tests pass and say so.
 
+use texel_ps2::gif::Gif;
 use texel_ps2::gs::mem::psm;
-use texel_ps2::gs::{Gs, Rendering, reg};
+use texel_ps2::gs::{Command, Gs, Rendering, reg};
 use texel_ps2_gpu::GpuGs;
 
 /// A 64×64 CT32 frame at page 0, no depth test, scissor over it all.
@@ -48,7 +49,7 @@ fn check(mut gs: Gs) -> u64 {
         }
     };
     let recorded = gs.take_commands();
-    gpu.submit(&recorded.commands, &recorded.sets);
+    gpu.submit(recorded.recorded());
     let vram = gpu.read_vram();
     let differ: Vec<usize> = (0..vram.len()).filter(|&i| vram[i] != gs.mem.words[i]).collect();
     let mut pages: Vec<usize> = differ.iter().map(|i| i / 2048).collect();
@@ -293,7 +294,7 @@ fn a_state_reads_back_and_restores() {
         384 | (1 << 14) | (u64::from(psm::T8) << 20) | (4 << 26) | (4 << 30) | (1 << 34) | (1 << 35) | (256 << 37);
     gs.write_reg(reg::TEX0_1, tex0 | (1 << 61));
     let recorded = gs.take_commands();
-    gpu.submit(&recorded.commands, &recorded.sets);
+    gpu.submit(recorded.recorded());
     let (vram, clut) = pollster::block_on(gpu.read_state());
     assert!(vram == gs.mem.words[..], "the GS memory differs");
     assert_eq!(clut, gs.clut()[..]);
@@ -309,7 +310,7 @@ fn a_state_reads_back_and_restores() {
     gs.write_reg(reg::UV, uv(16, 16));
     gs.write_reg(reg::XYZ2, xyz(36, 36));
     let recorded = gs.take_commands();
-    restored.submit(&recorded.commands, &recorded.sets);
+    restored.submit(recorded.recorded());
     assert!(
         restored.read_vram() == gs.mem.words[..],
         "the restored GPU draws otherwise"
@@ -494,7 +495,7 @@ fn shaded_strips_and_fans() {
                 return;
             };
             let recorded = gs.take_commands();
-            gpu.submit(&recorded.commands, &recorded.sets);
+            gpu.submit(recorded.recorded());
             let vram = gpu.read_vram();
             let far = |a: u32, b: u32| {
                 let (a, b) = (a.to_le_bytes(), b.to_le_bytes());
@@ -510,6 +511,73 @@ fn shaded_strips_and_fans() {
             );
         }
     }
+}
+
+/// Strips recorded with their vertices once (`Rendering::Stream`) leave in
+/// memory what their triangles leave one by one, whatever of the vertices
+/// their registers use, from a pixel to thousands.
+#[test]
+fn strips_as_single_triangles() {
+    let mut seed = 0x1234_5678_9ABC_DEF1u64;
+    let mut rand = move |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % n
+    };
+    let mut q: Vec<u128> = Vec::new();
+    let ad = |r: u8, v: u64| [1 | 1 << 60 | 0xEu128 << 64, u128::from(v) | u128::from(r) << 64];
+    q.extend(ad(reg::FRAME_1, 5 << 16));
+    q.extend(ad(reg::ZBUF_1, 40));
+    q.extend(ad(reg::SCISSOR_1, 3 | 317 << 16 | 5 << 32 | 219 << 48));
+    q.extend(ad(reg::XYOFFSET_1, (1024 * 16 + 5) | ((1024 * 16 + 9) << 32)));
+    q.extend(ad(reg::PRMODECONT, 1));
+    q.extend(ad(reg::FOGCOL, 0x20_4060));
+    // (Its texture is what was drawn first.)
+    q.extend(ad(reg::TEX0_1, 5 << 14 | 6 << 26 | 6 << 30 | 1 << 34));
+    for _ in 0..1500 {
+        if rand(4) == 0 {
+            q.extend(ad(reg::TEST_1, [0, 3 << 16, 5 << 16][rand(3) as usize]));
+            q.extend(ad(reg::ALPHA_1, 0x44));
+            q.extend(ad(reg::UV, rand(900) | rand(900) << 16));
+        }
+        // Shaded, textured, fogged, blended, by u and v: any of them.
+        let prim = 4 | u128::from(rand(32)) << 3 & 0x78 | u128::from(rand(2)) << 8;
+        let n = 1 + rand(12);
+        let fog = rand(2) == 0;
+        let regs = if fog { 0x412 } else { 0x512 };
+        q.push(u128::from(n) | 1 << 46 | prim << 47 | 3 << 60 | regs << 64);
+        let size = [40, 100, 300, 5000, 40_000][rand(18) as usize / 4];
+        let (x, y) = (rand(340 * 16), rand(240 * 16));
+        for _ in 0..n {
+            let f = |v: u64| u128::from((v as f32 / 64.0).to_bits());
+            q.push(f(rand(64)) | f(rand(64)) << 32 | f(32 + rand(64)) << 64);
+            q.push((0..4).fold(0, |c, k| c | u128::from(rand(256)) << (32 * k)));
+            let at = |v: u64, r: u64| u128::from((1024 * 16 - 100 + v + r) & 0xFFFF);
+            let (x, y) = (at(x, rand(size)), at(y, rand(size)));
+            let adc = u128::from(rand(8) == 0) << 111;
+            q.push(x | y << 32 | u128::from(rand(1 << 20)) << 64 | u128::from(rand(256)) << 100 | adc);
+        }
+    }
+    let bytes: Vec<u8> = q.iter().flat_map(|q| q.to_le_bytes()).collect();
+    let mut memories = Vec::new();
+    for rendering in [Rendering::Record, Rendering::Stream] {
+        let (mut gif, mut gs) = (Gif::default(), Gs::default());
+        gs.rendering = rendering;
+        gif.write_bytes(2, &bytes, &mut gs);
+        let Ok(mut gpu) = GpuGs::new_blocking() else {
+            eprintln!("skipped: no GPU");
+            return;
+        };
+        let strips = (gs.commands().iter()).any(|c| matches!(c, Command::Strip { .. }));
+        assert_eq!(strips, rendering == Rendering::Stream);
+        gpu.submit(gs.recorded());
+        memories.push((gpu.primitives, gpu.read_vram()));
+    }
+    assert!(memories[0].0 > 3000, "{} primitives", memories[0].0);
+    assert_eq!(memories[0].0, memories[1].0);
+    let differ = (memories[0].1.iter().zip(&memories[1].1)).filter(|(a, b)| a != b);
+    assert_eq!(differ.count(), 0);
 }
 
 /// A picture's channel changed in place through a CLUT, in strips of 16×2,

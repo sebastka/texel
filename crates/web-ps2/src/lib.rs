@@ -224,7 +224,7 @@ impl Ps2Emulator {
     #[wasm_bindgen(js_name = setGsWorker)]
     pub fn set_gs_worker(&mut self, send: js_sys::Function, read: js_sys::Function, fetch: Option<js_sys::Function>) {
         self.vu1_here();
-        self.ps2.bus.gs.rendering = texel_ps2::gs::Rendering::Record;
+        self.ps2.bus.gs.rendering = texel_ps2::gs::Rendering::Stream;
         self.ps2.bus.gs.clear_commands();
         self.ps2.bus.gif.set_forward(true);
         self.fetch_vram = fetch.map(|f| (send.clone(), f));
@@ -255,7 +255,7 @@ impl Ps2Emulator {
             return Ok(js_sys::Promise::from(read.call0(&JsValue::NULL)?));
         }
         let gpu = self.gpu.as_mut().ok_or("the GS is not on the GPU")?;
-        gpu.submit(self.ps2.bus.gs.commands(), self.ps2.bus.gs.draw_sets());
+        gpu.submit(self.ps2.bus.gs.recorded());
         self.ps2.bus.gs.clear_commands();
         Ok(gs_state_read(&self.ps2.bus.gif, &self.ps2.bus.gs, gpu))
     }
@@ -305,7 +305,7 @@ impl Ps2Emulator {
             .await
             .map_err(|e| JsError::new(&e))?;
         gpu.staged = firefox();
-        emu.ps2.bus.gs.rendering = Rendering::Record;
+        emu.ps2.bus.gs.rendering = Rendering::Stream;
         emu.gpu = Some(gpu);
         Ok(emu)
     }
@@ -543,7 +543,7 @@ impl Ps2Emulator {
         }
         #[cfg(target_arch = "wasm32")]
         if let Some(gpu) = &mut self.gpu {
-            gpu.submit(self.ps2.bus.gs.commands(), self.ps2.bus.gs.draw_sets());
+            gpu.submit(self.ps2.bus.gs.recorded());
             self.ps2.bus.gs.clear_commands();
             let core = self.ps2.save_core();
             let read = gpu.read_state();
@@ -573,7 +573,7 @@ impl Ps2Emulator {
         }
         #[cfg(target_arch = "wasm32")]
         if let Some(link) = &mut self.gs_worker {
-            self.ps2.bus.gs.rendering = texel_ps2::gs::Rendering::Record;
+            self.ps2.bus.gs.rendering = texel_ps2::gs::Rendering::Stream;
             link.restore(&self.ps2.bus.gif, &self.ps2.bus.gs);
         }
         Ok(())
@@ -666,7 +666,7 @@ impl Ps2Emulator {
         }
         #[cfg(target_arch = "wasm32")]
         if let Some(gpu) = &mut self.gpu {
-            gpu.submit(self.ps2.bus.gs.commands(), self.ps2.bus.gs.draw_sets());
+            gpu.submit(self.ps2.bus.gs.recorded());
             self.ps2.bus.gs.clear_commands();
             let (w, h) = texel_ps2_gpu::GpuGs::display_size(&self.ps2.bus.gs.privileged);
             self.size = (w as usize, h as usize);
@@ -1210,7 +1210,7 @@ impl GsWorker {
 
     fn recording_gs() -> texel_ps2::gs::Gs {
         let mut gs = texel_ps2::gs::Gs::default();
-        gs.rendering = Rendering::Record;
+        gs.rendering = Rendering::Stream;
         gs
     }
 
@@ -1249,8 +1249,8 @@ impl GsWorker {
                 let gpu = &mut self.gpu;
                 let mut fed = 0;
                 let mut after = |gs: &mut texel_ps2::gs::Gs| {
-                    if gs.commands().len() >= DRAWS_AT_ONCE {
-                        gpu.feed(gs.commands(), gs.draw_sets());
+                    if gs.pending() >= DRAWS_AT_ONCE {
+                        gpu.feed(gs.recorded());
                         gs.clear_commands();
                         fed += 1;
                         if fed == PIECES_AT_ONCE {
@@ -1261,7 +1261,7 @@ impl GsWorker {
                 };
                 texel_ps2::vu1q::replay_forwarded(stream, &mut self.gif, &mut self.gs, &mut vu1, &mut after)
                     .map_err(|e| JsError::new(&e))?;
-                self.gpu.submit(self.gs.commands(), self.gs.draw_sets());
+                self.gpu.submit(self.gs.recorded());
                 self.gs.clear_commands();
             }
             GS_RESTORE => {

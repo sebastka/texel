@@ -37,7 +37,7 @@ fn medium(disc: Disc) -> texel_disc::Disc<Box<dyn FileReader>> {
 /// memory.
 fn draw_elsewhere(ps2: &mut Ps2, video: &Handle) {
     let bus = &mut ps2.bus;
-    bus.gs.rendering = Rendering::Record;
+    bus.gs.rendering = Rendering::Stream;
     bus.gs.clear_commands();
     bus.gif.set_forward(true);
     let video = video.clone();
