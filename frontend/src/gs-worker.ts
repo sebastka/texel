@@ -8,6 +8,7 @@
 // Should WebGPU fail here, the canvas stays a plain one: the emulation
 // worker then draws in software and sends its pictures ("paint").
 
+import { picturesCopied } from "./canvas-format";
 import init, { GsWorker } from "./wasm/texel_web_ps2.js";
 import { type Painter, painter as makePainter } from "./paint";
 import { type Half, HIDDEN_CODES } from "./protocol";
@@ -133,7 +134,7 @@ async function start(msg: Extract<ToGs, { type: "start" }>) {
   canvas = msg.canvas;
   await init();
   try {
-    gs = await GsWorker.create(canvas);
+    gs = await GsWorker.create(canvas, picturesCopied());
     told = await tellsSoon(gs);
     post({ type: "ready", renderer: gs.renderer });
   } catch (err) {

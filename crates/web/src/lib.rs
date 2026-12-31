@@ -509,10 +509,13 @@ impl Replayer {
     /// WebGPU.
     #[cfg(target_arch = "wasm32")]
     #[wasm_bindgen(js_name = withGpu)]
-    pub async fn with_gpu(canvas: web_sys::OffscreenCanvas) -> Result<Replayer, JsError> {
-        let gpu = texel_ps1_gpu::GpuRenderer::with_surface(texel_ps1_gpu::wgpu::SurfaceTarget::OffscreenCanvas(canvas))
-            .await
-            .map_err(|e| JsError::new(&e))?;
+    pub async fn with_gpu(canvas: web_sys::OffscreenCanvas, copied: Option<bool>) -> Result<Replayer, JsError> {
+        let gpu = texel_ps1_gpu::GpuRenderer::with_surface(
+            texel_ps1_gpu::wgpu::SurfaceTarget::OffscreenCanvas(canvas),
+            canvas_format(copied),
+        )
+        .await
+        .map_err(|e| JsError::new(&e))?;
         Ok(Self {
             replay: texel_ps1::gpu_record::Replay::for_gpu(),
             gpu: Some(gpu),
@@ -614,4 +617,11 @@ impl Default for Replayer {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// The canvas's format: the browser's preferred one, or RGBA to have pictures
+/// copied to the screen (canvas-format.ts).
+#[cfg(target_arch = "wasm32")]
+fn canvas_format(copied: Option<bool>) -> Option<texel_ps1_gpu::wgpu::TextureFormat> {
+    (copied == Some(true)).then_some(texel_ps1_gpu::wgpu::TextureFormat::Rgba8Unorm)
 }

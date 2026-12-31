@@ -2661,3 +2661,12 @@ Jak and Daxter counts the faces of its shadow volumes in the frame buffer's alph
 | Jak II | 6.5 (310) | 4.7 (133) |
 
 - **Frames per second**, Firefox and Chromium: the creatures 36 → 41.5 and 33 → 46. Elsewhere the emulation worker is the limit on a fast desktop and nothing changes (Ratchet & Clank 3: 44 and 49 before and after), but the GS's worker has 1 to 3 ms less to do, and a slower card has up to nine times less.
+
+## D295. Firefox on Linux: pictures are copied where the driver cannot wait for them
+
+On a laptop with Apple's graphics (Mesa's asahi driver), Firefox showed WebGPU pictures torn along the browser's own tiles of 1024x512, with blocks of pink. Texel's drawing is not at fault.
+
+- **The cause**, from Firefox's source: a canvas in the preferred format (BGRA) is handed to the compositor as the card's own memory, before the card is done with it. The compositor waits in OpenGL for WebGPU's work (`GL_EXT_semaphore_fd`), and where the driver has no such extension, it shows the picture without waiting. Mesa 26.3 has none for asahi; its next version does.
+- **The way around it.** That path is only for BGRA. A canvas in RGBA (`picturesCopied`, canvas-format.ts) makes Firefox wait for the picture and copy it. No preference has to be changed.
+- **Only where needed.** The copy costs little at 640x448, but Nightfire, as fast as it goes, fell from 108 to 88 frames per second at 2800x2100 (the browser's preference, same build). WebGPU does not name the card in Firefox, but WebGL tells its family: AMD's, Intel's and NVIDIA's keep the shared path, a card Firefox does not know ("Generic Renderer") gets the copy. Other browsers and systems are left alone.
+- **Checks.** With the browser's preference set to copy, the pink was gone on that laptop. In a Firefox window on an AMD card, both formats give the same colours, and Firefox says it dropped the shared path for the second. Still to be seen on the laptop: this version, with the preference back as it was.

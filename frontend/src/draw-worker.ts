@@ -9,6 +9,7 @@
 // worker fetches it when the core reads VRAM ("vram": answered through
 // shared memory, which it waits on).
 
+import { picturesCopied } from "./canvas-format";
 import init, { Replayer } from "./wasm/texel_web.js";
 import { type Painter, painter as makePainter } from "./paint";
 import { HIDDEN_CODES, type Half } from "./protocol";
@@ -97,7 +98,7 @@ async function start(msg: Extract<ToDrawer, { type: "start" }>) {
   memory = (await init()).memory;
   if (msg.gpu) {
     try {
-      replayer = await Replayer.withGpu(msg.canvas);
+      replayer = await Replayer.withGpu(msg.canvas, picturesCopied());
       gpuCanvas = msg.canvas;
     } catch (e) {
       console.warn("Drawing on the GPU failed, drawing in software:", e);

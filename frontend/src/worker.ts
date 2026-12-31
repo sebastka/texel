@@ -1,6 +1,7 @@
 // The emulator, in a dedicated worker: it runs frames, draws them on the
 // transferred canvas, feeds the audio ring and saves memory cards.
 
+import { picturesCopied } from "./canvas-format";
 import init, { Emulator } from "./wasm/texel_web.js";
 // Types only: the PS2's module is imported when a PS2 session starts.
 import type { Ps2Emulator } from "./wasm/texel_web_ps2.js";
@@ -357,7 +358,7 @@ async function start(msg: StartMessage) {
           gsPaint = (e as { worker?: Worker }).worker ?? null;
           gpuFailed(e);
         }
-      } else onGpu = await ps2.Ps2Emulator.withGpu(bios, msg.canvas).catch(gpuFailed);
+      } else onGpu = await ps2.Ps2Emulator.withGpu(bios, msg.canvas, picturesCopied()).catch(gpuFailed);
     }
     gpu = onGpu;
     const ps2emu = onGpu ?? new ps2.Ps2Emulator(bios);

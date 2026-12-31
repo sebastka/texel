@@ -97,19 +97,26 @@ impl GpuRenderer {
 
     /// Sets up to show pictures on `target` (a canvas, in browsers): see
     /// `present`.
-    pub async fn with_surface(target: impl Into<wgpu::SurfaceTarget<'static>>) -> Result<Self, String> {
+    /// `format`: the surface's, instead of the one it prefers.
+    pub async fn with_surface(
+        target: impl Into<wgpu::SurfaceTarget<'static>>,
+        format: Option<wgpu::TextureFormat>,
+    ) -> Result<Self, String> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
         let surface = instance
             .create_surface(target)
             .map_err(|e| format!("no GPU surface: {e}"))?;
-        Self::setup(&instance, Some(surface)).await
+        Self::setup(&instance, Some((surface, format))).await
     }
 
-    async fn setup(instance: &wgpu::Instance, surface: Option<wgpu::Surface<'static>>) -> Result<Self, String> {
+    async fn setup(
+        instance: &wgpu::Instance,
+        surface: Option<(wgpu::Surface<'static>, Option<wgpu::TextureFormat>)>,
+    ) -> Result<Self, String> {
         let adapter = instance
             .request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::HighPerformance,
-                compatible_surface: surface.as_ref(),
+                compatible_surface: surface.as_ref().map(|s| &s.0),
                 ..Default::default()
             })
             .await
@@ -129,8 +136,8 @@ impl GpuRenderer {
             format!("{} ({:?})", info.name, info.backend)
         };
         let mut r = Self::with_device(device, queue, name);
-        if let Some(surface) = surface {
-            r.output = Some(Output::new(&r.device, surface, &adapter));
+        if let Some((surface, format)) = surface {
+            r.output = Some(Output::new(&r.device, surface, &adapter, format));
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -627,7 +634,7 @@ impl GpuRenderer {
         if surface.get_capabilities(adapter).formats.is_empty() {
             return Err("the graphics card cannot show pictures in this window".into());
         }
-        self.output = Some(Output::new(&self.device, surface, adapter));
+        self.output = Some(Output::new(&self.device, surface, adapter, None));
         Ok(())
     }
 
@@ -804,14 +811,19 @@ struct Output {
 }
 
 impl Output {
-    fn new(device: &wgpu::Device, surface: wgpu::Surface<'static>, adapter: &wgpu::Adapter) -> Self {
+    fn new(
+        device: &wgpu::Device,
+        surface: wgpu::Surface<'static>,
+        adapter: &wgpu::Adapter,
+        wanted: Option<wgpu::TextureFormat>,
+    ) -> Self {
         let caps = surface.get_capabilities(adapter);
         // Colours as they are (as a 2D canvas shows them): not sRGB-encoded.
         let format = caps
             .formats
             .iter()
             .copied()
-            .find(|f| !f.has_srgb_suffix())
+            .find(|f| wanted.map_or(!f.has_srgb_suffix(), |w| *f == w))
             .unwrap_or(caps.formats[0]);
         let alpha_mode = if caps.alpha_modes.contains(&wgpu::CompositeAlphaMode::Opaque) {
             wgpu::CompositeAlphaMode::Opaque

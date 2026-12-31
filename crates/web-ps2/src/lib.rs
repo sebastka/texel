@@ -299,11 +299,18 @@ impl Ps2Emulator {
     /// no context yet): fails without WebGPU.
     #[cfg(target_arch = "wasm32")]
     #[wasm_bindgen(js_name = withGpu)]
-    pub async fn with_gpu(bios: Vec<u8>, canvas: web_sys::OffscreenCanvas) -> Result<Ps2Emulator, JsError> {
+    pub async fn with_gpu(
+        bios: Vec<u8>,
+        canvas: web_sys::OffscreenCanvas,
+        copied: Option<bool>,
+    ) -> Result<Ps2Emulator, JsError> {
         let mut emu = Self::new(&bios)?;
-        let mut gpu = texel_ps2_gpu::GpuGs::with_surface(texel_ps2_gpu::wgpu::SurfaceTarget::OffscreenCanvas(canvas))
-            .await
-            .map_err(|e| JsError::new(&e))?;
+        let mut gpu = texel_ps2_gpu::GpuGs::with_surface(
+            texel_ps2_gpu::wgpu::SurfaceTarget::OffscreenCanvas(canvas),
+            canvas_format(copied),
+        )
+        .await
+        .map_err(|e| JsError::new(&e))?;
         gpu.staged = firefox();
         emu.ps2.bus.gs.rendering = Rendering::Stream;
         emu.gpu = Some(gpu);
@@ -1103,6 +1110,13 @@ fn firefox() -> bool {
     js_sys::Reflect::has(&js_sys::global(), &"InternalError".into()).unwrap_or(false)
 }
 
+/// The canvas's format: the browser's preferred one, or RGBA to have pictures
+/// copied to the screen (canvas-format.ts).
+#[cfg(target_arch = "wasm32")]
+fn canvas_format(copied: Option<bool>) -> Option<texel_ps2_gpu::wgpu::TextureFormat> {
+    (copied == Some(true)).then_some(texel_ps2_gpu::wgpu::TextureFormat::Rgba8Unorm)
+}
+
 #[cfg(target_arch = "wasm32")]
 impl Ps2Emulator {
     /// The GS goes on from where `readGs` read it.
@@ -1194,10 +1208,13 @@ impl GsWorker {
 
     /// On the GPU, showing pictures on `canvas` (which must have no context
     /// yet): fails without WebGPU.
-    pub async fn create(canvas: web_sys::OffscreenCanvas) -> Result<GsWorker, JsError> {
-        let mut gpu = texel_ps2_gpu::GpuGs::with_surface(texel_ps2_gpu::wgpu::SurfaceTarget::OffscreenCanvas(canvas))
-            .await
-            .map_err(|e| JsError::new(&e))?;
+    pub async fn create(canvas: web_sys::OffscreenCanvas, copied: Option<bool>) -> Result<GsWorker, JsError> {
+        let mut gpu = texel_ps2_gpu::GpuGs::with_surface(
+            texel_ps2_gpu::wgpu::SurfaceTarget::OffscreenCanvas(canvas),
+            canvas_format(copied),
+        )
+        .await
+        .map_err(|e| JsError::new(&e))?;
         gpu.staged = firefox();
         Ok(Self {
             gpu,
