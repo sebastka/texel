@@ -24,6 +24,12 @@ const NO_INTRO_BIOS: InfoCard = [
   "The copy of No-Intro's list Texel downloads leaves the BIOSes out: they are marked as unchecked, which says nothing against them.",
 ];
 
+const GAME_BOY_BIOS: InfoCard = [
+  "In Texel",
+  "Games start without it. To see the console's own start, choose it on a game's page: Texel then uses the World version listed here.",
+  "The copy of No-Intro's list Texel downloads leaves the BIOSes out: they are marked as unchecked, which says nothing against them.",
+];
+
 export const BIOS_PAGES: Record<Platform, BiosPage> = {
   ps1: {
     cards: [
@@ -117,10 +123,10 @@ export const BIOS_PAGES: Record<Platform, BiosPage> = {
       [
         "What it is",
         "The Game Boy has a tiny one, 256 bytes, called its boot ROM: it scrolls Nintendo's logo down the screen, checks that the cartridge has the same logo, and starts the game.",
-        "Games run without it: an emulator needs it only to start as the console does.",
+        "Games run without it: Texel needs it only to start as the console does.",
       ],
       ["Versions", "The first Japanese consoles, those sold after, and the Game Boy Pocket have one each. The Super Game Boy, which plays these games on a Super Nintendo, has its own."],
-      NO_INTRO_BIOS,
+      GAME_BOY_BIOS,
     ],
     regions: CARTRIDGE_REGIONS,
   },
@@ -152,9 +158,9 @@ export const BIOS_PAGES: Record<Platform, BiosPage> = {
       [
         "What it is",
         "The Game Boy Color's boot ROM, 2 KiB: it shows the logo in colours, checks the cartridge and starts it. It also gives colours to the games of the first Game Boy, chosen by the game or by the buttons held.",
-        "Games run without it: an emulator needs it only to start as the console does, and for those colours.",
+        "Games run without it: Texel needs it only to start as the console does, and has those colours without it.",
       ],
-      NO_INTRO_BIOS,
+      GAME_BOY_BIOS,
     ],
     regions: CARTRIDGE_REGIONS,
   },
@@ -209,7 +215,7 @@ export const BIOS_PAGES: Record<Platform, BiosPage> = {
       [
         "What it is",
         "The Master System's firmware shows Sega's logo, checks the cartridge and starts it. Many consoles have a game in it, played without a cartridge: Alex Kidd in Miracle World, Hang On, Sonic The Hedgehog.",
-        "Games run without it: an emulator needs it only to start as the console does.",
+        "Games run without it: Texel needs it only to start as the console does.",
       ],
       NO_INTRO_BIOS,
     ],

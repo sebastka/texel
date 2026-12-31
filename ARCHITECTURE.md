@@ -44,11 +44,12 @@ The emulators run entirely in the browser, or in the desktop app: the server ser
 | `crates/ps1-gpu` | The PlayStation's scaled drawing on the GPU (wgpu compute shaders), replaying what the software GPU records |
 | `crates/ps2` | The PlayStation 2 emulator, in progress: the Emotion Engine (interpreted, and compiled to WebAssembly in browsers), the vector units (likewise), the VIFs, the GIF, the Graphics Synthesizer, the IPU, and the I/O processor (on `crates/ps1`'s CPU) with its devices |
 | `crates/ps2-gpu` | The PlayStation 2's Graphics Synthesizer on the GPU (wgpu compute shaders), drawing what the software GS records |
-| `crates/gb` | The Game Boy and Game Boy Color emulator: CPU, picture dot by dot, sound, cartridges and their clock (D303). Not in the website yet |
+| `crates/gb` | The Game Boy and Game Boy Color emulator: CPU, picture dot by dot, sound, cartridges and their clock (D303); the colours old games have on a Game Boy Color (D305) |
 | `crates/disc` | Disc layouts (CUE/BIN, ISO), discs made up around PlayStation programs (D261), raw sectors, ISO 9660, `SYSTEM.CNF`, SBI files, DuckStation's build hash |
 | `crates/images` | Compressed disc images: CHD, PBP, zips (with their seek indexes), for the server and the browser (D194) |
 | `crates/cards` | Memory card images: their saves listed, copied, deleted, for the server and the browser (D122, D194) |
 | `crates/web`, `crates/web-ps2` | The WebAssembly bindings of each emulator: two modules, the PS2's loaded only for the PS2 |
+| `crates/web-gb` | The Game Boys' WebAssembly module, loaded only for their games (D305) |
 | `crates/web-files` | A third WebAssembly module, loaded only for compressed discs and memory cards from the player's computer (D194) |
 | `crates/web-disc` | Disc images in the browser, for both modules: sectors fetched from the server on demand, through the worker |
 | `crates/library` | The library, for the server and the desktop app: directories scanned, what each file is remembered between looks (D268), games identified and verified against Redump, artwork and descriptions found, cheat codes, the open-source BIOSes (D252) |

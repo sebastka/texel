@@ -11,7 +11,7 @@ import { renderCards } from "./cards";
 import { TRAITS } from "./consoles";
 import { PLATFORMS, brandMenu, brandOf, isCartridges, isDiscConsole, isPlatform, platformName, type Brand } from "./platforms";
 import { codesPanel } from "./codes";
-import type { CodeSet } from "./protocol";
+import type { CodeSet, Shades } from "./protocol";
 import {
   NO_INTRO_EXPLAINED,
   REDUMP_EXPLAINED,
@@ -44,7 +44,17 @@ import { showBuild } from "./build";
 import { h, type Child } from "./dom";
 import { playersPanel } from "./gamepad-ui";
 import { hasMouse, SPEEDS } from "./mouse";
-import { type Callbacks, Player, chosenMicrophones, isSingStar, microphoneDevices, type MicrophoneChoice } from "./player";
+import {
+  type Callbacks,
+  Player,
+  chosenMicrophones,
+  isSingStar,
+  loadFlag,
+  microphoneDevices,
+  type MicrophoneChoice,
+  saveFlag,
+  smoothChosen,
+} from "./player";
 import type { NetStatus, Slots } from "./protocol";
 import { cardSlots, parseSlots, slotsParam } from "./card-slots";
 import { reportChip } from "./diagnostics";
@@ -78,7 +88,8 @@ const BIOS_KEY = "texel.bios";
 /** PlayStation BIOSes: the ones games can be played with. */
 let biosList: Bios[] = [];
 let ps2BiosList: Bios[] = [];
-/** The BIOSes of the consoles without an emulator: listed only. */
+/** The BIOSes of the other consoles: listed only, but for the Game Boys' (see
+ * `bootRoms`). */
 let listedBios: Bios[] = [];
 /** PS2 firmware other than BIOSes (DVD player, arcade, MechaCon). */
 let firmwareList: Firmware[] = [];
@@ -1074,7 +1085,7 @@ function renderGames(platform: Platform = parsePlatform(undefined), kind: Cartri
       filterBar,
       platform === "ps2"
         ? h("p.muted.small.console-note", {}, "The PlayStation 2 emulator is in progress: many games do not get far yet.")
-        : !isDiscConsole(platform)
+        : !isDiscConsole(platform) && !isGameBoy(platform)
           ? h("p.muted.small.console-note", {}, `Listed only: Texel does not emulate the ${platformName(platform)} yet.`)
           : null,
       table,
@@ -1338,7 +1349,9 @@ async function renderGame(id: string) {
         ),
         isPlayable(g)
           ? playSection(g)
-          : h("section.panel", {}, h("h2", {}, "Play"), h("p.muted", {}, `Texel does not emulate the ${platformName(g.console)} yet: this game is listed only.`)),
+          : isGameBoy(g.console)
+            ? cartridgePlaySection(g, g.console)
+            : h("section.panel", {}, h("h2", {}, "Play"), h("p.muted", {}, `Texel does not emulate the ${platformName(g.console)} yet: this game is listed only.`)),
         byHobbyist && !g.error ? null : verificationSection(g),
       ),
     ),
@@ -1546,6 +1559,82 @@ async function browserStates(d: LocalDisc, saveId: string, fail: (e: unknown) =>
   ) as HTMLButtonElement;
   line.append(move);
   return line;
+}
+
+const SHADES_KEY = "texel.gb.shades";
+const BOOT_KEY = "texel.gb.boot";
+const NO_SAVES_YET = "What a game saves is not kept yet: it is lost when you quit.";
+
+/** How Game Boy games start, in this browser: the colours of the old ones,
+ * and whether by the console's own start. */
+function gameBoyChoices(): { shades: Shades; boot: boolean } {
+  let kept: string | null = null;
+  try {
+    kept = localStorage.getItem(SHADES_KEY);
+  } catch {
+    // No storage: the first Game Boy's.
+  }
+  return { shades: kept === "greys" || kept === "color" ? kept : "greens", boot: loadFlag(BOOT_KEY, false) };
+}
+
+function saveShades(shades: Shades) {
+  try {
+    localStorage.setItem(SHADES_KEY, shades);
+  } catch {
+    // Private mode: not remembered.
+  }
+}
+
+/** The consoles' boot ROMs in the library (the usual ones, not another
+ * model's or a prototype's). */
+function bootRoms(): { gb: string | null; gbc: string | null } {
+  const of = (console: Platform, name: RegExp) => listedBios.find((b) => b.console === console && name.test(biosFileName(b.file)))?.id ?? null;
+  return {
+    gb: of("gb", /^\[BIOS\] Nintendo Game Boy Boot ROM \(World\)( \(Rev \w+\))?\.\w+$/),
+    gbc: of("gbc", /^\[BIOS\] Nintendo Game Boy Color Boot ROM \(World\)( \(Rev \w+\))?\.\w+$/),
+  };
+}
+
+const isGameBoy = (p: Platform): p is "gb" | "gbc" => p === "gb" || p === "gbc";
+
+/** The Play section of a Game Boy's cartridge. */
+function cartridgePlaySection(g: GameDetail, platform: "gb" | "gbc") {
+  const { shades, boot } = gameBoyChoices();
+  const options: [Shades, string][] = [
+    ["greens", "The first Game Boy's greens"],
+    ["greys", "Greys"],
+    ["color", "As on a Game Boy Color"],
+  ];
+  const select = h(
+    "select.card-slot",
+    { onchange: () => saveShades(select.value as Shades) },
+    ...options.map(([value, label]) => h("option", { value, selected: value === shades }, label)),
+  ) as HTMLSelectElement;
+  const start = h("input", { type: "checkbox", checked: boot, onchange: () => saveFlag(BOOT_KEY, start.checked) }) as HTMLInputElement;
+  return h(
+    "section.panel",
+    {},
+    h(
+      "div.panel-head",
+      {},
+      h("h2", {}, "Play"),
+      h("button.primary", { disabled: !!g.error || !g.files.length, onclick: () => (location.hash = `#/play/${g.id}/${platform}`) }, "Play"),
+    ),
+    h(
+      "div.card-slots",
+      {},
+      platform === "gb" ? h("label", {}, "Colours", select) : null,
+      bootRoms()[platform]
+        ? h(
+            "label.check",
+            { title: "The logo and its chime, from your console's boot ROM. Cartridges with a wrong logo stop there, as on the console." },
+            start,
+            "Start with the console's logo",
+          )
+        : null,
+    ),
+    h("p.muted.small", {}, NO_SAVES_YET),
+  );
 }
 
 /** A disc of a console Texel emulates. */
@@ -2065,8 +2154,8 @@ function fastToggle() {
  * console whose controller has sticks, the Analog button and the mouse's
  * toggle (with how fast it goes). */
 function playerControls(platform: Console) {
-  const { sticks } = TRAITS[platform];
-  const { view, show } = controlsView(sticks === "always");
+  const { sticks, handheld } = TRAITS[platform];
+  const { view, show } = controlsView(sticks === "always", handheld);
   const analog = h(
     "button.ghost.toggle",
     {
@@ -2240,6 +2329,22 @@ function showStatus(status: HTMLElement, text: string, error = text.startsWith("
   status.classList.toggle("error", error);
 }
 
+/** The smoothing toggle of a player's bar. */
+function smoothToggle() {
+  const show = (on: boolean) => {
+    button.textContent = on ? "Smooth: on" : "Smooth: off";
+    button.setAttribute("aria-pressed", String(on));
+  };
+  const button = h("button.ghost.toggle", {
+    title: "Smooth: blend pixels when enlarging the picture. Off: sharp, square pixels.",
+    onclick: () => {
+      if (player) show(player.toggleSmooth());
+    },
+  });
+  show(smoothChosen());
+  return button;
+}
+
 /** What a player's page has of its own (see `playerPage`). */
 interface PageParts {
   platform: Console;
@@ -2270,14 +2375,14 @@ function playerPage(parts: PageParts) {
   const { platform, guest } = parts;
   const traits = TRAITS[platform];
   const status = h("span.status", {}, "Starting…");
-  const screen = h("div.screen");
+  const screen = h(traits.handheld ? "div.screen.handheld" : "div.screen");
   const pause = h("button.ghost", { onclick: () => player?.togglePause() }, "Pause");
   const full = h("button.ghost", { onclick: () => void screen.requestFullscreen() }, "Fullscreen");
   const fast = fastToggle();
   fast.hidden = guest;
   const webgpu = traits.webgpu ? webgpuToggle(platform) : null;
   const controls = playerControls(platform);
-  const players = playersPanel(() => player, traits.sticks === "button");
+  const players = playersPanel(() => player, traits.sticks === "button", traits.handheld);
   // In a room: its chat beside the screen, and what would break the
   // members' sync locked.
   const side = h("aside.room-side", { hidden: true, "aria-label": "Room chat" }, h("h2", {}, "Chat"));
@@ -2397,16 +2502,7 @@ function renderPlayer(id: string, biosId: string, roomGame = false, cards: Slots
   }
   // A guest runs the room's game; a host's game becomes the room's.
   const guest = roomGame && !!room && !room.isHost;
-  const smooth = h(
-    "button.ghost.toggle",
-    {
-      title: "Smooth: blend pixels when enlarging the picture. Off: sharp, square pixels.",
-      onclick: () => {
-        if (player) setSmooth(player.toggleSmooth());
-      },
-    },
-    "",
-  );
+  const smooth = smoothToggle();
   const resolution = h(
     "button.ghost",
     {
@@ -2420,10 +2516,6 @@ function renderPlayer(id: string, biosId: string, roomGame = false, cards: Slots
     "",
   );
   const setResolution = (scale: number) => (resolution.textContent = `Resolution: ${scale}×`);
-  const setSmooth = (on: boolean) => {
-    smooth.textContent = on ? "Smooth: on" : "Smooth: off";
-    smooth.setAttribute("aria-pressed", String(on));
-  };
   const reset = h("button.ghost", { hidden: guest, onclick: () => player?.reset() }, "Reset");
   // Enhancements: precise geometry, widescreen (16:9).
   const showToggle = (b: Element, label: string, on: boolean) => {
@@ -2577,7 +2669,6 @@ function renderPlayer(id: string, biosId: string, roomGame = false, cards: Slots
     if (discPicker) discPicker.disabled = inRoom;
   });
   const started = page.player;
-  setSmooth(started.smooth);
   setResolution(started.scale);
   showToggle(precise, "Precise", started.precise);
   // In a room, everyone plays the game as it is.
@@ -2608,6 +2699,49 @@ function renderPlayer(id: string, biosId: string, roomGame = false, cards: Slots
       return done;
     },
     page.fail,
+  );
+}
+
+/** A Game Boy's cartridge in the player. */
+function renderCartridge(id: string, platform: "gb" | "gbc") {
+  stopPlayer();
+  show(platform);
+  // Not a room's.
+  playing = null;
+  const { shades, boot } = gameBoyChoices();
+  let now: Shades = shades;
+  const reset = h("button.ghost", { onclick: () => player?.reset() }, "Reset");
+  const colours = h("button.ghost", {
+    title: "The first Game Boy's four shades: its own green screen, or greys. The Game Boy Color's colours are chosen before the game starts.",
+    onclick: () => {
+      now = now === "greys" ? "greens" : "greys";
+      saveShades(now);
+      player?.setGreys(now === "greys");
+      showColours();
+    },
+  });
+  const showColours = () => (colours.textContent = now === "greys" ? "Colours: greys" : "Colours: greens");
+  showColours();
+  const name = h("span.now");
+  const page = playerPage({
+    platform,
+    tab: null,
+    now: name,
+    guest: false,
+    quit: h("a.button.ghost", { href: `#/game/${id}` }, "Quit"),
+    actions: [reset],
+    picture: [...(platform === "gb" && shades !== "color" ? [colours] : []), smoothToggle()],
+    notes: [NO_SAVES_YET, " Gamepads work too: A is the right button, B the one below."],
+  });
+  const p = page.player;
+  void api.game(id).then(
+    (g) => {
+      if (player !== p) return;
+      name.textContent = shownTitle(g.title);
+      document.title = `${shownTitle(g.title)} · Texel`;
+      return p.startCartridge(platform, g, { shades, boot: boot ? bootRoms() : null });
+    },
+    (e: unknown) => page.fail(`Cannot load the game: ${String(e)}`),
   );
 }
 
@@ -3158,6 +3292,7 @@ function route() {
     stopPlayer();
     renderAccount(shell);
   } else if (view === "game" && id) void renderGame(id);
+  else if (view === "play" && id && (extra === "gb" || extra === "gbc")) renderCartridge(id, extra);
   // (Of a console without an emulator: nothing to play.)
   else if (view === "play" && id && games.some((g) => g.id === id && !isDiscConsole(g.console))) void renderGame(id);
   else if (view === "play" && id) renderPlayer(id, extra ?? defaultBios()?.id ?? "", false, parseSlots(more));

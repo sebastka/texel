@@ -48,6 +48,18 @@ export interface StartMessage {
   /** A disc from the player's computer (`gameId` null), with what else
    * comes from the browser rather than the server (see `LocalStart`). */
   local: LocalStart | null;
+  /** A Game Boy's cartridge (`gameId`'s only file). */
+  cartridge: CartridgeStart | null;
+}
+
+/** What an old game looks like: the first Game Boy's greens, or greys, or
+ * the colours a Game Boy Color gives it (it then runs in one). */
+export type Shades = "greens" | "greys" | "color";
+
+export interface CartridgeStart {
+  shades: Shades;
+  /** The boot ROMs to start by (BIOS ids), by console. */
+  boot: { gb: string | null; gbc: string | null } | null;
 }
 
 /** What a game from the player's computer runs with: its files (read
@@ -198,6 +210,8 @@ export type ToWorker =
   /** Internal resolution multiplier, 1 to 4. */
   | { type: "scale"; scale: number }
   | { type: "reset" }
+  /** The first Game Boy's shades. */
+  | { type: "greys"; on: boolean }
   | { type: "save-state"; slot: number }
   /** `data`: a local disc's state (gzipped), from the browser's store. */
   | { type: "load-state"; slot: number; data?: Uint8Array }

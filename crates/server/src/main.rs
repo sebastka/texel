@@ -95,7 +95,7 @@ pub struct Config {
     )]
     pub nes_games: Vec<PathBuf>,
 
-    /// Game Boy cartridges (read-only; listed, not played): `.gb`,
+    /// Game Boy cartridges (read-only): `.gb`,
     /// zipped or not; and their `[BIOS]` files. Several directories: as for
     /// `--ps1-bios`.
     #[arg(
@@ -128,7 +128,7 @@ pub struct Config {
     )]
     pub n64_games: Vec<PathBuf>,
 
-    /// Game Boy Color cartridges (read-only; listed, not played): `.gbc`,
+    /// Game Boy Color cartridges (read-only): `.gbc`,
     /// zipped or not; and their `[BIOS]` files. Several directories: as for
     /// `--ps1-bios`.
     #[arg(

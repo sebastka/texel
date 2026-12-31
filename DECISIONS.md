@@ -2792,3 +2792,16 @@ The title screen ran at 42 to 45 frames per second in Firefox, on a fast desktop
 - **The worker starts each console in a function of its own**, and holds it as a `Machine` (`machine.ts`), whose discs, cards, sticks and enhancements are optional.
 - **Along the way**: a code chosen while the game still loads waits for it rather than being lost.
 - **Checked by playing** the same things before and after in Chromium, on a real server: two PlayStation discs with a change of disc, a PlayStation 2 game, both consoles alone, a disc from the computer as a user and as a visitor, a room of two, save states, WebGPU on and off, and a program that writes to a memory card. The same bars, notes, pictures and messages.
+
+## D305: Game Boy and Game Boy Color games play on the website (2026-12-31)
+
+- **What there is**: a Play button on the games of both consoles, for signed-in users; keyboard and gamepads, sound, fast forward, full screen. Cartridge saves and save states come next: until then, the pages say that what a game saves is lost on quitting.
+- **A module of its own** (`crates/web-gb`, 120 KB), loaded only for these games, with the same calls as the PlayStations'. The page still sends a PlayStation controller's buttons; the module takes them by their place under the thumb: Circle (or Triangle) is A, Cross (or Square) is B. One player, so everything plugged in plays.
+- **Colours of the old games**: the first Game Boy's greens unless another choice is made, greys, or a Game Boy Color's. The first two change while playing; the third is another console, chosen before the start.
+- **A Game Boy Color's colours without its boot ROM.** That ROM chooses them from the sum of the title's letters, and from the fourth letter for 14 sums. We ran it in our own core over every sum and letter and kept the results as a table (`colours.rs`); an ignored test compares the table with the ROM again (`GBC_BOOT`).
+- **The console's own start** (logo and chime) is a choice, when its boot ROM is in the library: the World version, not a prototype's or another device's.
+- **Whole-number enlarging**: with 160 by 144 pixels, a picture stretched to any size has rows of unequal height. When sharp, it is enlarged by the largest whole number that fits, with a black margin; when smooth, it fills the screen.
+- **No WebGPU**: there is nothing to draw at a higher resolution, and a frame takes 1 to 2 ms of the 16.7 available.
+- **Refused by name**: a cartridge whose chip is not emulated says which one.
+
+*Revisit when* step 4 (saves) is in: the notes about lost saves go away.

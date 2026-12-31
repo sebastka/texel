@@ -1,0 +1,20 @@
+[package]
+name = "texel-web-gb"
+description = "WebAssembly bindings of the Game Boy and Game Boy Color core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+texel-gb.workspace = true
+# Must match the wasm-bindgen-cli version exactly (flake.nix, Dockerfile).
+wasm-bindgen = "=0.2.131"
+js-sys = "0.3.108"
+
+[lints]
+workspace = true

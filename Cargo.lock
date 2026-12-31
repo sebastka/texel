@@ -4086,6 +4086,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "texel-web-gb"
+version = "0.1.0"
+dependencies = [
+ "js-sys",
+ "texel-gb",
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "texel-web-ps2"
 version = "0.1.0"
 dependencies = [

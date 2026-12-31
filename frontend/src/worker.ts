@@ -224,8 +224,8 @@ function serverDisc(id: string, files: DiscFile[]): ServerDisc {
   return new ServerDisc(id, files, (kept) => post({ type: "disc-kept", ...kept }), (waiting) => post({ type: "disc-wait", waiting }));
 }
 
-async function fetchBytes(url: string): Promise<Uint8Array | null> {
-  const resp = await fetch(url, { cache: "no-store" });
+async function fetchBytes(url: string, range?: string): Promise<Uint8Array | null> {
+  const resp = await fetch(url, { cache: "no-store", headers: range ? { range } : {} });
   if (resp.status === 404) return null;
   if (!resp.ok) throw new Error(`${url}: HTTP ${resp.status}`);
   return new Uint8Array(await resp.arrayBuffer());
@@ -328,7 +328,7 @@ async function start(msg: StartMessage) {
       emu = await startDiscConsole(msg);
       break;
     default:
-      throw new Error("this console is not played yet");
+      emu = await startGameBoy(msg);
   }
   if (pendingCodes?.codes.length) applyCodes(emu, pendingCodes);
   canvas = msg.canvas;
@@ -338,7 +338,7 @@ async function start(msg: StartMessage) {
   } else if (!gpu && !gsPaint) {
     // On the GPU, the canvas is WebGPU's: no 2D context. (With the GS
     // worker, it is that worker's.)
-    painter = makePainter(canvas);
+    painter = makePainter(canvas, traits.handheld);
   }
   smooth = msg.smooth;
   ring = msg.audio ? new Ring(msg.audio) : null;
@@ -484,6 +484,27 @@ async function startPs2(msg: StartMessage, bios: Uint8Array): Promise<Ps2Emulato
     console.warn("The EE's and VUs' compilers are not available, interpreting:", e);
   }
   useVu1Worker(made, await loadVu1Worker(gsClient));
+  return made;
+}
+
+/** A Game Boy, or a Game Boy Color: which one, the cartridge and the player
+ * say. */
+async function startGameBoy(msg: StartMessage): Promise<Machine> {
+  const id = (gameId = msg.gameId);
+  const file = msg.files[0];
+  if (!id || !file || !msg.cartridge) throw new Error("no cartridge");
+  const [module, rom] = await Promise.all([
+    import("./wasm/texel_web_gb.js").then(async (m) => (await m.default(), m)),
+    // (Whole: a zipped one is unpacked by parts, the server wants them named.)
+    fetchBytes(`/api/games/${encodeURIComponent(id)}/files/0`, `bytes=0-${file.size - 1}`),
+  ]);
+  if (!rom) throw new Error("the cartridge's file was not found");
+  const { shades, boot } = msg.cartridge;
+  const color = shades === "color" || module.isForColor(rom);
+  const bootId = boot?.[color ? "gbc" : "gb"];
+  const start = bootId ? await fetchBytes(`/api/bios/${encodeURIComponent(bootId)}/data`) : null;
+  const made = new module.GbEmulator(rom, color, start ?? undefined);
+  made.setGreys(shades === "greys");
   return made;
 }
 
@@ -931,7 +952,7 @@ async function screenshot(): Promise<Blob | null> {
  * behind the console's pace, and raises it back, up to the one chosen,
  * once there is clearly room for it. */
 function adaptScale() {
-  if (!emu || gpu || drawerGpu !== null || fast || paused) return;
+  if (!emu?.setResolutionScale || gpu || drawerGpu !== null || fast || paused) return;
   const budget = 1000 / (emu.isPal ? 50 : 60);
   const behind = emuMs > 0.9 * budget || drawMs > budget;
   behindFor = behind ? behindFor + 1 : 0;
@@ -1119,6 +1140,10 @@ scope.onmessage = (e: MessageEvent<ToWorker>) => {
     case "reset":
       emu?.reset();
       disc?.jumped(START);
+      break;
+    case "greys":
+      emu?.setGreys?.(msg.on);
+      draw();
       break;
     case "save-state":
       saveState(msg.slot).catch((err: unknown) => post({ type: "error", message: String(err) }));

@@ -28,10 +28,13 @@ export interface Painter {
   screenshot(): Promise<Blob | null>;
 }
 
-/** A painter for `canvas`: WebGL 2 where the browser has it, else 2D. */
-export function painter(canvas: OffscreenCanvas): Painter {
+/** A painter for `canvas`: WebGL 2 where the browser has it, else 2D.
+ * `whole`: a sharp picture is enlarged by a whole number, so that its pixels
+ * are all the same size, in the middle of the canvas; it fills it
+ * otherwise. */
+export function painter(canvas: OffscreenCanvas, whole = false): Painter {
   const gl = canvas.getContext("webgl2", { alpha: false, antialias: false, depth: false, stencil: false });
-  return gl ? new GlPainter(canvas, gl) : new Painter2d(canvas);
+  return gl ? new GlPainter(canvas, gl, whole) : new Painter2d(canvas, whole);
 }
 
 function fitCanvas(canvas: OffscreenCanvas, viewport: Viewport) {
@@ -39,6 +42,13 @@ function fitCanvas(canvas: OffscreenCanvas, viewport: Viewport) {
     canvas.width = viewport.width;
     canvas.height = viewport.height;
   }
+}
+
+/** Where a picture `w` by `h` goes on the canvas: x, y, width and height. */
+function placed(canvas: OffscreenCanvas, w: number, h: number, whole: boolean): [number, number, number, number] {
+  const times = Math.floor(Math.min(canvas.width / w, canvas.height / h));
+  if (!whole || times < 1) return [0, 0, canvas.width, canvas.height];
+  return [Math.floor((canvas.width - times * w) / 2), Math.floor((canvas.height - times * h) / 2), times * w, times * h];
 }
 
 /** The hidden half's rectangle in a canvas `cw` by `ch`, from its top left,
@@ -73,7 +83,10 @@ class Painter2d implements Painter {
   private readonly staging = new OffscreenCanvas(1, 1);
   private readonly stagingCtx: OffscreenCanvasRenderingContext2D;
 
-  constructor(readonly canvas: OffscreenCanvas) {
+  constructor(
+    readonly canvas: OffscreenCanvas,
+    private readonly whole: boolean,
+  ) {
     const ctx = canvas.getContext("2d", { alpha: false });
     const stagingCtx = this.staging.getContext("2d", { alpha: false });
     if (!ctx || !stagingCtx) throw new Error("no 2D context for the canvas");
@@ -93,8 +106,11 @@ class Painter2d implements Painter {
     // Resizing resets the context state: set it on every frame.
     ctx.imageSmoothingEnabled = smooth;
     ctx.imageSmoothingQuality = "high";
-    // The picture always fills the screen, whatever the resolution.
-    ctx.drawImage(staging, 0, 0, canvas.width, canvas.height);
+    // The picture fills the screen, whatever the resolution (but for the
+    // margins of a whole number of times).
+    const at = placed(canvas, w, h, this.whole && !smooth);
+    if (at[0] || at[1]) ctx.clearRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(staging, ...at);
     if (hidden) {
       const [x, y, rw, rh] = hiddenRect(hidden, canvas.width, canvas.height);
       ctx.save();
@@ -185,6 +201,7 @@ class GlPainter implements Painter {
   constructor(
     readonly canvas: OffscreenCanvas,
     private readonly gl: WebGL2RenderingContext,
+    private readonly whole: boolean,
   ) {
     this.unpack = compile(gl, UNPACK);
     this.show = compile(gl, SHOW);
@@ -262,7 +279,7 @@ class GlPainter implements Painter {
     this.present(viewport, smooth, hidden);
   }
 
-  /** The RGBA texture drawn to the canvas, filling it. */
+  /** The RGBA texture drawn to the canvas (see `placed`). */
   private present(viewport: Viewport, smooth: boolean, hidden: Half | null | undefined) {
     const { gl, canvas } = this;
     fitCanvas(canvas, viewport);
@@ -271,7 +288,9 @@ class GlPainter implements Painter {
     if (smooth && shrunk) gl.generateMipmap(gl.TEXTURE_2D);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, smooth ? (shrunk ? gl.LINEAR_MIPMAP_LINEAR : gl.LINEAR) : gl.NEAREST);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, smooth ? gl.LINEAR : gl.NEAREST);
-    gl.viewport(0, 0, canvas.width, canvas.height);
+    const at = placed(canvas, this.size[0], this.size[1], this.whole && !smooth);
+    if (at[0] || at[1]) gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.viewport(...at);
     gl.useProgram(this.show);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     if (hidden) this.drawHidden(hidden);

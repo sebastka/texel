@@ -9,8 +9,9 @@ Point the server at your BIOS images and disc images: it identifies and verifies
 
 - **PlayStation**: commercial games run at full speed, with FMVs, CD audio and reverb; upscaling (to 4×, on the GPU through WebGPU), precise geometry without wobbling polygons, widescreen; cheats and patches (draw distance, 60 fps) from DuckStation's database; DualShock with rumble, keyboard or gamepads.
 - **PlayStation 2**: in progress. Retail BIOSes boot, and many games reach their menus or play (Jak and Daxter, GTA San Andreas's intro, Grooverider…), some slowly; others stop early. Movies, sound, memory cards and save states work.
+- **Game Boy and Game Boy Color**: in progress. Games play at full speed with sound, in the first Game Boy's greens, in greys, or in the colours a Game Boy Color gives the old ones. What they save is not kept yet, and a few cartridges with rare chips are refused.
 - **Library**: CUE/BIN, ISO, CHD, PBP, PlayStation programs (EXE: homebrew, Net Yaroze games), and zips of these, read without unpacking; games verified against Redump in the background, cartridges against No-Intro; box art, screenshots and descriptions (libretro-thumbnails, Wikipedia, Wikidata, optionally IGDB).
-- **Other consoles, listed only**: the PSP; Nintendo's NES, Super Nintendo, Nintendo 64, GameCube, Game Boy, Game Boy Color and Game Boy Advance; Sega's SG-1000, Master System, Mega Drive, Saturn and Dreamcast. Their games and BIOSes are identified, verified and described as the PlayStations', under a brand chosen in the header. Texel does not emulate them yet.
+- **Other consoles, listed only**: the PSP; Nintendo's NES, Super Nintendo, Nintendo 64, GameCube and Game Boy Advance; Sega's SG-1000, Master System, Mega Drive, Saturn and Dreamcast. Their games and BIOSes are identified, verified and described as the PlayStations', under a brand chosen in the header. Texel does not emulate them yet.
 - **Saves**: memory cards and save states per user, in a database, with screenshots; cards are managed (renamed, copied, their saves moved between cards) in the web app.
 - **Netplay**: rooms of up to 8 people with a chat; two play on the console's two controllers, the others watch, everyone runs the game in step.
 - **On the desktop**: an app for KDE Plasma, with its own library of folders and your server's together (see [The desktop app](#the-desktop-app)).
@@ -129,10 +130,10 @@ Environment variables (or the server's options of the same names: `texel --help`
 | `TEXEL_PS2_GAMES` | `/library/ps2/games` | PlayStation 2 games (directories, separated by `:`) |
 | `TEXEL_PSP_GAMES` | `/library/psp/games` | PSP games, listed only |
 | `TEXEL_NES_GAMES` | `/library/nes/games` | NES and Famicom cartridges (`.nes`, with their header, zipped or not), listed only |
-| `TEXEL_GB_GAMES` | `/library/gb/games` | Game Boy cartridges (`.gb`, zipped or not), listed only |
+| `TEXEL_GB_GAMES` | `/library/gb/games` | Game Boy cartridges (`.gb`, zipped or not) |
 | `TEXEL_SNES_GAMES` | `/library/snes/games` | Super Nintendo cartridges (`.sfc`, `.smc`, zipped or not), listed only |
 | `TEXEL_N64_GAMES` | `/library/n64/games` | Nintendo 64 cartridges (`.z64`, `.n64`, `.v64`, zipped or not), listed only |
-| `TEXEL_GBC_GAMES` | `/library/gbc/games` | Game Boy Color cartridges (`.gbc`, zipped or not), listed only |
+| `TEXEL_GBC_GAMES` | `/library/gbc/games` | Game Boy Color cartridges (`.gbc`, zipped or not) |
 | `TEXEL_GBA_GAMES` | `/library/gba/games` | Game Boy Advance cartridges (`.gba`, zipped or not), listed only |
 | `TEXEL_GAMECUBE_BIOS`, `TEXEL_GAMECUBE_GAMES` | `/library/gamecube/bios`, `/library/gamecube/games` | GameCube BIOS images and games, listed only |
 | `TEXEL_SG1000_GAMES` | `/library/sg1000/games` | SG-1000 cartridges (`.sg`, `.sc`, `.sf`, zipped or not), listed only |

@@ -42,6 +42,8 @@ export interface Machine {
   setResolutionScale?(scale: number): void;
   setPreciseGeometry?(on: boolean): void;
   setWidescreen?(on: boolean): void;
+  /** The first Game Boy in greys rather than greens. */
+  setGreys?(on: boolean): void;
   /** Cheat and patch codes; those refused, and why. */
   setCodes?(codes: string): string;
   setOverclock?(percent: number): void;

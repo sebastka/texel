@@ -1,8 +1,8 @@
 // The keyboard mapping, drawn: a DualShock (with its sticks and Analog
 // button), or while a PlayStation game has no use for its sticks a digital
 // controller, with a leader line from each button to its key (and to the
-// mouse's buttons, while it plays). Built from KEYS, so it always shows the
-// actual bindings (both consoles read the same ones).
+// mouse's buttons, while it plays); or a Game Boy. Built from KEYS, so it always shows the
+// actual bindings (every console reads the same ones).
 
 import { Button, KEYS, MOUSE_BUTTONS, STICK_KEYS } from "./input";
 
@@ -254,6 +254,12 @@ export function controlsDiagram({ analog, mouse }: { analog: boolean; mouse: boo
       path: analog ? [[430, 276], [430, 258], [385, 242], [385, 136]] : [[430, 276], [430, 236], [385, 160], [385, 136]],
     },
   ];
+  drawLabels(svg, labels);
+  return svg;
+}
+
+/** The labels, and their lines to the buttons. */
+function drawLabels(svg: SVGSVGElement, labels: Label[]) {
   for (const label of labels) {
     if (!label.keys.length) continue;
     const points = label.path.map(([x, y]) => `${x},${y}`).join(" ");
@@ -269,16 +275,67 @@ export function controlsDiagram({ analog, mouse }: { analog: boolean; mouse: boo
           : el("text", { class: "caption", x: label.x, y: label.y + 22, "text-anchor": "middle" }, label.caption);
     svg.append(caption);
   }
+}
+
+/** A Game Boy's controls, drawn. */
+function handheldDiagram(): SVGSVGElement {
+  const svg = el("svg", { viewBox: "0 0 720 322", class: "controls-diagram", role: "img" });
+  const a = [...keysFor(Button.Circle), ...keysFor(Button.Triangle)];
+  const b = [...keysFor(Button.Square), ...keysFor(Button.Cross)];
+  const [start, select] = [keysFor(Button.Start), keysFor(Button.Select)];
+  svg.append(
+    el(
+      "title",
+      {},
+      `Keyboard controls. D-pad: ${[...ARROWS, ...LEFT_HAND].join(" or ")}, A: ${a.join(" or ")}, B: ${b.join(" or ")}, ` +
+        `Start: ${start.join(" or ")}, Select: ${select.join(" or ")}.`,
+    ),
+    // Body, its lower right corner rounder; the screen in its frame.
+    el("path", { class: "pad-body", d: "M 278 8 H 442 Q 450 8 450 16 V 264 Q 450 306 408 306 H 278 Q 270 306 270 298 V 16 Q 270 8 278 8 Z" }),
+    el("rect", { class: "pad-stick-well", x: 286, y: 24, width: 148, height: 112, rx: 8 }),
+    el("rect", { class: "pad-screen", x: 310, y: 35, width: 100, height: 90 }),
+  );
+  const [dx, dy] = [308, 190];
+  svg.append(
+    el("path", { class: "pad-button", d: `M ${dx - 8} ${dy - 24} h 16 v 16 h 16 v 16 h -16 v 16 h -16 v -16 h -16 v -16 h 16 Z` }),
+  );
+  for (const [x, y, letter] of [
+    [424, 180, "A"],
+    [388, 198, "B"],
+  ] as const) {
+    svg.append(
+      el("circle", { class: "pad-button", cx: x, cy: y, r: 13 }),
+      el("text", { class: "pad-legend", x, y: y + 3.5, "text-anchor": "middle" }, letter),
+    );
+  }
+  for (const [x, label] of [
+    [334, "SELECT"],
+    [374, "START"],
+  ] as const) {
+    svg.append(
+      el("rect", { class: "pad-button", x: x - 12, y: 252, width: 24, height: 7, rx: 3.5, transform: `rotate(-25 ${x} 255.5)` }),
+      el("text", { class: "pad-legend small", x: x + 3, y: 277, "text-anchor": "middle" }, label),
+    );
+  }
+  drawLabels(svg, [
+    { keys: ARROWS, cluster: ARROWS, caption: "D-pad", x: 215, y: 160, side: "left", path: [[215, 160], [284, 188]] },
+    { keys: LEFT_HAND, cluster: LEFT_HAND, caption: "D-pad", x: 215, y: 225, side: "left", path: [[215, 225], [250, 225], [284, 192]] },
+    { keys: a, caption: "A", x: 505, y: 165, side: "right", path: [[505, 165], [437, 178]] },
+    { keys: b, caption: "B", x: 505, y: 210, side: "right", path: [[505, 210], [401, 201]] },
+    { keys: select, caption: "Select", x: 215, y: 285, side: "left", path: [[215, 285], [250, 285], [322, 261]] },
+    { keys: start, caption: "Start", x: 505, y: 255, side: "right", path: [[505, 255], [386, 252]] },
+  ]);
   return svg;
 }
 
-/** The controls' drawing, kept to what plays now. */
-export function controlsView(analog: boolean) {
+/** The controls' drawing, kept to what plays now; `handheld`: a Game
+ * Boy's. */
+export function controlsView(analog: boolean, handheld = false) {
   const view = document.createElement("div");
   const now = { analog, mouse: false };
   const show = (change: Partial<typeof now>) => {
     Object.assign(now, change);
-    view.replaceChildren(controlsDiagram(now));
+    view.replaceChildren(handheld ? handheldDiagram() : controlsDiagram(now));
   };
   show({});
   return { view, show };

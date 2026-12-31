@@ -939,6 +939,13 @@ table.tracks td {
   aspect-ratio: 16 / 9;
 }
 
+/* A Game Boy's picture. */
+.screen.handheld,
+.player-stage .screen.handheld {
+  width: min(100%, calc((100vh - 170px) * 10 / 9));
+  aspect-ratio: 10 / 9;
+}
+
 .screen:fullscreen {
   border-radius: 0;
   display: grid;
@@ -958,6 +965,11 @@ table.tracks td {
 .screen:fullscreen canvas {
   width: min(100vw, 100vh * 4 / 3);
   height: min(100vh, 100vw * 3 / 4);
+}
+
+.screen.handheld:fullscreen canvas {
+  width: min(100vw, 100vh * 10 / 9);
+  height: min(100vh, 100vw * 9 / 10);
 }
 
 .toggle[aria-pressed="true"] {
@@ -1137,6 +1149,10 @@ table.tracks td {
   fill: var(--surface);
   stroke: var(--border);
   stroke-width: 1.5;
+}
+
+.controls-diagram .pad-screen {
+  fill: #8b9f47;
 }
 
 .controls-diagram .pad-stick-well {

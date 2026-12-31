@@ -35,9 +35,10 @@ function device(name: string, note: string, ...actions: HTMLButtonElement[]): HT
  * The Players button of the player's toolbar, and its panel: what each of
  * the two players here plays with, to change it, and to set up a gamepad's
  * layout. `analog`: the console's controllers have an Analog button worth
- * showing (PlayStation).
+ * showing (PlayStation). `one`: the console has one player, with all there
+ * is here.
  */
-export function playersPanel(playing: () => PlayersOf | null, analog: boolean) {
+export function playersPanel(playing: () => PlayersOf | null, analog: boolean, one = false) {
   const panel = node("div", "players-panel");
   panel.hidden = true;
   const button = node("button", "ghost pad-chip");
@@ -72,14 +73,22 @@ export function playersPanel(playing: () => PlayersOf | null, analog: boolean) {
     };
     const mouse = hasMouse() ? "Keyboard and mouse" : "Keyboard";
 
-    if (input.together) {
+    if (one || input.together) {
       const list = node("ul", "player-devices");
-      list.append(device(mouse, ""), ...pads.slice(0, 1).map((pad) => device(padName(pad), layout(pad), setup(pad))));
+      // (Two gamepads play: see Seats.)
+      const mine = input.together ? pads.slice(0, 1) : pads.filter((pad) => seats.of(pad.index) !== null);
+      list.append(device(one ? "Keyboard" : mouse, ""), ...mine.map((pad) => device(padName(pad), layout(pad), setup(pad))));
       const box = node("section", "player-box");
       box.append(node("h3", "", "You"), list);
       panel.replaceChildren(
         box,
-        node("p", "muted", "In a room, one player a computer: the keyboard, the mouse and the first gamepad all play the controller you hold."),
+        node(
+          "p",
+          "muted",
+          one
+            ? "One player: the keyboard and the gamepads all play."
+            : "In a room, one player a computer: the keyboard, the mouse and the first gamepad all play the controller you hold.",
+        ),
       );
       return;
     }
@@ -134,10 +143,12 @@ export function playersPanel(playing: () => PlayersOf | null, analog: boolean) {
     const pads = p?.input.gamepads() ?? [];
     const unknown = pads.some((pad) => !mappingFor(pad).known);
     button.classList.toggle("warn", unknown);
-    button.textContent = unknown ? "Set up gamepad" : "Players";
+    button.textContent = unknown ? "Set up gamepad" : one ? "Controllers" : "Players";
     button.title = unknown
       ? "The browser does not know a gamepad's layout, so its buttons may be wrong. Click to set it up."
-      : "Two players on this screen: who plays with the keyboard, and with which gamepad.";
+      : one
+        ? "What plays: the keyboard, and the gamepads with their buttons."
+        : "Two players on this screen: who plays with the keyboard, and with which gamepad.";
     button.setAttribute("aria-expanded", String(!panel.hidden));
     if (panel.hidden || !p) return;
     const now = JSON.stringify([

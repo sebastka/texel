@@ -48,15 +48,15 @@ COPY --from=planner /src/recipe.json ./
 # --target keeps RUSTFLAGS away from proc-macros, which must stay dynamic.
 RUN target="$(rustc -vV | sed -n 's/^host: //p')" \
  && RUSTFLAGS="-C target-feature=+crt-static" cargo chef cook --release --locked --target "$target" -p texel-server --recipe-path recipe.json \
- && cargo chef cook --profile wasm --locked --target wasm32-unknown-unknown -p texel-web -p texel-web-ps2 -p texel-web-files --recipe-path recipe.json
+ && cargo chef cook --profile wasm --locked --target wasm32-unknown-unknown -p texel-web -p texel-web-ps2 -p texel-web-files -p texel-web-gb --recipe-path recipe.json
 
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 RUN target="$(rustc -vV | sed -n 's/^host: //p')" \
  && RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --locked --target "$target" -p texel-server \
  && cp "target/$target/release/texel" /texel \
- && cargo build --profile wasm --locked --target wasm32-unknown-unknown -p texel-web -p texel-web-ps2 -p texel-web-files \
- && for m in texel_web texel_web_ps2 texel_web_files; do \
+ && cargo build --profile wasm --locked --target wasm32-unknown-unknown -p texel-web -p texel-web-ps2 -p texel-web-files -p texel-web-gb \
+ && for m in texel_web texel_web_ps2 texel_web_files texel_web_gb; do \
       /opt/wasm-bindgen/bin/wasm-bindgen --target web --out-dir /wasm "target/wasm32-unknown-unknown/wasm/$m.wasm" \
       && wasm-opt -O3 --enable-simd --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals \
            -o "/wasm/${m}_bg.wasm" "/wasm/${m}_bg.wasm"; \

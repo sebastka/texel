@@ -11,7 +11,7 @@ import { Input } from "./input";
 import type { Seat } from "./seats";
 import type { DiscFiles } from "./local-disc";
 import { Mouse } from "./mouse";
-import type { CodeSet, FromWorker, LocalStart, NetStatus, Ports, RoomSnapshot, Slots, SplitView, StartMessage, ToWorker } from "./protocol";
+import type { CartridgeStart, CodeSet, FromWorker, LocalStart, NetStatus, Ports, RoomSnapshot, Slots, SplitView, StartMessage, ToWorker } from "./protocol";
 import { keepScreenOn } from "./wake";
 
 export interface Callbacks {
@@ -90,7 +90,8 @@ function loadScale(): number {
   }
 }
 
-function loadSmooth(): boolean {
+/** Smooth scaling, as last chosen. */
+export function smoothChosen(): boolean {
   try {
     return localStorage.getItem(SMOOTH_KEY) === "1";
   } catch {
@@ -119,6 +120,8 @@ export class Player {
   private analog: [boolean, boolean] = [false, false];
   /** The port played on from here: in a room, not always the first. */
   private mine = 0;
+  /** One player, with all there is here. */
+  private single = false;
   /** In a room: the ports held here (they rumble). */
   private holds: [boolean, boolean] = [false, false];
   /** Over the picture while the mouse is to be captured. */
@@ -156,7 +159,7 @@ export class Player {
   private autoNote = "";
   private resize: ResizeObserver | null = null;
   /** Smooth (bilinear) scaling, rather than sharp pixels. */
-  smooth = loadSmooth();
+  smooth = smoothChosen();
   /** PlayStation enhancements, off unless chosen: precise geometry (it
    * only changes the picture), widescreen (it changes the game). */
   precise = loadFlag(PRECISE_KEY, false);
@@ -228,6 +231,22 @@ export class Player {
     );
   }
 
+  /** A Game Boy's cartridge. */
+  async startCartridge(platform: "gb" | "gbc", game: GameDetail, cartridge: CartridgeStart) {
+    this.single = true;
+    const { id, files } = game;
+    await this.launch(
+      { console: platform, biosId: "", gameId: id, cards: [null, null], cue: null, files, sbi: false, room: null, codes: null, cartridge },
+      false,
+      game.title,
+    );
+  }
+
+  /** The first Game Boy in greys, or greens. */
+  setGreys(on: boolean) {
+    this.send({ type: "greys", on });
+  }
+
   /** The cheat and patch codes enabled from now on. */
   setCodes(set: CodeSet | null) {
     this.send({ type: "codes", set: set ?? { codes: [], overclock: 100, ramMiB: 2, wide: false, noGteWidescreen: false } });
@@ -275,6 +294,7 @@ export class Player {
   private async launch(
     what: Pick<StartMessage, "console" | "biosId" | "gameId" | "cards" | "cue" | "files" | "sbi" | "room" | "codes"> & {
       local?: LocalStart;
+      cartridge?: CartridgeStart;
     },
     singing = false,
     title: string | null = null,
@@ -347,6 +367,7 @@ export class Player {
         type: "start",
         ...what,
         local: what.local ?? null,
+        cartridge: what.cartridge ?? null,
         canvas: offscreen,
         audio: ring,
         singstar: singing,
@@ -509,7 +530,7 @@ export class Player {
         break;
       case "error":
         recordLog("error", "game", msg.message);
-        this.cb.onStatus(`Error: ${msg.message}`);
+        this.cb.onStatus(`Error: ${msg.message.replace(/^Error: /, "")}`);
         break;
     }
   }
@@ -580,7 +601,7 @@ export class Player {
 
   private showPadNote(pad: string, seat: Seat, here: boolean) {
     const player = seat === null ? "" : `player ${seat + 1}`;
-    this.padNote.textContent = this.input.together
+    this.padNote.textContent = this.input.together || this.single
       ? `${pad} ${here ? "connected" : "disconnected"}`
       : here
         ? `${pad} connected: ${player || "it does not play yet, as both players have a gamepad. Click Players to give it to one"}`

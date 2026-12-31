@@ -4,7 +4,7 @@ import type { Theme } from "./theme";
 
 /** A console with discs, memory cards and a BIOS. */
 export type DiscConsole = "ps1" | "ps2";
-/** A console Texel emulates (the Game Boys: not yet from the library). */
+/** A console Texel emulates. */
 export type Console = DiscConsole | "gb" | "gbc";
 /** The console a game or a BIOS belongs to: emulated, or listed only. */
 export type Platform = Console | "psp" | "gamecube" | "saturn" | "dreamcast" | Cartridges;

@@ -7,6 +7,7 @@
 mod apu;
 mod bus;
 mod cart;
+mod colours;
 mod cpu;
 mod ppu;
 mod synth;
@@ -195,22 +196,18 @@ impl System {
             }
         } else {
             bus.set_plain();
-            // The sum of the title's letters, for Nintendo's games: which
-            // colours the console gave them.
-            let nintendo = rom[0x14B] == 1 || rom[0x14B] == 0x33 && rom[0x144..0x146] == *b"01";
-            let sum = rom[0x134..0x144].iter().fold(0u8, |s, b| s.wrapping_add(*b));
-            let b = if nintendo { sum } else { 0 };
+            let b = colours::title_sum(&rom);
             for (i, v) in [u16::from(b) << 8, 0x0008, 0x007C].into_iter().enumerate() {
                 self.cpu.set_pair(i, v);
             }
-            // The colours of games it does not know.
-            for (p, colours) in bus
-                .ppu
-                .palettes
-                .iter_mut()
-                .zip([[0x7FFFu16, 0x1BEF, 0x6180, 0], [0x7FFF, 0x421F, 0x1CF2, 0]])
-            {
-                for (to, colour) in p.as_chunks_mut::<2>().0.iter_mut().zip(colours.into_iter().cycle()) {
+            let [background, first, second] = colours::colours(&rom);
+            for (which, at, four) in [(0, 0, background), (1, 0, first), (1, 8, second)] {
+                for (to, colour) in bus.ppu.palettes[which][at..at + 8]
+                    .as_chunks_mut::<2>()
+                    .0
+                    .iter_mut()
+                    .zip(four)
+                {
                     *to = colour.to_le_bytes();
                 }
             }
