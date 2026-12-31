@@ -40,7 +40,7 @@ import { showBuild } from "./build";
 import { h, type Child } from "./dom";
 import { gamepadChip } from "./gamepad-ui";
 import { hasMouse, SPEEDS } from "./mouse";
-import { Player, chosenMicrophones, isSingStar, loadFlag, microphoneDevices, saveFlag, type MicrophoneChoice } from "./player";
+import { Player, chosenMicrophones, isSingStar, microphoneDevices, type MicrophoneChoice } from "./player";
 import type { NetStatus, Slots } from "./protocol";
 import { cardSlots, parseSlots, slotsParam } from "./card-slots";
 import { reportChip } from "./diagnostics";
@@ -115,7 +115,7 @@ const bar = roomBar({
     const guest = !room?.isHost;
     room?.leave();
     // A guest leaves the game too; a host plays on, alone.
-    if (guest && location.hash === "#/room") location.hash = me ? `#/games/${shownConsole}` : "#/join";
+    if (guest && location.hash === "#/room") location.hash = me ? gamesHash() : "#/join";
   },
   dismiss: () => {
     roomEnded = null;
@@ -296,7 +296,7 @@ function renderRoom() {
       !room
         ? h("a.button.ghost", { href: "#/join" }, "Join a room")
         : room.isHost
-          ? h("a.button.primary", { href: `#/games/${shownConsole}` }, "Choose a game")
+          ? h("a.button.primary", { href: gamesHash() }, "Choose a game")
           : null,
     ),
   );
@@ -309,6 +309,13 @@ function external(href: string, text: string) {
 /** The console tab last shown, for the header's links. */
 let shownConsole: Console = "ps1";
 
+/** The Games page's tabs: a console's games, or the PlayStation's by
+ * hobbyists (Net Yaroze), apart: small ones, by the hundred. */
+type Section = Console | "yaroze";
+/** Net Yaroze games are what the Games page shows. */
+let yarozeShown = false;
+const gamesHash = () => `#/games/${yarozeShown ? "yaroze" : shownConsole}`;
+
 const parseConsole = (s: string | undefined): Console => (s === "ps1" || s === "ps2" ? s : shownConsole);
 
 export type Page = "games" | "bios" | "cards" | "join" | "admin" | "account";
@@ -316,7 +323,7 @@ export type Page = "games" | "bios" | "cards" | "join" | "admin" | "account";
 /** The header, and the room's bar under it. */
 function header(active: Page | null, ...right: Node[]): DocumentFragment {
   const tab = (name: Page, href: string, label: string) => h(`a.tab${active === name ? ".active" : ""}`, { href }, label);
-  const games = tab("games", `#/games/${shownConsole}`, "Games");
+  const games = tab("games", gamesHash(), "Games");
   const bios = tab("bios", `#/bios/${shownConsole}`, "BIOS");
   const join = tab("join", "#/join", "Join");
   // Visitors: their discs, BIOS files and cards, on the same pages (users
@@ -352,7 +359,7 @@ function header(active: Page | null, ...right: Node[]): DocumentFragment {
       h(
         "div.header-main",
         {},
-        h("a.brand", { href: me || visitorsAllowed ? `#/games/${shownConsole}` : "#/signin" }, h("span.logo", {}, ""), h("span.brand-name", {}, "Texel")),
+        h("a.brand", { href: me || visitorsAllowed ? gamesHash() : "#/signin" }, h("span.logo", {}, ""), h("span.brand-name", {}, "Texel")),
         h("nav", { "aria-label": "Sections" }, ...tabs),
       ),
       h("div.header-tools", {}, ...right, ...(together ? [together] : []), modeToggle(), account),
@@ -395,7 +402,7 @@ const shell: Shell = {
   app,
   header,
   me: () => me,
-  signedIn: (user, hash = `#/games/${shownConsole}`) => {
+  signedIn: (user, hash = gamesHash()) => {
     me = user;
     // Out of the registration page's own address.
     if (location.pathname !== "/" || location.search) history.replaceState(null, "", `/${hash}`);
@@ -414,7 +421,7 @@ const shell: Shell = {
 };
 
 /** One tab per console, under a page's title: `#/games/ps2`, `#/bios/ps1`... */
-function consoleTabs(page: "games" | "bios" | "cards", active: Console, count: ((c: Console) => number) | null, suffix = "") {
+function consoleTabs(page: "games" | "bios" | "cards", active: Section, count: ((c: Console) => number) | null, suffix = "") {
   return h(
     "nav.subtabs",
     { "aria-label": "Console" },
@@ -440,7 +447,25 @@ function discsTag(g: Game) {
   return h("span.tag", { title: `${missing}: not in the library` }, `Disc${g.discs.length > 1 ? "s" : ""} ${here} of ${total}`);
 }
 
-const gamesOf = (c: Console) => games.filter((g) => g.console === c && (!g.discs.length || g.discs[0]?.id === g.id));
+const gamesOf = (s: Section) =>
+  games.filter((g) => (s === "yaroze" ? g.netYaroze : g.console === s && !g.netYaroze) && (!g.discs.length || g.discs[0]?.id === g.id));
+
+/** The Games page's tabs. */
+function gamesTabs(active: Section) {
+  const tabs = consoleTabs("games", active, me ? (c) => gamesOf(c).length : null);
+  const yaroze = gamesOf("yaroze").length;
+  if (yaroze) {
+    tabs.append(
+      h(
+        `a.subtab${active === "yaroze" ? ".active" : ""}`,
+        { href: "#/games/yaroze", title: "Games made by hobbyists with Sony's Net Yaroze kit", ...(active === "yaroze" ? { "aria-current": "page" } : {}) },
+        "Net Yaroze",
+        h("span.subtab-count", {}, String(yaroze)),
+      ),
+    );
+  }
+  return tabs;
+}
 
 const VERIFY_CLASS: Record<VerifyState, string> = {
   verified: "good",
@@ -627,6 +652,7 @@ function localItem(d: LocalDisc, entry: CatalogDetails | null): LocalItem {
     discs: [],
     missingDiscs: [],
     netYaroze: false,
+    author: null,
     details: entry?.details ?? null,
     size: d.size,
     local: d,
@@ -691,13 +717,6 @@ const FILTERS: { key: FilterKey; label: string }[] = [
 const UNKNOWN = "";
 const filters: Record<Console, Partial<Record<FilterKey, string>>> = { ps1: {}, ps2: {} };
 
-// Net Yaroze games (hobbyists' small games, by the hundred) are listed when
-// asked only: they would bury the others.
-const NET_YAROZE_KEY = "texel.netYaroze";
-let withNetYaroze = loadFlag(NET_YAROZE_KEY, false);
-/** The games listed, whatever the search and the filters. */
-const listedOf = (c: Console) => gamesOf(c).filter((g) => withNetYaroze || !g.netYaroze);
-
 /** A game's values for a filter (none: unknown). */
 function filterValues(g: GameListItem, key: FilterKey): string[] {
   const d = g.details;
@@ -729,15 +748,14 @@ function passes(g: GameListItem, active: Partial<Record<FilterKey, string>>, exc
 function renderGames(platform: Console = shownConsole) {
   stopPlayer();
   shownConsole = platform;
+  yarozeShown = false;
   const tbody = h("tbody");
   const count = h("span.count");
   const active = filters[platform];
   const filterBar = h("div.filters", { role: "group", "aria-label": "Filters" });
   // Discs from this computer, with the library's games.
   let locals: LocalItem[] = [];
-  const all = () => [...locals, ...listedOf(platform)];
-  const tabs = () => consoleTabs("games", platform, me ? (c) => listedOf(c).length : null);
-  let shownTabs = tabs();
+  const all = () => [...locals, ...gamesOf(platform)];
   const addError = h("p.error", { hidden: true, role: "alert" });
   const add =
     me || visitorsAllowed
@@ -746,25 +764,6 @@ function renderGames(platform: Console = shownConsole) {
           addError.hidden = false;
         })
       : null;
-  const yaroze = gamesOf(platform).filter((g) => g.netYaroze).length;
-  const netYaroze = h(
-    "label.filter-check",
-    { title: "Games made by hobbyists with Sony's Net Yaroze kit" },
-    h("input", {
-      type: "checkbox",
-      checked: withNetYaroze,
-      onchange: (e: Event) => {
-        withNetYaroze = (e.target as HTMLInputElement).checked;
-        saveFlag(NET_YAROZE_KEY, withNetYaroze);
-        fill();
-        const now = tabs();
-        shownTabs.replaceWith(now);
-        shownTabs = now;
-      },
-    }),
-    `Net Yaroze (${yaroze})`,
-  );
-  if (yaroze) filterBar.append(netYaroze);
   // The filters' choices: the values of the games the search and the other
   // filters let through, with how many games have each.
   const fillFilters = (searched: GameListItem[]) => {
@@ -815,10 +814,7 @@ function renderGames(platform: Console = shownConsole) {
       },
       "Clear filters",
     );
-    // (The box is not taken out and put back: it would lose the focus.)
-    for (const c of [...filterBar.children]) if (c !== netYaroze) c.remove();
-    filterBar.prepend(...selects);
-    filterBar.append(clear);
+    filterBar.replaceChildren(...selects, clear);
   };
   const fill = () => {
     const needle = searchText.trim().toLowerCase();
@@ -836,7 +832,7 @@ function renderGames(platform: Console = shownConsole) {
       const none = me
         ? `No games in the library's ${platform}/games/ directory, nor from this computer.`
         : "No disc from this computer yet: add one. It stays on your computer; the browser reads it as the game runs.";
-      tbody.replaceChildren(h("tr", {}, h("td.empty", { colSpan: 7 }, total || yaroze ? "No game matches the search and filters." : none)));
+      tbody.replaceChildren(h("tr", {}, h("td.empty", { colSpan: 7 }, total ? "No game matches the search and filters." : none)));
       return;
     }
     tbody.replaceChildren(...shown.map(gameRow));
@@ -929,7 +925,7 @@ function renderGames(platform: Console = shownConsole) {
         h("h1", {}, "Games"),
         count,
       ),
-      shownTabs,
+      gamesTabs(platform),
       filterBar,
       platform === "ps2"
         ? h("p.muted.small.console-note", {}, "The PlayStation 2 emulator is in progress: many games do not get far yet.")
@@ -939,6 +935,98 @@ function renderGames(platform: Console = shownConsole) {
     ),
   );
   search.focus();
+}
+
+// The Net Yaroze tab: pictures of the games, taken from them (they have no
+// covers), and who made them.
+let yarozeSearch = "";
+let yarozeAuthor = "";
+let yarozeByAuthor = false;
+
+function renderYaroze() {
+  stopPlayer();
+  shownConsole = "ps1";
+  yarozeShown = true;
+  const all = gamesOf("yaroze");
+  const count = h("span.count");
+  const grid = h("div.yaroze-grid");
+  const by = (g: Game) => g.author ?? "";
+  const fill = () => {
+    const words = yarozeSearch.trim().toLowerCase().split(/\s+/);
+    const shown = all
+      .filter((g) => !yarozeAuthor || g.author === yarozeAuthor)
+      .filter((g) => words.every((w) => `${g.title} ${by(g)}`.toLowerCase().includes(w)))
+      // Without an author: last.
+      .sort((a, b) => (yarozeByAuthor && (Number(!a.author) - Number(!b.author) || by(a).localeCompare(by(b)))) || a.title.localeCompare(b.title));
+    count.textContent = `${shown.length} of ${all.length} game${all.length === 1 ? "" : "s"}`;
+    grid.replaceChildren(...(shown.length ? shown.map(yarozeCard) : [h("p.empty", {}, all.length ? "No game matches." : "No Net Yaroze games in the library.")]));
+  };
+  const counts = new Map<string, number>();
+  for (const g of all) if (g.author) counts.set(g.author, (counts.get(g.author) ?? 0) + 1);
+  const author = h(
+    "select",
+    {
+      class: yarozeAuthor ? "filter active" : "filter",
+      "aria-label": "Author",
+      onchange: () => {
+        yarozeAuthor = author.value;
+        author.classList.toggle("active", !!yarozeAuthor);
+        fill();
+      },
+    },
+    h("option", { value: "" }, "Author: any"),
+    ...[...counts.keys()]
+      .sort((a, b) => a.localeCompare(b))
+      .map((name) => h("option", { value: name, selected: name === yarozeAuthor }, `${name} (${counts.get(name)})`)),
+  ) as HTMLSelectElement;
+  const order = h(
+    "select.filter",
+    {
+      "aria-label": "Sort by",
+      onchange: () => {
+        yarozeByAuthor = order.value === "author";
+        fill();
+      },
+    },
+    h("option", { value: "title" }, "By title"),
+    h("option", { value: "author", selected: yarozeByAuthor }, "By author"),
+  ) as HTMLSelectElement;
+  const search = h("input.search", {
+    type: "search",
+    placeholder: "Search title, author…",
+    value: yarozeSearch,
+    oninput: (e: Event) => {
+      yarozeSearch = (e.target as HTMLInputElement).value;
+      fill();
+    },
+  });
+  fill();
+  app.replaceChildren(
+    header("games", search),
+    h(
+      "main.page",
+      {},
+      h("div.page-head", {}, h("h1", {}, "Games"), count),
+      gamesTabs("yaroze"),
+      h("p.muted.small.console-note", {}, YAROZE_EXPLAINED),
+      h("div.filters", { role: "group", "aria-label": "Filters" }, author, order),
+      grid,
+    ),
+  );
+  search.focus();
+}
+
+const YAROZE_EXPLAINED =
+  "The Net Yaroze was a black PlayStation Sony sold to hobbyists from 1997, with what it takes to make games for it. These are theirs: games, demos and experiments.";
+
+function yarozeCard(g: GameListItem) {
+  return h(
+    "a.yaroze-card",
+    { href: `#/game/${g.id}`, title: g.error ?? "" },
+    h("div.yaroze-picture", {}, cover(g)),
+    h("div.yaroze-title", {}, g.title),
+    h("div.muted.small", {}, g.error ? "Cannot be played" : (g.author ?? "")),
+  );
 }
 
 function gameRow(g: GameListItem) {
@@ -999,6 +1087,9 @@ async function renderGame(id: string) {
     return;
   }
   shownConsole = g.console;
+  yarozeShown = g.netYaroze;
+  // Redump lists what was sold: it has nothing to say of the others.
+  const byHobbyist = g.netYaroze && !g.name;
 
   const d = g.details;
   const tags = parseTags(g.tags);
@@ -1006,7 +1097,7 @@ async function renderGame(id: string) {
   const sources = [
     d?.wikipediaUrl ? external(d.wikipediaUrl, "Wikipedia") : null,
     d?.igdbUrl ? external(d.igdbUrl, "IGDB") : null,
-    external(`http://redump.org/discs/quicksearch/${encodeURIComponent(g.serial ?? g.title)}/`, "Redump"),
+    byHobbyist ? null : external(`http://redump.org/discs/quicksearch/${encodeURIComponent(g.serial ?? g.title)}/`, "Redump"),
     // From the game's YAML file.
     ...Object.entries(g.links).map(([name, url]) => external(url, name)),
   ].filter((x): x is HTMLAnchorElement => x !== null);
@@ -1018,7 +1109,7 @@ async function renderGame(id: string) {
         ...d.summary.split(/\n+/).map((p) => h("p", {}, p)),
         h("p.source", {}, "From ", d.wikipediaUrl && d.summarySource === "Wikipedia" ? external(d.wikipediaUrl, "Wikipedia") : (d.summarySource ?? "?"), d.summarySource === "Wikipedia" ? " (CC BY-SA)" : ""),
       )
-    : h("p.muted", {}, "No description found for this game.");
+    : h("p.muted", {}, byHobbyist ? "Made with the Net Yaroze, Sony's PlayStation kit for hobbyists (1997)." : "No description found for this game.");
   const overridesError = g.overridesError
     ? h("p.warn-text", {}, `The game's YAML file is not used: ${g.overridesError}`)
     : null;
@@ -1031,7 +1122,7 @@ async function renderGame(id: string) {
       h(
         "aside.game-side",
         {},
-        h("div.detail-cover", {}, cover(g)),
+        h(byHobbyist ? "div.detail-cover.yaroze" : "div.detail-cover", {}, cover(g)),
         h("div.shots", {}, cover(g, "title", "shot"), cover(g, "snap", "shot")),
       ),
       h(
@@ -1045,13 +1136,14 @@ async function renderGame(id: string) {
           {},
           ...tags.regions.map((r) => h("span.tag.region", {}, r)),
           ...tags.other.map((t) => h("span.tag", { title: t.note ?? "" }, t.tag)),
-          verifyBadge(g),
+          byHobbyist ? h("span.tag.region", {}, "Net Yaroze") : verifyBadge(g),
         ),
         description,
         overridesError,
         h(
           "dl.facts",
           {},
+          fact("Author", g.author),
           fact("Released", formatDate(d?.releaseDate)),
           fact("Genre", d?.genres),
           fact("Modes", d?.modes),
@@ -1082,7 +1174,7 @@ async function renderGame(id: string) {
           fact("Sources", sources.length ? h("span.links", {}, ...sources.flatMap((a, i) => (i ? [" · ", a] : [a]))) : null),
         ),
         playSection(g),
-        verificationSection(g),
+        byHobbyist && !g.error ? null : verificationSection(g),
       ),
     ),
   );
@@ -1096,10 +1188,11 @@ async function renderLocalGame(hash: string) {
   app.replaceChildren(header("games"), h("main.page", {}, h("p.empty", {}, "Loading…")));
   const d = await local.get("discs", hash).catch(() => undefined);
   if (!d) {
-    location.hash = `#/games/${shownConsole}`;
+    location.hash = gamesHash();
     return;
   }
   shownConsole = d.console;
+  yarozeShown = false;
   const g = localItem(d, d.serial ? await catalogOf(d.console, d.serial) : null);
   const det = g.details;
   const tags = parseTags(g.tags);
@@ -2564,8 +2657,8 @@ function renderLocalPlay(hash: string) {
   }
   // Its files are chosen again from its page.
   void local.get("discs", hash).then(
-    (d) => (location.hash = d ? `#/game/local-${hash}` : `#/games/${shownConsole}`),
-    () => (location.hash = `#/games/${shownConsole}`),
+    (d) => (location.hash = d ? `#/game/local-${hash}` : gamesHash()),
+    () => (location.hash = gamesHash()),
   );
 }
 
@@ -2997,7 +3090,7 @@ function route() {
   }
   if (view === "signin") {
     stopPlayer();
-    if (me) location.hash = `#/games/${shownConsole}`;
+    if (me) location.hash = gamesHash();
     else renderSignIn(shell, id ? decodeURIComponent(id) : undefined);
     return;
   }
@@ -3022,6 +3115,7 @@ function route() {
   else if (view === "play" && id) renderPlayer(id, extra ?? defaultBios()?.id ?? "", false, parseSlots(more));
   else if (view === "console" && id) renderConsole(id, undefined, parseSlots(extra));
   else if (view === "bios") renderBios(parseConsole(id));
+  else if (view === "games" && id === "yaroze" && gamesOf("yaroze").length) renderYaroze();
   else if (view === "games") renderGames(parseConsole(id));
   else if (view === "join") renderJoin(id);
   // "Your discs", before its discs joined the Games page.

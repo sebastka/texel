@@ -67,6 +67,8 @@ pub(crate) struct RemoteGame {
     #[serde(default)]
     pub net_yaroze: bool,
     #[serde(default)]
+    pub author: Option<String>,
+    #[serde(default)]
     pub details: Option<Details>,
 }
 

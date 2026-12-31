@@ -9,8 +9,10 @@ import io.github.sebastka.texel
 Kirigami.ScrollablePage {
     id: page
 
-    /// Covers side by side, not the table.
-    property bool covers: false
+    /// Covers side by side, not the table (Net Yaroze games always are).
+    property bool wantsCovers: false
+    readonly property bool yaroze: games.netYaroze
+    readonly property bool covers: wantsCovers || yaroze
     readonly property GameModel games: Backend.games
     /// The table's columns, those there is room for.
     readonly property var columns: {
@@ -25,7 +27,11 @@ Kirigami.ScrollablePage {
             dump: w > 28 ? u * 7.5 : 0,
         };
     }
-    readonly property var orders: [
+    readonly property var orders: yaroze ? [
+        {id: "title", name: i18nc("@title:column", "Game")},
+        {id: "developer", name: i18nc("@title:column Who made a game", "Author")},
+        {id: "played", name: i18nc("@title:column", "Last Played")}
+    ] : [
         {id: "title", name: i18nc("@title:column", "Game")},
         {id: "year", name: i18nc("@title:column", "Released")},
         {id: "genre", name: i18nc("@title:column", "Genre")},
@@ -36,24 +42,29 @@ Kirigami.ScrollablePage {
     ]
     readonly property bool filtered: Object.keys(games.filters).length > 0
 
+    onOrdersChanged: if (!orders.some(o => o.id === games.order)) {
+        games.order = "title";
+    }
+
     title: i18nc("@title", "Games")
 
     actions: [
         Kirigami.Action {
             displayComponent: Kirigami.SearchField {
                 implicitWidth: Kirigami.Units.gridUnit * 14
-                placeholderText: i18nc("@info:placeholder", "Title, genre, developer, serial…")
+                placeholderText: page.yaroze ? i18nc("@info:placeholder", "Title, author…") : i18nc("@info:placeholder", "Title, genre, developer, serial…")
                 text: page.games.text
                 onTextChanged: page.games.text = text
             }
         },
         Kirigami.Action {
+            visible: !page.yaroze
             text: page.covers ? i18nc("@action:button", "Show as a Table") : i18nc("@action:button", "Show the Covers")
             icon.name: page.covers ? "view-list-details-symbolic" : "view-list-icons-symbolic"
             displayHint: Kirigami.DisplayHint.IconOnly
             onTriggered: {
-                page.covers = !page.covers;
-                Backend.call("change", {settings: {covers: page.covers}});
+                page.wantsCovers = !page.wantsCovers;
+                Backend.call("change", {settings: {covers: page.wantsCovers}});
             }
         },
         Kirigami.Action {
@@ -86,8 +97,7 @@ Kirigami.ScrollablePage {
     }
     Component.onCompleted: {
         const settings = Backend.call("settings");
-        covers = !!settings?.covers;
-        games.netYaroze = !!settings?.netYaroze;
+        wantsCovers = !!settings?.covers;
     }
 
     FolderDialog {
@@ -126,7 +136,7 @@ Kirigami.ScrollablePage {
         Layout.preferredWidth: wide
         Layout.maximumWidth: wide
         hoverEnabled: true
-        text: page.orders.find(o => o.id === order).name
+        text: page.orders.find(o => o.id === order)?.name ?? ""
         font: Kirigami.Theme.smallFont
         topPadding: Kirigami.Units.smallSpacing
         bottomPadding: Kirigami.Units.smallSpacing
@@ -167,8 +177,11 @@ Kirigami.ScrollablePage {
             Layout.fillWidth: true
             counts: {
                 page.games.total;
-                page.games.netYaroze;
                 return [page.games.countOf("ps1"), page.games.countOf("ps2")];
+            }
+            netYaroze: {
+                page.games.total;
+                return page.games.countOfNetYaroze();
             }
         }
         Flow {
@@ -179,7 +192,9 @@ Kirigami.ScrollablePage {
             Layout.margins: Kirigami.Units.smallSpacing
             spacing: Kirigami.Units.smallSpacing
             Repeater {
-                model: [
+                model: page.yaroze ? [
+                    {key: "developer", name: i18nc("@label:listbox Who made a game", "Author")}
+                ] : [
                     {key: "year", name: i18nc("@label:listbox", "Released")},
                     {key: "genre", name: i18nc("@label:listbox", "Genre")},
                     {key: "developer", name: i18nc("@label:listbox", "Developer")},
@@ -229,23 +244,6 @@ Kirigami.ScrollablePage {
                 currentIndex: page.orders.findIndex(o => o.id === page.games.order)
                 Accessible.name: i18n("Sort by")
                 onActivated: i => page.games.order = page.orders[i].id
-            }
-            Controls.CheckBox {
-                readonly property int found: {
-                    page.games.total;
-                    return page.games.netYarozeOf(page.games.console);
-                }
-                visible: found > 0
-                height: Kirigami.Units.gridUnit * 1.8
-                text: i18nc("@option:check Net Yaroze: a name; %1: how many games", "Net Yaroze (%1)", found)
-                checked: page.games.netYaroze
-                onToggled: {
-                    page.games.netYaroze = checked;
-                    Backend.call("change", {settings: {netYaroze: checked}});
-                }
-                Controls.ToolTip.text: i18nc("@info:tooltip", "Games made by hobbyists with Sony's Net Yaroze kit")
-                Controls.ToolTip.visible: hovered
-                Controls.ToolTip.delay: Kirigami.Units.toolTipDelay
             }
             Controls.ToolButton {
                 visible: page.filtered
@@ -318,7 +316,7 @@ Kirigami.ScrollablePage {
 
         model: page.games
         cellWidth: Math.floor(width / columns)
-        cellHeight: page.covers ? cellWidth + Kirigami.Units.gridUnit * 3 : Kirigami.Units.gridUnit * 4.4
+        cellHeight: page.covers ? Math.round(cellWidth * (page.yaroze ? 0.75 : 1)) + Kirigami.Units.gridUnit * 3 : Kirigami.Units.gridUnit * 4.4
         reuseItems: true
         cacheBuffer: cellHeight * 2
         activeFocusOnTab: true
@@ -329,6 +327,7 @@ Kirigami.ScrollablePage {
         Component {
             id: card
             GameCard {
+                yaroze: page.yaroze
                 width: grid.cellWidth
                 height: grid.cellHeight
                 onClicked: page.openGame(index, gameId, title)
@@ -355,8 +354,7 @@ Kirigami.ScrollablePage {
             anchors.centerIn: parent
             width: parent.width - Kirigami.Units.gridUnit * 4
             readonly property bool none: page.games.total === 0
-            // (Games of the Net Yaroze only, not listed: their box says so.)
-            readonly property bool narrowed: page.filtered || page.games.netYarozeOf(page.games.console) > 0 || page.games.text.length > 0
+            readonly property bool narrowed: page.filtered || page.games.text.length > 0
             visible: !(Backend.scanning && none) && page.games.count === 0
             icon.name: narrowed && !none ? "edit-find" : "applications-games"
             text: none ? i18n("No games yet") : narrowed ? i18n("No game matches") : i18n("No games of this console")

@@ -27,6 +27,8 @@ FormCard.FormCardPage {
     readonly property var details: about?.details ?? game.details ?? null
     readonly property var game: info.game ?? {}
     readonly property var own: info.settings ?? {}
+    /// Redump lists what was sold: nothing to say of a hobbyist's game.
+    readonly property bool byHobbyist: !!game.netYaroze && !game.name
 
     function refresh(): void {
         const now = Backend.call("game", {id: gameId}) ?? {};
@@ -110,8 +112,8 @@ FormCard.FormCardPage {
             visible: status === Image.Ready
             source: gamePage.cover
             asynchronous: true
-            fillMode: Image.PreserveAspectFit
-            Layout.preferredWidth: Kirigami.Units.gridUnit * 9
+            fillMode: gamePage.byHobbyist ? Image.Stretch : Image.PreserveAspectFit
+            Layout.preferredWidth: Kirigami.Units.gridUnit * (gamePage.byHobbyist ? 12 : 9)
             Layout.preferredHeight: Kirigami.Units.gridUnit * 9
             sourceSize.width: width * Screen.devicePixelRatio
         }
@@ -149,7 +151,7 @@ FormCard.FormCardPage {
                     }
                 }
                 DumpBadge {
-                    visible: !!gamePage.game.dump
+                    visible: !!gamePage.game.dump && !gamePage.byHobbyist
                     gameId: gamePage.gameId
                     dump: gamePage.game.dump ?? ""
                 }
@@ -194,7 +196,7 @@ FormCard.FormCardPage {
             wrapMode: Text.Wrap
             textFormat: Text.PlainText
             opacity: gamePage.details?.summary ? 1 : 0.7
-            text: gamePage.details?.summary ? gamePage.details.summary.split(/\n+/).join("\n\n") : i18n("No description found for this game.")
+            text: gamePage.details?.summary ? gamePage.details.summary.split(/\n+/).join("\n\n") : (gamePage.byHobbyist ? i18n("Made with the Net Yaroze, Sony's PlayStation kit for hobbyists (1997).") : i18n("No description found for this game."))
         }
         Controls.Label {
             visible: !!gamePage.details?.summary
@@ -382,6 +384,7 @@ FormCard.FormCardPage {
                 const missing = g.missing ?? [];
                 const numbers = (g.numbers ?? []).map(n => [n, i18nc("%1: a number", "Disc %1", n)]).concat(missing.map(n => [n, i18nc("%1: a number", "Disc %1 (not in the library)", n)])).sort((a, b) => a[0] - b[0]);
                 return [
+                    [i18n("Author"), g.author ?? ""],
                     [i18n("Released"), d?.releaseDate ? Backend.day(d.releaseDate) : ""],
                     [i18n("Genre"), list(d?.genres)],
                     [i18n("Modes"), list(d?.modes)],
@@ -412,9 +415,11 @@ FormCard.FormCardPage {
     }
 
     FormCard.FormHeader {
+        visible: !gamePage.byHobbyist
         title: i18nc("@title:group A copy of a disc", "Dump Verification")
     }
     FormCard.FormCard {
+        visible: !gamePage.byHobbyist
         FormCard.AbstractFormDelegate {
             background: null
             contentItem: ColumnLayout {

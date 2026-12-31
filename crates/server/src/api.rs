@@ -22,6 +22,7 @@ use crate::details;
 use crate::library::{Console, Game};
 use crate::limits::Client;
 use std::collections::HashMap;
+use texel_library::preview;
 
 use crate::state::{AppState, DiscGroup, Identity};
 
@@ -595,7 +596,7 @@ struct GameJson {
     /// The numbers of its other discs that Redump lists, not in the
     /// library.
     missing_discs: Vec<u32>,
-    /// The list leaves it out unless asked.
+    /// Listed apart.
     net_yaroze: bool,
 }
 
@@ -629,7 +630,11 @@ async fn list_games(State(state): AppStateRef, _: CurrentUser) -> Json<Vec<GameL
     let mut out = Vec::with_capacity(lib.games.len());
     for g in &lib.games {
         let game = game_json(&state, g, &groups).await;
-        let details = details::cached(&state.catalog(), g.console, &game.identity.title, g.overrides.as_ref()).await;
+        let details = if g.looked_up(game.identity.name.as_deref()) {
+            details::cached(&state.catalog(), g.console, &game.identity.title, g.overrides.as_ref()).await
+        } else {
+            None
+        };
         out.push(GameListJson {
             game,
             details,
@@ -674,15 +679,19 @@ async fn game_detail(State(state): AppStateRef, viewer: Viewer, Path(id): Path<S
         return not_found("game");
     };
     let game = game_json(&state, g, &state.disc_groups().await).await;
-    let details = details::details(
-        &state.catalog(),
-        state.igdb.as_ref(),
-        g.console,
-        &game.identity.title,
-        &game.identity.tags,
-        g.overrides.as_ref(),
-    )
-    .await;
+    let details = if g.looked_up(game.identity.name.as_deref()) {
+        details::details(
+            &state.catalog(),
+            state.igdb.as_ref(),
+            g.console,
+            &game.identity.title,
+            &game.identity.tags,
+            g.overrides.as_ref(),
+        )
+        .await
+    } else {
+        None
+    };
     let files = state.file_checks(g, game.identity.name.as_deref()).await;
     let redump_tracks = match &game.identity.name {
         Some(name) => state
@@ -973,19 +982,21 @@ async fn game_image(
     // The YAML file's thumbnails name, when it gives one, needs no
     // identification.
     let pinned = g.overrides.as_ref().and_then(|o| o.thumbnails_name());
-    let Some(name) = state.identify(g).await.name.or_else(|| pinned.clone()) else {
-        return no_picture();
+    let catalog = state.catalog();
+    let found = match state.identify(g).await.name.or_else(|| pinned.clone()) {
+        Some(name) => {
+            let dats = state.dats.read().await.clone();
+            artwork::image(&catalog, &dats, g.console, &name, pinned.as_deref(), kind).await
+        }
+        None => None,
     };
-    match artwork::image(
-        &state.catalog(),
-        &state.dats.read().await.clone(),
-        g.console,
-        &name,
-        pinned.as_deref(),
-        kind,
-    )
-    .await
-    {
+    // Net Yaroze games have no covers: a picture of the game.
+    let found = found.or_else(|| {
+        (kind == ImageKind::Boxart)
+            .then(|| preview::image(&catalog.cache, g))
+            .flatten()
+    });
+    match found {
         Some(path) => serve_path(path, req, "image/png").await,
         None => no_picture(),
     }

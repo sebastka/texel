@@ -110,7 +110,8 @@ pub struct About {
     pub overrides_error: Option<String>,
 }
 
-fn sources(d: Option<&Details>, redump: &str, links: &BTreeMap<String, String>) -> Vec<Source> {
+/// `redump`: what to look for there, if it may be there.
+fn sources(d: Option<&Details>, redump: Option<&str>, links: &BTreeMap<String, String>) -> Vec<Source> {
     let source = |name: &str, url: &str| Source {
         name: name.to_owned(),
         url: url.to_owned(),
@@ -122,11 +123,13 @@ fn sources(d: Option<&Details>, redump: &str, links: &BTreeMap<String, String>) 
     if let Some(url) = d.and_then(|d| d.igdb_url.as_deref()) {
         out.push(source("IGDB", url));
     }
-    let search = artwork::encode_path_segment(redump);
-    out.push(source(
-        "Redump",
-        &format!("http://redump.org/discs/quicksearch/{search}/"),
-    ));
+    if let Some(redump) = redump {
+        let search = artwork::encode_path_segment(redump);
+        out.push(source(
+            "Redump",
+            &format!("http://redump.org/discs/quicksearch/{search}/"),
+        ));
+    }
     out.extend(links.iter().map(|(name, url)| source(name, url)));
     // (The interface opens them: pages only.)
     out.retain(|s| s.url.starts_with("https://") || s.url.starts_with("http://"));
@@ -152,7 +155,8 @@ impl App {
         let entry = self
             .game(id)
             .ok_or_else(|| anyhow::anyhow!("the game is no longer in the library"))?;
-        let redump = entry.serial.clone().unwrap_or_else(|| entry.sort.clone());
+        let sold = !entry.net_yaroze || entry.name.is_some();
+        let redump = sold.then(|| entry.serial.clone().unwrap_or_else(|| entry.sort.clone()));
         if let Some(remote) = server::id_of(id) {
             let d: RemoteDetail = serde_json::from_slice(&self.runtime.block_on(self.disc_facts(remote))?)?;
             let explained = entry.dump.explained(
@@ -162,7 +166,7 @@ impl App {
                 entry.error.as_deref(),
             );
             return Ok(About {
-                sources: sources(d.details.as_ref(), &redump, &d.links),
+                sources: sources(d.details.as_ref(), redump.as_deref(), &d.links),
                 details: d.details,
                 path: d.path,
                 volume_id: d.volume_id,
@@ -191,7 +195,7 @@ impl App {
         Ok(About {
             sources: sources(
                 entry.details.as_ref(),
-                &redump,
+                redump.as_deref(),
                 overrides.map_or(&no_links, |o| &o.links),
             ),
             path: first
@@ -467,7 +471,7 @@ mod tests {
             ..Details::default()
         };
         let links = BTreeMap::from([("Site".to_owned(), "https://example.com".to_owned())]);
-        let names: Vec<_> = sources(Some(&d), "SLES 1", &links)
+        let names: Vec<_> = sources(Some(&d), Some("SLES 1"), &links)
             .into_iter()
             .map(|s| s.name)
             .collect();

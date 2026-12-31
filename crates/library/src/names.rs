@@ -24,6 +24,9 @@ pub struct Identity {
     pub verified: Option<bool>,
     /// Disc number of a multi-disc game ("Disc 2" in the Redump name).
     pub disc: Option<u32>,
+    /// Who made a Net Yaroze game, from its file's name: "Pong (Nick
+    /// Slaven)".
+    pub author: Option<String>,
 }
 
 /// One disc of a multi-disc game.
@@ -142,6 +145,20 @@ pub fn split_name(name: &str) -> (String, Vec<String>) {
     (name[..title_end].to_owned(), tags)
 }
 
+/// "Pong (Nick Slaven)" → ("Pong", "Nick Slaven"). Not every bracket at a
+/// name's end is an author: "(83 in 1)", "(early)".
+fn split_author(name: &str) -> (String, Option<String>) {
+    let found = name
+        .strip_suffix(')')
+        .and_then(|n| n.rsplit_once(" ("))
+        .filter(|(title, by)| !title.trim().is_empty() && !by.starts_with(|c: char| c.is_ascii_digit()))
+        .filter(|(_, by)| !["early", "demo", "beta"].contains(&by.to_lowercase().as_str()));
+    match found {
+        Some((title, by)) => (title.trim().to_owned(), Some(by.trim().to_owned())),
+        None => (name.to_owned(), None),
+    }
+}
+
 /// What a game is. `hash_of`: its files' SHA-1s, those known.
 pub fn identify(dats: &Dats, game: &Game, hash_of: impl Fn(&crate::scan::GameFile) -> Option<String>) -> Identity {
     let sha1s: Option<Vec<String>> = game.files.iter().map(hash_of).collect();
@@ -159,8 +176,14 @@ pub fn identify(dats: &Dats, game: &Game, hash_of: impl Fn(&crate::scan::GameFil
         (Some(_), false) => Some(by_hash.is_some()),
         _ => None,
     };
+    let mut author = None;
     let (title, tags) = match &name {
         Some(n) => split_name(n),
+        None if game.net_yaroze => {
+            let (title, by) = split_author(&game.fallback_title());
+            author = by;
+            (title, Vec::new())
+        }
         None => (game.fallback_title(), Vec::new()),
     };
     let disc = name.as_deref().and_then(split_disc).map(|(_, n)| n);
@@ -170,6 +193,7 @@ pub fn identify(dats: &Dats, game: &Game, hash_of: impl Fn(&crate::scan::GameFil
         tags,
         verified,
         disc,
+        author,
     }
 }
 
@@ -339,6 +363,36 @@ mod tests {
         );
         assert_eq!(key(names[5]), key(names[6]));
         assert_ne!(key(names[5]), key(names[7]));
+    }
+
+    #[test]
+    fn split_author() {
+        for (name, title, by) in [
+            ("Pong (Nick Slaven)", "Pong", Some("Nick Slaven")),
+            (
+                "Tutorial 1-4, Controller (George Bain, Sony)",
+                "Tutorial 1-4, Controller",
+                Some("George Bain, Sony"),
+            ),
+            (
+                "Puzzle Game (early) (Yasushi Uchiyama)",
+                "Puzzle Game (early)",
+                Some("Yasushi Uchiyama"),
+            ),
+            ("Puzzle Game (early)", "Puzzle Game (early)", None),
+            (
+                "Net Yaroze Collection 2007 (83 in 1)",
+                "Net Yaroze Collection 2007 (83 in 1)",
+                None,
+            ),
+            ("Tan Tank", "Tan Tank", None),
+        ] {
+            assert_eq!(
+                super::split_author(name),
+                (title.to_owned(), by.map(str::to_owned)),
+                "{name}"
+            );
+        }
     }
 
     #[test]

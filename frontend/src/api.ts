@@ -59,9 +59,10 @@ export interface Game {
   discs: { id: string; number: number }[];
   /** The numbers of its other discs Redump lists, not in the library. */
   missingDiscs: number[];
-  /** In the library's directory of Net Yaroze games: the list leaves it out
-   * unless asked. */
+  /** In the library's directory of Net Yaroze games: listed apart. */
   netYaroze: boolean;
+  /** Who made a Net Yaroze game, when its file's name says. */
+  author: string | null;
 }
 
 export interface Details {

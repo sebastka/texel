@@ -379,3 +379,31 @@ fn ipu_registers_loaded_from_compiled_code() {
         assert!(!ee.ipu_load(i, &mut bus));
     }
 }
+
+/// The GS's CSR, looked at for its FIFO only (LD or LW, then ANDI over the
+/// same register): its SIGNAL and FINISH read as 0 in between, masked
+/// interrupts allowing, and the result is the same.
+#[test]
+fn csr_read_for_the_fifo_only() {
+    let csr = |load: u32, next: u32, imr: u64| {
+        let program = [imm(0x0F, 0, 3, 0x1200), imm(0x0D, 3, 3, 0x1000), load, next];
+        let (mut ee, mut bus) = run(&program, 2, |_, bus| {
+            bus.gs.write_reg(0x60, 1 | 1 << 32);
+            bus.gs.write_reg(0x61, 0);
+            bus.gs.write64(0x1010, imr);
+        });
+        ee.step(&mut bus);
+        let loaded = ee.gpr[2] as u64;
+        ee.step(&mut bus);
+        (loaded & 3, ee.gpr[2] as u64)
+    };
+    let (ld, lw) = (imm(0x37, 3, 2, 0), imm(0x23, 3, 2, 0));
+    let fifo = imm(0x0C, 2, 2, 0xC000);
+    for load in [ld, lw] {
+        assert_eq!(csr(load, fifo, 0xFF00), (0, 0x4000));
+        // Their interrupts not masked; bits of theirs kept; another register.
+        assert_eq!(csr(load, fifo, 0xFE00), (3, 0x4000));
+        assert_eq!(csr(load, imm(0x0C, 2, 2, 0xC002), 0xFF00), (3, 0x4002));
+        assert_eq!(csr(load, imm(0x0C, 2, 4, 0xC000), 0xFF00).0, 3);
+    }
+}

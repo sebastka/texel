@@ -875,7 +875,10 @@ impl Ee {
     }
     fn load32(&mut self, bus: &mut Bus, va: u32) -> Option<u32> {
         let pa = self.data_addr(va, false)?;
-        let v = bus.read32(pa);
+        let v = match self.csr_load(pa, bus) {
+            Some(v) => v as u32,
+            None => bus.read32(pa),
+        };
         self.watch_read(pa, v);
         if pa == crate::bus::INTC_STAT {
             self.note_poll(v);
@@ -884,6 +887,27 @@ impl Ee {
             }
         }
         Some(v)
+    }
+
+    /// The GS's CSR (at `pa`), loaded by an instruction whose next keeps none
+    /// of its SIGNAL and FINISH (ANDI, over the register loaded). Games wait
+    /// so for the GS's FIFO to be empty (SSX on Tour, SSX), and would wait for
+    /// VU1's work first.
+    #[inline]
+    fn csr_load(&mut self, pa: u32, bus: &mut Bus) -> Option<u64> {
+        if pa != crate::bus::GS_CSR {
+            return None;
+        }
+        let mut code = |pc| Some(bus.read32(self.cop0.translate(pc, false).ok()?));
+        let (load, next) = (code(self.current_pc)?, code(self.pc)?);
+        let rt = load >> 16 & 31;
+        // ANDI rt, rt, a mask without them.
+        let ignored = next & !0xFFFF == 0x0C << 26 | rt << 21 | rt << 16 && next & 3 == 0;
+        // (LW or LD: not LWU or COP1's, never seen there.)
+        if !(ignored && matches!(load >> 26, 0x23 | 0x37)) {
+            return None;
+        }
+        bus.csr_without_signals()
     }
 
     /// LW and LD of what `Ipu::peek` answers: whether `i` was one, and is
@@ -925,7 +949,10 @@ impl Ee {
     }
     fn load64(&mut self, bus: &mut Bus, va: u32) -> Option<u64> {
         let pa = self.data_addr(va, false)?;
-        let v = bus.read64(pa);
+        let v = match self.csr_load(pa, bus) {
+            Some(v) => v,
+            None => bus.read64(pa),
+        };
         self.watch_read(pa, v as u32);
         Some(v)
     }

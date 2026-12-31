@@ -2326,7 +2326,7 @@ CI publishes the desktop app already built, for x86_64 and aarch64: what `nix bu
 
 ## D260. The website points to the desktop app; the app says its commit
 
-- **The footer** names the desktop app to browsers on Linux, x86-64 or ARM64, and links to the `edge` release's page, which has both architectures and how to install them: a closure alone, downloaded, would be of no use. Other systems see nothing until there is an app for them. Chromium's user agent says x86_64 on any Linux, so its client hints (`userAgentData`) are asked; Firefox's user agent is believed. Android and ChromeOS, which call themselves Linux, are left out.
+- **The footer** (which processor: no longer asked, D288) names the desktop app to browsers on Linux, x86-64 or ARM64, and links to the `edge` release's page, which has both architectures and how to install them: a closure alone, downloaded, would be of no use. Other systems see nothing until there is an app for them. Chromium's user agent says x86_64 on any Linux, so its client hints (`userAgentData`) are asked; Firefox's user agent is believed. Android and ChromeOS, which call themselves Linux, are left out.
 - **The About page** shows "0.1.0 (1e48ee7)", and says when the build had local changes. The flake gives the commit to the package's C++ part alone: a new commit does not build the emulators again. Built by hand, CMake asks git, again after each commit.
 - **Downloaded discs** (D240) are listed one by one on the account page: the game, how much of its disc is there, since when. One in use in another tab cannot be removed, and says so.
 
@@ -2387,7 +2387,7 @@ D240's counts, for the server's games in the app too: its plays help browsers, a
 
 Net Yaroze games come by the hundred, most of them small: they buried a library's other games.
 
-- **A box among the filters**, "Net Yaroze (N)", on the website and in the desktop app; not ticked at first, and remembered (by the browser, in the app's settings). Without it these games are in no list, count or filter's choices. It is there only when the console has such games. A tab of their own was the other idea: they are PlayStation games like the others, and a search should be able to cover both.
+- **A box among the filters** (a tab since D289), "Net Yaroze (N)", on the website and in the desktop app; not ticked at first, and remembered (by the browser, in the app's settings). Without it these games are in no list, count or filter's choices. It is there only when the console has such games. A tab of their own was the other idea: they are PlayStation games like the others, and a search should be able to cover both.
 - **Told by their directory's name** (it starts with Net Yaroze, whatever the case and the separators; the library's own directory counts, what holds it does not). The files say nothing sure: many programs carry Sony's library without being Net Yaroze games, and collections on a disc look like any disc.
 - **The GTE is on when a program starts.** The BIOS's shell leaves it on; it is skipped for programs (D261), and two games that use the GTE without turning it on (Hipower Battlers, Ai no Yosei Tomomi-chan) stopped at once.
 - **Some programs need files from their disc**, the kit's sound bank above all (`\DATA\SOUND\STD0.VB`): alone they are silent, or crash. They have to be made into a small disc image with those files.
@@ -2592,3 +2592,45 @@ A compiled VU1 program stops where a jump through a register goes to a place it 
 - **SIGNAL.** Downhill Jam waits on 15 interrupts a frame that VU1's work raises, and the EE waited for that work 64 slices (0.1 ms of the console's time) after queueing it (D187). VU1 runs some 177,000 instructions between two, far longer. It is 256 slices now, 0.4 ms, still well under the frame that broke Proving Ground (D179).
 - **Checks.** 30 games end in the same state with VU1 interpreted and as before the change (the SIGNAL's delay aside), and 20,000 random programs too. The pictures are the same.
 - **Measured**, frames per second, Firefox and Chromium: Tekken 5 59 → 69 and 63.5 → 77.5, Downhill Jam 31 → 40.5 and 34.5 → 44 (of which the SIGNAL's delay 10%). Killzone's VU1 time 12.3 → 11.7 ms in Firefox; it waits elsewhere. The other games are the same.
+
+## D288. The footer does not say for which processor the desktop app is
+
+It named x86-64 to a computer with an ARM processor (D260). Firefox says `x86_64` on every Linux since version 123, to tell websites less, and nothing else it says gives the processor away. The link leads to a page with both builds anyway: the footer now says "for Linux (x86-64 and ARM64)" to every Linux, and Chromium's hints are no longer asked.
+
+## D289. Net Yaroze games have a tab of their own, with pictures taken from them
+
+The box of D266 mixed them, once ticked, with the games that were sold, in a table made for those: no cover, no year, no genre, and "Unknown to Redump" on each.
+
+- **A tab next to the consoles'**, on the website and in the desktop app, there when the library has such games. It shows pictures side by side, each with its title and author, and is searched, filtered and sorted by these. The other tabs never list them: a search no longer covers both.
+- **Redump is not mentioned** on their pages, nor is their dump checked there: it lists what was sold. Net Yaroze discs it does list (a magazine's) keep all that. Their titles are not looked up on Wikipedia either, unless a YAML file says where: "Pong" or "Snake" found other games.
+- **The author comes from the file's name**, "Pong (Nick Slaven).exe". The programs do not say.
+- **The pictures are the games' own.** Nobody collects any. Each game runs for 45 to 54 seconds of its time without a screen, with Start, Cross and Circle pressed in turn from the fifteenth second on to leave titles and menus. Of a frame in twenty, the one with the most to see is kept: the most places of the screen with something drawn, and the most colours. Of a collection of 443, 440 have one, most of the game being played; the three others do not run.
+- **The BIOS's shell is skipped** for this, for discs as for programs (D261, `System::set_skip_shell`): the best frame was otherwise its logo at times, and one disc did not start with OpenBIOS. OpenBIOS runs them all, so no console's BIOS is needed.
+- **When**: the server takes them in the background, one at a time, some 5 seconds each, once (`TEXEL_PREVIEWS=false` to do without); the app, which may show a few of hundreds, as they are looked at, two at a time. A game that would bring the server down is marked before it runs, and not tried again.
+
+## D290. Uploads go ahead of a batch, and together
+
+Grand Theft Auto: Liberty City Stories was at 45 frames per second in Chromium against 60 in Firefox, with every worker idle part of the time: the card was the limit. It sends some 900 small textures a frame, each with its CLUT, always to the same place, and draws a few triangles with each. The card got 6,700 pieces of work a frame, most of them of a few pixels, and it takes about as long to go from one to the next as to do one.
+
+- **An upload goes ahead of the open batch** when nothing drawn in it so far reads or writes the memory (`Batch::lets_ahead`), local copies too. Before, any upload ended the batch.
+- **A CLUT's place written again does not end it either.** The batch's CLUT loads so far are done first (`Batch::load_cluts`): each load has a slot of its own, so what is already drawn keeps its colours.
+- **Uploads one after the other are one dispatch** (`Uploads`), as long as they write different blocks of 256 bytes: their order cannot matter then. Each group of 64 pixels finds its upload in a table.
+- **Draws past the buffer's width conflict with one another** (`Written::wide`). A pixel there is another one's, a row of pages down, which another thread draws. Two such draws could already land in one batch and be drawn in the wrong order; the larger batches made it show, in Liberty City Stories (39 pixels).
+- **Checks.** GS memory after 20 frames is the same as before in 34 games. New tests: a CLUT sent before each of 40 sprites (one batch), uploads over each other in several formats, draws past the width (fails without the fix).
+- **Measured**, frames per second, Firefox and Chromium: Liberty City Stories 60 → 64 and 45 → 57 (the GS worker 15.7 → 9.0 ms a frame in Firefox). The other games are the same. Batches a frame: SSX on Tour 69 → 38, SSX 94 → 60, Tony Hawk's Pro Skater 4 55 → 48. In Liberty City Stories their number stays (913), but the card gets some 3,000 dispatches a frame instead of 6,700.
+
+## D291. A look at the GS's FIFO does not wait for VU1
+
+SSX on Tour and SSX look at the GS's CSR in the middle of a frame, for the bits that tell whether its FIFO is empty. CSR also has SIGNAL and FINISH, which VU1's data may write, so the EE waited for all of VU1's work first: 3.7 ms a frame in SSX on Tour.
+
+- **The next instruction tells** (`Ee::csr_load`): when a load of CSR is followed by an ANDI over the same register whose mask has neither bit, nobody sees them. They read as 0 and VU1 is not waited for. Only while their interrupts are masked.
+- **The same everywhere**: it depends on the code and IMR alone, not on where VU1 runs, so a room's members and the interpreter agree.
+- **Checks.** 34 games, 4 seconds each: the machine's state is the same every second as before the change, with the EE and VU1 interpreted, and with VU1 on its own thread; and with no wait skipped, but for Metal Gear Solid 2, which differed there before. A new test.
+- **Measured**, frames per second, Firefox and Chromium, with D290: SSX on Tour 48 → 54 and 52.5 → 60. SSX's race makes the same look, but reads the depth buffer back right after and waits there instead: 44.5 → 45 and 48 → 48.5. SSX 3 was not timed.
+
+## D292. 65,536 divisions remembered
+
+The exact divider takes some 80 ns a division, and remembers results (D182). Of Downhill Jam's divisions 48% were among the last 4,096, 84% are among the last 65,536; of Pro Skater 4's 66% and 70%. The cache takes 768 KB a thread instead of 48. Square roots keep 4,096.
+
+- **Measured**, frames per second, Firefox and Chromium, with D290 and D291: Downhill Jam 41 → 45 and 44 → 48.5 (in Firefox, 42 without this change). Its VU1 takes 14.4 ms a frame instead of 16.2 in Firefox. In Pro Skater 4, where the larger cache finds little more, VU1 takes 0.3 ms longer, without an effect on its frame rate.
+- **What is left there.** Its 13 waits a frame for VU1 each end with a SIGNAL the game answers with its next piece of work: none can be spared.

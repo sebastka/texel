@@ -57,6 +57,8 @@ const PAL_VBLANK_START: u64 = PAL_LINE_CYCLES * 288;
 
 // Hardware registers.
 pub const INTC_STAT: u32 = 0x1000_F000;
+/// The GS's CSR.
+pub const GS_CSR: u32 = 0x1200_1000;
 const INTC_MASK: u32 = 0x1000_F010;
 const SIO_ISR: u32 = 0x1000_F130;
 const SIO_TXFIFO: u32 = 0x1000_F180;
@@ -2126,6 +2128,13 @@ impl Bus {
         if !display && !self.vu1q.signal(&mut self.gs) {
             self.sync_vu1(Why::Gs);
         }
+    }
+
+    /// CSR, for an EE that ignores its SIGNAL and FINISH (read as 0): the rest
+    /// does not depend on VU1's data, which is then not waited for. None when
+    /// their interrupts are not masked: the EE could tell.
+    pub(crate) fn csr_without_signals(&self) -> Option<u64> {
+        self.signals_masked().then(|| self.gs.read64(GS_CSR & 0x1FFF) & !3)
     }
 
     /// Whether the GS's SIGNAL and FINISH raise no interrupt: the EE cannot

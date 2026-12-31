@@ -13,6 +13,10 @@ Controls.ItemDelegate {
     required property string system
     required property string region
     required property string year
+    required property string developer
+    /// A Net Yaroze game: its author is told, its picture a television's.
+    property bool yaroze: false
+    readonly property string more: yaroze ? developer : [year, region].filter(Boolean).join(" · ")
     required property string about
     required property string error
     required property url cover
@@ -24,7 +28,7 @@ Controls.ItemDelegate {
     Keys.onReturnPressed: clicked()
     Keys.onEnterPressed: clicked()
 
-    Controls.ToolTip.text: error ? i18nc("%1: a game, %2: why it cannot be played", "%1: %2", title, error) : [title, [year, region].filter(Boolean).join(" · "), about].filter(Boolean).join("\n")
+    Controls.ToolTip.text: error ? i18nc("%1: a game, %2: why it cannot be played", "%1: %2", title, error) : [title, more, about].filter(Boolean).join("\n")
     Controls.ToolTip.visible: hovered
     Controls.ToolTip.delay: Kirigami.Units.toolTipDelay
 
@@ -49,7 +53,7 @@ Controls.ItemDelegate {
                 anchors.fill: parent
                 source: card.cover
                 asynchronous: true
-                fillMode: Image.PreserveAspectFit
+                fillMode: card.yaroze ? Image.Stretch : Image.PreserveAspectFit
                 verticalAlignment: Image.AlignBottom
                 sourceSize.width: width * Screen.devicePixelRatio
                 mipmap: true
@@ -79,7 +83,7 @@ Controls.ItemDelegate {
         Controls.Label {
             Layout.fillWidth: true
             horizontalAlignment: Text.AlignHCenter
-            text: [card.year, card.region].filter(Boolean).join(" · ")
+            text: card.more
             font: Kirigami.Theme.smallFont
             opacity: 0.7
             elide: Text.ElideRight

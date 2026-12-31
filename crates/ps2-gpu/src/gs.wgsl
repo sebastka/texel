@@ -871,22 +871,29 @@ fn draw(
     }
 }
 
-// Host to local transfer: job.a = (data offset, count, first pixel, w),
-// job.b = (bp, bw, psm, bits a pixel), job.c = (x, y, 0, 0). The pixels
-// packed as they came: 4, 8, 16 or 32 bits each, from the words' low bits.
+// Host to local transfers, to different blocks: job.a = (first word in `data`,
+// groups). There, a word a group: the transfer it is part of, as ten words
+// further on, and from bit 16 which group of the transfer it is (64 pixels).
+// The ten words: (data offset, count, first pixel, w), (bp, bw, psm, bits a
+// pixel), (x, y). The pixels packed as they came: 4, 8, 16 or 32 bits each,
+// from the words' low bits.
 @compute @workgroup_size(64)
-fn pixels(@builtin(global_invocation_id) id: vec3<u32>) {
-    let n = id.x + id.y * 65535u * 64u;
-    if (n >= job.a.y) { return; }
-    let index = job.a.z + n;
-    let w = max(job.a.w, 1u);
-    let x = (job.c.x + index % w) % 2048u;
-    let y = (job.c.y + index / w) % 2048u;
-    let bits = job.b.w;
+fn pixels(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) i: u32) {
+    let group = id.x + id.y * 65535u;
+    if (group >= job.a.y) { return; }
+    let part = data[job.a.x + group];
+    let t = job.a.x + job.a.y + 10u * (part & 0xFFFFu);
+    let n = (part >> 16u) * 64u + i;
+    if (n >= data[t + 1u]) { return; }
+    let index = data[t + 2u] + n;
+    let w = max(data[t + 3u], 1u);
+    let x = (data[t + 8u] + index % w) % 2048u;
+    let y = (data[t + 9u] + index / w) % 2048u;
+    let bits = data[t + 7u];
     let at = n * bits;
-    var v = data[job.a.x + (at >> 5u)];
+    var v = data[data[t] + (at >> 5u)];
     if (bits < 32u) { v = (v >> (at & 31u)) & ((1u << bits) - 1u); }
-    mem_write(job.b.z, job.b.x, job.b.y, x, y, v);
+    mem_write(data[t + 6u], data[t + 4u], data[t + 5u], x, y, v);
 }
 
 // Local to local: job.a = (sbp, sbw, spsm, w), job.b = (dbp, dbw, dpsm, h),

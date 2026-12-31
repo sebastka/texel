@@ -3865,6 +3865,7 @@ dependencies = [
  "flate2",
  "hex",
  "libc",
+ "png",
  "quick-xml",
  "reqwest",
  "serde",

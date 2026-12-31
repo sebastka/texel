@@ -581,25 +581,27 @@ impl GpuGs {
                     count,
                     data: pixels,
                 } => {
-                    batch.flush(&mut dispatches, &mut data, &mut self.batches);
                     let row = (*w).max(1);
                     let (top, last) = (first / row, (first + count.saturating_sub(1)) / row);
-                    batch
-                        .written
-                        .transfer(*psm, *bp, *bw, [*x, *y + top], [row, last - top + 1]);
+                    let mut to = Pages::default();
+                    to.transfer(*psm, *bp, *bw, [*x, *y + top], [row, last - top + 1]);
+                    if !batch.lets_ahead(&Pages::default(), &to) {
+                        batch.flush(&mut dispatches, &mut data, &mut self.batches);
+                    } else if batch.clut_sources.overlaps(&to) {
+                        batch.load_cluts(&mut dispatches, &mut data);
+                    }
+                    batch.written.join(&to);
                     let offset = data.len() as u32;
                     data.extend_from_slice(pixels);
-                    let count = *count;
                     let bits = texel_ps2::gs::mem::bits(*psm);
-                    let mut job = Job::default();
-                    job.words[..12].copy_from_slice(&[offset, count, *first, *w, *bp, *bw, *psm, bits, *x, *y, 0, 0]);
-                    // Up to 65535 groups of 64 along x, then rows of them.
-                    let groups = count.div_ceil(64);
-                    dispatches.push(Dispatch {
-                        kernel: Kernel::Pixels,
-                        job,
-                        groups: (groups.min(65535), groups.div_ceil(65535)),
-                    });
+                    // (A dispatch takes 65,536 groups of 64 pixels of one: a
+                    // whole 2048×2048 pixels.)
+                    let words = [offset, *count, *first, *w, *bp, *bw, *psm, bits, *x, *y];
+                    let area = [*x, *y + top, row, last - top + 1];
+                    if !batch.uploads.takes(&words, area) {
+                        batch.uploads.flush(&mut dispatches, &mut data);
+                        batch.uploads.takes(&words, area);
+                    }
                 }
                 Command::Copy {
                     sbp,
@@ -615,8 +617,16 @@ impl GpuGs {
                     w,
                     h,
                 } => {
-                    batch.flush(&mut dispatches, &mut data, &mut self.batches);
-                    batch.written.transfer(*dpsm, *dbp, *dbw, [*dx, *dy], [*w, *h]);
+                    let (mut from, mut to) = (Pages::default(), Pages::default());
+                    from.transfer(*spsm, *sbp, *sbw, [*sx, *sy], [*w, *h]);
+                    to.transfer(*dpsm, *dbp, *dbw, [*dx, *dy], [*w, *h]);
+                    if !batch.lets_ahead(&from, &to) {
+                        batch.flush(&mut dispatches, &mut data, &mut self.batches);
+                    } else if batch.clut_sources.overlaps(&to) {
+                        batch.load_cluts(&mut dispatches, &mut data);
+                    }
+                    batch.written.join(&to);
+                    batch.uploads.flush(&mut dispatches, &mut data);
                     let mut job = Job::default();
                     job.words[..12]
                         .copy_from_slice(&[*sbp, *sbw, *spsm, *w, *dbp, *dbw, *dpsm, *h, *sx, *sy, *dx, *dy]);
@@ -648,11 +658,13 @@ impl GpuGs {
                         self.clut_slot = slot;
                         continue;
                     }
-                    if batch.cluts.len() == CLUT_BATCH {
+                    if batch.loads == CLUT_BATCH {
                         batch.flush(&mut dispatches, &mut data, &mut self.batches);
                     }
                     let previous = self.clut_slot;
                     self.clut_slot = self.loaded.add(key, source);
+                    batch.clut_sources.join(&source);
+                    batch.loads += 1;
                     batch
                         .cluts
                         .push([self.clut_slot, previous, *tex0 as u32, (*tex0 >> 32) as u32]);
@@ -1176,6 +1188,12 @@ struct Batch {
     reads: Vec<Read>,
     /// CLUT loads before its draw: slot, the slot it starts from, TEX0.
     cluts: Vec<[u32; 4]>,
+    /// The transfers that go before them all.
+    uploads: Uploads,
+    /// The memory they read.
+    clut_sources: Pages,
+    /// How many there were, those done already (`load_cluts`) too.
+    loads: usize,
     /// What its primitives read of the snapshot: GS memory copied before
     /// the draw.
     snapshot: Pages,
@@ -1354,7 +1372,7 @@ impl Batch {
         let waw = p.writes.iter().flatten().any(|w| {
             self.writes
                 .iter()
-                .any(|o| o.layout != w.layout && o.pages.overlaps(&w.pages))
+                .any(|o| (o.layout != w.layout || o.wide || w.wide) && o.pages.overlaps(&w.pages))
         });
         if raw {
             Some(0)
@@ -1400,7 +1418,8 @@ impl Batch {
         } else {
             self.conflicts(&p)
         };
-        let mut whole = true;
+        // (Past the buffer's width, it conflicts with its like.)
+        let mut whole = !p.writes.iter().flatten().any(|w| w.wide);
         if matches!(why, Some(0 | 1)) {
             // Its texture's memory is in the way: what it samples may not be.
             p.reads = p.reads.and_then(|r| prims::sampled(c, v, shape, &r));
@@ -1436,6 +1455,32 @@ impl Batch {
         self.writes.iter().any(|w| w.pages.overlaps(pages))
     }
 
+    /// Whether a transfer reading `from` and writing `to` may go before the
+    /// batch, which then goes on: none of its primitives so far writes what
+    /// it reads, nor reads or writes what it writes. (Games upload a texture
+    /// or a CLUT just before the few triangles that use it.) The batch's CLUT
+    /// loads from `to` go before it (`load_cluts`).
+    fn lets_ahead(&self, from: &Pages, to: &Pages) -> bool {
+        !self.writes(from) && !self.writes(to) && !self.reads.iter().any(|r| r.pages.overlaps(to))
+    }
+
+    /// Dispatches the CLUT loads so far (in one dispatch): before the
+    /// batch's draw, each into a slot no primitive before it uses.
+    fn load_cluts(&mut self, dispatches: &mut Vec<Dispatch>, data: &mut Vec<u32>) {
+        if !self.cluts.is_empty() {
+            self.uploads.flush(dispatches, data);
+            let mut job = Job::default();
+            job.words[..2].copy_from_slice(&[data.len() as u32, self.cluts.len() as u32]);
+            data.extend(self.cluts.drain(..).flatten());
+            dispatches.push(Dispatch {
+                kernel: Kernel::Clut,
+                job,
+                groups: (4, 1),
+            });
+        }
+        self.clut_sources = Pages::default();
+    }
+
     /// A primitive more, over `bbox`.
     fn count(&mut self, bbox: &[i32; 4]) {
         self.tiles.add(bbox, self.count);
@@ -1451,7 +1496,7 @@ impl Batch {
             match self
                 .writes
                 .iter_mut()
-                .find(|o| (o.layout, o.lanes) == (w.layout, w.lanes))
+                .find(|o| (o.layout, o.lanes, o.wide) == (w.layout, w.lanes, w.wide))
             {
                 Some(o) => o.pages.join(&w.pages),
                 None => self.writes.push(*w),
@@ -1468,6 +1513,7 @@ impl Batch {
     /// Dispatches the batch: its CLUT loads (in one dispatch), then its
     /// draw.
     fn flush(&mut self, dispatches: &mut Vec<Dispatch>, data: &mut Vec<u32>, batches: &mut u64) {
+        self.uploads.flush(dispatches, data);
         // The snapshot is GS memory as the batch begins: as before its
         // primitives that read it (none reads what one before it in the
         // batch writes: see `conflicts`).
@@ -1483,20 +1529,12 @@ impl Batch {
                 groups: (count * PAGE_WORDS / 64, 1),
             });
         }
-        if !self.cluts.is_empty() {
-            let mut job = Job::default();
-            job.words[..2].copy_from_slice(&[data.len() as u32, self.cluts.len() as u32]);
-            data.extend(self.cluts.iter().flatten());
-            dispatches.push(Dispatch {
-                kernel: Kernel::Clut,
-                job,
-                groups: (4, 1),
-            });
-        }
+        self.load_cluts(dispatches, data);
         for w in &self.writes {
             self.written.join(&w.pages);
         }
         let mut tiles = std::mem::take(&mut self.tiles);
+        let uploads = std::mem::take(&mut self.uploads);
         if self.count > 0 {
             let mut job = Job::default();
             job.words[..3].copy_from_slice(&[self.first, self.count as u32, data.len() as u32]);
@@ -1511,10 +1549,88 @@ impl Batch {
         }
         *self = Batch {
             tiles,
+            uploads,
             written: self.written,
             number: self.number + 1,
             ..Default::default()
         };
+    }
+}
+
+/// Transfers from the console's memory one after the other, to different
+/// blocks (of 64 words): one dispatch does them all, in any order. (Games
+/// send a texture's levels and its CLUT each by itself, thousands a frame,
+/// and the card takes as long between two dispatches as for one.)
+#[derive(Default)]
+struct Uploads {
+    /// Ten words each, as the shader reads them.
+    transfers: Vec<[u32; 10]>,
+    /// Groups of 64 pixels: the transfer, and which of its groups.
+    groups: Vec<u32>,
+    /// The blocks they write, a bit each.
+    blocks: Vec<u64>,
+    /// Those of the transfer looked at.
+    new: Vec<u32>,
+}
+
+impl Uploads {
+    /// Groups a dispatch has, from which on it takes no more transfers.
+    const FULL: usize = 16384;
+
+    /// A transfer more, over `area` (x, y, width, height), unless it may
+    /// write a pixel another does.
+    fn takes(&mut self, words: &[u32; 10], area: [u32; 4]) -> bool {
+        let [_, count, _, _, bp, bw, psm, ..] = *words;
+        if count == 0 {
+            return true;
+        }
+        if self.groups.len() >= Self::FULL {
+            return false;
+        }
+        self.blocks.resize(256, 0);
+        self.new.clear();
+        // (A block is 8×8 pixels, or a multiple.)
+        let [x, y, w, h] = area;
+        for row in y >> 3..=(y + h.max(1) - 1) >> 3 {
+            for column in x >> 3..=(x + w.max(1) - 1) >> 3 {
+                let word = texel_ps2::gs::mem::word_of(psm, bp, bw, column * 8 % 2048, row * 8 % 2048);
+                let block = word >> 6 & 0x3FFF;
+                if self.blocks[block as usize / 64] >> (block % 64) & 1 != 0 {
+                    return false;
+                }
+                if self.new.last() != Some(&block) {
+                    self.new.push(block);
+                }
+            }
+        }
+        for block in &self.new {
+            self.blocks[*block as usize / 64] |= 1 << (block % 64);
+        }
+        let n = self.transfers.len() as u32;
+        self.transfers.push(*words);
+        self.groups.extend((0..count.div_ceil(64)).map(|k| n | k << 16));
+        true
+    }
+
+    fn flush(&mut self, dispatches: &mut Vec<Dispatch>, data: &mut Vec<u32>) {
+        if self.transfers.is_empty() {
+            return;
+        }
+        let groups = self.groups.len() as u32;
+        if groups != 0 {
+            let mut job = Job::default();
+            job.words[..2].copy_from_slice(&[data.len() as u32, groups]);
+            data.append(&mut self.groups);
+            data.extend(self.transfers.iter().flatten());
+            // Up to 65535 groups along x, then rows of them.
+            dispatches.push(Dispatch {
+                kernel: Kernel::Pixels,
+                job,
+                groups: (groups.min(65535), groups.div_ceil(65535)),
+            });
+        }
+        self.transfers.clear();
+        self.blocks.fill(0);
     }
 }
 

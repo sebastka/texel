@@ -241,6 +241,91 @@ fn cluts_loaded_again() {
     check(gs);
 }
 
+/// A CLUT sent to the same place before each sprite, as Liberty City Stories
+/// does: one batch draws them all, each with its own, though the loads wait
+/// for the transfers. Then the transfer writes what the batch draws in or
+/// reads as a texture: it waits for it.
+#[test]
+fn a_clut_sent_before_each_sprite() {
+    let mut gs = four_cluts();
+    for k in 0..40 {
+        upload(&mut gs, 256, psm::CT32, 16, 16, &palette(k));
+        clut_sprite(&mut gs, k as u32, 0, (k % 3 == 2).then_some(k % 16));
+    }
+    let batches = check(gs);
+    assert!(batches <= 1, "{batches} batches");
+
+    let mut gs = four_cluts();
+    clut_sprite(&mut gs, 0, 0, None);
+    upload(&mut gs, 384, psm::T8, 16, 8, &[0x0102_0304_0506_0708; 16]);
+    clut_sprite(&mut gs, 1, 1, None);
+    upload(&mut gs, 0, psm::CT32, 8, 8, &palette(3)[..32]);
+    clut_sprite(&mut gs, 9, 2, None);
+    // A copy of what was drawn, over a CLUT.
+    gs.write_reg(reg::BITBLTBUF, (1 << 16) | (256 << 32) | (1 << 48));
+    gs.write_reg(reg::TRXPOS, 0);
+    gs.write_reg(reg::TRXREG, 16 | (16 << 32));
+    gs.write_reg(reg::TRXDIR, 2);
+    clut_sprite(&mut gs, 2, 0, None);
+    check(gs);
+}
+
+/// Transfers one after the other, to blocks of their own (one dispatch does
+/// them) or over each other's, whole or in part, of several formats: the
+/// last one's pixels stay.
+#[test]
+fn transfers_over_each_other() {
+    let mut gs = gs();
+    let mut k = 0u64;
+    let mut send = |gs: &mut Gs, bp: u64, format: u32, w: u64, h: u64| {
+        k += 1;
+        let bits = u64::from(texel_ps2::gs::mem::bits(format));
+        let data: Vec<u64> = (0..(w * h * bits).div_ceil(64))
+            .map(|i| (i + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15 ^ (k << 32)))
+            .collect();
+        upload(gs, bp, format, w, h, &data);
+    };
+    for (bp, format, w, h) in [
+        (256, psm::CT32, 64, 32),
+        (320, psm::CT16, 64, 64),
+        (352, psm::T8, 64, 64),
+        (368, psm::T4, 64, 64),
+        // Over the first's end; over the second's, by a block, of 4 bits.
+        (300, psm::CT32, 16, 16),
+        (330, psm::T4, 32, 8),
+        (330, psm::T8, 16, 4),
+        (330, psm::CT32, 8, 2),
+        // Less than a block each, in the same one.
+        (400, psm::CT32, 4, 4),
+        (400, psm::CT32, 2, 2),
+    ] {
+        send(&mut gs, bp, format, w, h);
+    }
+    check(gs);
+}
+
+/// Draws past the buffer's width: a pixel there is another's, a row of
+/// pages down, which another thread draws. Those come in order all the same.
+#[test]
+fn past_the_buffer_width() {
+    let mut gs = gs();
+    // 16 bits a pixel, 128 wide; the scissor lets 16 more through.
+    gs.write_reg(reg::FRAME_1, (2 << 16) | (u64::from(psm::CT16) << 24));
+    gs.write_reg(reg::SCISSOR_1, (143 << 16) | (191 << 48));
+    for k in 0..12u32 {
+        gs.write_reg(reg::PRIM, 6);
+        gs.write_reg(
+            reg::RGBAQ,
+            (0x8000_0000 * u64::from(k & 1)) | (0x0015_2B40 * u64::from(k + 1)),
+        );
+        // The columns past the width, then those at its start, lower.
+        let (x, y) = if k & 1 == 0 { (120, k) } else { (0, 60 + k) };
+        gs.write_reg(reg::XYZ2, xyz(x, y));
+        gs.write_reg(reg::XYZ2, xyz(x + 24, y + 70));
+    }
+    check(gs);
+}
+
 /// One CLUT kept in use while more than there are slots are loaded, within
 /// the same batches.
 #[test]

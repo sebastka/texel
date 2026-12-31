@@ -51,7 +51,7 @@ QVariant GameList::data(const QModelIndex &index, int role) const
     case Genre:
         return details(u"genres"_s);
     case Developer:
-        return details(u"developers"_s);
+        return values(index.row(), u"developer"_s).join(u", "_s);
     case Publisher:
         return details(u"publishers"_s);
     case Region:
@@ -92,6 +92,10 @@ QStringList GameList::values(int row, const QString &filter) const
     }
     if (filter == "dump"_L1) {
         return {g[u"dump"_s].toString()};
+    }
+    // Net Yaroze games have an author instead, known from their file's name.
+    if (filter == "developer"_L1 && !g[u"author"_s].toString().isEmpty()) {
+        return {g[u"author"_s].toString()};
     }
     // "genre" → "genres"
     return strings(details, filter + u's');
@@ -193,17 +197,16 @@ int GameModel::countOf(const QString &console) const
     int n = 0;
     for (int row = 0; row < m_list.rowCount(); ++row) {
         const QVariantMap &g = m_list.game(row);
-        n += g[u"console"_s] == console && (m_netYaroze || !g[u"netYaroze"_s].toBool());
+        n += g[u"console"_s] == console && !g[u"netYaroze"_s].toBool();
     }
     return n;
 }
 
-int GameModel::netYarozeOf(const QString &console) const
+int GameModel::countOfNetYaroze() const
 {
     int n = 0;
     for (int row = 0; row < m_list.rowCount(); ++row) {
-        const QVariantMap &g = m_list.game(row);
-        n += g[u"console"_s] == console && g[u"netYaroze"_s].toBool();
+        n += m_list.game(row)[u"netYaroze"_s].toBool();
     }
     return n;
 }
@@ -227,15 +230,16 @@ void GameModel::setConsole(const QString &console)
 {
     if (m_console != console) {
         m_console = console;
+        m_netYaroze = false;
         refilter();
         Q_EMIT consoleChanged();
     }
 }
 
-void GameModel::setNetYaroze(bool listed)
+void GameModel::setNetYaroze(bool shown)
 {
-    if (m_netYaroze != listed) {
-        m_netYaroze = listed;
+    if (m_netYaroze != shown) {
+        m_netYaroze = shown;
         refilter();
     }
 }
@@ -261,7 +265,7 @@ void GameModel::setDescending(bool descending)
 
 void GameModel::filter(const QString &key, const QVariant &value)
 {
-    QVariantMap &filters = m_filters[m_console];
+    QVariantMap &filters = m_filters[tab()];
     if (value.isValid()) {
         filters[key] = value.toString();
     } else {
@@ -272,7 +276,7 @@ void GameModel::filter(const QString &key, const QVariant &value)
 
 void GameModel::clearFilters()
 {
-    m_filters[m_console].clear();
+    m_filters[tab()].clear();
     refilter();
 }
 
@@ -317,7 +321,7 @@ QVariantList GameModel::choices(const QString &key) const
 bool GameModel::passes(int row, const QString &but) const
 {
     const QVariantMap &g = m_list.game(row);
-    if (g[u"console"_s] != m_console || (!m_netYaroze && g[u"netYaroze"_s].toBool())) {
+    if (g[u"console"_s] != m_console || g[u"netYaroze"_s].toBool() != m_netYaroze) {
         return false;
     }
     const QVariantMap wanted = filters();

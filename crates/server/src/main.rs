@@ -9,6 +9,7 @@ mod diagnostics;
 mod ice;
 mod limits;
 mod netplay;
+mod previews;
 mod reads;
 mod settings;
 mod state;
@@ -95,6 +96,11 @@ pub struct Config {
     /// Hash game files in the background to verify them against Redump.
     #[arg(long, env = "TEXEL_VERIFY", default_value_t = true, action = clap::ArgAction::Set)]
     pub verify: bool,
+
+    /// Take pictures of Net Yaroze games in the background, by running each
+    /// for a while: nobody collects pictures of them.
+    #[arg(long, env = "TEXEL_PREVIEWS", default_value_t = true, action = clap::ArgAction::Set)]
+    pub previews: bool,
 
     /// Rescan the library this often, in minutes (0: only at start and on
     /// request).
@@ -352,6 +358,9 @@ async fn main() -> anyhow::Result<()> {
     // Serving at once: the first scan runs in the background (`/readyz`
     // says so until it is done), and zipped images' seek indexes after it.
     tokio::spawn(background(state.clone()));
+    if state.config.previews {
+        tokio::spawn(previews::run(state.clone()));
+    }
     tokio::spawn(state::index_zips(state.clone()));
     tokio::spawn(diagnostics::run(state.clone()));
     if let (Some(listen), Some(cert), Some(key)) = (
@@ -445,7 +454,7 @@ async fn fetch_details(state: &state::AppState) {
     for game in &lib.games {
         let identity = state.identify(game).await;
         let (title, overrides) = (&identity.title, game.overrides.as_ref());
-        if details::wanted(&catalog, game.console, title, overrides) {
+        if game.looked_up(identity.name.as_deref()) && details::wanted(&catalog, game.console, title, overrides) {
             details::details(
                 &catalog,
                 state.igdb.as_ref(),

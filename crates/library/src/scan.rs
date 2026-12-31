@@ -172,11 +172,18 @@ pub struct Game {
     pub overrides: Option<crate::overrides::Overrides>,
     /// Why that file was not used, when it is wrong.
     pub overrides_error: Option<String>,
-    /// In a directory of Net Yaroze games: lists leave it out unless asked.
+    /// In a directory of Net Yaroze games: listed apart.
     pub net_yaroze: bool,
 }
 
 impl Game {
+    /// Whether its details are worth looking up by title (`name`: Redump's).
+    /// Net Yaroze games' are not: "Pong" or "Snake" finds others.
+    pub fn looked_up(&self, name: Option<&str>) -> bool {
+        let pinned = |o: &crate::overrides::Overrides| o.pins_wiki() || o.igdb_slug().is_some();
+        !self.net_yaroze || name.is_some() || self.overrides.as_ref().is_some_and(pinned)
+    }
+
     /// A name from the file system, used when no DAT knows the game.
     pub fn fallback_title(&self) -> String {
         let path = Path::new(&self.rel);
@@ -1048,7 +1055,7 @@ fn is_program(path: &Path) -> bool {
 
 /// Reads a game's files for the disc layer, plain or virtual.
 struct Files<'a> {
-    files: &'a [GameFile],
+    files: Cow<'a, [GameFile]>,
     cache: Cache,
 }
 
@@ -1062,25 +1069,38 @@ impl FileReader for Files<'_> {
     }
 }
 
+/// How a game's image files make up its disc.
+fn layout_of(game: &Game) -> anyhow::Result<Layout> {
+    let sizes = |n: &str| game.files.iter().find(|f| f.name == n).map(|f| f.size);
+    match &game.cue {
+        Some(cue) => Ok(parse_cue(cue, sizes)?),
+        None => {
+            let f = game.files.first().ok_or_else(|| anyhow::anyhow!("no image file"))?;
+            Layout::single_file(&f.name, f.size).ok_or_else(|| anyhow::anyhow!("not a disc image"))
+        }
+    }
+}
+
 /// DuckStation's hash of a game's build (`texel_disc::build_hash`): reads
 /// the disc, for a request, not the scan.
 pub fn build_hash(game: &Game) -> anyhow::Result<String> {
-    let sizes = |n: &str| game.files.iter().find(|f| f.name == n).map(|f| f.size);
-    let layout = match &game.cue {
-        Some(cue) => parse_cue(cue, sizes)?,
-        None => {
-            let f = game.files.first().ok_or_else(|| anyhow::anyhow!("no image file"))?;
-            Layout::single_file(&f.name, f.size).ok_or_else(|| anyhow::anyhow!("not a disc image"))?
-        }
-    };
     let mut disc = Disc::new(
-        layout,
+        layout_of(game)?,
         Files {
-            files: &game.files,
+            files: Cow::Borrowed(&game.files),
             cache: Cache::scanning(),
         },
     );
     Ok(texel_disc::build_hash(&mut disc)?)
+}
+
+/// A game's disc, for the emulator's drive.
+pub(crate) fn drive_disc(game: &Game) -> anyhow::Result<texel_ps1::DiscImage> {
+    let reader = Files {
+        files: Cow::Owned(game.files.clone()),
+        cache: Cache::default(),
+    };
+    Ok(Disc::new(layout_of(game)?, Box::new(reader)))
 }
 
 /// A game before its disc is read (`read_disc`).
@@ -1155,7 +1175,7 @@ fn read_disc(game: &mut Game, layout: Layout, seen: &Seen) {
         let mut disc = Disc::new(
             layout,
             Files {
-                files: &game.files,
+                files: Cow::Borrowed(&game.files),
                 // Reading SYSTEM.CNF: zipped images are not indexed for that.
                 cache: Cache::scanning(),
             },

@@ -187,7 +187,7 @@ fn srt(start: u32, mut subtrahend: impl FnMut(u32, u32, i32) -> (u32, u32)) -> u
 /// ±max dividing by 0 (or a denormal), ±0 below the smallest number or
 /// from a dividend 0; ±max beyond the largest.
 pub fn divide(a: u32, b: u32) -> u32 {
-    let k = slot(a ^ b.rotate_left(7));
+    let k = slot::<DIVISIONS_CACHED>(a ^ b.rotate_left(7));
     DIVISIONS.with_borrow_mut(|c| {
         let e = &mut c[k];
         if (e.0, e.1) != (a, b) {
@@ -199,19 +199,22 @@ pub fn divide(a: u32, b: u32) -> u32 {
 
 /// Results computed before: the recurrence takes about 80 ns, and games
 /// divide and take roots of the same values again and again (two thirds
-/// of THPS4's divisions are in the last 4,096). Each entry: the
-/// operands and the result; at first those of 0 / 0 and √0.
-const CACHED: usize = 4096;
+/// of THPS4's divisions are in the last 4,096; Downhill Jam's, half there
+/// and 84% in the last 65,536). Each entry: the operands and the result;
+/// at first those of 0 / 0 and √0.
+const DIVISIONS_CACHED: usize = 1 << 16;
+const ROOTS_CACHED: usize = 1 << 12;
 
 thread_local! {
     static DIVISIONS: std::cell::RefCell<Box<[(u32, u32, u32)]>> =
-        std::cell::RefCell::new(vec![(0, 0, 0x7FFF_FFFF); CACHED].into_boxed_slice());
+        std::cell::RefCell::new(vec![(0, 0, 0x7FFF_FFFF); DIVISIONS_CACHED].into_boxed_slice());
     static ROOTS: std::cell::RefCell<Box<[(u32, u32)]>> =
-        std::cell::RefCell::new(vec![(0, 0); CACHED].into_boxed_slice());
+        std::cell::RefCell::new(vec![(0, 0); ROOTS_CACHED].into_boxed_slice());
 }
 
-fn slot(key: u32) -> usize {
-    (key.wrapping_mul(0x9E37_79B9) >> 20) as usize
+/// Where `key` goes among `N` (a power of two) entries.
+fn slot<const N: usize>(key: u32) -> usize {
+    (key.wrapping_mul(0x9E37_79B9) >> (32 - N.trailing_zeros())) as usize
 }
 
 fn srt_divide(a: u32, b: u32) -> u32 {
@@ -244,7 +247,7 @@ fn srt_divide(a: u32, b: u32) -> u32 {
 /// step i subtracting n × (2q + n × 2^(24 - i)) from the remainder.
 pub fn square_root(a: u32) -> u32 {
     ROOTS.with_borrow_mut(|c| {
-        let e = &mut c[slot(a)];
+        let e = &mut c[slot::<ROOTS_CACHED>(a)];
         if e.0 != a {
             *e = (a, srt_square_root(a));
         }

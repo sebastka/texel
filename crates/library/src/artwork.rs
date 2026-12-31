@@ -24,7 +24,7 @@ fn thumbnails(console: Console) -> (&'static str, &'static str) {
 /// Retry missing artwork after this long.
 const NEGATIVE_TTL: Duration = Duration::from_secs(7 * 86_400);
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ImageKind {
     Boxart,
     Title,

@@ -16,7 +16,7 @@ use texel_library::overrides::Overrides;
 use texel_library::scan::{self, Bios, Console, Firmware, Game, Library, Root};
 use texel_library::seen::Seen;
 use texel_library::words::{self, BiosFacts, Dump, Tags};
-use texel_library::{codes, openbios};
+use texel_library::{codes, openbios, preview};
 
 use crate::about::Hashes;
 use crate::server::{self, PREFIX, Remote, RemoteBios, RemoteFirmware};
@@ -79,8 +79,10 @@ pub struct Entry {
     /// Its id on the server signed in to, when it is there: its save states
     /// there can be used.
     pub server: Option<String>,
-    /// The list leaves it out unless asked.
+    /// Listed apart.
     pub net_yaroze: bool,
+    /// Who made a Net Yaroze game, when its file's name says.
+    pub author: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -261,6 +263,7 @@ impl Entry {
             here: false,
             server: None,
             net_yaroze: false,
+            author: None,
         }
     }
 }
@@ -327,10 +330,12 @@ impl Known {
         self.identities.get(id)?.name.as_deref()
     }
 
-    /// What a game here is looked up by: its title, its tags, its YAML file.
+    /// What a game here is looked up by, if it is: its title, its tags, its
+    /// YAML file.
     pub fn sought(&self, id: &str) -> Option<(&str, &[String], Option<&Overrides>)> {
         let (g, i) = (self.library.game(id)?, self.identities.get(id)?);
-        Some((&i.title, &i.tags, g.overrides.as_ref()))
+        g.looked_up(i.name.as_deref())
+            .then_some((&i.title, &i.tags, g.overrides.as_ref()))
     }
 
     pub fn has_sbi(&self, g: &Game) -> bool {
@@ -441,6 +446,7 @@ impl Known {
             here: true,
             server: None,
             net_yaroze: g.net_yaroze,
+            author: identity.and_then(|i| i.author.clone()),
         }
     }
 
@@ -489,6 +495,7 @@ impl Known {
                 here: false,
                 server: Some(g.id.clone()),
                 net_yaroze: g.net_yaroze,
+                author: g.author.clone(),
             });
         }
         for b in &remote.bioses {
@@ -814,10 +821,13 @@ impl App {
             return;
         }
         let known = self.known();
-        let (Some(game), Some(name)) = (
-            known.library.game(id),
-            known.identities.get(id).and_then(|i| i.name.clone()),
-        ) else {
+        let Some(game) = known.library.game(id) else {
+            return;
+        };
+        let Some(name) = known.identities.get(id).and_then(|i| i.name.clone()) else {
+            if game.net_yaroze && lock(&self.covers).asked.insert(id.to_owned()) {
+                self.preview(&known, game);
+            }
             return;
         };
         if !lock(&self.covers).asked.insert(id.to_owned()) {
@@ -840,6 +850,31 @@ impl App {
             .await;
             if let Some(path) = found {
                 app.tell(Event::Cover { id, path });
+            }
+        });
+    }
+
+    /// A Net Yaroze game's picture, taken from the game if it was not yet
+    /// (`texel_library::preview`): `Event::Cover` tells.
+    fn preview(self: &Arc<Self>, known: &Known, game: &Game) {
+        let ps1 = || known.library.bios.iter().filter(|b| b.console == Console::Ps1);
+        let bios = ps1().find(|b| b.open_source()).or_else(|| ps1().next()).cloned();
+        let (app, game) = (self.clone(), game.clone());
+        self.runtime.spawn(async move {
+            let cache = app.catalog().cache;
+            if preview::image(&cache, &game).is_none() {
+                let Some(bios) = bios else { return };
+                // Each takes a processor for seconds.
+                static AT_ONCE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+                let Ok(_turn) = AT_ONCE.acquire().await else { return };
+                let (cache, game) = (cache.clone(), game.clone());
+                let take = move || preview::take(&cache, &game, || scan::read_bios(&bios));
+                if let Ok(Err(e)) = tokio::task::spawn_blocking(take).await {
+                    tracing::warn!(error = format!("{e:#}"), "taking a game's picture failed");
+                }
+            }
+            if let Some(path) = preview::image(&cache, &game) {
+                app.tell(Event::Cover { id: game.id, path });
             }
         });
     }

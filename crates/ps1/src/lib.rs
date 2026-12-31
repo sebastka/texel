@@ -146,6 +146,8 @@ pub struct System {
     /// across resets and restored states.
     precise: bool,
     widescreen: bool,
+    /// Discs start without the shell too (see `set_skip_shell`).
+    skip_shell: bool,
 }
 
 impl System {
@@ -165,6 +167,7 @@ impl System {
             cheats: cheats::Cheats::default(),
             precise: false,
             widescreen: false,
+            skip_shell: false,
         })
     }
 
@@ -238,7 +241,13 @@ impl System {
     /// boot, is never compiled.)
     fn skips_shell(&self) -> bool {
         (0x1fc0_0000..0x1fc8_0000).contains(&(self.cpu.regs[31] & 0x1fff_ffff))
-            && self.bus.cdrom.disc.as_ref().is_some_and(|d| d.layout.is_program())
+            && (self.skip_shell || self.bus.cdrom.disc.as_ref().is_some_and(|d| d.layout.is_program()))
+    }
+
+    /// Whether discs start without the shell (its logos, its checks), as
+    /// programs do: what is shown is then the game's.
+    pub fn set_skip_shell(&mut self, skip: bool) {
+        self.skip_shell = skip;
     }
 
     fn start_exe(&mut self, exe: &[u8]) {

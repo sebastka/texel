@@ -77,7 +77,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (vram, clut) = words.split_at(words.len() - 256);
     let mut gpu = GpuGs::new_blocking()?;
     let mut kinds = [0u64; 8];
-    let mut best = [Duration::MAX; 2];
+    let mut best = [Duration::MAX; 3];
     for round in 0..=rounds {
         let (mut gif, mut gs) = Ps2::read_gs_state(state)?;
         if std::env::var_os("RECORD").is_some() {
@@ -85,6 +85,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         gs.set_clut(clut);
         gpu.restore(vram, clut);
+        gpu.wait();
+        let began = Instant::now();
         let (mut feeding, mut finishing) = (Duration::ZERO, Duration::ZERO);
         for stream in streams {
             let start = Instant::now();
@@ -117,7 +119,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         gpu.wait();
         // (The first round warms up.)
         if round > 0 {
-            best = [best[0].min(feeding), best[1].min(finishing)];
+            best = [
+                best[0].min(feeding),
+                best[1].min(finishing),
+                best[2].min(began.elapsed()),
+            ];
         }
     }
     let n = streams.len();
@@ -126,9 +132,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     let ms = best.map(|d| 1e3 * d.as_secs_f64() / n as f64);
     println!(
-        "{n} frames: prepared in {:.2} ms, handed over in {:.2} ms a frame, {} batches, {} primitives, memory {hash:016x}",
+        "{n} frames: prepared in {:.2} ms, handed over in {:.2} ms, all done with the card in {:.2} ms a frame, {} batches, {} primitives, memory {hash:016x}",
         ms[0],
         ms[1],
+        ms[2],
         gpu.batches / (n * (rounds + 1)) as u64,
         gpu.primitives / (n * (rounds + 1)) as u64,
     );

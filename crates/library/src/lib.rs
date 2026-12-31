@@ -14,6 +14,7 @@ pub mod names;
 pub mod openbios;
 pub mod overrides;
 pub mod pagecache;
+pub mod preview;
 pub mod scan;
 pub mod seen;
 pub mod verify;

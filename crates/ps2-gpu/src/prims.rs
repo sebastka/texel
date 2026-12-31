@@ -173,6 +173,9 @@ pub struct Written {
     /// The bytes of the words it changes (as `Read::lanes`): fewer with a
     /// frame buffer's mask, or 24-bit formats.
     pub lanes: u8,
+    /// It goes past the buffer's width, where a pixel's address is another
+    /// one's a row of pages down: another thread's.
+    pub wide: bool,
 }
 
 impl Written {
@@ -879,6 +882,7 @@ pub fn memory(kind: u32, c: &Context, v: &[Vertex], s: &Shape) -> Prim {
                 pages,
                 layout: b.layout,
                 lanes: b.lanes,
+                wide: bbox[2] as u32 > 64 * c.fbw,
             }
         })
     };
