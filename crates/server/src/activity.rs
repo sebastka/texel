@@ -47,6 +47,10 @@ pub enum Kind {
     SaveDeleted,
     SaveCopied,
     SaveMoved,
+    /// What a game keeps in its cartridge (`game_id`, `subject`: its
+    /// title): a file put in its place.
+    CartridgeReplaced,
+    CartridgeDeleted,
 }
 
 impl Kind {
@@ -63,6 +67,8 @@ impl Kind {
             Self::SaveDeleted => "save-deleted",
             Self::SaveCopied => "save-copied",
             Self::SaveMoved => "save-moved",
+            Self::CartridgeReplaced => "cartridge-replaced",
+            Self::CartridgeDeleted => "cartridge-deleted",
         }
     }
 }

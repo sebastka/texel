@@ -40,6 +40,24 @@ pub fn is_for_color(rom: &[u8]) -> Result<bool, JsError> {
     Ok(System::model_for(&Header::read(rom)?) == Model::Cgb)
 }
 
+/// Whether a file may be what this game saves: an error, saying why, when it
+/// is not.
+#[wasm_bindgen(js_name = checkSave)]
+pub fn check_save(rom: &[u8], save: &[u8]) -> Result<(), JsError> {
+    let system = System::new(rom, System::model_for(&Header::read(rom)?), None)?;
+    if !system.has_battery() {
+        return Err(JsError::new("this game saves nothing in its cartridge"));
+    }
+    if !system.is_battery_size(save.len()) {
+        return Err(JsError::new(&format!(
+            "not a save of this game: it has {} bytes, not {}",
+            save.len(),
+            system.battery_size()
+        )));
+    }
+    Ok(())
+}
+
 #[wasm_bindgen]
 pub struct GbEmulator {
     system: System,

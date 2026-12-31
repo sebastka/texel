@@ -2815,3 +2815,11 @@ The title screen ran at 42 to 45 frames per second in Firefox, on a fast desktop
 - **Rewind**: held down (the button, Q, or a gamepad's left shoulder, which these consoles do not have), the game goes back at three times its speed, up to a minute. A state is kept ten times a second, whole: 30 to 230 KB each, 48 MB at most (so less than a minute for the games with the most memory). Nothing is compressed, as it costs nothing noticeable. It also undoes a state loaded, or a reset, by mistake.
 
 *Revisit when* rooms come to the Game Boys: rewind and the world's time have no place there (the members must compute the same).
+
+## D307: a cartridge's save as a file (2027-01-01)
+
+- **On the game's page**: the save downloaded, replaced by a file, or deleted (a second click confirms). The PlayStations have the same for whole memory cards, on the Memory cards page: there a save belongs to a card, not to a game.
+- **The format is the one other emulators read** (`.sav`: the cartridge's memory, then its clock), which is how it is kept already: nothing is converted.
+- **A file that cannot be the game's is refused when chosen**, by its size: a wrong one would stop the game from starting. The game's own WebAssembly module checks it (`checkSave`), as it knows what the cartridge holds; a game without a battery says that it saves nothing.
+- **For any cartridge**: the server's side knows no console. The page asks the console's module.
+- Replacing and deleting are in the activity log, as changes to memory cards are; what the game itself saves is not.

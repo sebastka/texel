@@ -252,6 +252,8 @@ export interface ActivityEntry {
     | "card-deleted"
     | "card-replaced"
     | "save-deleted"
+    | "cartridge-replaced"
+    | "cartridge-deleted"
     | "save-copied"
     | "save-moved";
   gameId: string | null;
@@ -469,6 +471,11 @@ export const api = {
   createCard: (console: DiscConsole, name: string, user?: number) => send<Card>("POST", `/api/cards${owner(user)}`, { console, name }),
   renameCard: (id: number, name: string, user?: number) => send("PATCH", `/api/cards/${id}${owner(user)}`, { name }),
   deleteCard: (id: number, user?: number) => send("DELETE", `/api/cards/${id}${owner(user)}`),
+  /** What a game saved in its cartridge. */
+  cartridgeSaveUrl: (game: string) => `/api/games/${encodeURIComponent(game)}/save`,
+  uploadCartridgeSave: (game: string, data: ArrayBuffer) =>
+    fetch(`/api/games/${encodeURIComponent(game)}/save?upload=true`, { method: "PUT", body: data }).then(check),
+  deleteCartridgeSave: (game: string) => send("DELETE", `/api/games/${encodeURIComponent(game)}/save`),
   deleteSave: (card: number, save: string, user?: number) =>
     send("DELETE", `/api/cards/${card}/saves/${encodeURIComponent(save)}${owner(user)}`),
   /** Copies (or moves) a save to another card of the same console. */

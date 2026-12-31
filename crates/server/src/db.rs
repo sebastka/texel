@@ -406,6 +406,15 @@ impl Db {
         Ok(())
     }
 
+    pub async fn delete_cartridge_save(&self, user: u64, key: &str) -> anyhow::Result<bool> {
+        let done = sqlx::query("DELETE FROM cartridge_saves WHERE user_id = ? AND save_key = ?")
+            .bind(user)
+            .bind(key)
+            .execute(&self.pool)
+            .await?;
+        Ok(done.rows_affected() > 0)
+    }
+
     // --- The BIOS of each game ----------------------------------------------------
 
     /// The BIOS a game was last started with, else the one of its latest

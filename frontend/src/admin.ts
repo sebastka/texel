@@ -47,6 +47,10 @@ function describe(e: ActivityEntry): string {
         const [save, to] = (e.detail ?? "").split(" → ");
         return `${e.kind === "save-moved" ? "Moved" : "Copied"} the save ${save || "?"} from ${card} to ${quoted(to ?? null)}`;
       }
+      case "cartridge-replaced":
+        return `Put a file in place of the cartridge save of ${e.subject ?? "a game"}`;
+      case "cartridge-deleted":
+        return `Deleted the cartridge save of ${e.subject ?? "a game"}`;
       default:
         return e.kind;
     }

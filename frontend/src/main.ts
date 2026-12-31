@@ -8,6 +8,7 @@ import { parseAdminTab, renderAdmin } from "./admin";
 import { api, gameRegion, image, type Bios, type CartridgeCounts, type CartridgeKind, type Cartridges, type CartridgeTitle, type Console, type DiscConsole, type Firmware, type Game, type GameDetail, type GameListItem, type Platform, type SaveState, type User } from "./api";
 import { BIOS_PAGES } from "./bios-pages";
 import { renderCards } from "./cards";
+import { cartridgeSave } from "./cartridge-save";
 import { TRAITS } from "./consoles";
 import { PLATFORMS, brandMenu, brandOf, isCartridges, isDiscConsole, isPlatform, platformName, type Brand } from "./platforms";
 import { codesPanel } from "./codes";
@@ -1632,13 +1633,7 @@ function cartridgePlaySection(g: GameDetail, platform: "gb" | "gbc") {
           )
         : null,
     ),
-    h(
-      "p.muted.small",
-      {},
-      g.savedAt
-        ? `The game last saved in its cartridge on ${formatDateTime(new Date(g.savedAt * 1000))}.`
-        : "What the game saves in its cartridge is kept in your account.",
-    ),
+    g.files.length ? cartridgeSave(g) : null,
   );
 }
 

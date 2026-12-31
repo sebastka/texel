@@ -304,6 +304,22 @@ impl System {
         self.has_battery() && self.bus.cart.written
     }
 
+    /// Of its memory alone.
+    pub fn battery_size(&self) -> usize {
+        self.bus.cart.ram.len()
+    }
+
+    /// Whether a file of `len` bytes may be one of this cartridge's: its
+    /// memory, then its clock's data, as emulators keep it (the time in 4
+    /// bytes or 8). Without a clock, some leave more room than there is.
+    pub fn is_battery_size(&self, len: usize) -> bool {
+        let ram = self.bus.cart.ram.len();
+        let more = !self.header.clock && ram > 0 && len.is_power_of_two() && (ram..=0x2_0000).contains(&len);
+        self.has_battery()
+            && len > 0
+            && (len == ram || self.header.clock && [ram + 44, ram + 48].contains(&len) || more)
+    }
+
     pub fn set_battery(&mut self, data: &[u8], now: u64) -> Result<(), Error> {
         self.bus.cart.set_battery(data, now)
     }

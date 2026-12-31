@@ -159,6 +159,7 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/games/{id}/save",
             get(get_cartridge_save)
                 .put(put_cartridge_save)
+                .delete(delete_cartridge_save)
                 .layer(DefaultBodyLimit::max(MAX_CARTRIDGE_SAVE)),
         )
         .route("/library/rescan", post(rescan))
@@ -1439,10 +1440,52 @@ async fn get_cartridge_save(
     }
 }
 
+/// A cartridge's save changed by the user, not by the game: in the activity
+/// log.
+async fn cartridge_changed(state: &AppState, user: u64, id: &str, kind: crate::activity::Kind) {
+    let lib = state.library.read().await.clone();
+    let title = match lib.game(id) {
+        Some(g) => Some(state.identify(g).await.title),
+        None => None,
+    };
+    let entry = crate::activity::Entry {
+        game_id: Some(id),
+        subject: title.as_deref(),
+        ..Default::default()
+    };
+    crate::activity::record(&state.db, user, kind, entry).await;
+}
+
+async fn delete_cartridge_save(
+    State(state): AppStateRef,
+    CurrentUser(user, _): CurrentUser,
+    Path(id): Path<String>,
+) -> Response {
+    let Some(key) = cartridge_key(&state, &id).await else {
+        return not_found("cartridge");
+    };
+    match state.db.delete_cartridge_save(user.id, &key).await {
+        Ok(true) => {
+            cartridge_changed(&state, user.id, &id, crate::activity::Kind::CartridgeDeleted).await;
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Ok(false) => not_found("save"),
+        Err(e) => db_error("deleting a cartridge's save", &e),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct SaveQuery {
+    /// A file the user chose (logged), not the emulator's.
+    #[serde(default)]
+    upload: bool,
+}
+
 async fn put_cartridge_save(
     State(state): AppStateRef,
     CurrentUser(user, _): CurrentUser,
     Path(id): Path<String>,
+    Query(q): Query<SaveQuery>,
     body: Bytes,
 ) -> Response {
     let Some(key) = cartridge_key(&state, &id).await else {
@@ -1452,7 +1495,12 @@ async fn put_cartridge_save(
         return (StatusCode::BAD_REQUEST, "an empty save").into_response();
     }
     match state.db.put_cartridge_save(user.id, &key, &body).await {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Ok(()) => {
+            if q.upload {
+                cartridge_changed(&state, user.id, &id, crate::activity::Kind::CartridgeReplaced).await;
+            }
+            StatusCode::NO_CONTENT.into_response()
+        }
         Err(e) => db_error("keeping a cartridge's save", &e),
     }
 }

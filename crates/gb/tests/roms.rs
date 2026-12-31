@@ -373,6 +373,16 @@ fn states_and_battery() {
     assert_eq!((reg(0) % 60, reg(1), reg(2), reg(3)), (6, 0, 2, 3));
     assert!(s.set_battery(&kept[..100], 0).is_err());
 
+    let sizes = |s: &System| -> Vec<usize> { (0..0x3_0000).filter(|&n| s.is_battery_size(n)).collect() };
+    assert_eq!(sizes(&s), [0x8000, 0x8000 + 44, 0x8000 + 48]);
+    let plain = |rom: &[u8]| System::new(rom, Model::Dmg, None).unwrap();
+    let mut rom = small();
+    (rom[0x147], rom[0x149]) = (0x03, 2);
+    assert_eq!(sizes(&plain(&rom)), [0x2000, 0x4000, 0x8000, 0x1_0000, 0x2_0000]);
+    // Without a battery.
+    rom[0x147] = 0x02;
+    assert_eq!(sizes(&plain(&rom)), [0; 0]);
+
     // The clock held, let go, moved.
     let second = |s: &mut System| s.battery(0)[0x8000];
     s.set_battery(&kept, 1000).unwrap();
