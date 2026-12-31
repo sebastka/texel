@@ -14,7 +14,7 @@ pub mod prims;
 /// For surface targets (a browser's canvas, say).
 pub use wgpu;
 
-use texel_ps2::gs::{Command, DrawRegs, Privileged, Recorded, StripTriangle, Vertex};
+use texel_ps2::gs::{Command, DrawRegs, Privileged, Recorded, Shown, StripTriangle, Vertex};
 use wgpu::util::DeviceExt;
 
 use std::sync::{Arc, Mutex};
@@ -858,19 +858,16 @@ impl GpuGs {
     }
 
     /// The displayed picture's read circuit (as `Gs::display`): base, width,
-    /// format, position and size; `None` when the display is off.
-    fn display_area(p: &Privileged) -> Option<[u32; 7]> {
+    /// format, position and size, then the background and the alpha over it
+    /// (`Shown`); `None` when the display is off.
+    fn display_area(p: &Privileged) -> Option<[u32; 9]> {
         let field = |v: u64, lo: u32, n: u32| ((v >> lo) & ((1 << n) - 1)) as u32;
-        let pmode = p.regs[0];
-        let circuit = if pmode & 2 != 0 {
-            1
-        } else if pmode & 1 != 0 {
-            0
-        } else {
-            return None;
-        };
-        let dispfb = p.regs[7 + 2 * circuit];
-        let display = p.regs[8 + 2 * circuit];
+        let Shown {
+            dispfb,
+            display,
+            alpha,
+            background,
+        } = p.shown()?;
         let magh = field(display, 23, 4) + 1;
         let w = ((field(display, 32, 12) + 1) / magh).clamp(1, 1024);
         let h = p.display_height(display);
@@ -882,18 +879,20 @@ impl GpuGs {
             field(dispfb, 32, 11),
             field(dispfb, 43, 11),
             h,
+            background,
+            alpha,
         ])
     }
 
     /// Reads the displayed picture into `screen` (RGBA, one u32 a pixel)
     /// and returns its size.
     fn render_display(&self, p: &Privileged) -> Option<(u32, u32)> {
-        let [fbp, fbw, psm, w, x, y, h] = Self::display_area(p)?;
+        let area @ [_, _, _, w, _, _, h, ..] = Self::display_area(p)?;
         if w == 0 || h == 0 {
             return None;
         }
         let mut job = Job::default();
-        job.words[..8].copy_from_slice(&[fbp, fbw, psm, w, x, y, h, 0]);
+        job.words[..area.len()].copy_from_slice(&area);
         let empty = |label: &str| {
             self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some(label),

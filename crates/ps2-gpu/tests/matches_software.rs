@@ -304,6 +304,86 @@ fn transfers_over_each_other() {
     check(gs);
 }
 
+/// The picture shown over BGCOLOR (PMODE's merge circuit), in each format,
+/// by ALP and by the pixels' own alpha.
+#[test]
+fn the_picture_shown_over_the_background() {
+    let Ok(mut gpu) = GpuGs::new_blocking() else { return };
+    let mut gs = gs();
+    gs.write_reg(reg::PRIM, 6);
+    for k in 0..8u32 {
+        gs.write_reg(reg::RGBAQ, 0x1020_4080 + u64::from(k) * 0x1713_0B07);
+        gs.write_reg(reg::XYZ2, xyz(8 * k, 0));
+        gs.write_reg(reg::XYZ2, xyz(8 * k + 8, 64));
+    }
+    gpu.submit(gs.take_commands().recorded());
+    // Circuit 1: the buffer at 0, 64 wide; a picture of 64x32.
+    gs.privileged.regs[8] = 63 << 32 | 31 << 44;
+    gs.privileged.regs[14] = 0x30_90_F0;
+    let mut soft = Vec::new();
+    for format in [0, 1, 2, 0xA] {
+        for pmode in [0x0021, 0x0121, 0x80A1, 0xE621, 0xFF21, 0x0001] {
+            gs.privileged.regs[7] = 1 << 9 | format << 15;
+            gs.privileged.regs[0] = pmode;
+            let size = gs.display(&mut soft);
+            let (w, h, hard) = gpu.display(&gs.privileged).expect("a picture");
+            assert_eq!((w, h), size);
+            assert!(hard == soft, "format {format:#x}, PMODE {pmode:#x}");
+        }
+    }
+}
+
+/// A shadow volume counted in the frame buffer's alpha, as Jak and Daxter
+/// does: triangles one over the other, the frame as their texture, a texel a
+/// pixel, each changing the alpha only. Every pixel reads its own: one batch
+/// draws them. Not so a texel aside, or filtered.
+#[test]
+fn a_shadow_volume_in_alpha() {
+    let volume = |aside: f32, filter: u64| {
+        let mut gs = gs();
+        gs.write_reg(reg::PRIM, 6);
+        for k in 0..8u32 {
+            gs.write_reg(reg::RGBAQ, 0x7020_3040 + (u64::from(k) << 27));
+            gs.write_reg(reg::XYZ2, xyz(8 * k, 0));
+            gs.write_reg(reg::XYZ2, xyz(8 * k + 8, 64));
+        }
+        // The alpha alone; the frame as a texture: 64x64, CT32, MODULATE
+        // with its alpha.
+        gs.write_reg(reg::FRAME_1, (1 << 16) | (0x00FF_FFFF << 32));
+        gs.write_reg(reg::TEX0_1, (1 << 14) | (6 << 26) | (6 << 30) | (1 << 34));
+        gs.write_reg(reg::TEX1_1, filter << 5 | filter << 6);
+        gs.write_reg(reg::CLAMP_1, 1 | 1 << 2);
+        for k in 0..60u32 {
+            gs.write_reg(reg::PRIM, 3 | 1 << 4);
+            let factor = if k % 3 == 0 { 127 } else { 130 };
+            // (In sixteenths of a pixel.)
+            for (x, y) in [
+                (40 + 7 * k, 30 + 3 * k),
+                (900 - 5 * k, 200 + 9 * k),
+                (300 + k, 950 - 6 * k),
+            ] {
+                let st = |v: u32| ((v as f32 / 16.0 + 0.53 + aside) / 64.0).to_bits();
+                gs.write_reg(reg::ST, u64::from(st(x)) | u64::from(st(y)) << 32);
+                gs.write_reg(reg::RGBAQ, 0x3F80_0000 << 32 | factor << 24);
+                gs.write_reg(reg::XYZ2, u64::from(x) | u64::from(y) << 16);
+            }
+        }
+        gs
+    };
+    let batches = check(volume(0.0, 0));
+    assert!(batches <= 1, "{batches} batches");
+    // (What such a triangle reads of itself is left to chance on the console
+    // too: only that it is no longer taken for its own pixels.)
+    for gs in [volume(1.0, 0), volume(0.0, 1)] {
+        if let Ok(mut gpu) = GpuGs::new_blocking() {
+            let mut gs = gs;
+            gpu.submit(gs.take_commands().recorded());
+            gpu.read_vram();
+            assert!(gpu.batches > 30, "{} batches", gpu.batches);
+        }
+    }
+}
+
 /// Draws past the buffer's width: a pixel there is another's, a row of
 /// pages down, which another thread draws. Those come in order all the same.
 #[test]

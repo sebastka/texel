@@ -949,7 +949,9 @@ fn clut_entry(i: u32, slot: u32, prev: u32, t0: u32, t1: u32) {
     cluts[slot * 256u + i] = v;
 }
 
-// The display: job.a = (fbp, fbw, psm, w), job.b = (x, y, h, 0); RGBA out.
+// The display: job.a = (fbp, fbw, psm, w), job.b = (x, y, h, background),
+// job.c.x = the alpha over the background (0x100: each pixel's); RGBA out. As
+// `Shown::blend`.
 @compute @workgroup_size(8, 8)
 fn display(@builtin(global_invocation_id) id: vec3<u32>) {
     let w = job.a.w;
@@ -958,5 +960,11 @@ fn display(@builtin(global_invocation_id) id: vec3<u32>) {
     let c = mem_read(job.a.z, job.a.x, job.a.y, job.b.x + id.x, job.b.y + id.y);
     var rgba = c;
     if (job.a.z == CT16 || job.a.z == CT16S) { rgba = expand16(c); }
-    screen[id.y * w + id.x] = (rgba & 0xFFFFFFu) | 0xFF000000u;
+    if (job.a.z == CT24) { rgba = c | 0x80000000u; }
+    var alpha = job.c.x;
+    if (alpha == 0x100u) { alpha = min((rgba >> 24u) * 2u, 255u); }
+    let s = (vec3<u32>(rgba) >> vec3<u32>(0u, 8u, 16u)) & vec3<u32>(255u);
+    let d = (vec3<u32>(job.b.w) >> vec3<u32>(0u, 8u, 16u)) & vec3<u32>(255u);
+    let o = (s * alpha + d * (255u - alpha)) / 255u;
+    screen[id.y * w + id.x] = o.x | (o.y << 8u) | (o.z << 16u) | 0xFF000000u;
 }

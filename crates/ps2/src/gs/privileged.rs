@@ -14,6 +14,38 @@ pub const CSR_FINISH: u64 = 1 << 1;
 const CSR_RESET: u64 = 1 << 9;
 const CSR_FIELD: u64 = 1 << 13;
 
+/// `Shown::alpha`: each pixel's own (doubled, as 0x80 is 1.0).
+pub const ALPHA_OF_PIXEL: u32 = 0x100;
+
+/// The picture the merge circuit makes, of one read circuit: the first over
+/// BGCOLOR, by PMODE's ALP or its own alpha, or the second. Games fade the
+/// screen so, or hide what they draw while a level loads (Jak and Daxter:
+/// ALP 0). With both circuits on and blended, the second alone: they show the
+/// same buffer a line apart, to soften an interlaced picture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Shown {
+    pub dispfb: u64,
+    pub display: u64,
+    /// 0 to 0xFF, or `ALPHA_OF_PIXEL`.
+    pub alpha: u32,
+    /// RGB, red lowest.
+    pub background: u32,
+}
+
+impl Shown {
+    /// A pixel (RGBA, alpha highest) over the background.
+    pub fn blend(&self, rgba: u32) -> u32 {
+        let alpha = match self.alpha {
+            ALPHA_OF_PIXEL => ((rgba >> 24) * 2).min(0xFF),
+            alpha => alpha,
+        };
+        [0, 8, 16].into_iter().fold(0, |out, at| {
+            let [s, d] = [rgba, self.background].map(|c| c >> at & 0xFF);
+            out | (((s * alpha + d * (0xFF - alpha)) / 0xFF) << at)
+        })
+    }
+}
+
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Privileged {
     /// The registers at 0x12000000-0x120000F0, by index (offset / 16).
@@ -80,6 +112,29 @@ impl Privileged {
             h = (h / 2).max(1);
         }
         h
+    }
+
+    /// What the display shows; `None` when it is off.
+    pub fn shown(&self) -> Option<Shown> {
+        let pmode = self.regs[0];
+        let [first, second, by_alp, over_background] = [0, 1, 5, 7].map(|bit| pmode >> bit & 1 != 0);
+        let alpha = if by_alp {
+            (pmode >> 8) as u32 & 0xFF
+        } else {
+            ALPHA_OF_PIXEL
+        };
+        let shown = |circuit: usize, alpha| Shown {
+            dispfb: self.regs[7 + 2 * circuit],
+            display: self.regs[8 + 2 * circuit],
+            alpha,
+            background: self.regs[14] as u32 & 0xFF_FFFF,
+        };
+        match (first, second) {
+            (false, false) => None,
+            (true, false) => Some(shown(0, alpha)),
+            (true, true) if over_background => Some(shown(0, alpha)),
+            _ => Some(shown(1, 0xFF)),
+        }
     }
 
     /// Starts a vertical blank: the VSINT event, and the next field.
@@ -199,5 +254,42 @@ mod tests {
         assert_eq!(gs.display_height(display(1023, 0)), 480);
         gs.regs[6] = 0;
         assert_eq!(gs.display_height(display(1023, 0)), 1024);
+    }
+}
+
+#[cfg(test)]
+mod shown_tests {
+    use super::*;
+
+    fn shown(pmode: u64) -> Option<Shown> {
+        let mut p = Privileged::default();
+        p.regs[0] = pmode;
+        p.regs[7] = 1;
+        p.regs[9] = 2;
+        p.regs[14] = 0x20_40_60;
+        p.shown()
+    }
+
+    /// PMODE's merge (the GS User's Manual, 5.2.3).
+    #[test]
+    fn the_first_circuit_is_blended_with_the_background() {
+        assert_eq!(shown(0x21), shown(0x21 | 1 << 7));
+        assert_eq!(shown(0xFF00), None);
+        let pixel = 0x40FF_8000;
+        for (pmode, dispfb, want) in [
+            // ALP: none of the picture, all of it, a fifth.
+            (0x0021, 1, 0x20_4060),
+            (0xFF21, 1, 0xFF_8000),
+            (0x3321, 1, 0x4C_4C4C),
+            // Its own alpha: 0x40 is a half.
+            (0x0001, 1, 0x8F_602F),
+            // Both circuits: the first over the background, or the second.
+            (0x00A3, 1, 0x20_4060),
+            (0x8023, 2, 0xFF_8000),
+            (0x0002, 2, 0xFF_8000),
+        ] {
+            let s = shown(pmode).unwrap();
+            assert_eq!((s.dispfb, s.blend(pixel)), (dispfb, want), "PMODE {pmode:#x}");
+        }
     }
 }

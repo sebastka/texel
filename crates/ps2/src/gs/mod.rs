@@ -9,7 +9,7 @@ pub mod mem;
 mod privileged;
 mod record;
 
-pub use privileged::{CSR_VSINT, Privileged, REG_NAMES};
+pub use privileged::{CSR_VSINT, Privileged, REG_NAMES, Shown};
 pub use record::{
     Command, DrawRegs, Recorded, Recording, Rendering, StripTriangle, StripVertex, Strips, Vertices, Window,
 };
@@ -1174,19 +1174,13 @@ impl Gs {
     // --- Display ----------------------------------------------------------------
 
     /// The displayed picture, as RGBA8888: its size, or (0, 0) when the
-    /// display is off. One read circuit (the second, when both are on).
+    /// display is off. See `Privileged::shown`.
     pub fn display(&self, out: &mut Vec<u8>) -> (usize, usize) {
         let p = &self.privileged;
-        let pmode = p.regs[0];
-        let circuit = if pmode & 2 != 0 {
-            1
-        } else if pmode & 1 != 0 {
-            0
-        } else {
+        let Some(shown) = p.shown() else {
             return (0, 0);
         };
-        let dispfb = p.regs[7 + 2 * circuit];
-        let display = p.regs[8 + 2 * circuit];
+        let Shown { dispfb, display, .. } = shown;
         let fbp = field(dispfb, 0, 9) * 32;
         let fbw = field(dispfb, 9, 6);
         let format = field(dispfb, 15, 5);
@@ -1201,8 +1195,10 @@ impl Gs {
                 let c = self.mem.read(format, fbp, fbw, dbx + x, dby + y);
                 let rgba = match format {
                     psm::CT16 | psm::CT16S => expand16(c),
+                    psm::CT24 => c | 0x8000_0000,
                     _ => c,
                 };
+                let rgba = shown.blend(rgba);
                 out.extend_from_slice(&[rgba as u8, (rgba >> 8) as u8, (rgba >> 16) as u8, 255]);
             }
         }

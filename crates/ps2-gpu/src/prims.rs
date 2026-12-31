@@ -483,6 +483,31 @@ impl Texture {
         })
     }
 
+    /// The same for a triangle, unfiltered: at each vertex the texel is the
+    /// pixel there, so it is all over the triangle, in between the three (Q
+    /// being the same). Games count a shadow volume's faces so in the frame
+    /// buffer's alpha (Jak and Daxter), hundreds of triangles one over the
+    /// other.
+    fn is_own_triangle(&self, c: &Context, v: &[Vertex], bbox: [i32; 4]) -> bool {
+        let prim = c.regs[0];
+        if !self.is_frame || self.levels || self.linear || (prim & 0x100 == 0 && v.iter().any(|k| k.q != v[0].q)) {
+            return false;
+        }
+        let Some((texels, _)) = self.texels(prim, v) else {
+            return false;
+        };
+        // (As in `is_own_pixel`.)
+        let within = 0.0625..0.9375;
+        v.iter().zip(&texels).all(|(k, &(u, t))| {
+            let x = (k.x as i32 - c.e.ofx) as f32 / 16.0;
+            let y = (k.y as i32 - c.e.ofy) as f32 / 16.0;
+            within.contains(&(u - x)) && within.contains(&(t - y))
+        }) && (0..2).all(|axis| {
+            let (from, end) = (bbox[axis], bbox[2 + axis]);
+            self.modes[axis] != 3 && self.wrap(axis, from) == from && self.wrap(axis, end - 1) == end - 1
+        })
+    }
+
     /// Whether each pixel samples only the 32-bit word it draws, of a frame
     /// buffer read as 8-bit: a channel changed in place through a CLUT. The
     /// texture may start at any page of the frame (True Crime takes each
@@ -898,6 +923,9 @@ pub fn memory(kind: u32, c: &Context, v: &[Vertex], s: &Shape) -> Prim {
         && writes.iter().flatten().any(|w| w.pages.overlaps(&r.pages))
     {
         (r.lanes, r.own) = itself(c, t, s);
+        if r.own.is_none() && (3..=5).contains(&kind) && t.is_own_triangle(c, v, bbox) {
+            r.own = c.frame.map(|f| f.layout);
+        }
         if feedback(c, t, r, kind, v, bbox, &writes) {
             prim |= PRIM_SNAPSHOT;
         }

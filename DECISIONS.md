@@ -2634,3 +2634,30 @@ The exact divider takes some 80 ns a division, and remembers results (D182). Of 
 
 - **Measured**, frames per second, Firefox and Chromium, with D290 and D291: Downhill Jam 41 → 45 and 44 → 48.5 (in Firefox, 42 without this change). Its VU1 takes 14.4 ms a frame instead of 16.2 in Firefox. In Pro Skater 4, where the larger cache finds little more, VU1 takes 0.3 ms longer, without an effect on its frame rate.
 - **What is left there.** Its 13 waits a frame for VU1 each end with a SIGNAL the game answers with its next piece of work: none can be spared.
+
+## D293. The picture shown is blended with the background
+
+Between its first logo and its title, Jak and Daxter showed a jungle without ground, rocks or trunks for a second and a half, and for much longer on a slow computer. The scene is not at fault: the game draws it while a level loads, with the screen black.
+
+- **PMODE's merge circuit.** The console shows read circuit 1 over BGCOLOR (or circuit 2), by PMODE's ALP or by each pixel's own alpha (GS User's Manual, 5.2.3). Games fade the screen or hide it so. Jak sets ALP to 0. We only looked at which circuit was on. `Privileged::shown` now says what is shown, for the software GS and the card alike.
+- **Not blended: two circuits with each other.** Games show the same buffer a line apart there, to soften an interlaced picture. As before, the second is shown alone, sharper. With both on and SLBG set, the first over the background, as the manual says; no game seen does it.
+- **Checks.** PCSX2 is black at the same moment (the scene is there at 0 to 1 of 255). Of 281 saved states, those with circuit 1 alone have ALP at 0xFF, which changes nothing, but for 11 at 0xE5 or 0xE6, shown a tenth darker now. Tests: the formula, and the card against the software GS in four formats.
+
+## D294. Triangles that read their own pixels stay in one batch
+
+Jak and Daxter counts the faces of its shadow volumes in the frame buffer's alpha: hundreds of triangles over one another, each with the frame buffer as its texture, a texel a pixel. For the card each read what the one before wrote, so each took a batch and a copy of the memory of its own: 600 a frame under the first logo, 2,725 in a scene of the introduction.
+
+- **Each pixel reads only itself there**, in order, as with rectangles before (`is_own_pixel`). `is_own_triangle` sees it at the three vertices: unfiltered, the same Q, and the texel within the vertex's pixel. In between it can only be the same.
+- **Checks.** GS memory is the same as before in 27 scenes of 20 games, and through Jak's introduction (15 moments). A new test: 60 such triangles in one batch, the same as in software; a texel aside, or filtered, they are not taken for it.
+- **The card's time**, natively, ms a frame (batches):
+
+| Scene | Before | After |
+| --- | --- | --- |
+| Jak and Daxter, first logo | 6.9 (604) | 0.8 (54) |
+| Jak and Daxter, introduction, the creatures | 29.2 (2,725) | 4.9 (207) |
+| Ratchet & Clank 2 | 6.3 (573) | 1.3 (31) |
+| Ratchet & Clank 3 | 15.0 (1,559) | 4.8 (82) |
+| Ratchet: Deadlocked | 15.0 (1,627) | 3.9 (91) |
+| Jak II | 6.5 (310) | 4.7 (133) |
+
+- **Frames per second**, Firefox and Chromium: the creatures 36 → 41.5 and 33 → 46. Elsewhere the emulation worker is the limit on a fast desktop and nothing changes (Ratchet & Clank 3: 44 and 49 before and after), but the GS's worker has 1 to 3 ms less to do, and a slower card has up to nine times less.
