@@ -6,6 +6,7 @@ import init, { Emulator } from "./wasm/texel_web.js";
 // Types only: the PS2's module is imported when a PS2 session starts.
 import type { Ps2Emulator } from "./wasm/texel_web_ps2.js";
 import { Downsampler, RING_FRAMES, Ring } from "./audio";
+import { Button } from "./buttons";
 import { TRAITS } from "./consoles";
 import type { Machine } from "./machine";
 import type { FromDrawer, ToDrawer } from "./draw-worker";
@@ -127,7 +128,7 @@ let localKept: [boolean, boolean] = [false, false];
 let cards: Slots = [null, null];
 /** Recorded with save states, which load only with it. */
 let biosId = "";
-/** The memory cards are this user's, and saved: not a netplay guest's
+/** The memory cards (or the cartridge) are this user's, and saved: not a netplay guest's
  * copies of the host's. */
 let ownCards = false;
 /** Netplay: the room this player joins once its emulator is ready, and
@@ -141,6 +142,10 @@ let paused = false;
 let held = false;
 /** Fast-forward (not in netplay): frames back to back, no sound. */
 let fast = false;
+/** Going back in the game, by the page's button. */
+let rewindAsked = false;
+/** Going back now. */
+let rewinding = false;
 /** The page's audio plays (browsers wait for a click): frames follow it. */
 let audioRunning = false;
 let timer: ReturnType<typeof setTimeout> | undefined;
@@ -503,7 +508,12 @@ async function startGameBoy(msg: StartMessage): Promise<Machine> {
   const color = shades === "color" || module.isForColor(rom);
   const bootId = boot?.[color ? "gbc" : "gb"];
   const start = bootId ? await fetchBytes(`/api/bios/${encodeURIComponent(bootId)}/data`) : null;
+  // (Not started without it when it cannot be read: a new one would take its
+  // place.)
+  const kept = await fetchBytes(saveUrl(id));
   const made = new module.GbEmulator(rom, color, start ?? undefined);
+  if (kept?.length) made.loadSave(kept);
+  ownCards = true;
   made.setGreys(shades === "greys");
   return made;
 }
@@ -652,10 +662,35 @@ function preciseShown(): boolean {
   return gpu !== null || drawer !== null;
 }
 
+/** Between two steps back, each of a tenth of a second (ms). */
+const REWIND_MS = 33;
+
+/** Goes back a step while asked to: by the page's button, or the left
+ * shoulder, which such a console does not have. */
+function rewound(e: Machine): boolean {
+  const held = rewindAsked || local.buttons.some((b) => (b & Button.L1) !== 0);
+  if (!e.rewind || !held || inStep()) {
+    if (rewinding) {
+      // Forward again, from now.
+      rewinding = false;
+      nextFrameAt = statsAt = performance.now();
+      frames = frameMsTotal = frameMsMax = 0;
+    }
+    return false;
+  }
+  rewinding = true;
+  if (e.rewind()) draw();
+  return true;
+}
+
 /** Runs frames as needed, paced by the audio queue when there is audio. */
 function tick() {
   if (!emu || paused) return;
   try {
+    if (rewound(emu)) {
+      schedule(REWIND_MS);
+      return;
+    }
     const now = performance.now();
     let ran = 0;
     if (fast && !inStep()) {
@@ -1024,16 +1059,37 @@ async function loadState(slot: number, data?: Uint8Array) {
 let uploads: Promise<void> = Promise.resolve();
 const unsaved: (Uint8Array | null)[] = [null, null];
 
-/** Sends the memory cards the game wrote since to the server; resolves
+/** Sends the memory cards (or the cartridge's memory) the game wrote since to
+ * the server, a cartridge's once written whole unless `now`; resolves
  * once every upload asked for so far is done. */
-function saveMemoryCards(): Promise<void> {
-  uploads = uploads.then(uploadCards);
+function saveMemoryCards(now = false): Promise<void> {
+  uploads = uploads.then(() => uploadCards(now));
   return uploads;
 }
 
-async function uploadCards() {
+const saveUrl = (id: string) => `/api/games/${encodeURIComponent(id)}/save`;
+/** A cartridge's memory whose upload failed, to send again. */
+let unsavedCartridge: Uint8Array | null = null;
+
+async function uploadCartridge(e: Machine, now: boolean) {
+  const data = e.takeSave?.(now) ?? unsavedCartridge;
+  if (!data || !gameId) return;
+  let failed: string | null = null;
+  try {
+    const resp = await fetch(saveUrl(gameId), { method: "PUT", body: data as Uint8Array<ArrayBuffer> });
+    if (!resp.ok) failed = `HTTP ${resp.status}`;
+  } catch (err) {
+    failed = String(err);
+  }
+  unsavedCartridge = failed ? data : null;
+  if (failed) post({ type: "error", message: `saving the cartridge: ${failed} (tried again soon)` });
+  else post({ type: "cartridge-saved" });
+}
+
+async function uploadCards(now: boolean) {
   // The cards' owner keeps the saves: a guest's cards are copies.
   if (!emu || !ownCards) return;
+  await uploadCartridge(emu, now);
   for (const slot of MEMCARD_SLOTS) {
     // A visitor's disc from their computer: its kept cards go to the page.
     if (localFiles && !gameId) {
@@ -1128,18 +1184,21 @@ scope.onmessage = (e: MessageEvent<ToWorker>) => {
     case "pause":
       // Not after a lost VRAM (see `fetchVram`): what runs on is wrong.
       paused = msg.paused || vramLost;
-      if (paused) void saveMemoryCards();
+      if (paused) void saveMemoryCards(true);
       else schedule(0);
       break;
     case "stop":
       // The player goes: once the memory cards are saved.
       paused = true;
       net?.close();
-      void Promise.allSettled([saveMemoryCards(), disc?.close()]).then(() => post({ type: "stopped" }));
+      void Promise.allSettled([saveMemoryCards(true), disc?.close()]).then(() => post({ type: "stopped" }));
       break;
     case "reset":
       emu?.reset();
       disc?.jumped(START);
+      break;
+    case "rewind":
+      rewindAsked = msg.on;
       break;
     case "greys":
       emu?.setGreys?.(msg.on);

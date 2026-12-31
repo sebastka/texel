@@ -357,6 +357,11 @@ fn states_and_battery() {
     assert_eq!(s.state_checksum(), sum);
     assert!(s.load_state(&state[..100]).is_err());
     let mut other = System::new(&rom, Model::Cgb, None).unwrap();
+    other.load_state(&state).unwrap();
+    assert_eq!((other.model(), other.state_checksum()), (Model::Dmg, sum));
+    let mut rom = rom;
+    rom[0x200] = 1;
+    let mut other = System::new(&rom, Model::Dmg, None).unwrap();
     assert_eq!(other.load_state(&state), Err(texel_gb::Error::StateMismatch));
 
     let kept = s.battery(1000);
@@ -367,6 +372,19 @@ fn states_and_battery() {
     let reg = |k: usize| later[0x8000 + 4 * k];
     assert_eq!((reg(0) % 60, reg(1), reg(2), reg(3)), (6, 0, 2, 3));
     assert!(s.set_battery(&kept[..100], 0).is_err());
+
+    // The clock held, let go, moved.
+    let second = |s: &mut System| s.battery(0)[0x8000];
+    s.set_battery(&kept, 1000).unwrap();
+    let run = |s: &mut System| (0..60).for_each(|_| s.run_frame());
+    let at = second(&mut s);
+    s.hold_clock(true);
+    run(&mut s);
+    assert_eq!(second(&mut s), at);
+    s.hold_clock(false);
+    run(&mut s);
+    s.skip_clock(5);
+    assert_eq!(second(&mut s), at + 6);
 }
 
 #[test]

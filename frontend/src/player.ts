@@ -514,6 +514,9 @@ export class Player {
       case "saved":
         this.cb.onStatus(`Memory card ${msg.slot + 1} saved`);
         break;
+      case "cartridge-saved":
+        this.cb.onStatus("Cartridge saved");
+        break;
       case "log":
         recordLog(msg.level, "worker", msg.text);
         break;
@@ -751,6 +754,11 @@ export class Player {
 
   reset() {
     this.send({ type: "reset" });
+  }
+
+  /** Goes back in the game while `on` (see `Machine`'s). */
+  rewind(on: boolean) {
+    this.send({ type: "rewind", on });
   }
 
   saveState(slot: number) {

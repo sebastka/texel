@@ -368,6 +368,44 @@ impl Db {
         Ok(())
     }
 
+    // --- Cartridges' saves --------------------------------------------------------
+
+    pub async fn cartridge_save(&self, user: u64, key: &str) -> anyhow::Result<Option<Vec<u8>>> {
+        Ok(
+            sqlx::query_scalar("SELECT data FROM cartridge_saves WHERE user_id = ? AND save_key = ?")
+                .bind(user)
+                .bind(key)
+                .fetch_optional(&self.pool)
+                .await?,
+        )
+    }
+
+    /// When the game last saved (Unix seconds).
+    pub async fn cartridge_saved_at(&self, user: u64, key: &str) -> anyhow::Result<Option<u64>> {
+        Ok(sqlx::query_scalar(
+            "SELECT CAST(UNIX_TIMESTAMP(saved_at) AS UNSIGNED) FROM cartridge_saves \
+             WHERE user_id = ? AND save_key = ?",
+        )
+        .bind(user)
+        .bind(key)
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
+    pub async fn put_cartridge_save(&self, user: u64, key: &str, data: &[u8]) -> anyhow::Result<()> {
+        sqlx::query(
+            "INSERT INTO cartridge_saves (user_id, save_key, data, saved_at) \
+             VALUES (?, ?, ?, CURRENT_TIMESTAMP(3)) \
+             ON DUPLICATE KEY UPDATE data = VALUES(data), saved_at = VALUES(saved_at)",
+        )
+        .bind(user)
+        .bind(key)
+        .bind(data)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     // --- The BIOS of each game ----------------------------------------------------
 
     /// The BIOS a game was last started with, else the one of its latest

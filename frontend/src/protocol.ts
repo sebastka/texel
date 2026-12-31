@@ -210,6 +210,8 @@ export type ToWorker =
   /** Internal resolution multiplier, 1 to 4. */
   | { type: "scale"; scale: number }
   | { type: "reset" }
+  /** Goes back in the game while on. */
+  | { type: "rewind"; on: boolean }
   /** The first Game Boy's shades. */
   | { type: "greys"; on: boolean }
   | { type: "save-state"; slot: number }
@@ -253,6 +255,8 @@ export type FromWorker =
    * the one chosen, which it returns to). */
   | { type: "auto-scale"; scale: number; chosen: number }
   | { type: "saved"; slot: number }
+  /** The cartridge's memory is on the server. */
+  | { type: "cartridge-saved" }
   | { type: "swapped"; gameId: string }
   /** What is kept of the server's disc on this computer, as it changes. */
   | ({ type: "disc-kept" } & DiscKept)

@@ -134,6 +134,9 @@ struct Clock {
     /// Console clocks into the second.
     clocks: u32,
     latch: u8,
+    /// Stopped by the emulator (see `System::hold_clock`).
+    #[serde(skip)]
+    held: bool,
 }
 
 impl Clock {
@@ -166,7 +169,7 @@ impl Clock {
     }
 
     fn pass(&mut self, clocks: u32) {
-        if self.now[4] & 0x40 != 0 {
+        if self.held || self.now[4] & 0x40 != 0 {
             return;
         }
         self.clocks += clocks;
@@ -375,6 +378,18 @@ impl Cart {
     pub fn pass(&mut self, clocks: u32) {
         if let Some(c) = &mut self.clock {
             c.pass(clocks);
+        }
+    }
+
+    pub fn hold_clock(&mut self, held: bool) {
+        if let Some(c) = &mut self.clock {
+            c.held = held;
+        }
+    }
+
+    pub fn skip_clock(&mut self, seconds: u64) {
+        if let Some(c) = &mut self.clock {
+            c.skip(seconds);
         }
     }
 

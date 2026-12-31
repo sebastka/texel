@@ -2804,4 +2804,14 @@ The title screen ran at 42 to 45 frames per second in Firefox, on a fast desktop
 - **No WebGPU**: there is nothing to draw at a higher resolution, and a frame takes 1 to 2 ms of the 16.7 available.
 - **Refused by name**: a cartridge whose chip is not emulated says which one.
 
-*Revisit when* step 4 (saves) is in: the notes about lost saves go away.
+## D306: the Game Boys' saves, clock, save states and rewind (2026-12-31)
+
+- **What a game saves in its cartridge is kept per user on the server**, in a table of its own (`cartridge_saves`), and put back at the next start. Memory cards stay the PlayStations': a cartridge's memory belongs to one game, so there is nothing to choose or to move.
+- **Known by the ROM** (`rom-<CRC-32>-<size>`), as cartridges have no serial: the file may be renamed, moved or zipped. Another version of a game has saves of its own, as another cartridge would. Save states use the same key.
+- **Sent when the game is done writing** (asked every two seconds), at the latest after about ten seconds of writing without a pause, as some games use this memory all the time; at once on pausing and quitting. A failed upload is tried again.
+- **A save that cannot be read stops the start**, with the error: started without it, the game would soon write a new one over it.
+- **The cartridge's clock shows the world's time** (`saves.rs` in `crates/web-gb`). The core counts the console's own time, which keeps it exact and repeatable; the module moves the clock forward after a pause, or a day away, and holds it during fast-forward, which would otherwise make days pass.
+- **A save state loads on either console**: one made on the first Game Boy, loaded while the game runs in a Game Boy Color, brings its console with it. The choice of colours is a choice of console, and changing it should not lock states away. Loading an old state also brings back the cartridge's memory of then, as in other emulators.
+- **Rewind**: held down (the button, Q, or a gamepad's left shoulder, which these consoles do not have), the game goes back at three times its speed, up to a minute. A state is kept ten times a second, whole: 30 to 230 KB each, 48 MB at most (so less than a minute for the games with the most memory). Nothing is compressed, as it costs nothing noticeable. It also undoes a state loaded, or a reset, by mistake.
+
+*Revisit when* rooms come to the Game Boys: rewind and the world's time have no place there (the members must compute the same).

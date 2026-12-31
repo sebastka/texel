@@ -136,6 +136,8 @@ export interface GameDetail extends Game {
   lastBios: string | null;
   /** The memory cards the game was last played with (ids), in its slots. */
   lastCards: [number | null, number | null];
+  /** When the game last saved in its cartridge (Unix seconds). */
+  savedAt: number | null;
   /** The disc has an SBI file: the subchannel data of its LibCrypt protection. */
   sbi: boolean;
   /** Other pages about the game, from its YAML file: name → URL. */

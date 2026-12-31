@@ -1816,6 +1816,10 @@ main.join {
   font-size: 13px;
 }
 
+.states-panel.handheld .state-shot {
+  aspect-ratio: 10 / 9;
+}
+
 .state-meta {
   display: flex;
   justify-content: space-between;

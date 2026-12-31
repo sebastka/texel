@@ -173,7 +173,7 @@ pub struct Game {
 
 impl Game {
     /// A cartridge's CRC-32 and size.
-    pub(crate) fn rom(&self) -> Option<(u32, u64)> {
+    pub fn rom(&self) -> Option<(u32, u64)> {
         Some((self.crc?, self.files.first()?.size))
     }
 

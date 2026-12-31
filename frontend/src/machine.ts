@@ -42,6 +42,11 @@ export interface Machine {
   setResolutionScale?(scale: number): void;
   setPreciseGeometry?(on: boolean): void;
   setWidescreen?(on: boolean): void;
+  /** A cartridge's memory, if the game wrote to it and it is time to keep
+   * it (`now`: at once). To be asked every few seconds. */
+  takeSave?(now: boolean): Uint8Array | undefined;
+  /** Goes back a little, and shows it. False: no further. */
+  rewind?(): boolean;
   /** The first Game Boy in greys rather than greens. */
   setGreys?(on: boolean): void;
   /** Cheat and patch codes; those refused, and why. */

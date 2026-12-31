@@ -1,6 +1,11 @@
 //! The Game Boy and the Game Boy Color for the browser: `texel-gb` with the
 //! interface the worker asks of any console (`frontend/src/machine.ts`).
 
+mod past;
+mod saves;
+
+use past::Past;
+use saves::{Saves, WorldTime};
 use texel_gb::{GREENS, GREYS, HEIGHT, Header, Model, System, WIDTH, button};
 use wasm_bindgen::prelude::*;
 
@@ -40,6 +45,27 @@ pub struct GbEmulator {
     system: System,
     /// The buttons held on each of the page's two controllers: both play.
     held: [u8; 2],
+    time: WorldTime,
+    saves: Saves,
+    past: Past,
+}
+
+impl GbEmulator {
+    /// A state, then the world's time its cartridge's clock shows.
+    fn timed_state(&self) -> Vec<u8> {
+        let mut state = self.system.save_state();
+        state.extend(self.time.shown().to_le_bytes());
+        state
+    }
+
+    fn load_timed(&mut self, data: &[u8]) -> Result<(), texel_gb::Error> {
+        let (state, time) = data.split_last_chunk::<8>().unwrap_or((data, &[0; 8]));
+        self.system.load_state(state)?;
+        // The clock catches up with the time gone by since, at the next
+        // frame.
+        self.time.set(f64::from_le_bytes(*time));
+        Ok(())
+    }
 }
 
 #[wasm_bindgen]
@@ -52,6 +78,9 @@ impl GbEmulator {
         Ok(Self {
             system: System::new(rom, model, boot.as_deref())?,
             held: [0; 2],
+            time: WorldTime::new(js_sys::Date::now()),
+            saves: Saves::default(),
+            past: Past::default(),
         })
     }
 
@@ -63,7 +92,41 @@ impl GbEmulator {
 
     #[wasm_bindgen(js_name = runFrame)]
     pub fn run_frame(&mut self) {
+        if self.past.frame() {
+            let state = self.timed_state();
+            self.past.keep(state);
+        }
+        self.time.before_frame(&mut self.system, js_sys::Date::now());
         self.system.run_frame();
+    }
+
+    /// Goes back a tenth of a second, and shows it. False: no further.
+    pub fn rewind(&mut self) -> bool {
+        let Some(state) = self.past.back() else { return false };
+        if self.load_timed(&state).is_err() {
+            return false;
+        }
+        // For its picture, without a sound.
+        self.system.run_frame();
+        self.system.take_audio();
+        true
+    }
+
+    /// The cartridge's memory (and clock), kept from an earlier play.
+    #[wasm_bindgen(js_name = loadSave)]
+    pub fn load_save(&mut self, data: &[u8]) -> Result<(), JsError> {
+        Ok(self.system.set_battery(data, self.time.seconds())?)
+    }
+
+    /// The same, to be kept, if the game wrote to it: once it is done
+    /// writing, or it has been a while; at once when `now`. To be asked
+    /// every few seconds.
+    #[wasm_bindgen(js_name = takeSave)]
+    pub fn take_save(&mut self, now: bool) -> Option<Vec<u8>> {
+        let written = self.system.take_battery_written();
+        self.saves
+            .due(written, now)
+            .then(|| self.system.battery(self.time.seconds()))
     }
 
     #[wasm_bindgen(getter, js_name = frameWidth)]
@@ -112,12 +175,12 @@ impl GbEmulator {
 
     #[wasm_bindgen(js_name = saveState)]
     pub fn save_state(&self) -> Vec<u8> {
-        self.system.save_state()
+        self.timed_state()
     }
 
     #[wasm_bindgen(js_name = loadState)]
     pub fn load_state(&mut self, data: &[u8]) -> Result<(), JsError> {
-        Ok(self.system.load_state(data)?)
+        Ok(self.load_timed(data)?)
     }
 }
 

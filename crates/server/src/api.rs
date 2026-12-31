@@ -35,6 +35,8 @@ const MEMCARD_SIZE: usize = texel_ps1::MEMCARD_SIZE;
 /// (`texel_ps2::memcard::SIZE`).
 const PS2_MEMCARD_SIZE: usize = 16_384 * (512 + 16);
 /// Save states are compressed by the browser; their content is opaque here.
+/// The largest cartridge memory, 128 KiB, and a clock's data.
+const MAX_CARTRIDGE_SAVE: usize = (128 << 10) + 48;
 const MAX_STATE: usize = 32 << 20;
 const MAX_SCREENSHOT: usize = 8 << 20;
 const STATE_SLOTS: u8 = 4;
@@ -152,6 +154,12 @@ pub fn router(state: Arc<AppState>) -> Router {
             get(get_screenshot)
                 .put(put_screenshot)
                 .layer(DefaultBodyLimit::max(MAX_SCREENSHOT)),
+        )
+        .route(
+            "/games/{id}/save",
+            get(get_cartridge_save)
+                .put(put_cartridge_save)
+                .layer(DefaultBodyLimit::max(MAX_CARTRIDGE_SAVE)),
         )
         .route("/library/rescan", post(rescan))
         .route("/netplay/host", get(crate::netplay::host))
@@ -793,6 +801,8 @@ struct GameDetailJson {
     last_bios: Option<String>,
     /// The memory cards the game was last played with (ids), in its slots.
     last_cards: [Option<u64>; 2],
+    /// When the game last saved in its cartridge (Unix seconds).
+    saved_at: Option<u64>,
     /// Whether the disc has an SBI file (LibCrypt protection).
     sbi: bool,
     /// Other pages about the game, from its YAML file: name → URL.
@@ -888,6 +898,13 @@ async fn game_detail(State(state): AppStateRef, viewer: Viewer, Path(id): Path<S
         }),
         _ => [None, None],
     };
+    let saved_at = match (cartridge_key(&state, &id).await, &viewer.user) {
+        (Some(key), Some(user)) => state.db.cartridge_saved_at(user.id, &key).await.unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "reading when a cartridge was saved failed");
+            None
+        }),
+        _ => None,
+    };
     Json(GameDetailJson {
         game,
         volume_id: g.volume_id.clone(),
@@ -897,6 +914,7 @@ async fn game_detail(State(state): AppStateRef, viewer: Viewer, Path(id): Path<S
         details,
         last_bios,
         last_cards,
+        saved_at,
         sbi: state.sbi(g).await.is_some(),
         links: g.overrides.as_ref().map(|o| o.links.clone()).unwrap_or_default(),
         overrides_error: g.overrides_error.clone(),
@@ -1188,6 +1206,13 @@ struct SaveKeys {
 }
 
 fn save_key(g: &Game) -> String {
+    // A cartridge has no serial: its ROM, so that renaming or zipping its
+    // file loses nothing.
+    if g.console.is_cartridge()
+        && let Some((crc, size)) = g.rom()
+    {
+        return format!("rom-{crc:08x}-{size:x}");
+    }
     match g.serial.as_deref() {
         Some(s) if crate::db::valid_key(s) => s.to_owned(),
         _ => format!("file-{}", g.id),
@@ -1389,6 +1414,46 @@ async fn delete_state(
     match state.db.delete_state(user.id, &keys.states, slot).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => db_error("deleting a save state", &e),
+    }
+}
+
+/// The key of a cartridge's save; none for a disc.
+async fn cartridge_key(state: &AppState, id: &str) -> Option<String> {
+    let lib = state.library.read().await.clone();
+    lib.game(id).filter(|g| g.console.is_cartridge()).map(save_key)
+}
+
+async fn get_cartridge_save(
+    State(state): AppStateRef,
+    CurrentUser(user, _): CurrentUser,
+    Path(id): Path<String>,
+) -> Response {
+    let Some(key) = cartridge_key(&state, &id).await else {
+        return not_found("cartridge");
+    };
+    match state.db.cartridge_save(user.id, &key).await {
+        Ok(Some(data)) => blob(data, "application/octet-stream"),
+        // (Not an error: a game that never saved.)
+        Ok(None) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => db_error("reading a cartridge's save", &e),
+    }
+}
+
+async fn put_cartridge_save(
+    State(state): AppStateRef,
+    CurrentUser(user, _): CurrentUser,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Response {
+    let Some(key) = cartridge_key(&state, &id).await else {
+        return not_found("cartridge");
+    };
+    if body.is_empty() {
+        return (StatusCode::BAD_REQUEST, "an empty save").into_response();
+    }
+    match state.db.put_cartridge_save(user.id, &key, &body).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => db_error("keeping a cartridge's save", &e),
     }
 }
 

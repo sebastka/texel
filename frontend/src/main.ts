@@ -1563,7 +1563,6 @@ async function browserStates(d: LocalDisc, saveId: string, fail: (e: unknown) =>
 
 const SHADES_KEY = "texel.gb.shades";
 const BOOT_KEY = "texel.gb.boot";
-const NO_SAVES_YET = "What a game saves is not kept yet: it is lost when you quit.";
 
 /** How Game Boy games start, in this browser: the colours of the old ones,
  * and whether by the console's own start. */
@@ -1633,7 +1632,13 @@ function cartridgePlaySection(g: GameDetail, platform: "gb" | "gbc") {
           )
         : null,
     ),
-    h("p.muted.small", {}, NO_SAVES_YET),
+    h(
+      "p.muted.small",
+      {},
+      g.savedAt
+        ? `The game last saved in its cartridge on ${formatDateTime(new Date(g.savedAt * 1000))}.`
+        : "What the game saves in its cartridge is kept in your account.",
+    ),
   );
 }
 
@@ -2063,8 +2068,8 @@ function renderJoin(code: string | undefined) {
 
 /** Save states: a button opening a panel of slots (under the player's
  * header), and F5/F9 to save and load slot 1, until the page changes. */
-function stateControls(gameOf: () => string, biosOf: () => string, bioses: Bios[], hidden = false) {
-  const statesPanel = h("div.states-panel", { hidden: true });
+function stateControls(gameOf: () => string, biosOf: () => string, bioses: Bios[], hidden = false, per = "disc") {
+  const statesPanel = h(per === "cartridge" ? "div.states-panel.handheld" : "div.states-panel", { hidden: true });
   const renderStates = async () => {
     const id = gameOf();
     const biosId = biosOf();
@@ -2106,7 +2111,7 @@ function stateControls(gameOf: () => string, biosOf: () => string, bioses: Bios[
     });
     statesPanel.replaceChildren(
       ...slots,
-      h("p.muted.small.states-help", {}, "F5 saves to slot 1, F9 loads it. States are kept per disc, on the server."),
+      h("p.muted.small.states-help", {}, `F5 saves to slot 1, F9 loads it. States are kept per ${per}, on the server.`),
     );
   };
   const statesButton = h(
@@ -2146,6 +2151,31 @@ function fastToggle() {
       },
     },
     "Fast-forward: off",
+  ) as HTMLButtonElement;
+  return button;
+}
+
+/** Goes back in the game while held. */
+function rewindButton() {
+  const set = (on: boolean) => () => {
+    button.setAttribute("aria-pressed", String(on));
+    player?.rewind(on);
+  };
+  const button = h(
+    "button.ghost.toggle",
+    {
+      title: "Hold to go back in the game, up to a minute (also Q, or a gamepad's left shoulder button).",
+      "aria-pressed": "false",
+      onpointerdown: (e: PointerEvent) => {
+        // (Let go anywhere.)
+        button.setPointerCapture(e.pointerId);
+        set(true)();
+      },
+      onpointerup: set(false),
+      onpointercancel: set(false),
+      onlostpointercapture: set(false),
+    },
+    "Rewind",
   ) as HTMLButtonElement;
   return button;
 }
@@ -2723,15 +2753,23 @@ function renderCartridge(id: string, platform: "gb" | "gbc") {
   const showColours = () => (colours.textContent = now === "greys" ? "Colours: greys" : "Colours: greens");
   showColours();
   const name = h("span.now");
+  // (Not tied to a BIOS: a state of either Game Boy loads on the other.)
+  const states = stateControls(() => id, () => "", [], false, "cartridge");
   const page = playerPage({
     platform,
     tab: null,
     now: name,
     guest: false,
     quit: h("a.button.ghost", { href: `#/game/${id}` }, "Quit"),
-    actions: [reset],
+    actions: [rewindButton(), reset, states.button],
     picture: [...(platform === "gb" && shades !== "color" ? [colours] : []), smoothToggle()],
-    notes: [NO_SAVES_YET, " Gamepads work too: A is the right button, B the one below."],
+    panels: [states.panel],
+    on: {
+      onStateSaved: () => {
+        if (!states.panel.hidden) void states.render();
+      },
+    },
+    notes: ["What the game saves is kept in your account. F5 saves a state to slot 1, F9 loads it; hold Q to go back. Gamepads work too: A is the right button, B the one below."],
   });
   const p = page.player;
   void api.game(id).then(

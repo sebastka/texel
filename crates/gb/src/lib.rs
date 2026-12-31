@@ -53,7 +53,7 @@ impl std::fmt::Display for Error {
             Self::BadBoot => f.write_str("a boot ROM is 256 bytes (Game Boy) or 2304 (Game Boy Color)"),
             Self::BadBattery => f.write_str("this save is not of this cartridge: its size differs"),
             Self::BadState(why) => write!(f, "unusable save state: {why}"),
-            Self::StateMismatch => f.write_str("this save state is of another game, or of another console"),
+            Self::StateMismatch => f.write_str("this save state is of another game, or another version of it"),
         }
     }
 }
@@ -308,6 +308,28 @@ impl System {
         self.bus.cart.set_battery(data, now)
     }
 
+    /// Whether it changed since this was last asked.
+    pub fn take_battery_written(&mut self) -> bool {
+        let written = self.battery_written();
+        self.bus.cart.written = false;
+        written
+    }
+
+    pub fn has_clock(&self) -> bool {
+        self.header.clock
+    }
+
+    /// Stops the cartridge's clock, which runs with the console's time (when
+    /// it runs faster than the world's), or lets it go on.
+    pub fn hold_clock(&mut self, held: bool) {
+        self.bus.cart.hold_clock(held);
+    }
+
+    /// Moves the cartridge's clock forward.
+    pub fn skip_clock(&mut self, seconds: u64) {
+        self.bus.cart.skip_clock(seconds);
+    }
+
     pub fn save_state(&self) -> Vec<u8> {
         let mut out = STATE_MAGIC.to_vec();
         out.extend(STATE_VERSION.to_le_bytes());
@@ -320,6 +342,7 @@ impl System {
         postcard::to_extend(&state, out).unwrap_or_default()
     }
 
+    /// One of the same game; of either console, which this one then is.
     pub fn load_state(&mut self, data: &[u8]) -> Result<(), Error> {
         let Some(rest) = data.strip_prefix(STATE_MAGIC) else {
             return Err(Error::BadState("not one of a Game Boy".to_owned()));
@@ -332,13 +355,22 @@ impl System {
             return Err(Error::BadState(format!("format {version}, not {STATE_VERSION}")));
         }
         let mut state: State = postcard::from_bytes(rest).map_err(|e| Error::BadState(e.to_string()))?;
-        if state.model != self.model || state.rom != self.rom_hash {
+        if state.rom != self.rom_hash {
             return Err(Error::StateMismatch);
         }
         if !state.bus.is_whole() || !state.bus.cart.take_rom(&self.bus.cart) {
             return Err(Error::BadState("damaged".to_owned()));
         }
-        state.bus.boot = std::mem::take(&mut self.bus.boot);
+        if state.model != self.model {
+            // Its boot ROM is not here: resets start without.
+            if state.bus.booting {
+                return Err(Error::StateMismatch);
+            }
+            self.model = state.model;
+            self.boot = None;
+        } else {
+            state.bus.boot = std::mem::take(&mut self.bus.boot);
+        }
         state.bus.apu.synth = std::mem::take(&mut self.bus.apu.synth);
         state.bus.cart.written = true;
         (self.cpu, self.bus) = (state.cpu, state.bus);
