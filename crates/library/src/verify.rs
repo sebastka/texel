@@ -22,6 +22,9 @@ pub struct FileCheck {
     /// The Redump track at the same position.
     pub redump_name: Option<String>,
     pub redump_sha1: Option<String>,
+    /// A cartridge's CRC-32: what No-Intro's list is compared by.
+    #[serde(default)]
+    pub crc: Option<String>,
     /// `None` when unknown (not hashed yet, or no Redump entry).
     pub matches: Option<bool>,
 }
@@ -35,6 +38,23 @@ pub fn file_checks(
     redump_name: Option<&str>,
     hash_of: impl Fn(&GameFile) -> Option<String>,
 ) -> Vec<FileCheck> {
+    if let Some((crc, size)) = game.rom() {
+        let known = dats.by_crc(crc, size).map(|(_, rom)| rom);
+        return game
+            .files
+            .iter()
+            .map(|f| FileCheck {
+                name: f.name.clone(),
+                size: f.size,
+                version: f.version(),
+                sha1: None,
+                redump_name: known.map(|r| r.name.clone()),
+                redump_sha1: known.map(|r| r.sha1.clone()),
+                crc: Some(format!("{crc:08x}")),
+                matches: known.is_some().then_some(true),
+            })
+            .collect();
+    }
     let bins: Vec<_> = redump_name
         .and_then(|n| dats.game(n))
         .map(|g| g.bins().collect())
@@ -56,6 +76,7 @@ pub fn file_checks(
                     _ => None,
                 },
                 sha1,
+                crc: None,
                 redump_name: expected.map(|e| e.name.clone()),
                 redump_sha1: expected.map(|e| e.sha1.clone()),
             }

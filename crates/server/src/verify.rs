@@ -38,6 +38,8 @@ pub async fn run(state: &AppState) {
         let cache = state.hashes.read().await;
         lib.games
             .iter()
+            // (Cartridges are told by their CRC-32.)
+            .filter(|g| !g.converted() && !g.console.is_cartridge())
             .flat_map(|g| g.files.iter())
             .filter(|f| cache.get(&f.rel, f.size, f.mtime).is_none())
             .cloned()

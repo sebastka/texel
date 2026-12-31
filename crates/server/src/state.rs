@@ -10,9 +10,10 @@ use anyhow::Context;
 use tokio::sync::{Mutex, RwLock};
 
 use crate::Config;
+use crate::cartridge::Titles;
 use crate::dat::{self, AllDats};
 use crate::details::Igdb;
-use crate::library::{Console, Game, Library};
+use crate::library::{Game, Library, Platform};
 pub use crate::names::{DiscGroup, DiscRef, Identity, Sbi, split_name};
 use crate::verify::HashCache;
 use texel_library::seen::Seen;
@@ -24,6 +25,8 @@ pub struct AppState {
     pub http: reqwest::Client,
     pub library: RwLock<Arc<Library>>,
     pub dats: RwLock<Arc<AllDats>>,
+    /// The library's cartridges, by title.
+    pub titles: RwLock<Arc<Titles>>,
     /// Cheat and patch codes (see `codes`).
     pub codes: RwLock<Arc<crate::codes::CodeDb>>,
     pub hashes: RwLock<HashCache>,
@@ -98,6 +101,7 @@ impl AppState {
             http,
             library: RwLock::new(Arc::new(Library::default())),
             dats: RwLock::new(Arc::new(AllDats::default())),
+            titles: RwLock::default(),
             codes: RwLock::new(Arc::default()),
             igdb,
             images: Arc::default(),
@@ -124,11 +128,10 @@ impl AppState {
         let mut roots = self.config.library_roots();
         // The open-source BIOSes the server downloads (see `openbios`).
         for root in &mut roots {
-            let sub = match root.console {
-                Console::Ps1 => "ps1",
-                Console::Ps2 => "ps2",
-            };
-            let dir = self.open_bios_dir().join(sub);
+            if root.console.console().is_none() {
+                continue;
+            }
+            let dir = self.open_bios_dir().join(root.console.key());
             // There before the first download: no "no BIOS directory".
             let _ = std::fs::create_dir_all(&dir);
             root.bios.push(dir);
@@ -141,22 +144,22 @@ impl AppState {
         let scan = move || crate::library::scan(&roots, &index_dir, &dats, &Seen::load(&seen));
         match tokio::task::spawn_blocking(scan).await {
             Ok(lib) => {
-                let count = |c| {
-                    (
-                        lib.bios.iter().filter(|b| b.console == c).count(),
-                        lib.games.iter().filter(|g| g.console == c).count(),
-                    )
-                };
-                let (ps1, ps2) = (count(Console::Ps1), count(Console::Ps2));
+                // "ps1: 40 BIOSes, 120 games; ps2: ..."
+                let found: Vec<String> = Platform::ALL
+                    .into_iter()
+                    .filter_map(|p| {
+                        let bios = lib.bios.iter().filter(|b| b.console == p).count();
+                        let games = lib.games.iter().filter(|g| g.console == p).count();
+                        (bios + games > 0).then(|| format!("{}: {bios} BIOSes, {games} games", p.key()))
+                    })
+                    .collect();
                 tracing::info!(
-                    bios = ps1.0,
-                    games = ps1.1,
-                    ps2_bios = ps2.0,
-                    ps2_games = ps2.1,
+                    found = found.join("; "),
                     ms = started.elapsed().as_millis() as u64,
                     "library scanned"
                 );
                 *self.library.write().await = Arc::new(lib);
+                self.sort_titles().await;
                 self.ready.store(true, Ordering::Relaxed);
                 self.zip_indexes.notify_one();
             }
@@ -166,7 +169,30 @@ impl AppState {
 
     /// Builds the DAT indexes from the cached files.
     pub async fn load_cached_dats(&self) {
-        *self.dats.write().await = Arc::new(dat::load(&self.catalog().dat_dir()).await);
+        let dats = dat::load(&self.catalog().dat_dir(), &self.platforms()).await;
+        *self.dats.write().await = Arc::new(dats);
+        self.sort_titles().await;
+    }
+
+    /// The consoles whose catalogues are wanted: those emulated (their
+    /// players may have discs of their own), and the library's.
+    fn platforms(&self) -> Vec<Platform> {
+        let mut out = Platform::EMULATED.to_vec();
+        for root in self.config.library_roots() {
+            if !(root.games.is_empty() && root.bios.is_empty()) && !out.contains(&root.console) {
+                out.push(root.console);
+            }
+        }
+        out
+    }
+
+    /// Groups the cartridges by title again: the library or the DATs changed.
+    async fn sort_titles(&self) {
+        let (lib, dats) = (self.library.read().await.clone(), self.dats.read().await.clone());
+        match tokio::task::spawn_blocking(move || Titles::new(&lib, &dats)).await {
+            Ok(titles) => *self.titles.write().await = Arc::new(titles),
+            Err(e) => tracing::error!(error = %e, "sorting the cartridges failed"),
+        }
     }
 
     /// What the lookups on the internet need.
@@ -180,7 +206,7 @@ impl AppState {
 
     /// Brings the DATs up to date (`dat::refresh`) and loads them again.
     pub async fn refresh_dats(&self, force: bool) -> bool {
-        let changed = dat::refresh(&self.http, &self.catalog().dat_dir(), force).await;
+        let changed = dat::refresh(&self.http, &self.catalog().dat_dir(), &self.platforms(), force).await;
         if changed {
             self.load_cached_dats().await;
         }
@@ -205,7 +231,7 @@ impl AppState {
 
     /// As `sbi`, for a disc of which only the serial is known.
     pub async fn serial_sbi(&self, serial: &str) -> Option<Arc<Vec<u8>>> {
-        names::serial_sbi(self.dats.read().await.get(Console::Ps1), serial)
+        names::serial_sbi(self.dats.read().await.get(Platform::Ps1), serial)
     }
 
     pub async fn identify(&self, game: &Game) -> Identity {
@@ -231,6 +257,8 @@ impl AppState {
     pub async fn file_checks(&self, game: &Game, redump_name: Option<&str>) -> Vec<FileCheck> {
         let all = self.dats.read().await.clone();
         let dats = all.get(game.console);
+        // A converted image is not the disc's bytes: nothing to compare.
+        let redump_name = redump_name.filter(|_| !game.converted());
         let hashes = self.hashes.read().await;
         file_checks(dats, game, redump_name, |f| {
             hashes.get(&f.rel, f.size, f.mtime).map(str::to_owned)
@@ -239,7 +267,7 @@ impl AppState {
 
     /// The description of a known-good BIOS dump and who vouches for it,
     /// and whether the Redump BIOS DAT is loaded at all.
-    pub async fn bios_model(&self, console: Console, sha1: &str) -> (Option<(String, &'static str)>, bool) {
+    pub async fn bios_model(&self, console: Platform, sha1: &str) -> (Option<(String, &'static str)>, bool) {
         names::bios_model(self.dats.read().await.get(console), sha1)
     }
 }

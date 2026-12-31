@@ -13,7 +13,8 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use texel_ps1::cheats::file::{self, FileCode};
 
-use crate::scan::{Console, Game};
+use crate::platform::Platform;
+use crate::scan::Game;
 use crate::{Catalog, write_atomic};
 
 const URL: &str = "https://codeload.github.com/duckstation/chtdb/zip/refs/heads/master";
@@ -170,7 +171,7 @@ pub async fn refresh(catalog: &Catalog) -> bool {
 /// A game's codes: its serial's files, and of those for a build, the one
 /// whose hash is the disc's.
 pub async fn for_game(db: &CodeDb, game: &Game) -> GameCodes {
-    let Some(serial) = game.serial.as_deref().filter(|_| game.console == Console::Ps1) else {
+    let Some(serial) = game.serial.as_deref().filter(|_| game.console == Platform::Ps1) else {
         return GameCodes::default();
     };
     let g = game.clone();

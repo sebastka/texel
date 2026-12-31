@@ -13,13 +13,15 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use serde::Serialize;
 use tower::ServiceExt;
+use tower_http::compression::CompressionLayer;
 use tower_http::services::{ServeDir, ServeFile};
 use tower_http::set_header::SetResponseHeaderLayer;
 
 use crate::artwork::{self, ImageKind};
 use crate::auth::{self, Admin, CurrentUser, Viewer};
+use crate::cartridge::Kind;
 use crate::details;
-use crate::library::{Console, Game};
+use crate::library::{Console, Game, Platform};
 use crate::limits::Client;
 use std::collections::HashMap;
 use texel_library::preview;
@@ -112,7 +114,12 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/catalog/{console}/{serial}/details", get(catalog_details))
         .route("/firmware", get(list_firmware))
         .route("/bios/{id}/data", get(bios_data))
-        .route("/games", get(list_games))
+        .route("/games", get(list_games).layer(CompressionLayer::new()))
+        .route("/cartridges", get(cartridge_counts))
+        .route(
+            "/cartridges/{console}",
+            get(list_cartridges).layer(CompressionLayer::new()),
+        )
         .route("/games/{id}", get(game_detail))
         .route("/games/{id}/files/{index}", get(game_file))
         .route("/games/{id}/files/{index}/blocks/{block}", get(game_block))
@@ -255,7 +262,7 @@ async fn readyz(State(state): AppStateRef) -> Response {
 #[serde(rename_all = "camelCase")]
 struct BiosJson {
     id: String,
-    console: crate::library::Console,
+    console: Platform,
     file: String,
     sha1: String,
     version: Option<String>,
@@ -279,9 +286,9 @@ fn open_source(b: &crate::library::Bios) -> bool {
     b.open_source()
 }
 
-async fn list_bios(State(state): AppStateRef, _: CurrentUser) -> Json<Vec<BiosJson>> {
+async fn list_bios(State(state): AppStateRef, _: CurrentUser, Query(q): Query<ListQuery>) -> Json<Vec<BiosJson>> {
     let lib = state.library.read().await.clone();
-    Json(bios_json(&state, lib.bios.iter()).await)
+    Json(bios_json(&state, lib.bios.iter().filter(|b| q.lists(b.console))).await)
 }
 
 /// A visitor past their address's requests per minute (see `limits`):
@@ -369,7 +376,7 @@ async fn catalog_name(
         return Err(StatusCode::NOT_FOUND.into_response());
     }
     let dats = state.dats.read().await.clone();
-    match dats.get(console).identify(Some(serial), &[]) {
+    match dats.get(console).identify(Some(serial), &[], "") {
         Some(name) => Ok((console, name)),
         None => Err(StatusCode::NOT_FOUND.into_response()),
     }
@@ -513,7 +520,7 @@ async fn list_firmware(State(state): AppStateRef, _: CurrentUser) -> Json<Vec<Fi
     let lib = state.library.read().await.clone();
     let mut out = Vec::with_capacity(lib.firmware.len());
     for f in &lib.firmware {
-        let (model, dat_loaded) = state.bios_model(Console::Ps2, &f.sha1).await;
+        let (model, dat_loaded) = state.bios_model(Platform::Ps2, &f.sha1).await;
         out.push(FirmwareJson {
             id: f.id.clone(),
             kind: f.kind.as_str(),
@@ -584,7 +591,7 @@ async fn bios_data(
 #[serde(rename_all = "camelCase")]
 struct GameJson {
     id: String,
-    console: crate::library::Console,
+    console: Platform,
     path: String,
     serial: Option<String>,
     #[serde(flatten)]
@@ -598,6 +605,8 @@ struct GameJson {
     missing_discs: Vec<u32>,
     /// Listed apart.
     net_yaroze: bool,
+    /// Its image keeps the disc's content, not its bytes: not verified.
+    converted: bool,
 }
 
 async fn game_json(state: &AppState, g: &Game, groups: &HashMap<String, DiscGroup>) -> GameJson {
@@ -611,6 +620,7 @@ async fn game_json(state: &AppState, g: &Game, groups: &HashMap<String, DiscGrou
         discs: groups.get(&g.id).map(|gr| gr.discs.clone()).unwrap_or_default(),
         missing_discs: groups.get(&g.id).map(|gr| gr.missing.clone()).unwrap_or_default(),
         net_yaroze: g.net_yaroze,
+        converted: g.converted(),
     }
 }
 
@@ -624,11 +634,31 @@ struct GameListJson {
     size: u64,
 }
 
-async fn list_games(State(state): AppStateRef, _: CurrentUser) -> Json<Vec<GameListJson>> {
+/// Which consoles' BIOSes and games to list: those Texel emulates, or
+/// (`?all=true`) every one the library has (cartridge games excepted:
+/// `list_cartridges`). Desktop applications from before
+/// the others would fail to read a list with a console they do not know.
+#[derive(serde::Deserialize)]
+struct ListQuery {
+    #[serde(default)]
+    all: bool,
+}
+
+impl ListQuery {
+    fn lists(&self, platform: Platform) -> bool {
+        self.all || platform.console().is_some()
+    }
+}
+
+async fn list_games(State(state): AppStateRef, _: CurrentUser, Query(q): Query<ListQuery>) -> Json<Vec<GameListJson>> {
     let lib = state.library.read().await.clone();
     let groups = state.disc_groups().await;
     let mut out = Vec::with_capacity(lib.games.len());
-    for g in &lib.games {
+    for g in lib
+        .games
+        .iter()
+        .filter(|g| q.lists(g.console) && !g.console.is_cartridge())
+    {
         let game = game_json(&state, g, &groups).await;
         let details = if g.looked_up(game.identity.name.as_deref()) {
             details::cached(&state.catalog(), g.console, &game.identity.title, g.overrides.as_ref()).await
@@ -643,6 +673,107 @@ async fn list_games(State(state): AppStateRef, _: CurrentUser) -> Json<Vec<GameL
     }
     out.sort_by_key(|a| a.game.identity.title.to_lowercase());
     Json(out)
+}
+
+/// A console's cartridges: how many titles of each kind.
+#[derive(Serialize)]
+struct CartridgeCounts {
+    console: Platform,
+    /// Changes with the list: a page keeps the one it has until then.
+    version: String,
+    release: usize,
+    prototype: usize,
+    homebrew: usize,
+}
+
+async fn cartridge_counts(State(state): AppStateRef, _: CurrentUser) -> Json<Vec<CartridgeCounts>> {
+    let titles = state.titles.read().await.clone();
+    let counts = Platform::ALL.into_iter().filter(|p| p.is_cartridge()).map(|console| {
+        let count = |kind| titles.of(console).iter().filter(|t| t.kind == kind).count();
+        CartridgeCounts {
+            console,
+            version: titles.version.clone(),
+            release: count(Kind::Release),
+            prototype: count(Kind::Prototype),
+            homebrew: count(Kind::Homebrew),
+        }
+    });
+    Json(counts.collect())
+}
+
+/// A title, as the version shown for all of them.
+#[derive(Serialize)]
+struct TitleJson {
+    #[serde(flatten)]
+    game: GameListJson,
+    kind: Kind,
+    /// How many versions of it there are.
+    versions: usize,
+    /// All of theirs.
+    regions: Vec<String>,
+}
+
+async fn list_cartridges(
+    State(state): AppStateRef,
+    _: CurrentUser,
+    Path(console): Path<Platform>,
+) -> Json<Vec<TitleJson>> {
+    let lib = state.library.read().await.clone();
+    let titles = state.titles.read().await.clone();
+    let of: HashMap<&str, &Game> = lib
+        .games
+        .iter()
+        .filter(|g| g.console == console)
+        .map(|g| (g.id.as_str(), g))
+        .collect();
+    let mut out = Vec::new();
+    for t in titles.of(console) {
+        let Some(g) = t.versions.first().and_then(|id| of.get(id.as_str())) else {
+            continue;
+        };
+        out.push(TitleJson {
+            game: GameListJson {
+                game: game_json(&state, g, &HashMap::new()).await,
+                details: t.details.clone(),
+                size: g.files.iter().map(|f| f.size).sum(),
+            },
+            kind: t.kind,
+            versions: t.versions.len(),
+            regions: t.regions.clone(),
+        });
+    }
+    Json(out)
+}
+
+/// A version of a cartridge game.
+#[derive(Serialize)]
+struct VersionJson {
+    id: String,
+    tags: Vec<String>,
+    verified: Option<bool>,
+}
+
+/// Every version of a cartridge's title, itself included, and what is known
+/// of the title.
+async fn versions_of(
+    state: &AppState,
+    lib: &crate::library::Library,
+    g: &Game,
+) -> (Vec<VersionJson>, Option<details::Details>, Option<Kind>) {
+    let titles = state.titles.read().await.clone();
+    let Some(title) = titles.of(g.console).iter().find(|t| t.versions.contains(&g.id)) else {
+        return (Vec::new(), None, None);
+    };
+    let mut out = Vec::with_capacity(title.versions.len());
+    for v in title.versions.iter().filter_map(|id| lib.game(id)) {
+        let identity = state.identify(v).await;
+        out.push(VersionJson {
+            id: v.id.clone(),
+            tags: identity.tags,
+            verified: identity.verified,
+        });
+    }
+    (out, title.details.clone(), Some(title.kind))
 }
 
 #[derive(Serialize)]
@@ -668,7 +799,14 @@ struct GameDetailJson {
     links: std::collections::BTreeMap<String, String>,
     /// Why the game's YAML file was not used, when it is wrong.
     overrides_error: Option<String>,
+    /// A cartridge's versions, itself included; none for discs.
+    versions: Vec<VersionJson>,
+    /// Its details are still being looked up: worth asking again.
+    details_pending: bool,
 }
+
+/// How long a cartridge's page waits for its details.
+const DETAILS_WAIT: std::time::Duration = std::time::Duration::from_millis(1500);
 
 async fn game_detail(State(state): AppStateRef, viewer: Viewer, Path(id): Path<String>) -> Response {
     if !viewer.may_read(&state, Some(&id), None) {
@@ -679,7 +817,31 @@ async fn game_detail(State(state): AppStateRef, viewer: Viewer, Path(id): Path<S
         return not_found("game");
     };
     let game = game_json(&state, g, &state.disc_groups().await).await;
-    let details = if g.looked_up(game.identity.name.as_deref()) {
+    let (versions, facts, kind) = if g.console.is_cartridge() {
+        versions_of(&state, &lib, g).await
+    } else {
+        (Vec::new(), None, None)
+    };
+    let mut details_pending = false;
+    // (A homebrew game's title finds others'.)
+    let details = if !g.looked_up(game.identity.name.as_deref()) || kind == Some(Kind::Homebrew) {
+        None
+    } else if g.console.is_cartridge() {
+        // Nobody looked it up beforehand, as discs are, and Wikipedia may
+        // take its time or refuse: the page does not wait for it long.
+        let (catalog, state, g, identity) = (state.catalog(), state.clone(), g.clone(), game.identity.clone());
+        let lookup = tokio::spawn(async move {
+            let (igdb, overrides) = (state.igdb.as_ref(), g.overrides.as_ref());
+            details::details(&catalog, igdb, g.console, &identity.title, &identity.tags, overrides).await
+        });
+        match tokio::time::timeout(DETAILS_WAIT, lookup).await {
+            Ok(found) => found.ok().flatten(),
+            Err(_) => {
+                details_pending = true;
+                None
+            }
+        }
+    } else {
         details::details(
             &state.catalog(),
             state.igdb.as_ref(),
@@ -689,8 +851,10 @@ async fn game_detail(State(state): AppStateRef, viewer: Viewer, Path(id): Path<S
             g.overrides.as_ref(),
         )
         .await
-    } else {
-        None
+    };
+    let details = match (details, facts) {
+        (Some(found), Some(facts)) => Some(found.or(facts)),
+        (found, facts) => found.or(facts),
     };
     let files = state.file_checks(g, game.identity.name.as_deref()).await;
     let redump_tracks = match &game.identity.name {
@@ -735,6 +899,8 @@ async fn game_detail(State(state): AppStateRef, viewer: Viewer, Path(id): Path<S
         sbi: state.sbi(g).await.is_some(),
         links: g.overrides.as_ref().map(|o| o.links.clone()).unwrap_or_default(),
         overrides_error: g.overrides_error.clone(),
+        versions,
+        details_pending,
     })
     .into_response()
 }
@@ -983,7 +1149,14 @@ async fn game_image(
     // identification.
     let pinned = g.overrides.as_ref().and_then(|o| o.thumbnails_name());
     let catalog = state.catalog();
-    let found = match state.identify(g).await.name.or_else(|| pinned.clone()) {
+    // A cartridge's: under the name libretro gives it, which leaves some
+    // tags of No-Intro's out.
+    let name = if g.console.is_cartridge() {
+        state.dats.read().await.get(g.console).artwork_name(g)
+    } else {
+        state.identify(g).await.name
+    };
+    let found = match name.or_else(|| pinned.clone()) {
         Some(name) => {
             let dats = state.dats.read().await.clone();
             artwork::image(&catalog, &dats, g.console, &name, pinned.as_deref(), kind).await
@@ -1789,7 +1962,7 @@ async fn put_game_cards(
     let mut console = console;
     for card in req.cards.iter().flatten() {
         match state.db.card_console(user.id, *card).await {
-            Ok(Some(c)) if console.is_none_or(|k| console_of(&c) == k) => console = Some(console_of(&c)),
+            Ok(Some(c)) if console.is_none_or(|k| k == console_of(&c)) => console = Some(console_of(&c).into()),
             Ok(Some(_)) => return (StatusCode::BAD_REQUEST, "a card of another console").into_response(),
             Ok(None) => return not_found("memory card"),
             Err(e) => return db_error("reading a memory card", &e),

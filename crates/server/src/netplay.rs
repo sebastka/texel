@@ -1351,7 +1351,7 @@ mod tests {
     fn bios(id: &str, console: Console, variant: Option<&'static str>) -> crate::library::Bios {
         crate::library::Bios {
             id: id.to_owned(),
-            console,
+            console: console.into(),
             path: std::path::PathBuf::new(),
             entry: None,
             file: String::new(),

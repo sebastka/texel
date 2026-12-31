@@ -43,7 +43,7 @@ sha2 = "0.11.3"
 sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "mysql", "migrate", "macros", "tls-rustls-aws-lc-rs-native-roots"] }
 tokio = { version = "1.55.1", features = ["rt-multi-thread", "macros", "net", "time", "signal", "sync", "fs", "io-util"] }
 tower = { version = "0.5.3", default-features = false, features = ["util"] }
-tower-http = { version = "0.7.1", default-features = false, features = ["fs", "set-header", "trace", "limit"] }
+tower-http = { version = "0.7.1", default-features = false, features = ["fs", "set-header", "trace", "limit", "compression-gzip"] }
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", default-features = false, features = ["std", "fmt", "ansi", "env-filter", "json"] }
 # Netplay inputs as datagrams (WebTransport over HTTP/3, see webtransport.rs).

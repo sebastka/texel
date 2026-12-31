@@ -5,15 +5,19 @@
 //! against Redump's (`verify`).
 
 pub mod artwork;
+pub mod cartridge;
 pub mod codes;
 pub mod dat;
 pub mod details;
+mod headers;
 pub mod images;
 mod infobox;
+mod known_bios;
 pub mod names;
 pub mod openbios;
 pub mod overrides;
 pub mod pagecache;
+pub mod platform;
 pub mod preview;
 pub mod scan;
 pub mod seen;

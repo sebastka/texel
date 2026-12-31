@@ -304,9 +304,9 @@ impl Known {
                     .and_then(|d| d.discs.first())
                     .is_none_or(|first| first.id == g.id)
             })
-            .map(|g| known.entry(g))
+            .filter_map(|g| known.entry(g))
             .collect();
-        known.bioses = known.library.bios.iter().map(|b| known.bios_entry(b)).collect();
+        known.bioses = known.library.bios.iter().filter_map(|b| known.bios_entry(b)).collect();
         known.firmware = known.library.firmware.iter().map(|f| known.firmware_entry(f)).collect();
         known.add_remote(&remote);
         known.entries.sort_by_cached_key(|e| e.sort.to_lowercase());
@@ -413,7 +413,10 @@ impl Known {
         })
     }
 
-    fn entry(&self, g: &Game) -> Entry {
+    /// (None: of a console without an emulator, which its folders cannot
+    /// be of.)
+    fn entry(&self, g: &Game) -> Option<Entry> {
+        let console = g.console.console()?;
         let identity = self.identities.get(&g.id);
         let title = identity.map_or_else(|| g.fallback_title(), |i| i.title.clone());
         let tags = identity.map(|i| i.tags.clone()).unwrap_or_default();
@@ -422,10 +425,10 @@ impl Known {
             || vec![g.id.clone()],
             |d| d.discs.iter().map(|d| d.id.clone()).collect(),
         );
-        Entry {
+        Some(Entry {
             id: g.id.clone(),
             key: g.serial.clone().unwrap_or_else(|| g.id.clone()),
-            console: g.console,
+            console,
             title: shown_title(&title),
             sort: title,
             told: words::tags(&tags),
@@ -447,7 +450,7 @@ impl Known {
             server: None,
             net_yaroze: g.net_yaroze,
             author: identity.and_then(|i| i.author.clone()),
-        }
+        })
     }
 
     /// Adds what the server has: a game on both is played from here.
@@ -521,7 +524,7 @@ impl Known {
         let g = self.library.game(disc)?;
         let there = self.remote.games.iter();
         there
-            .filter(|r| r.console == g.console && r.error.is_none())
+            .filter(|r| g.console == r.console && r.error.is_none())
             .find(|r| r.serial.is_some() && r.serial == g.serial)
             .map(|r| r.id.clone())
     }
@@ -543,11 +546,12 @@ impl Known {
         self.entries.iter().find(|e| e.id == id)
     }
 
-    fn bios_entry(&self, b: &Bios) -> BiosEntry {
+    fn bios_entry(&self, b: &Bios) -> Option<BiosEntry> {
+        let console = b.console.console()?;
         let (model, loaded) = names::bios_model(self.dats.get(b.console), &b.sha1);
         let mut e = remote_bios(&RemoteBios {
             id: b.id.clone(),
-            console: b.console,
+            console,
             version: b.version.clone(),
             date: b.date.clone(),
             region: b.region.to_string(),
@@ -562,7 +566,7 @@ impl Known {
         });
         e.file = b.path.display().to_string();
         e.here = true;
-        e
+        Some(e)
     }
 
     /// The BIOS for a game: the one chosen, else the best of its region: a
@@ -687,7 +691,7 @@ impl App {
         self.runtime.spawn(async move {
             app.scanning(true, (0, 0));
             let catalog = app.catalog();
-            let dats = Arc::new(dat::load(&catalog.dat_dir()).await);
+            let dats = Arc::new(dat::load(&catalog.dat_dir(), &texel_library::platform::Platform::EMULATED).await);
             // What is here at once (what was downloaded of the server's
             // too), then with the server's.
             let mut remote = Arc::new(app.kept_remote().unwrap_or_default());
@@ -700,11 +704,18 @@ impl App {
                 app.resume_downloads();
             }
             if catalog.online {
-                let mut changed = dat::refresh(&catalog.http, &catalog.dat_dir(), false).await;
+                let mut changed = dat::refresh(
+                    &catalog.http,
+                    &catalog.dat_dir(),
+                    &texel_library::platform::Platform::EMULATED,
+                    false,
+                )
+                .await;
                 changed |= codes::refresh(&catalog).await;
                 changed |= openbios::refresh(&catalog.http, &catalog.cache.join("openbios")).await;
                 if changed {
-                    let dats = Arc::new(dat::load(&catalog.dat_dir()).await);
+                    let dats =
+                        Arc::new(dat::load(&catalog.dat_dir(), &texel_library::platform::Platform::EMULATED).await);
                     app.scan_with(dats, remote).await;
                     app.fetch_details();
                 }
@@ -733,7 +744,7 @@ impl App {
                     bios.push(own);
                 }
                 Root {
-                    console,
+                    console: console.into(),
                     bios,
                     games: settings.games.clone(),
                 }

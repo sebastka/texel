@@ -2,8 +2,14 @@
 
 import type { Theme } from "./theme";
 
-/** The console a game or a BIOS belongs to. */
+/** A console Texel emulates. */
 export type Console = "ps1" | "ps2";
+/** The console a game or a BIOS belongs to: emulated, or listed only. */
+export type Platform = Console | "psp" | "gamecube" | "saturn" | "dreamcast" | Cartridges;
+/** A console of cartridges: they are listed by title, apart from the discs. */
+export type Cartridges = "nes" | "snes" | "n64" | "sg1000" | "mastersystem" | "megadrive";
+/** What was sold; prototypes and demos; homebrew and pirated games. */
+export type CartridgeKind = "release" | "prototype" | "homebrew";
 
 /** PS2 firmware other than BIOSes: listed, never booted. */
 export interface Firmware {
@@ -22,19 +28,21 @@ export interface Firmware {
 
 export interface Bios {
   id: string;
-  console: Console;
+  console: Platform;
   file: string;
   sha1: string;
   version: string | null;
   date: string | null;
-  /** "any": region-free (the PSP's PS1 emulator). The last two are PS2 only. */
-  region: "NTSC-U" | "PAL" | "NTSC-J" | "any" | "unknown" | "NTSC-Asia" | "NTSC-China";
+  /** "any": region-free (the PSP's PS1 emulator). The next two are PS2 only.
+   * "NTSC": the GameCube's American and Japanese one; "Overseas": the
+   * Saturn's American and European one. */
+  region: "NTSC-U" | "PAL" | "NTSC-J" | "any" | "unknown" | "NTSC-Asia" | "NTSC-China" | "NTSC" | "Overseas";
   /** Redump's description, when the image is a known-good dump. */
   model: string | null;
   /** A known-good dump; null until Redump's DAT is downloaded. */
   verified: boolean | null;
-  /** Who lists it as good: Redump, or libretro for BIOSes Redump does not cover. */
-  verifiedBy: "Redump" | "libretro" | null;
+  /** Who lists it as good: Redump, or libretro or MAME for BIOSes Redump does not cover. */
+  verifiedBy: "Redump" | "libretro" | "MAME" | "No-Intro" | null;
   /** What a non-console BIOS comes from, e.g. "PSP firmware 6.60", "OpenBIOS", "OpenPS2BIOS". */
   variant: string | null;
   /** For OpenBIOS (OpenPS2BIOS): the PCSX-Redux (OpenPS2BIOS) commit it was built from, when known. */
@@ -43,7 +51,7 @@ export interface Bios {
 
 export interface Game {
   id: string;
-  console: Console;
+  console: Platform;
   path: string;
   serial: string | null;
   name: string | null;
@@ -63,6 +71,8 @@ export interface Game {
   netYaroze: boolean;
   /** Who made a Net Yaroze game, when its file's name says. */
   author: string | null;
+  /** Its image keeps the disc's content, not its bytes (RVZ): not verified. */
+  converted: boolean;
 }
 
 export interface Details {
@@ -87,6 +97,20 @@ export interface GameListItem extends Game {
   size: number;
 }
 
+/** A cartridge game's title, as the version shown for all of them. */
+export interface CartridgeTitle extends GameListItem {
+  kind: CartridgeKind;
+  /** How many versions the library has, and all of their regions. */
+  versions: number;
+  regions: string[];
+}
+
+export interface CartridgeCounts extends Record<CartridgeKind, number> {
+  console: Cartridges;
+  /** Another one when the list changed. */
+  version: string;
+}
+
 export interface FileCheck {
   name: string;
   size: number;
@@ -95,6 +119,8 @@ export interface FileCheck {
   sha1: string | null;
   redumpName: string | null;
   redumpSha1: string | null;
+  /** A cartridge's CRC-32. */
+  crc: string | null;
   matches: boolean | null;
 }
 
@@ -114,6 +140,10 @@ export interface GameDetail extends Game {
   links: Record<string, string>;
   /** Why the game's YAML file was not used, when it is wrong. */
   overridesError: string | null;
+  /** A cartridge's versions, itself included; none for discs. */
+  versions: { id: string; tags: string[]; verified: boolean | null }[];
+  /** Its details are still being looked up. */
+  detailsPending: boolean;
 }
 
 /** A request the server refused: its status, and its message. */
@@ -468,9 +498,12 @@ export const api = {
   setGameCards: (game: string, cards: [number | null, number | null]) =>
     send("PUT", `/api/games/${encodeURIComponent(game)}/cards`, { cards }),
   states: (id: string) => json<SaveState[]>(`/api/games/${encodeURIComponent(id)}/states`),
-  bios: () => json<Bios[]>("/api/bios"),
+  /** (`all`: of the consoles only listed too.) */
+  bios: () => json<Bios[]>("/api/bios?all=true"),
   firmware: () => json<Firmware[]>("/api/firmware"),
-  games: () => json<GameListItem[]>("/api/games"),
+  games: () => json<GameListItem[]>("/api/games?all=true"),
+  cartridgeCounts: () => json<CartridgeCounts[]>("/api/cartridges"),
+  cartridges: (console: Cartridges) => json<CartridgeTitle[]>(`/api/cartridges/${console}`),
   game: (id: string) => json<GameDetail>(`/api/games/${encodeURIComponent(id)}`),
   /** A PlayStation game's cheat and patch codes (DuckStation's database). */
   codes: (id: string) => json<GameCodes>(`/api/games/${encodeURIComponent(id)}/codes`),

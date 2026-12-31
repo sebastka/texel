@@ -2,7 +2,8 @@
 // and what verification means.
 
 import biosNotes from "../../crates/library/src/bios-notes.json";
-import { gameRegion, type Bios, type Console, type Game, type GameDetail } from "./api";
+import { isCartridges } from "./platforms";
+import { gameRegion, type Bios, type Game, type GameDetail } from "./api";
 
 const LANGUAGES: Record<string, string> = {
   En: "English",
@@ -26,6 +27,7 @@ const LANGUAGES: Record<string, string> = {
   Cs: "Czech",
   Hu: "Hungarian",
   Tr: "Turkish",
+  "Pt-BR": "Portuguese (Brazil)",
 };
 
 const REGION_NAMES: Record<Bios["region"], string> = {
@@ -36,12 +38,9 @@ const REGION_NAMES: Record<Bios["region"], string> = {
   unknown: "unknown region",
   "NTSC-Asia": "Asia (NTSC)",
   "NTSC-China": "China (NTSC)",
+  NTSC: "North America and Japan (NTSC)",
+  Overseas: "North America and Europe",
 };
-
-export const CONSOLES: { id: Console; name: string }[] = [
-  { id: "ps1", name: "PlayStation" },
-  { id: "ps2", name: "PlayStation 2" },
-];
 
 /** Notes on Redump tags other than regions and languages. */
 const TAG_NOTES: Record<string, string> = {
@@ -49,6 +48,12 @@ const TAG_NOTES: Record<string, string> = {
   Demo: "A demo disc.",
   Beta: "A pre-release version.",
   Proto: "A prototype.",
+  Unl: "Unlicensed: made without the console maker's approval. Many were sold all the same.",
+  Aftermarket: "Made after the console's time.",
+  Pirate: "A pirated cartridge.",
+  "Bad dump": "Known to be damaged or incomplete.",
+  Alt: "Another version, not told apart otherwise.",
+  NP: "Nintendo Power: sold in Japan as a download to a rewritable cartridge.",
 };
 
 /** A title as shown: Redump's "Sims, The - Bustin' Out" reads "The Sims -
@@ -70,7 +75,7 @@ export function parseTags(tags: string[]): Tags {
     const parts = tag.split(",").map((p) => p.trim());
     if (parts.every((p) => p in LANGUAGES)) {
       out.languages.push(...parts.map((p) => LANGUAGES[p] ?? p));
-    } else if (/^(Europe|USA|Japan|Asia|Korea|World|Australia|Canada|Brazil|Germany|France|Spain|Italy|UK|Netherlands|Sweden|Scandinavia|Russia|China|Taiwan)(, .+)*$/.test(tag)) {
+    } else if (/^(Europe|USA|Japan|Asia|Korea|World|Australia|Canada|Brazil|Germany|France|Spain|Italy|UK|Netherlands|Sweden|Scandinavia|Russia|China|Taiwan|New Zealand|Hong Kong|Argentina|Unknown)(, .+)*$/.test(tag)) {
       out.regions.push(...parts);
     } else {
       out.other.push({ tag, note: TAG_NOTES[tag] ?? null });
@@ -122,10 +127,11 @@ export function firstSentence(text: string | null | undefined): string {
 
 // --- Verification ------------------------------------------------------------
 
-export type VerifyState = "verified" | "mismatch" | "pending" | "unidentified" | "unreadable";
+export type VerifyState = "verified" | "mismatch" | "pending" | "unidentified" | "unreadable" | "converted";
 
 export function verifyState(g: Game): VerifyState {
   if (g.error) return "unreadable";
+  if (g.converted) return "converted";
   if (g.verified === true) return "verified";
   if (g.verified === false) return g.name ? "mismatch" : "unidentified";
   return "pending";
@@ -137,13 +143,35 @@ export const VERIFY_LABELS: Record<VerifyState, string> = {
   pending: "Checking…",
   unidentified: "Unknown to Redump",
   unreadable: "Unreadable",
+  converted: "Converted",
 };
+
+/** The same, for a cartridge. */
+export const verifyLabel = (g: Game): string =>
+  verifyState(g) === "unidentified" && isCartridges(g.console) ? "Not in No-Intro" : VERIFY_LABELS[verifyState(g)];
+
+export const NO_INTRO_EXPLAINED =
+  "No-Intro is a preservation project that catalogues cartridges, with the size and checksums of a clean dump of each. " +
+  "Texel uses the copy of its list that libretro publishes.";
 
 export const REDUMP_EXPLAINED =
   "Redump is a preservation project that catalogues retail discs: every disc is dumped by several people with " +
   "different drives, and listed only once the dumps match, with the size and checksums of each track.";
 
 export function verifyExplanation(g: GameDetail): string {
+  if (isCartridges(g.console)) {
+    if (g.verified) {
+      return (
+        `This ROM has the size and the CRC-32 checksum of "${g.name}" in No-Intro's list: a complete, unmodified dump of the cartridge. ` +
+        "In a zip, the checksum is the one the zip records."
+      );
+    }
+    if (g.verified === null) return "No-Intro's list is not downloaded yet.";
+    return (
+      "The list has no ROM with this checksum. That is usual for prototypes, homebrew and late additions, which libretro's copy " +
+      "often leaves out; for an ordinary release, the ROM may be modified or damaged."
+    );
+  }
   const tracks = g.files.length;
   const t = tracks === 1 ? "its track" : `all ${tracks} tracks`;
   switch (verifyState(g)) {
@@ -168,6 +196,11 @@ export function verifyExplanation(g: GameDetail): string {
       );
     case "pending":
       return "The server is computing the checksums of every track in the background; reload the page in a while.";
+    case "converted":
+      return (
+        `The disc was identified as ${g.name ? `"${g.name}"` : "none Redump lists"}. Its image was converted to a smaller format (RVZ), which ` +
+        "leaves out the disc's filler: it cannot be compared with Redump's checksums, which are of the whole disc."
+      );
     case "unreadable":
       return `The server could not read the disc: ${g.error ?? "unknown error"}.`;
   }
@@ -296,6 +329,20 @@ export function ps2BiosDescription(b: Bios): string {
   return parts.join(" ");
 }
 
+/** The same, for the consoles listed only. */
+export function listedBiosDescription(b: Bios): string {
+  const of: Partial<Record<Bios["region"], string>> = {
+    NTSC: "From North American and Japanese consoles.",
+    PAL: "From European and Australian consoles.",
+    "NTSC-J": "From Japanese consoles.",
+    Overseas: "From North American and European consoles.",
+    any: "From consoles of every region.",
+  };
+  const parts = [of[b.region] ?? ""];
+  if (b.verified === false) parts.push("Not a known-good dump: it may be patched or damaged, or another file of that size.");
+  return parts.filter(Boolean).join(" ");
+}
+
 export type Relevance = { level: "best" | "match" | "any" | "mismatch"; text: string };
 
 export function biosRelevance(b: Bios, game: Game, preferred: Map<Bios["region"], Bios>): Relevance {
@@ -325,5 +372,6 @@ export function biosRelevance(b: Bios, game: Game, preferred: Map<Bios["region"]
 
 export function biosGames(b: Bios, games: Game[]): number {
   const own = games.filter((g) => g.console === b.console);
-  return b.region === "any" ? own.length : own.filter((g) => gameRegion(g) === b.region).length;
+  const boots: Bios["region"][] = b.region === "NTSC" ? ["NTSC-U", "NTSC-J"] : b.region === "Overseas" ? ["NTSC-U", "PAL"] : [b.region];
+  return b.region === "any" ? own.length : own.filter((g) => boots.includes(gameRegion(g) ?? "unknown")).length;
 }

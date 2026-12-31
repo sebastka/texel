@@ -7,7 +7,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use texel_library::scan::{Console, Root, scan};
+use texel_library::scan::{Platform, Root, scan};
 use texel_library::{dat::AllDats, preview, seen::Seen};
 
 fn main() -> anyhow::Result<()> {
@@ -18,7 +18,7 @@ fn main() -> anyhow::Result<()> {
     let at_once = args.get(3).and_then(|n| n.to_str()?.parse().ok()).unwrap_or(1);
     let bios = std::fs::read(bios)?;
     let root = Root {
-        console: Console::Ps1,
+        console: Platform::Ps1,
         bios: vec![],
         games: vec![games.clone()],
     };

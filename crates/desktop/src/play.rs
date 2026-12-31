@@ -547,7 +547,7 @@ impl App {
             bios: own_hash.map_or_else(|| bios.to_owned(), |h| format!("local:{h}")),
             codes: None,
             local: Some(Identity {
-                console: game.console,
+                console: game.console.console().context("no emulator for this console")?,
                 title: Some(title.to_owned()),
                 serial: game.serial.clone(),
                 size: game.files.iter().map(|f| f.size).sum(),

@@ -10,7 +10,7 @@ use tokio::sync::Mutex;
 
 use crate::artwork::{encode_path_segment, fresh};
 use crate::overrides::Overrides;
-use crate::scan::Console;
+use crate::platform::Platform;
 use crate::{Catalog, cache_key, write_atomic};
 
 const DETAILS_TTL: Duration = Duration::from_secs(30 * 86_400);
@@ -19,7 +19,7 @@ const DETAILS_TTL: Duration = Duration::from_secs(30 * 86_400);
 const NOTHING_TTL: Duration = Duration::from_secs(86_400);
 /// How the metadata sources name a console.
 #[derive(Clone, Copy)]
-pub struct Platform {
+struct Names {
     /// Its Wikidata item: games list it as a platform (P400).
     wikidata: &'static str,
     /// Its IGDB platform ID.
@@ -28,17 +28,67 @@ pub struct Platform {
     name: &'static str,
 }
 
-pub fn platform(console: Console) -> Platform {
+fn names_of(console: Platform) -> Names {
     match console {
-        Console::Ps1 => Platform {
+        Platform::Ps1 => Names {
             wikidata: "Q10677",
             igdb: 7,
             name: "PlayStation",
         },
-        Console::Ps2 => Platform {
+        Platform::Ps2 => Names {
             wikidata: "Q10680",
             igdb: 8,
             name: "PlayStation 2",
+        },
+        Platform::Psp => Names {
+            wikidata: "Q170325",
+            igdb: 38,
+            name: "PlayStation Portable",
+        },
+        Platform::Nes => Names {
+            wikidata: "Q172742",
+            igdb: 18,
+            name: "Nintendo Entertainment System",
+        },
+        Platform::Snes => Names {
+            wikidata: "Q183259",
+            igdb: 19,
+            name: "Super Nintendo Entertainment System",
+        },
+        Platform::N64 => Names {
+            wikidata: "Q184839",
+            igdb: 4,
+            name: "Nintendo 64",
+        },
+        Platform::Sg1000 => Names {
+            wikidata: "Q1136956",
+            igdb: 84,
+            name: "SG-1000",
+        },
+        Platform::MasterSystem => Names {
+            wikidata: "Q209868",
+            igdb: 64,
+            name: "Master System",
+        },
+        Platform::MegaDrive => Names {
+            wikidata: "Q10676",
+            igdb: 29,
+            name: "Sega Genesis",
+        },
+        Platform::GameCube => Names {
+            wikidata: "Q182172",
+            igdb: 21,
+            name: "GameCube",
+        },
+        Platform::Saturn => Names {
+            wikidata: "Q200912",
+            igdb: 32,
+            name: "Saturn",
+        },
+        Platform::Dreamcast => Names {
+            wikidata: "Q184198",
+            igdb: 23,
+            name: "Dreamcast",
         },
     }
 }
@@ -77,6 +127,11 @@ pub struct Details {
 }
 
 impl Details {
+    /// Fills what `self` lacks from `other`.
+    pub fn or(self, other: Self) -> Self {
+        self.merge(other)
+    }
+
     /// Fills what `self` lacks from `other`.
     fn merge(mut self, other: Self) -> Self {
         if self.summary.is_none() {
@@ -174,7 +229,7 @@ impl Igdb {
         Ok(t.access_token)
     }
 
-    async fn search(&self, http: &reqwest::Client, platform: Platform, title: &str) -> anyhow::Result<Option<Details>> {
+    async fn search(&self, http: &reqwest::Client, platform: Names, title: &str) -> anyhow::Result<Option<Details>> {
         let escaped = title.replace('\\', "").replace('"', "\\\"");
         self.query(
             http,
@@ -248,10 +303,10 @@ fn format_date(secs: i64) -> String {
 /// The cache file of a game's details: by console and title, and by the
 /// content of its YAML file, so that editing that file takes effect at once.
 /// PlayStation games keep the keys they had before other consoles.
-fn details_path(catalog: &Catalog, console: Console, title: &str, overrides: Option<&Overrides>) -> PathBuf {
+fn details_path(catalog: &Catalog, console: Platform, title: &str, overrides: Option<&Overrides>) -> PathBuf {
     let prefix = match console {
-        Console::Ps1 => String::new(),
-        Console::Ps2 => "ps2\n".to_owned(),
+        Platform::Ps1 => String::new(),
+        other => format!("{}\n", other.key()),
     };
     let key = match overrides {
         Some(o) if *o != Overrides::default() => cache_key(&format!("{prefix}{title}\n{o:?}")),
@@ -263,10 +318,11 @@ fn details_path(catalog: &Catalog, console: Console, title: &str, overrides: Opt
 /// Details already in the cache, without fetching anything.
 pub async fn cached(
     catalog: &Catalog,
-    console: Console,
+    console: impl Into<Platform>,
     title: &str,
     overrides: Option<&Overrides>,
 ) -> Option<Details> {
+    let console = console.into();
     let bytes = tokio::fs::read(details_path(catalog, console, title, overrides))
         .await
         .ok()?;
@@ -327,16 +383,17 @@ fn set_failed(title: &str, failed: bool) {
 pub async fn details(
     catalog: &Catalog,
     igdb: Option<&Igdb>,
-    console: Console,
+    console: impl Into<Platform>,
     title: &str,
     tags: &[String],
     overrides: Option<&Overrides>,
 ) -> Option<Details> {
+    let console = console.into();
     let path = details_path(catalog, console, title, overrides);
     if details_fresh(&path) || !catalog.online || failed_recently(title) {
         return cached(catalog, console, title, overrides).await;
     }
-    let platform = platform(console);
+    let platform = names_of(console);
     let searches = search_titles(title);
     let wiki = match overrides.filter(|o| o.pins_wiki()) {
         Some(o) => wikipedia::pinned(&catalog.http, platform, o).await,
@@ -390,7 +447,8 @@ pub async fn details(
 
 /// Whether to look a game's details up again: none kept, or old ones, and
 /// not refused lately.
-pub fn wanted(catalog: &Catalog, console: Console, title: &str, overrides: Option<&Overrides>) -> bool {
+pub fn wanted(catalog: &Catalog, console: impl Into<Platform>, title: &str, overrides: Option<&Overrides>) -> bool {
+    let console = console.into();
     catalog.online && !details_fresh(&details_path(catalog, console, title, overrides)) && !failed_recently(title)
 }
 
@@ -401,7 +459,7 @@ mod wikipedia {
     use serde::Deserialize;
     use serde_json::Value;
 
-    use super::{Details, Platform, encode_path_segment};
+    use super::{Details, Names, encode_path_segment};
 
     #[derive(Deserialize)]
     struct Summary {
@@ -602,12 +660,7 @@ mod wikipedia {
         })
     }
 
-    async fn find(
-        http: &reqwest::Client,
-        platform: Platform,
-        lang: &str,
-        title: &str,
-    ) -> anyhow::Result<Option<Summary>> {
+    async fn find(http: &reqwest::Client, platform: Names, lang: &str, title: &str) -> anyhow::Result<Option<Summary>> {
         let search: Value = http
             .get(format!("https://{lang}.wikipedia.org/w/api.php"))
             .query(&[
@@ -673,7 +726,7 @@ mod wikipedia {
     /// its release) may still have a Wikidata item: "Disney's The Little
     /// Mermaid II" only has a Russian article. Searched by label and alias,
     /// also without a possessive brand; details without a summary.
-    async fn wikidata_only(http: &reqwest::Client, platform: Platform, title: &str) -> anyhow::Result<Option<Details>> {
+    async fn wikidata_only(http: &reqwest::Client, platform: Names, title: &str) -> anyhow::Result<Option<Details>> {
         let wanted = words(title);
         let colon = title.replace(" - ", ": ");
         // "Disney's The Little Mermaid II" → "The Little Mermaid II".
@@ -758,7 +811,7 @@ mod wikipedia {
     /// if any). Nothing is searched.
     pub async fn pinned(
         http: &reqwest::Client,
-        platform: Platform,
+        platform: Names,
         o: &crate::overrides::Overrides,
     ) -> anyhow::Result<Option<Details>> {
         if let Some((lang, title)) = o.wikipedia_page() {
@@ -790,7 +843,7 @@ mod wikipedia {
     /// they find when there is one.
     pub async fn lookup(
         http: &reqwest::Client,
-        platform: Platform,
+        platform: Names,
         title: &str,
         languages: &[&str],
     ) -> anyhow::Result<Option<Details>> {
@@ -827,7 +880,7 @@ mod wikipedia {
     /// article was given, not searched (see `wikidata`).
     async fn finish(
         http: &reqwest::Client,
-        platform: Platform,
+        platform: Names,
         summary: Summary,
         lang: Option<String>,
         any_platform: bool,
@@ -918,7 +971,7 @@ mod wikipedia {
     /// `any_platform` (an item given by the game's YAML file).
     async fn wikidata(
         http: &reqwest::Client,
-        platform: Platform,
+        platform: Names,
         item: &str,
         any_platform: bool,
     ) -> anyhow::Result<Option<Details>> {

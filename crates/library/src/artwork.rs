@@ -4,20 +4,60 @@ use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
 use crate::dat::AllDats;
-use crate::scan::Console;
+use crate::platform::Platform;
 use crate::{Catalog, cache_key, write_atomic};
 
 /// libretro-thumbnails, for a console; and the cache directory of its images
 /// (PlayStation images keep the one they had before other consoles).
-fn thumbnails(console: Console) -> (&'static str, &'static str) {
+fn thumbnails(console: Platform) -> (&'static str, &'static str) {
     match console {
-        Console::Ps1 => (
+        Platform::Ps1 => (
             "https://raw.githubusercontent.com/libretro-thumbnails/Sony_-_PlayStation/master",
             "",
         ),
-        Console::Ps2 => (
+        Platform::Ps2 => (
             "https://raw.githubusercontent.com/libretro-thumbnails/Sony_-_PlayStation_2/master",
             "ps2",
+        ),
+        Platform::Psp => (
+            "https://raw.githubusercontent.com/libretro-thumbnails/Sony_-_PlayStation_Portable/master",
+            "psp",
+        ),
+        Platform::Nes => (
+            "https://raw.githubusercontent.com/libretro-thumbnails/Nintendo_-_Nintendo_Entertainment_System/master",
+            "nes",
+        ),
+        Platform::Snes => (
+            "https://raw.githubusercontent.com/libretro-thumbnails/Nintendo_-_Super_Nintendo_Entertainment_System/master",
+            "snes",
+        ),
+        Platform::N64 => (
+            "https://raw.githubusercontent.com/libretro-thumbnails/Nintendo_-_Nintendo_64/master",
+            "n64",
+        ),
+        Platform::Sg1000 => (
+            "https://raw.githubusercontent.com/libretro-thumbnails/Sega_-_SG-1000/master",
+            "sg1000",
+        ),
+        Platform::MasterSystem => (
+            "https://raw.githubusercontent.com/libretro-thumbnails/Sega_-_Master_System_-_Mark_III/master",
+            "mastersystem",
+        ),
+        Platform::MegaDrive => (
+            "https://raw.githubusercontent.com/libretro-thumbnails/Sega_-_Mega_Drive_-_Genesis/master",
+            "megadrive",
+        ),
+        Platform::GameCube => (
+            "https://raw.githubusercontent.com/libretro-thumbnails/Nintendo_-_GameCube/master",
+            "gamecube",
+        ),
+        Platform::Saturn => (
+            "https://raw.githubusercontent.com/libretro-thumbnails/Sega_-_Saturn/master",
+            "saturn",
+        ),
+        Platform::Dreamcast => (
+            "https://raw.githubusercontent.com/libretro-thumbnails/Sega_-_Dreamcast/master",
+            "dreamcast",
         ),
     }
 }
@@ -107,11 +147,12 @@ pub fn encode_path_segment(s: &str) -> String {
 pub async fn image(
     catalog: &Catalog,
     dats: &AllDats,
-    console: Console,
+    console: impl Into<Platform>,
     name: &str,
     pinned: Option<&str>,
     kind: ImageKind,
 ) -> Option<PathBuf> {
+    let console = console.into();
     let (thumbnails, sub) = thumbnails(console);
     let dir = catalog.cache.join("images").join(sub).join(kind.dir());
     let key = match pinned {
@@ -234,7 +275,7 @@ fn loose_name(name: &str) -> String {
 /// in the state directory.
 async fn thumbnail_index(
     catalog: &Catalog,
-    console: Console,
+    console: Platform,
     kind: ImageKind,
 ) -> Option<std::collections::HashMap<String, Vec<String>>> {
     let (thumbnails, sub) = thumbnails(console);

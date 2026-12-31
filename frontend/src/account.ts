@@ -10,7 +10,8 @@ import { routeNames, type RouteResult, testConnections, verdict } from "./connec
 import { recordTest } from "./diagnostics";
 import { type KeptDisc, keptDiscs, removeDiscs } from "./disc-store";
 import { sizeText } from "./local-disc";
-import { CONSOLES, shownTitle } from "./meta";
+import { shownTitle } from "./meta";
+import { platformName } from "./platforms";
 import { setWebgpuAllowed, webgpuAllowed } from "./player";
 import { applyTheme, THEMES, themeOf } from "./theme";
 
@@ -439,7 +440,7 @@ function keptDisc(shell: Shell, disc: KeptDisc, changed: () => Promise<void>): N
   const name = game ? `${shownTitle(game.title)}${game.discs.length && game.disc ? ` (disc ${game.disc})` : ""}` : "A game no longer in the library";
   const whole = !!game && disc.bytes >= game.size;
   const about = [
-    game && CONSOLES.find((c) => c.id === game.console)?.name,
+    game && platformName(game.console),
     !game ? sizeText(disc.bytes) : whole ? `whole disc, ${sizeText(game.size)}` : `${sizeText(disc.bytes)} of ${sizeText(game.size)}: the rest comes when you play it`,
     disc.at > 0 && `downloaded ${new Date(disc.at).toLocaleDateString(undefined, { dateStyle: "medium" })}`,
   ].filter(Boolean);

@@ -7,7 +7,9 @@ use std::sync::Arc;
 use serde::Serialize;
 
 use crate::dat::{AllDats, Dats};
-use crate::scan::{Console, Game, Library};
+use crate::known_bios;
+use crate::platform::Platform;
+use crate::scan::{Game, Library};
 
 /// What is known about a game, from the DATs and its hashes.
 #[derive(Clone, Serialize)]
@@ -90,7 +92,7 @@ fn split_edition(after: &str) -> (&str, &str) {
 /// What groups the discs of a game: Redump's name without the disc's
 /// number, and without the disc's subtitle when the edition's discs have
 /// one each (see `disc_subtitled`).
-fn disc_key(console: Console, name: &str, subtitled: &HashSet<(Console, String, String)>) -> Option<(String, u32)> {
+fn disc_key(console: Platform, name: &str, subtitled: &HashSet<(Platform, String, String)>) -> Option<(String, u32)> {
     let (before, number, after) = disc_parts(name)?;
     let (_, edition) = split_edition(after);
     let key = if subtitled.contains(&(console, before.to_owned(), edition.to_owned())) {
@@ -106,8 +108,8 @@ fn disc_key(console: Console, name: &str, subtitled: &HashSet<(Console, String, 
 /// content: "(Disc 1) (Arcade Mode)", "(Disc 2) (Gran Turismo Mode)". The
 /// subtitles are told by each naming one disc, a different one each; tags
 /// every disc of an edition shares ("(Premium Box)") are not subtitles.
-fn disc_subtitled<'a>(names: impl IntoIterator<Item = (Console, &'a str)>) -> HashSet<(Console, String, String)> {
-    let mut subtitles: HashMap<(Console, &str, &str), HashMap<&str, HashSet<u32>>> = HashMap::new();
+fn disc_subtitled<'a>(names: impl IntoIterator<Item = (Platform, &'a str)>) -> HashSet<(Platform, String, String)> {
+    let mut subtitles: HashMap<(Platform, &str, &str), HashMap<&str, HashSet<u32>>> = HashMap::new();
     for (console, name) in names {
         if let Some((before, number, after)) = disc_parts(name) {
             let (subtitle, edition) = split_edition(after);
@@ -161,6 +163,9 @@ fn split_author(name: &str) -> (String, Option<String>) {
 
 /// What a game is. `hash_of`: its files' SHA-1s, those known.
 pub fn identify(dats: &Dats, game: &Game, hash_of: impl Fn(&crate::scan::GameFile) -> Option<String>) -> Identity {
+    if game.console.is_cartridge() {
+        return crate::cartridge::identify(dats, game);
+    }
     let sha1s: Option<Vec<String>> = game.files.iter().map(hash_of).collect();
     // Listed without an image (`library::refused_game`): nothing to match.
     let sha1s = sha1s.filter(|h| !h.is_empty());
@@ -170,9 +175,11 @@ pub fn identify(dats: &Dats, game: &Game, hash_of: impl Fn(&crate::scan::GameFil
             return None;
         }
         let sizes: Vec<u64> = game.files.iter().map(|f| f.size).collect();
-        dats.identify(game.serial.as_deref(), &sizes)
+        dats.identify(game.serial.as_deref(), &sizes, &game.file_stem())
     });
     let verified = match (&sha1s, dats.games.is_empty()) {
+        // Not the disc's own bytes: nothing to compare.
+        _ if game.converted() => None,
         (Some(_), false) => Some(by_hash.is_some()),
         _ => None,
     };
@@ -204,15 +211,15 @@ pub fn disc_groups(
     lib: &Library,
     name_of: impl Fn(&Game) -> Option<String>,
 ) -> HashMap<String, DiscGroup> {
-    let consoles = [Console::Ps1, Console::Ps2];
     let dat_names = || {
-        consoles
+        Platform::ALL
             .into_iter()
+            .filter(|c| !c.is_cartridge())
             .flat_map(|c| all.get(c).games.iter().map(move |g| (c, g.name.as_str())))
     };
     let subtitled = disc_subtitled(dat_names());
-    let mut groups: HashMap<(Console, String), Vec<DiscRef>> = HashMap::new();
-    for g in &lib.games {
+    let mut groups: HashMap<(Platform, String), Vec<DiscRef>> = HashMap::new();
+    for g in lib.games.iter().filter(|g| !g.console.is_cartridge()) {
         let name = name_of(g);
         if let Some((key, number)) = name.as_deref().and_then(|n| disc_key(g.console, n, &subtitled)) {
             groups.entry((g.console, key)).or_default().push(DiscRef {
@@ -222,7 +229,7 @@ pub fn disc_groups(
         }
     }
     // Every version's discs, as Redump lists them.
-    let mut listed: HashMap<(Console, String), Vec<u32>> = HashMap::new();
+    let mut listed: HashMap<(Platform, String), Vec<u32>> = HashMap::new();
     for (console, name) in dat_names() {
         if let Some((key, number)) = disc_key(console, name, &subtitled) {
             listed.entry((console, key)).or_default().push(number);
@@ -271,7 +278,7 @@ pub fn sbi(dats: &Dats, game: &Game, identity: impl FnOnce() -> Identity) -> Opt
     if let Some(own) = &game.sbi {
         return Some(Sbi::Own(own.clone()));
     }
-    if game.console != Console::Ps1 {
+    if game.console != Platform::Ps1 {
         return None;
     }
     let redump = &dats.sbi;
@@ -306,9 +313,20 @@ pub fn bios_model(dats: &Dats, sha1: &str) -> (Option<(String, &'static str)>, b
     if let Some(&(_, desc)) = EXTRA_BIOS.iter().find(|(s, _)| *s == sha1) {
         return (Some((desc.to_owned(), "libretro")), true);
     }
+    if let Some(known) = known_bios::listed_by_mame(sha1) {
+        return (Some((known.model.to_owned(), "MAME")), true);
+    }
+    if dats.is_cartridge() {
+        // The copy of No-Intro's list has the chips' programs, no BIOS:
+        // what it lacks may be good.
+        let model = dats.bios.get(sha1).map(|d| (d.clone(), "No-Intro"));
+        let listed = model.is_some();
+        return (model, listed);
+    }
     (
         dats.bios.get(sha1).map(|d| (d.clone(), "Redump")),
-        !dats.bios.is_empty(),
+        // Without a BIOS DAT, the lists above are all there is.
+        !dats.bios.is_empty() || !dats.has_bios_dat(),
     )
 }
 
@@ -332,7 +350,7 @@ mod tests {
 
     #[test]
     fn discs_named_after_their_content_go_together() {
-        use super::{Console, disc_key, disc_subtitled};
+        use super::{Platform, disc_key, disc_subtitled};
         let names = [
             "Gran Turismo 2 (Europe) (En,Fr,De,Es,It) (Disc 1) (Arcade Mode)",
             "Gran Turismo 2 (Europe) (En,Fr,De,Es,It) (Disc 2) (Gran Turismo Mode)",
@@ -345,8 +363,8 @@ mod tests {
             "Final Fantasy VII (Europe) (Disc 1) (Rev 1)",
             "Final Fantasy VII (Europe) (Disc 2) (Rev 1)",
         ];
-        let subtitled = disc_subtitled(names.iter().map(|&n| (Console::Ps1, n)));
-        let key = |n: &str| disc_key(Console::Ps1, n, &subtitled).map(|(k, _)| k);
+        let subtitled = disc_subtitled(names.iter().map(|&n| (Platform::Ps1, n)));
+        let key = |n: &str| disc_key(Platform::Ps1, n, &subtitled).map(|(k, _)| k);
         // The modes are one game's two discs.
         assert_eq!(key(names[0]), key(names[1]));
         assert_eq!(

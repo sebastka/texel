@@ -9,7 +9,8 @@ Point the server at your BIOS images and disc images: it identifies and verifies
 
 - **PlayStation**: commercial games run at full speed, with FMVs, CD audio and reverb; upscaling (to 4×, on the GPU through WebGPU), precise geometry without wobbling polygons, widescreen; cheats and patches (draw distance, 60 fps) from DuckStation's database; DualShock with rumble, keyboard or gamepads.
 - **PlayStation 2**: in progress. Retail BIOSes boot, and many games reach their menus or play (Jak and Daxter, GTA San Andreas's intro, Grooverider…), some slowly; others stop early. Movies, sound, memory cards and save states work.
-- **Library**: CUE/BIN, ISO, CHD, PBP, PlayStation programs (EXE: homebrew, Net Yaroze games), and zips of these, read without unpacking; games verified against Redump in the background; box art, screenshots and descriptions (libretro-thumbnails, Wikipedia, Wikidata, optionally IGDB).
+- **Library**: CUE/BIN, ISO, CHD, PBP, PlayStation programs (EXE: homebrew, Net Yaroze games), and zips of these, read without unpacking; games verified against Redump in the background, cartridges against No-Intro; box art, screenshots and descriptions (libretro-thumbnails, Wikipedia, Wikidata, optionally IGDB).
+- **Other consoles, listed only**: the PSP; Nintendo's NES, Super Nintendo, Nintendo 64 and GameCube; Sega's SG-1000, Master System, Mega Drive, Saturn and Dreamcast. Their games and BIOSes are identified, verified and described as the PlayStations', under a brand chosen in the header. Texel does not emulate them yet.
 - **Saves**: memory cards and save states per user, in a database, with screenshots; cards are managed (renamed, copied, their saves moved between cards) in the web app.
 - **Netplay**: rooms of up to 8 people with a chat; two play on the console's two controllers, the others watch, everyone runs the game in step.
 - **On the desktop**: an app for KDE Plasma, with its own library of folders and your server's together (see [The desktop app](#the-desktop-app)).
@@ -19,7 +20,7 @@ BIOS images and games are copyrighted: bring your own, and never commit them. On
 
 ## Library
 
-The server reads four kinds of directories, read-only, each set by its own variable (see Configuration), by default under `/library`:
+The server reads directories of BIOS images and of games for each console, read-only, each set by its own variable (see Configuration), by default under `/library`:
 
 ```
 library/
@@ -38,14 +39,20 @@ library/
 │       ├── A Zipped Game.zip       # an ISO, or a CUE sheet and its BINs, zipped
 │       ├── Some Homebrew.exe       # a PlayStation program: homebrew, a Net Yaroze game
 │       └── A PSP Conversion.pbp    # PS1 games converted for the PSP (PlayStation Store copies are listed, not played)
-└── ps2/
-    ├── bios/                       # PS2 BIOS images (and DVD player, arcade and MechaCon firmware, listed only)
-    └── games/                      # the same formats (PBP and EXE aside)
+├── ps2/
+│   ├── bios/                       # PS2 BIOS images (and DVD player, arcade and MechaCon firmware, listed only)
+│   └── games/                      # the same formats (PBP and EXE aside)
+│                                   # the others are listed only, and may be left out:
+├── psp/games/                      # ISO, CHD, zipped or not
+├── gamecube/, saturn/, dreamcast/  # bios/ and games/ (the GameCube's: ISO, GCM, RVZ, WIA)
+└── nes/, snes/, n64/, sg1000/, mastersystem/, megadrive/
+    └── games/                      # one ROM a file, zipped or not
 ```
 
 - **Several directories**: each variable takes several, separated by `:`, merged as if they were one (to keep games on several volumes, say). A game's saves follow it from one directory to another: they are kept by its path inside its directory.
 - **BIOS images** are identified by their content, wherever they are. A game needs a BIOS of its region; the server also downloads the open-source BIOSes (OpenBIOS for the PS1, OpenPS2BIOS for the PS2), so games start without a console's BIOS (with less compatibility). [docs/ps1-bios.md](docs/ps1-bios.md) says which PlayStation BIOS to use.
 - **Games** are identified by the serial on their disc or by their tracks, and grouped by Redump's names (multi-disc games show as one, and the player changes discs). Zipped images are read in place: a deflated one is indexed once, in the background (a few seconds per GB; the index, about 1% of its size, is kept in the state directory). Deflate64 zips are not read.
+- **Cartridges** are identified by their checksum in No-Intro's list (the copy libretro publishes), whatever their files are called. A title is listed once, its regions, revisions and re-releases on its page; prototypes and demos have a tab of their own, homebrew and pirated games another. Files No-Intro names `[BIOS]`, and the programs of the Super Nintendo's chips, go to the BIOS page. NES ROMs need their header (`.nes`).
 - **Homebrew and Net Yaroze games**: a PlayStation program (a file starting with `PS-X EXE`) is played as a disc made up around it, with any BIOS, OpenBIOS included. The magazines' cover discs with Net Yaroze games are discs like any other. A Net Yaroze game as its author built it, loaded from a PC next to Sony's library, has to be made into one program first ([Yarexe](https://github.com/gwald/Yarexe) does). Texel comes with no games: nearly all of these are still their authors', and those made into one program contain Sony's library. Put them in a directory whose name starts with Net Yaroze (`net-yaroze`, say), in a library's directory or as one: they are listed under the PlayStation's tab, in one of their own next to the official releases. Their author is read from the file's name, `Title (Author).exe`, and their pictures are taken from the games, run for a while in the background.
 - **LibCrypt**: some European PS1 discs need their subchannel data, which images do not keep: the server downloads Redump's SBI files and gives each disc its own once it is identified. An SBI file next to an image, named like it, comes first.
 - **Game details**: when the lookup finds the wrong game or nothing (a title several games share), a YAML file next to the image, named like it (`disc.chd` → `disc.yaml`), or named after the game's serial anywhere in its console's game directories (`SLES-01893.yaml`), says where to look. Every key is optional:
@@ -120,6 +127,16 @@ Environment variables (or the server's options of the same names: `texel --help`
 | `TEXEL_PS1_GAMES` | `/library/ps1/games` | PlayStation games (directories, separated by `:`) |
 | `TEXEL_PS2_BIOS` | `/library/ps2/bios` | PlayStation 2 BIOS images, and other PS2 firmware to list (directories, separated by `:`) |
 | `TEXEL_PS2_GAMES` | `/library/ps2/games` | PlayStation 2 games (directories, separated by `:`) |
+| `TEXEL_PSP_GAMES` | `/library/psp/games` | PSP games, listed only |
+| `TEXEL_NES_GAMES` | `/library/nes/games` | NES and Famicom cartridges (`.nes`, with their header, zipped or not), listed only |
+| `TEXEL_SNES_GAMES` | `/library/snes/games` | Super Nintendo cartridges (`.sfc`, `.smc`, zipped or not), listed only |
+| `TEXEL_N64_GAMES` | `/library/n64/games` | Nintendo 64 cartridges (`.z64`, `.n64`, `.v64`, zipped or not), listed only |
+| `TEXEL_GAMECUBE_BIOS`, `TEXEL_GAMECUBE_GAMES` | `/library/gamecube/bios`, `/library/gamecube/games` | GameCube BIOS images and games, listed only |
+| `TEXEL_SG1000_GAMES` | `/library/sg1000/games` | SG-1000 cartridges (`.sg`, `.sc`, `.sf`, zipped or not), listed only |
+| `TEXEL_MASTERSYSTEM_GAMES` | `/library/mastersystem/games` | Master System cartridges (`.sms`, zipped or not), listed only |
+| `TEXEL_MEGADRIVE_GAMES` | `/library/megadrive/games` | Mega Drive cartridges (`.md`, `.gen`, zipped or not), listed only |
+| `TEXEL_SATURN_BIOS`, `TEXEL_SATURN_GAMES` | `/library/saturn/bios`, `/library/saturn/games` | Saturn BIOS images and games, listed only |
+| `TEXEL_DREAMCAST_BIOS`, `TEXEL_DREAMCAST_GAMES` | `/library/dreamcast/bios`, `/library/dreamcast/games` | Dreamcast BIOS images and games, listed only |
 | `TEXEL_STATE` | `/state` | Caches: DATs, artwork, game details, zipped images' indexes (writable; may be emptied) |
 | `TEXEL_WEB` | `/usr/share/texel/web` | The built web app |
 | `TEXEL_LISTEN` | `0.0.0.0:8080` | Listen address |

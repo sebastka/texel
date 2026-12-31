@@ -3,7 +3,8 @@
 #   `ps1/games/`, `ps2/bios/` and `ps2/games/` (mounted read-only; e.g. an
 #   NFS share). Other layouts, or several directories per kind: set
 #   TEXEL_PS1_BIOS, TEXEL_PS1_GAMES, TEXEL_PS2_BIOS and TEXEL_PS2_GAMES below
-#   (directories separated by `:`);
+#   (directories separated by `:`). Games and BIOSes of other consoles, listed
+#   only, go next to them (`snes/games/`, `saturn/bios/`...: see the README);
 # - a MariaDB (or MySQL) database for users, saves and hashes, and the
 #   `texel-database` Secret with its URL under `url`:
 #   mysql://user:password@host:3306/database (the server creates its tables);

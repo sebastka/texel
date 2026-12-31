@@ -1199,7 +1199,7 @@ mod tests {
         std::fs::write(dir.path().join("a.iso"), &data).unwrap();
         let game = Game {
             id: "x".into(),
-            console: Console::Ps2,
+            console: Console::Ps2.into(),
             rel: "a.iso".into(),
             files: vec![texel_library::scan::GameFile {
                 name: "a.iso".into(),
@@ -1218,6 +1218,7 @@ mod tests {
             overrides: None,
             overrides_error: None,
             net_yaroze: false,
+            crc: None,
         };
         // (local-disc.ts's `hashDisc`.)
         let whole = [b"1500000;", &data[..]].concat();

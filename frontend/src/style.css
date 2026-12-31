@@ -88,6 +88,90 @@ header {
   margin-right: 12px;
 }
 
+/* The brand of consoles shown, and the menu to choose another. */
+.brand-choice {
+  position: relative;
+  flex: none;
+}
+
+.brand-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 600;
+}
+
+.brand-button svg,
+.brand-menu svg {
+  flex: none;
+}
+
+.brand-caret {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.account-menu.brand-menu {
+  left: 0;
+  right: auto;
+  width: max-content;
+}
+
+.brand-menu .menu-entry {
+  gap: 10px;
+}
+
+.brand-menu [aria-checked="true"] {
+  background: var(--surface-2);
+  font-weight: 600;
+}
+
+.menu-detail {
+  margin-left: auto;
+  padding-left: 18px;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 400;
+}
+
+/* Narrow screens: the menu is as wide as the page, wherever its button is. */
+@media (max-width: 700px) {
+  .brand-choice {
+    position: static;
+  }
+
+  .account-menu.brand-menu {
+    top: auto;
+    left: 16px;
+    right: 16px;
+    width: auto;
+    margin-top: 6px;
+  }
+
+  /* The page's tools fit the line: the search gives way. */
+  .header-tools .search {
+    flex: 1 1 60px;
+    width: 60px;
+    min-width: 0;
+  }
+
+  .header-tools {
+    max-width: 100%;
+  }
+
+  .menu-detail {
+    min-width: 0;
+    text-align: right;
+    white-space: normal;
+  }
+}
+
+.versions {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
 nav {
   display: flex;
   gap: 4px;
@@ -1747,6 +1831,10 @@ main.join {
 }
 
 @media (max-width: 700px) {
+  /* The icon says it. */
+  .brand-label {
+    display: none;
+  }
   .states-panel {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }

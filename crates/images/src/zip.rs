@@ -58,6 +58,8 @@ pub struct ZipEntry {
 #[derive(Default)]
 pub struct Listing {
     pub images: Vec<(String, ZipEntry)>,
+    /// Images in the GameCube's formats.
+    pub others: Vec<(String, ZipEntry)>,
     pub cues: Vec<(String, String)>,
     pub sbis: Vec<(String, String)>,
     pub unsupported: Vec<(String, String)>,
@@ -99,7 +101,7 @@ pub fn list<R: Read + Seek>(source: R) -> anyhow::Result<Listing> {
                 listing.cues.push((name, text));
             }
             "sbi" => listing.sbis.push((name, full)),
-            "iso" | "bin" | "img" | "exe" => {
+            "iso" | "bin" | "img" | "exe" | "gcm" | "rvz" | "wia" => {
                 let deflated = match method {
                     ::zip::CompressionMethod::Stored => false,
                     ::zip::CompressionMethod::Deflated => true,
@@ -127,10 +129,10 @@ pub fn list<R: Read + Seek>(source: R) -> anyhow::Result<Listing> {
                     deflated,
                     crc,
                 };
-                if ext == "exe" {
-                    programs.push((name, entry));
-                } else {
-                    listing.images.push((name, entry));
+                match ext.as_str() {
+                    "exe" => programs.push((name, entry)),
+                    "gcm" | "rvz" | "wia" => listing.others.push((name, entry)),
+                    _ => listing.images.push((name, entry)),
                 }
             }
             _ => {}
@@ -141,6 +143,33 @@ pub fn list<R: Read + Seek>(source: R) -> anyhow::Result<Listing> {
         listing.images = programs;
     }
     Ok(listing)
+}
+
+/// Every file of a zip that can be read here, with its full name.
+pub fn entries<R: Read + Seek>(source: R) -> anyhow::Result<Vec<(String, ZipEntry)>> {
+    let mut archive = ::zip::ZipArchive::new(source).context("reading the zip")?;
+    let mut out = Vec::new();
+    for position in 0..archive.len() {
+        let f = archive.by_index_raw(position)?;
+        let deflated = match f.compression() {
+            ::zip::CompressionMethod::Stored => false,
+            ::zip::CompressionMethod::Deflated => true,
+            _ => continue,
+        };
+        if f.is_dir() {
+            continue;
+        }
+        let entry = ZipEntry {
+            position,
+            data_start: f.data_start().context("an entry without its data's offset")?,
+            compressed: f.compressed_size(),
+            size: f.size(),
+            deflated,
+            crc: f.crc32(),
+        };
+        out.push((f.name()?.into_owned(), entry));
+    }
+    Ok(out)
 }
 
 /// A small entry of a zip (an SBI file), decompressed.

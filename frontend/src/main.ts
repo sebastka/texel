@@ -5,14 +5,15 @@ import { applyTheme, cachedTheme, modeToggle, themeOf } from "./theme";
 import { renderAccount, renderLink, renderRegister, renderSignIn } from "./account";
 import { accountMenu } from "./account-menu";
 import { parseAdminTab, renderAdmin } from "./admin";
-import { api, gameRegion, image, type Bios, type Console, type Firmware, type Game, type GameDetail, type GameListItem, type SaveState, type User } from "./api";
+import { api, gameRegion, image, type Bios, type CartridgeCounts, type CartridgeKind, type Cartridges, type CartridgeTitle, type Console, type Firmware, type Game, type GameDetail, type GameListItem, type Platform, type SaveState, type User } from "./api";
+import { BIOS_PAGES } from "./bios-pages";
 import { renderCards } from "./cards";
+import { PLATFORMS, brandMenu, brandOf, isCartridges, isConsole, isPlatform, platformName, type Brand } from "./platforms";
 import { codesPanel } from "./codes";
 import type { CodeSet } from "./protocol";
 import {
-  CONSOLES,
+  NO_INTRO_EXPLAINED,
   REDUMP_EXPLAINED,
-  VERIFY_LABELS,
   biosDate,
   biosDescription,
   biosGames,
@@ -21,6 +22,7 @@ import {
   biosFileName,
   biosName,
   biosRelevance,
+  listedBiosDescription,
   firstSentence,
   formatDate,
   formatDateTime,
@@ -31,6 +33,7 @@ import {
   regionName,
   shownTitle,
   verifyExplanation,
+  verifyLabel,
   verifyState,
   year,
   type VerifyState,
@@ -73,11 +76,16 @@ const BIOS_KEY = "texel.bios";
 
 /** PlayStation BIOSes: the ones games can be played with. */
 let biosList: Bios[] = [];
-/** PlayStation 2 BIOSes: listed, not used yet. */
 let ps2BiosList: Bios[] = [];
+/** The BIOSes of the consoles without an emulator: listed only. */
+let listedBios: Bios[] = [];
 /** PS2 firmware other than BIOSes (DVD player, arcade, MechaCon). */
 let firmwareList: Firmware[] = [];
 let games: GameListItem[] = [];
+/** How many cartridge games there are, and the lists asked for so far:
+ * thousands of titles, fetched as their console is shown. */
+let cartridgeCounts: CartridgeCounts[] = [];
+const cartridgeLists = new Map<Cartridges, { version: string; titles: CartridgeTitle[] }>();
 /** The signed-in user: null shows the sign-in page (but to join a room). */
 let me: User | null = null;
 let player: Player | null = null;
@@ -306,17 +314,52 @@ function external(href: string, text: string) {
   return h("a.external", { href, target: "_blank", rel: "noopener noreferrer" }, text);
 }
 
-/** The console tab last shown, for the header's links. */
+/** The console last shown among those emulated, for the memory cards. */
 let shownConsole: Console = "ps1";
+/** The console tab last shown, for the header's links; and in each brand. */
+let shownPlatform: Platform = "ps1";
+const lastOf: Record<Brand, Platform> = { sony: "ps1", nintendo: "nes", sega: "megadrive" };
+const PLATFORM_KEY = "texel.platform";
+
+function show(p: Platform) {
+  shownPlatform = p;
+  lastOf[brandOf(p)] = p;
+  if (isConsole(p)) shownConsole = p;
+  try {
+    localStorage.setItem(PLATFORM_KEY, p);
+  } catch {
+    // Private mode: not remembered.
+  }
+}
+
+try {
+  const last = localStorage.getItem(PLATFORM_KEY) ?? undefined;
+  if (isPlatform(last)) show(last);
+} catch {
+  // Private mode.
+}
 
 /** The Games page's tabs: a console's games, or the PlayStation's by
  * hobbyists (Net Yaroze), apart: small ones, by the hundred. */
-type Section = Console | "yaroze";
+type Section = Platform | "yaroze";
 /** Net Yaroze games are what the Games page shows. */
 let yarozeShown = false;
-const gamesHash = () => `#/games/${yarozeShown ? "yaroze" : shownConsole}`;
+/** Which of a console's cartridge games the Games page shows. */
+let kindShown: CartridgeKind = "release";
+const KINDS: { kind: CartridgeKind; name: string; title: string }[] = [
+  { kind: "release", name: "Releases", title: "Games that were sold, licensed or not" },
+  { kind: "prototype", name: "Prototypes and demos", title: "Prototypes, betas, demos and samples" },
+  { kind: "homebrew", name: "Homebrew and pirates", title: "Made after the console's time, or pirated" },
+];
+const kindHash = (p: Platform, k: CartridgeKind) => `#/games/${p}${k === "release" ? "" : `/${k}`}`;
+const gamesHash = () => (yarozeShown ? "#/games/yaroze" : isCartridges(shownPlatform) ? kindHash(shownPlatform, kindShown) : `#/games/${shownPlatform}`);
 
-const parseConsole = (s: string | undefined): Console => (s === "ps1" || s === "ps2" ? s : shownConsole);
+const parseConsole = (s: string | undefined): Console => (isPlatform(s) && isConsole(s) ? s : shownConsole);
+/** Visitors have their own discs only: of the consoles emulated. */
+const parsePlatform = (s: string | undefined): Platform => {
+  const p = isPlatform(s) ? s : shownPlatform;
+  return me ? p : isConsole(p) ? p : shownConsole;
+};
 
 export type Page = "games" | "bios" | "cards" | "join" | "admin" | "account";
 
@@ -324,7 +367,16 @@ export type Page = "games" | "bios" | "cards" | "join" | "admin" | "account";
 function header(active: Page | null, ...right: Node[]): DocumentFragment {
   const tab = (name: Page, href: string, label: string) => h(`a.tab${active === name ? ".active" : ""}`, { href }, label);
   const games = tab("games", gamesHash(), "Games");
-  const bios = tab("bios", `#/bios/${shownConsole}`, "BIOS");
+  const bios = tab("bios", `#/bios/${shownPlatform}`, "BIOS");
+  // The library's brands, on every page of the library's users.
+  const brands =
+    me && active
+      ? brandMenu(brandOf(shownPlatform), (b) => {
+          if (b !== brandOf(shownPlatform)) yarozeShown = false;
+          const to = `#/${active === "bios" ? "bios" : "games"}/${yarozeShown ? "yaroze" : lastOf[b]}`;
+          location.hash = to;
+        })
+      : null;
   const join = tab("join", "#/join", "Join");
   // Visitors: their discs, BIOS files and cards, on the same pages (users
   // reach their cards from the account menu).
@@ -360,6 +412,7 @@ function header(active: Page | null, ...right: Node[]): DocumentFragment {
         "div.header-main",
         {},
         h("a.brand", { href: me || visitorsAllowed ? gamesHash() : "#/signin" }, h("span.logo", {}, ""), h("span.brand-name", {}, "Texel")),
+        brands,
         h("nav", { "aria-label": "Sections" }, ...tabs),
       ),
       h("div.header-tools", {}, ...right, ...(together ? [together] : []), modeToggle(), account),
@@ -395,7 +448,7 @@ export interface Shell {
   stopPlayer: () => void;
   /** One tab per console, under a page's title. */
   /** `suffix`: after the console in the tabs' links (another user's cards: `/<id>`). */
-  consoleTabs: (page: "games" | "bios" | "cards", active: Console, count: (c: Console) => number, suffix?: string) => HTMLElement;
+  consoleTabs: (page: "cards", active: Console, count: (c: Console) => number, suffix?: string) => HTMLElement;
 }
 
 const shell: Shell = {
@@ -417,26 +470,28 @@ const shell: Shell = {
   },
   games: () => games,
   stopPlayer,
-  consoleTabs: (page, active, count, suffix) => consoleTabs(page, active, count, suffix),
+  consoleTabs: (page, active, count, suffix) => consoleTabs(page, active, (p) => (isConsole(p) ? count(p) : null), suffix),
 };
 
-/** One tab per console, under a page's title: `#/games/ps2`, `#/bios/ps1`... */
-function consoleTabs(page: "games" | "bios" | "cards", active: Section, count: ((c: Console) => number) | null, suffix = "") {
+/** One tab per console of the same brand, under a page's title:
+ * `#/games/ps2`, `#/bios/ps1`... Where only consoles that play have
+ * something (memory cards, a visitor's own discs): those. */
+function consoleTabs(page: "games" | "bios" | "cards", active: Platform, count: ((p: Platform) => number | null) | null, suffix = "") {
+  const shown = PLATFORMS.filter((p) => p.brand === brandOf(active) && ((me && page !== "cards") || isConsole(p.id)));
   return h(
     "nav.subtabs",
     { "aria-label": "Console" },
-    ...CONSOLES.map(({ id, name }) =>
+    ...shown.map(({ id, name }) =>
       h(
         `a.subtab${id === active ? ".active" : ""}`,
         id === active ? { href: `#/${page}/${id}${suffix}`, "aria-current": "page" } : { href: `#/${page}/${id}${suffix}` },
         name,
-        count ? h("span.subtab-count", {}, String(count(id))) : null,
+        typeof count?.(id) === "number" ? h("span.subtab-count", {}, String(count(id))) : null,
       ),
     ),
   );
 }
 
-/** Games of a console, one entry per multi-disc game. */
 /** A multi-disc game's discs, in the list: how many, or which are here
  * when some are missing ("Disc 2 of 2"). */
 function discsTag(g: Game) {
@@ -447,6 +502,7 @@ function discsTag(g: Game) {
   return h("span.tag", { title: `${missing}: not in the library` }, `Disc${g.discs.length > 1 ? "s" : ""} ${here} of ${total}`);
 }
 
+/** Games of a console, one entry per multi-disc game. */
 const gamesOf = (s: Section) =>
   games.filter((g) => (s === "yaroze" ? g.netYaroze : g.console === s && !g.netYaroze) && (!g.discs.length || g.discs[0]?.id === g.id));
 
@@ -454,9 +510,10 @@ const gamesOf = (s: Section) =>
  * library has Net Yaroze games, those that were sold and these. */
 function gamesTabs(active: Section): Node[] {
   const yaroze = gamesOf("yaroze").length;
-  const count = (c: Console) => gamesOf(c).length + (c === "ps1" ? yaroze : 0);
+  const count = (c: Platform) =>
+    isCartridges(c) ? (cartridgeCounts.find((x) => x.console === c)?.release ?? 0) : gamesOf(c).length + (c === "ps1" ? yaroze : 0);
   const tabs: Node[] = [consoleTabs("games", active === "yaroze" ? "ps1" : active, me ? count : null)];
-  if (yaroze && active !== "ps2") {
+  if (yaroze && (active === "ps1" || active === "yaroze")) {
     const tab = (section: Section, name: string, title: string) =>
       h(
         `a.release-tab${section === active ? ".active" : ""}`,
@@ -473,6 +530,23 @@ function gamesTabs(active: Section): Node[] {
       ),
     );
   }
+  const counts = cartridgeCounts.find((c) => c.console === active);
+  if (counts && (counts.prototype || counts.homebrew)) {
+    tabs.push(
+      h(
+        "nav.release-tabs",
+        { "aria-label": `${platformName(counts.console)} games` },
+        ...KINDS.map(({ kind, name, title }) =>
+          h(
+            `a.release-tab${kind === kindShown ? ".active" : ""}`,
+            { href: kindHash(counts.console, kind), title, ...(kind === kindShown ? { "aria-current": "page" } : {}) },
+            name,
+            h("span.subtab-count", {}, String(counts[kind])),
+          ),
+        ),
+      ),
+    );
+  }
   return tabs;
 }
 
@@ -482,12 +556,16 @@ const VERIFY_CLASS: Record<VerifyState, string> = {
   unidentified: "warn",
   pending: "muted",
   unreadable: "bad",
+  converted: "muted",
 };
 
 function verifyBadge(g: Game) {
   const state = verifyState(g);
-  const title =
-    state === "verified"
+  const title = isCartridges(g.console)
+    ? state === "verified"
+      ? "Its checksum is in No-Intro's list: a complete, unmodified dump of the cartridge."
+      : "No-Intro's list, as libretro publishes it, has no ROM with this checksum."
+    : state === "verified"
       ? "Bit-for-bit identical to the Redump dump: a complete, unmodified image of the original disc."
       : state === "mismatch"
         ? "Checksums differ from Redump: damaged, modified, or another dump layout."
@@ -495,8 +573,10 @@ function verifyBadge(g: Game) {
           ? "No Redump entry matches this disc."
           : state === "pending"
             ? "Checksums are being computed in the background."
-            : (g.error ?? "");
-  return h(`span.badge.${VERIFY_CLASS[state]}`, { title }, VERIFY_LABELS[state]);
+            : state === "converted"
+              ? "Converted from the original image: its checksums cannot be compared with Redump's."
+              : (g.error ?? "");
+  return h(`span.badge.${VERIFY_CLASS[state]}`, { title }, verifyLabel(g));
 }
 
 function biosBadge(b: Bios) {
@@ -510,11 +590,16 @@ function biosBadge(b: Bios) {
     const by =
       b.verifiedBy === "libretro"
         ? "Matches a known-good dump listed by libretro (Redump does not cover it)"
-        : "Matches a dump in Redump's BIOS DAT";
+        : b.verifiedBy === "MAME"
+          ? "Matches a known-good dump listed by MAME (Redump does not cover it)"
+          : b.verifiedBy === "No-Intro"
+            ? "Its checksum is in No-Intro's list"
+          : "Matches a dump in Redump's BIOS DAT";
     return h("span.badge.good", { title: by }, "Verified");
   }
-  if (b.verified === false) return h("span.badge.warn", { title: "Not in Redump's BIOS DAT: modified or bad dump" }, "Unknown dump");
-  return h("span.badge.muted", { title: "Redump's BIOS DAT is not downloaded yet" }, "Unchecked");
+  if (b.verified === false) return h("span.badge.warn", { title: "In no list of known-good dumps: modified or bad dump" }, "Unknown dump");
+  const why = isCartridges(b.console) ? "The copy of No-Intro's list Texel downloads has no BIOSes" : "Redump's BIOS DAT is not downloaded yet";
+  return h("span.badge.muted", { title: why }, "Unchecked");
 }
 
 const FIRMWARE_KINDS: Record<Firmware["kind"], { title: string; name: string; note: string }> = {
@@ -629,6 +714,7 @@ function defaultBios(game?: Game): Bios | undefined {
 
 /** A disc from this computer, listed with the library's games. */
 interface LocalItem extends GameListItem {
+  console: Console;
   local: LocalDisc;
 }
 const isLocal = (g: Game): g is LocalItem => "local" in g;
@@ -662,6 +748,7 @@ function localItem(d: LocalDisc, entry: CatalogDetails | null): LocalItem {
     missingDiscs: [],
     netYaroze: false,
     author: null,
+    converted: false,
     details: entry?.details ?? null,
     size: d.size,
     local: d,
@@ -699,16 +786,19 @@ function sortValue(g: GameListItem, key: SortKey): string {
     case "developer":
       return (d?.developers[0] ?? "~").toLowerCase();
     case "region":
-      return parseTags(g.tags).regions.join() || "~";
+      return regionsOf(g).join() || "~";
     case "verified":
       return isLocal(g) ? "~local" : verifyState(g);
   }
 }
 
+/** Its regions: for a cartridge's title, all of its versions'. */
+const regionsOf = (g: GameListItem): string[] => ("regions" in g ? (g as CartridgeTitle).regions : parseTags(g.tags).regions);
+
 function matches(g: GameListItem, needle: string): boolean {
   if (!needle) return true;
   const d = g.details;
-  const hay = [g.title, shownTitle(g.title), g.serial ?? "", ...g.tags, ...(d?.genres ?? []), ...(d?.developers ?? []), ...(d?.publishers ?? []), year(d?.releaseDate)];
+  const hay = [g.title, shownTitle(g.title), g.serial ?? "", ...g.tags, ...regionsOf(g), ...(d?.genres ?? []), ...(d?.developers ?? []), ...(d?.publishers ?? []), year(d?.releaseDate)];
   return hay.some((s) => s.toLowerCase().includes(needle));
 }
 
@@ -724,7 +814,7 @@ const FILTERS: { key: FilterKey; label: string }[] = [
 ];
 /** What a game lacks a value for, as a filter value. */
 const UNKNOWN = "";
-const filters: Record<Console, Partial<Record<FilterKey, string>>> = { ps1: {}, ps2: {} };
+const filters = Object.fromEntries(PLATFORMS.map((p) => [p.id, {}])) as Record<Platform, Partial<Record<FilterKey, string>>>;
 
 /** A game's values for a filter (none: unknown). */
 function filterValues(g: GameListItem, key: FilterKey): string[] {
@@ -739,9 +829,9 @@ function filterValues(g: GameListItem, key: FilterKey): string[] {
     case "publisher":
       return d?.publishers ?? [];
     case "region":
-      return parseTags(g.tags).regions;
+      return regionsOf(g);
     case "dump":
-      return [isLocal(g) ? "On this computer" : VERIFY_LABELS[verifyState(g)]];
+      return [isLocal(g) ? "On this computer" : verifyLabel(g)];
   }
 }
 
@@ -754,20 +844,41 @@ function passes(g: GameListItem, active: Partial<Record<FilterKey, string>>, exc
   });
 }
 
-function renderGames(platform: Console = shownConsole) {
+/** Rows shown at once; more as the page is scrolled to them. */
+const ROWS = 150;
+
+function renderGames(platform: Platform = parsePlatform(undefined), kind: CartridgeKind = "release") {
   stopPlayer();
-  shownConsole = platform;
+  show(platform);
   yarozeShown = false;
+  kindShown = kind;
+  if (isCartridges(platform)) {
+    const version = cartridgeCounts.find((c) => c.console === platform)?.version ?? "";
+    if (cartridgeLists.get(platform)?.version !== version) {
+      const here = location.hash;
+      const loading = h("p.empty", {}, "Loading…");
+      app.replaceChildren(header("games"), h("main.page", {}, h("div.page-head", {}, h("h1", {}, "Games")), ...gamesTabs(platform), loading));
+      api.cartridges(platform).then(
+        (titles) => {
+          cartridgeLists.set(platform, { version, titles });
+          if (location.hash === here && document.body.contains(loading)) renderGames(platform, kind);
+        },
+        (e: unknown) => (loading.textContent = `The list could not be read: ${String(e)}`),
+      );
+      return;
+    }
+  }
+  const listed = isCartridges(platform) ? cartridgeLists.get(platform)!.titles.filter((t) => t.kind === kind) : gamesOf(platform);
   const tbody = h("tbody");
   const count = h("span.count");
   const active = filters[platform];
   const filterBar = h("div.filters", { role: "group", "aria-label": "Filters" });
   // Discs from this computer, with the library's games.
   let locals: LocalItem[] = [];
-  const all = () => [...locals, ...gamesOf(platform)];
+  const all = () => [...locals, ...listed];
   const addError = h("p.error", { hidden: true, role: "alert" });
   const add =
-    me || visitorsAllowed
+    isConsole(platform) && (me || visitorsAllowed)
       ? addDiscButton({ play: (disc, files) => playLocal(disc, files) }, (e) => {
           addError.textContent = e instanceof Error ? e.message : String(e);
           addError.hidden = false;
@@ -825,6 +936,7 @@ function renderGames(platform: Console = shownConsole) {
     );
     filterBar.replaceChildren(...selects, clear);
   };
+  let watch: IntersectionObserver | null = null;
   const fill = () => {
     const needle = searchText.trim().toLowerCase();
     const searched = all().filter((g) => matches(g, needle));
@@ -838,13 +950,36 @@ function renderGames(platform: Console = shownConsole) {
     const total = all().length;
     count.textContent = `${shown.length} of ${total} game${total === 1 ? "" : "s"}`;
     if (!shown.length) {
-      const none = me
+      const none = !isConsole(platform)
+        ? `No games in the library's ${platform}/games/ directory.`
+        : me
         ? `No games in the library's ${platform}/games/ directory, nor from this computer.`
         : "No disc from this computer yet: add one. It stays on your computer; the browser reads it as the game runs.";
       tbody.replaceChildren(h("tr", {}, h("td.empty", { colSpan: 7 }, total ? "No game matches the search and filters." : none)));
       return;
     }
-    tbody.replaceChildren(...shown.map(gameRow));
+    // A long list's rows come as they are scrolled to.
+    let next = 0;
+    const more = h("tr", {}, h("td", { colSpan: 7 }, ""));
+    watch?.disconnect();
+    const add = () => {
+      more.remove();
+      tbody.append(...shown.slice(next, next + ROWS).map(gameRow));
+      next += ROWS;
+      if (next >= shown.length) return;
+      tbody.append(more);
+      watch = new IntersectionObserver(
+        (seen, w) => {
+          if (!seen.some((s) => s.isIntersecting)) return;
+          w.disconnect();
+          add();
+        },
+        { rootMargin: "1500px" },
+      );
+      watch.observe(more);
+    };
+    tbody.replaceChildren();
+    add();
   };
   const th = (key: SortKey, label: string, cls = "") => {
     const active = key === sortKey;
@@ -855,7 +990,7 @@ function renderGames(platform: Console = shownConsole) {
         onclick: () => {
           if (sortKey === key) sortAsc = !sortAsc;
           else [sortKey, sortAsc] = [key, true];
-          renderGames(platform);
+          renderGames(platform, kind);
         },
         "aria-sort": active ? (sortAsc ? "ascending" : "descending") : "none",
       },
@@ -884,7 +1019,7 @@ function renderGames(platform: Console = shownConsole) {
         try {
           await api.rescan();
           await load();
-          renderGames(platform);
+          renderGames(platform, kind);
         } finally {
           rescan.disabled = false;
           rescan.textContent = "Rescan";
@@ -914,7 +1049,7 @@ function renderGames(platform: Console = shownConsole) {
     tbody,
   );
   fill();
-  void localDiscs(platform).then(async (discs) => {
+  if (isConsole(platform)) void localDiscs(platform).then(async (discs) => {
     if (!discs.length) return;
     locals = discs.map((d) => localItem(d, null));
     fill();
@@ -938,7 +1073,9 @@ function renderGames(platform: Console = shownConsole) {
       filterBar,
       platform === "ps2"
         ? h("p.muted.small.console-note", {}, "The PlayStation 2 emulator is in progress: many games do not get far yet.")
-        : null,
+        : !isConsole(platform)
+          ? h("p.muted.small.console-note", {}, `Listed only: Texel does not emulate the ${platformName(platform)} yet.`)
+          : null,
       table,
       add && h("div.local-section.games-add", {}, addError, add),
     ),
@@ -954,7 +1091,7 @@ let yarozeByAuthor = false;
 
 function renderYaroze() {
   stopPlayer();
-  shownConsole = "ps1";
+  show("ps1");
   yarozeShown = true;
   const all = gamesOf("yaroze");
   const count = h("span.count");
@@ -1041,23 +1178,27 @@ function yarozeCard(g: GameListItem) {
 function gameRow(g: GameListItem) {
   const d = g.details;
   const tags = parseTags(g.tags);
+  const versions = "versions" in g ? (g as CartridgeTitle).versions : 0;
+  const regions = regionsOf(g);
   const href = `#/game/${g.id}`;
   const description = firstSentence(d?.summary) || (d?.tagline ? `${d.tagline[0]?.toUpperCase()}${d.tagline.slice(1)}.` : "");
   return h(
     "tr",
     { onclick: (e: MouseEvent) => !(e.target as Element).closest("a") && (location.hash = href) },
-    // PS2 covers are DVD cases: taller than wide.
-    h("td.col-cover", {}, h(g.console === "ps2" ? "div.thumb.tall" : "div.thumb", {}, cover(g))),
+    // The PlayStation's and the Dreamcast's are CD cases, the others taller
+    // than wide.
+    h("td.col-cover", {}, h(!["ps1", "dreamcast"].includes(g.console) ? "div.thumb.tall" : "div.thumb", {}, cover(g))),
     h(
       "td",
       {},
       h("a.game-title", { href }, shownTitle(g.title)),
-      tags.other.length || g.discs.length
+      tags.other.length || g.discs.length || versions > 1
         ? h(
             "span.small-tags",
             {},
             ...tags.other.filter((t) => !t.tag.startsWith("Disc ")).map((t) => h("span.tag", { title: t.note ?? "" }, t.tag)),
             g.discs.length ? discsTag(g) : null,
+            versions > 1 ? h("span.tag", { title: "Its regions, revisions and re-releases: on the game's page" }, `${versions} versions`) : null,
           )
         : null,
       g.serial ? h("div.serial", {}, g.serial) : null,
@@ -1069,7 +1210,7 @@ function gameRow(g: GameListItem) {
     h(
       "td.col-region",
       {},
-      h("div", {}, tags.regions.join(", ") || "—"),
+      h("div", { title: regions.join(", ") }, regions.length > 4 ? `${regions.slice(0, 3).join(", ")} +${regions.length - 3}` : regions.join(", ") || "—"),
       tags.languages.length ? h("div.muted.small", { title: tags.languages.join(", ") }, `${tags.languages.length} language${tags.languages.length > 1 ? "s" : ""}`) : null,
     ),
     h("td.col-verified", {}, isLocal(g) ? h("span.badge.accent", { title: LOCAL_BADGE_TITLE }, "On this computer") : verifyBadge(g)),
@@ -1084,6 +1225,9 @@ function fact(label: string, value: Child | string[] | null | undefined) {
   return h("div.fact", {}, h("dt", {}, label), h("dd", {}, text));
 }
 
+/** Seconds before asking again for details still being looked up. */
+const ASK_AGAIN = [3, 6, 12];
+
 async function renderGame(id: string) {
   if (id.startsWith("local-")) return renderLocalGame(id.slice(6));
   stopPlayer();
@@ -1095,8 +1239,9 @@ async function renderGame(id: string) {
     app.replaceChildren(header("games"), h("main.page", {}, h("p.error", {}, String(e))));
     return;
   }
-  shownConsole = g.console;
+  show(g.console);
   yarozeShown = g.netYaroze;
+  const cartridge = isCartridges(g.console);
   // Redump lists what was sold: it has nothing to say of the others.
   const byHobbyist = g.netYaroze && !g.name;
 
@@ -1106,11 +1251,12 @@ async function renderGame(id: string) {
   const sources = [
     d?.wikipediaUrl ? external(d.wikipediaUrl, "Wikipedia") : null,
     d?.igdbUrl ? external(d.igdbUrl, "IGDB") : null,
-    byHobbyist ? null : external(`http://redump.org/discs/quicksearch/${encodeURIComponent(g.serial ?? g.title)}/`, "Redump"),
+    byHobbyist || cartridge ? null : external(`http://redump.org/discs/quicksearch/${encodeURIComponent((isConsole(g.console) && g.serial) || g.title)}/`, "Redump"),
     // From the game's YAML file.
     ...Object.entries(g.links).map(([name, url]) => external(url, name)),
   ].filter((x): x is HTMLAnchorElement => x !== null);
 
+  const pending = g.detailsPending ? h("p.muted", {}, "Looking for a description…") : null;
   const description = d?.summary
     ? h(
         "div.description",
@@ -1118,7 +1264,7 @@ async function renderGame(id: string) {
         ...d.summary.split(/\n+/).map((p) => h("p", {}, p)),
         h("p.source", {}, "From ", d.wikipediaUrl && d.summarySource === "Wikipedia" ? external(d.wikipediaUrl, "Wikipedia") : (d.summarySource ?? "?"), d.summarySource === "Wikipedia" ? " (CC BY-SA)" : ""),
       )
-    : h("p.muted", {}, byHobbyist ? "Made with the Net Yaroze, Sony's PlayStation kit for hobbyists (1997)." : "No description found for this game.");
+    : pending ?? h("p.muted", {}, byHobbyist ? "Made with the Net Yaroze, Sony's PlayStation kit for hobbyists (1997)." : "No description found for this game.");
   const overridesError = g.overridesError
     ? h("p.warn-text", {}, `The game's YAML file is not used: ${g.overridesError}`)
     : null;
@@ -1177,15 +1323,45 @@ async function renderGame(id: string) {
               : null,
           ),
           fact("Serial", g.serial),
-          fact("Volume", g.volumeId),
-          fact("Redump name", g.name),
+          fact(isConsole(g.console) ? "Volume" : "Name on the disc", g.volumeId),
+          fact("Versions", g.versions.length > 1 ? versionsList(g) : null),
+          fact(cartridge ? "No-Intro name" : "Redump name", g.name),
           fact("Image", `${g.files.length} file${g.files.length > 1 ? "s" : ""}, ${formatSize(size)} · ${g.path}`),
           fact("Sources", sources.length ? h("span.links", {}, ...sources.flatMap((a, i) => (i ? [" · ", a] : [a]))) : null),
         ),
-        playSection(g),
+        isPlayable(g)
+          ? playSection(g)
+          : h("section.panel", {}, h("h2", {}, "Play"), h("p.muted", {}, `Texel does not emulate the ${platformName(g.console)} yet: this game is listed only.`)),
         byHobbyist && !g.error ? null : verificationSection(g),
       ),
     ),
+  );
+  if (pending) {
+    // The page is drawn again with them, if it is still the one shown.
+    for (const seconds of ASK_AGAIN) {
+      await new Promise((done) => setTimeout(done, seconds * 1000));
+      if (!document.body.contains(pending)) return;
+      const now = await api.game(id).catch(() => null);
+      if (!now || now.detailsPending) continue;
+      if (document.body.contains(pending)) {
+        if (now.details?.summary) void renderGame(id);
+        else pending.textContent = "No description found for this game.";
+      }
+      return;
+    }
+    pending.textContent = "No description found for this game yet.";
+  }
+}
+
+/** A cartridge's versions: regions, revisions, re-releases. */
+function versionsList(g: GameDetail) {
+  return h(
+    "ul.versions",
+    {},
+    ...g.versions.map((v) => {
+      const name = v.tags.join(" · ") || "No details";
+      return h("li", {}, v.id === g.id ? h("strong", {}, name) : h("a.external", { href: `#/game/${v.id}` }, name));
+    }),
   );
 }
 
@@ -1200,7 +1376,7 @@ async function renderLocalGame(hash: string) {
     location.hash = gamesHash();
     return;
   }
-  shownConsole = d.console;
+  show(d.console);
   yarozeShown = false;
   const g = localItem(d, d.serial ? await catalogOf(d.console, d.serial) : null);
   const det = g.details;
@@ -1213,7 +1389,7 @@ async function renderLocalGame(hash: string) {
   const sources = [
     det?.wikipediaUrl ? external(det.wikipediaUrl, "Wikipedia") : null,
     det?.igdbUrl ? external(det.igdbUrl, "IGDB") : null,
-    external(`http://redump.org/discs/quicksearch/${encodeURIComponent(g.serial ?? g.title)}/`, "Redump"),
+    external(`http://redump.org/discs/quicksearch/${encodeURIComponent((isConsole(g.console) && g.serial) || g.title)}/`, "Redump"),
   ].filter((x): x is HTMLAnchorElement => x !== null);
   const description = det?.summary
     ? h(
@@ -1365,7 +1541,10 @@ async function browserStates(d: LocalDisc, saveId: string, fail: (e: unknown) =>
   return line;
 }
 
-function playSection(g: GameDetail) {
+/** Of a console Texel emulates. */
+const isPlayable = (g: GameDetail): g is GameDetail & { console: Console } => isConsole(g.console);
+
+function playSection(g: GameDetail & { console: Console }) {
   const list = biosesFor(g);
   const preferred = preferredBios(list);
   // The game's own BIOS (last started with, or its save states'), else the usual choice.
@@ -1471,6 +1650,17 @@ function playSection(g: GameDetail) {
 
 function verificationSection(g: GameDetail) {
   const state = verifyState(g);
+  if (isCartridges(g.console)) {
+    const rom = g.files[0];
+    return h(
+      "section.panel",
+      {},
+      h("div.panel-head", {}, h("h2", {}, "Dump verification"), verifyBadge(g)),
+      h("p", {}, verifyExplanation(g)),
+      h("p.muted.small", {}, NO_INTRO_EXPLAINED),
+      rom ? h("p.small", {}, `${rom.name} · ${formatSize(rom.size)} · CRC-32 `, h("code", {}, rom.crc ?? "?")) : null,
+    );
+  }
   const short = (s: string | null) => (s ? h("code", { title: s }, `${s.slice(0, 10)}…`) : h("span.muted", {}, "—"));
   const mark = (m: boolean | null) =>
     m === true ? h("span.ok", { title: "Matches" }, "✓") : m === false ? h("span.ko", { title: "Differs" }, "✗") : h("span.muted", {}, "…");
@@ -1525,89 +1715,26 @@ function verificationSection(g: GameDetail) {
 
 // --- BIOS page ------------------------------------------------------------------------
 
-const biosCount = (c: Console) => (c === "ps1" ? biosList : ps2BiosList).length;
+const biosesOf = (p: Platform): Bios[] => (p === "ps1" ? biosList : p === "ps2" ? ps2BiosList : listedBios.filter((b) => b.console === p));
+/** "[BIOS] Mega-CD (Europe) (Rev A).md" → "Mega-CD (Europe)": the version is in a column. */
+const cartridgeBiosName = (b: Bios): string =>
+  biosFileName(b.file)
+    .replace(/\.[a-z0-9]{2,3}$/i, "")
+    .replace(/^\[BIOS\] /, "")
+    .replace(/ \((v\d[^)]*|Rev [^)]*|En|Ja|Enhancement Chip)\)/g, "");
+/** (None for a console without BIOS images.) */
+const biosCount = (p: Platform) => (BIOS_PAGES[p].empty || isCartridges(p) ? biosesOf(p).length : null);
 
-/** What the BIOS page says about each console: its cards, its groups. */
-const BIOS_PAGES: Record<
-  Console,
-  { cards: [string, ...(string | [string, string][])[]][]; empty: string; regions: Bios["region"][]; repo: [string, string] }
-> = {
-  ps1: {
-    cards: [
-      [
-        "What it is",
-        "The console's firmware: it starts the console, shows the Sony logo, checks the disc and boots it. Games also use it for memory cards, controllers and CD access.",
-        "The emulator needs a real one, dumped from a console.",
-      ],
-      [
-        "Regions",
-        "Each region has its own BIOS, and a console only boots discs of its region:",
-        [
-          ["NTSC-U", "North America (USA, Canada). 60 Hz; SLUS and SCUS discs."],
-          ["PAL", "Europe, Australia and other PAL countries. 50 Hz; SLES and SCES discs."],
-          ["NTSC-J", "Japan and Asia. 60 Hz; SLPS, SLPM and SCPS discs."],
-        ],
-        "Game pages pick a BIOS of the game's region, the newest one by default. The PSP's emulator BIOS and OpenBIOS are region-free.",
-      ],
-      [
-        "Versions",
-        "Sony revised the BIOS over the console's life. What matters most is its kernel, the code games call into: the 1994 one (v1.0 and v2.0) has bugs and lacks functions later games use; the 1995 one (v2.2 onwards) is the most compatible.",
-        "For playing, any BIOS from v2.2 on of the game's region works. Later versions mostly changed the menu, and v4.0 added Sound Scope, the CD player's music visualiser.",
-      ],
-      [
-        "Verified dumps",
-        "A verified BIOS matches a dump listed by Redump (or libretro, for the PSP's): an unmodified copy of the original ROM.",
-        "Unknown dumps may be patched, to skip the logo or region checks, or damaged. OpenBIOS is built from source: no list of checksums exists for it.",
-      ],
-    ],
-    empty: "No BIOS found: put 512 KiB BIOS images in the library's ps1/bios/ directory.",
-    regions: ["NTSC-U", "PAL", "NTSC-J", "any", "unknown"],
-    repo: ["PCSX-Redux", "https://github.com/grumpycoders/pcsx-redux/commit/"],
-  },
-  ps2: {
-    cards: [
-      [
-        "What it is",
-        "The PlayStation 2's firmware: 4 MiB, with the console's kernel, its menus and browser, the I/O processor's drivers, and what runs PlayStation discs.",
-        "The emulator boots a real one, dumped from a console, then starts the game directly. A BIOS can also be started on its own, to its browser.",
-      ],
-      [
-        "Regions",
-        "As for the PlayStation, each region has its own BIOS:",
-        [
-          ["NTSC-U", "North America. SLUS and SCUS discs."],
-          ["PAL", "Europe, Australia and other PAL countries. SLES and SCES discs."],
-          ["NTSC-J", "Japan. SLPS, SLPM and SCPS discs."],
-          ["NTSC-Asia, NTSC-China", "Other Asian models, with their own menus."],
-        ],
-        "Game pages pick a BIOS of the game's region, the newest one by default.",
-      ],
-      [
-        "Versions",
-        "Sony revised the BIOS for each hardware revision, from v1.00 (the Japanese launch model, 2000) to v2.30 (the last slim models, 2008). The models are listed by name: one image serves several.",
-        "Games start directly, without the browser, so any version of the game's region should do; the newer, the more consoles' worth of fixes.",
-      ],
-      [
-        "Verified dumps",
-        "A verified BIOS matches a dump listed in Redump's PlayStation 2 BIOS DAT: an unmodified copy of the original ROM.",
-        "Unknown dumps may be patched or damaged. OpenPS2BIOS, an open-source replacement, is built from source: no list of checksums exists for it.",
-      ],
-    ],
-    empty: "No BIOS found: put 4 MiB PlayStation 2 BIOS images in the library's ps2/bios/ directory.",
-    regions: ["NTSC-U", "PAL", "NTSC-J", "NTSC-Asia", "NTSC-China", "any", "unknown"],
-    repo: ["OpenPS2BIOS", "https://github.com/TamaribaEmu/OpenPS2BIOS/commit/"],
-  },
-};
-
-function renderBios(platform: Console = shownConsole) {
+function renderBios(platform: Platform = parsePlatform(undefined)) {
   stopPlayer();
-  shownConsole = platform;
+  show(platform);
   const page = BIOS_PAGES[platform];
-  const list = platform === "ps1" ? biosList : ps2BiosList;
-  const preferred = preferredBios(list);
+  const list = biosesOf(platform);
+  // (The BIOS a game starts with.)
+  const preferred = isConsole(platform) ? preferredBios(list) : new Map<Bios["region"], Bios>();
   const kinds = ["Console", "PSP", "OpenBIOS", "OpenPS2BIOS", "Other"] as const;
   const kindTitles: Record<(typeof kinds)[number], string> = {
-    Console: "Console BIOSes, dumped from Sony hardware",
+    Console: isConsole(platform) ? "Console BIOSes, dumped from Sony hardware" : platform === "snes" ? "Chips and other hardware" : "Console BIOSes",
     PSP: "PSP",
     OpenBIOS: "OpenBIOS",
     OpenPS2BIOS: "OpenPS2BIOS",
@@ -1631,7 +1758,9 @@ function renderBios(platform: Console = shownConsole) {
     const isPreferred = preferred.get(b.region)?.id === b.id;
     const n = biosGames(b, games);
     // The version has its own column.
-    const name = b.variant ?? (retail.join(", ") || biosFileName(b.file));
+    const known = isConsole(platform) ? retail.join(", ") : (b.model ?? "").replace(/ \([A-Z]+ Revision [^)]*\)$/, "");
+    const file = isCartridges(platform) ? cartridgeBiosName(b) : biosFileName(b.file);
+    const name = b.variant ?? (isCartridges(platform) ? file : known || file);
     const defaultBadge = isPreferred
       ? h(
           "span.badge.accent",
@@ -1652,24 +1781,24 @@ function renderBios(platform: Console = shownConsole) {
         "td.bios-cell",
         {},
         h("div.bios-name", {}, name, defaultBadge),
-        h("div.muted.small", {}, b.file, debug.length ? ` · also ${debug.join(", ")}` : ""),
+        h("div.muted.small", {}, isCartridges(platform) ? b.file.split("#")[0]! : b.file, debug.length ? ` · also ${debug.join(", ")}` : ""),
       ),
       h("td.nowrap.fact-cell", { "data-label": "Version" }, b.version ?? "—"),
       h("td.nowrap.fact-cell", { "data-label": "Date" }, formatDate(biosDate(b)) ?? "—"),
       h("td.nowrap.fact-cell", { title: regionName(b.region), "data-label": "Region" }, b.region === "any" ? "Region-free" : b.region),
       h("td.nowrap.fact-cell", {}, biosBadge(b)),
-      h("td.num.fact-cell", { title: "Games in the library this BIOS boots", "data-label": "Games" }, String(n)),
+      h("td.num.fact-cell", { title: "Games in the library this BIOS boots", "data-label": "Games" }, isCartridges(platform) ? "—" : String(n)),
       h(
         "td.relevance.desc-cell",
         {},
-        platform === "ps1" ? biosDescription(b, isPreferred) : ps2BiosDescription(b),
+        platform === "ps1" ? biosDescription(b, isPreferred) : platform === "ps2" ? ps2BiosDescription(b) : listedBiosDescription(b),
         platform === "ps2" && !b.variant
           ? h("div", {}, h("a.button.ghost.small-button", { href: `#/console/${b.id}` }, "Start the console"))
           : null,
         platform === "ps1" && biosKind(b) === "Console"
           ? h("div", {}, h("a.button.ghost.small-button", { href: `#/console/${b.id}` }, "Start the console"))
           : null,
-        b.commit && (platform === "ps1" || b.variant === "OpenPS2BIOS")
+        page.repo && b.commit && (platform === "ps1" || b.variant === "OpenPS2BIOS")
           ? h(
               "div.small",
               {},
@@ -1698,10 +1827,10 @@ function renderBios(platform: Console = shownConsole) {
     h(
       "main.page",
       {},
-      h("div.page-head", {}, h("h1", {}, "BIOS"), me ? h("span.count", {}, `${list.length} image${list.length === 1 ? "" : "s"}`) : null),
+      h("div.page-head", {}, h("h1", {}, "BIOS"), me && (page.empty || isCartridges(platform)) ? h("span.count", {}, `${list.length} image${list.length === 1 ? "" : "s"}`) : null),
       consoleTabs("bios", platform, me ? biosCount : null),
       h("div.info-cards", {}, ...page.cards.map(card)),
-      list.length || !me
+      list.length || !me || !page.empty
         ? null
         : h("p.error", {}, page.empty),
       list.length
@@ -1727,7 +1856,7 @@ function renderBios(platform: Console = shownConsole) {
           )
         : null,
       platform === "ps2" && firmwareList.length ? firmwareTable(firmwareList) : null,
-      ...(me || visitorsAllowed ? localBios(platform) : []),
+      ...(isConsole(platform) && (me || visitorsAllowed) ? localBios(platform) : []),
     ),
   );
 }
@@ -2427,8 +2556,9 @@ function renderPlayer(id: string, biosId: string, roomGame = false, cards: Slots
 function renderConsole(biosId: string, game?: Game, cards: Slots | null = null, roomGame = false) {
   stopPlayer();
   const bios = [...biosList, ...ps2BiosList].find((b) => b.id === biosId);
-  const platform: Console = game?.console ?? bios?.console ?? "ps2";
-  shownConsole = platform;
+  const played = game?.console ?? bios?.console ?? "ps2";
+  const platform: Console = isConsole(played) ? played : "ps2";
+  show(platform);
   const consoleName = platform === "ps1" ? "PlayStation" : "PlayStation 2";
   document.title = `${game ? shownTitle(game.title) : consoleName} · Texel`;
   const guest = roomGame && !!room && !room.isHost;
@@ -2760,7 +2890,7 @@ async function renderLocalPlayer(disc: LocalDisc, files: DiscFiles, roomGame: bo
   // LibCrypt's data: chosen with the disc, else Redump's, kept with it.
   files.sbi ??= disc.sbi ?? null;
   const platform = disc.console;
-  shownConsole = platform;
+  show(platform);
   document.title = `${shownTitle(disc.title)} · Texel`;
   const guest = roomGame && !!room && !room.isHost;
   const choice = roomBios ?? (await biosFor({ libraryBios: libraryBiosOf }, disc));
@@ -3066,13 +3196,15 @@ async function load() {
   if (me) applyTheme(themeOf(me));
   if (!me) {
     // Only signed-in users see the library.
-    [biosList, ps2BiosList, games, firmwareList] = [[], [], [], []];
+    [biosList, ps2BiosList, listedBios, games, firmwareList, cartridgeCounts] = [[], [], [], [], [], []];
+    cartridgeLists.clear();
     return;
   }
   let all: Bios[];
-  [all, games, firmwareList] = await Promise.all([api.bios(), api.games(), api.firmware()]);
+  [all, games, firmwareList, cartridgeCounts] = await Promise.all([api.bios(), api.games(), api.firmware(), api.cartridgeCounts()]);
   biosList = all.filter((b) => b.console === "ps1");
   ps2BiosList = all.filter((b) => b.console === "ps2");
+  listedBios = all.filter((b) => !isConsole(b.console));
 }
 
 /** Pages open without an account: signing in, registering, joining a room
@@ -3110,7 +3242,7 @@ function route() {
   }
   if (view === "cards") {
     stopPlayer();
-    shownConsole = parseConsole(id);
+    show(parseConsole(id));
     // Another user's (administrators): #/cards/<console>/<user id>.
     const owner = extra && /^\d+$/.test(extra) ? Number(extra) : undefined;
     void renderCards(shell, shownConsole, owner);
@@ -3121,11 +3253,13 @@ function route() {
     stopPlayer();
     renderAccount(shell);
   } else if (view === "game" && id) void renderGame(id);
+  // (Of a console without an emulator: nothing to play.)
+  else if (view === "play" && id && games.some((g) => g.id === id && !isConsole(g.console))) void renderGame(id);
   else if (view === "play" && id) renderPlayer(id, extra ?? defaultBios()?.id ?? "", false, parseSlots(more));
   else if (view === "console" && id) renderConsole(id, undefined, parseSlots(extra));
-  else if (view === "bios") renderBios(parseConsole(id));
+  else if (view === "bios") renderBios(parsePlatform(id));
   else if (view === "games" && id === "yaroze" && gamesOf("yaroze").length) renderYaroze();
-  else if (view === "games") renderGames(parseConsole(id));
+  else if (view === "games") renderGames(parsePlatform(id), KINDS.find((k) => k.kind === extra)?.kind);
   else if (view === "join") renderJoin(id);
   // "Your discs", before its discs joined the Games page.
   else if (view === "local") location.replace(`#/games/${parseConsole(id)}`);
@@ -3136,6 +3270,9 @@ function route() {
 }
 
 window.addEventListener("hashchange", () => {
+  // The pictures the page left was still waiting for (a long list's covers)
+  // would be fetched first: the next page's requests go before them.
+  for (const img of app.querySelectorAll("img")) if (!img.complete) img.removeAttribute("src");
   // Metadata may have arrived since: refresh the lists on navigation.
   void load().then(route, route);
 });

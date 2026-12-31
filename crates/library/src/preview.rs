@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 use anyhow::Context;
 use texel_ps1::{System, button};
 
-use crate::scan::{self, Console, Game};
+use crate::platform::Platform;
+use crate::scan::{self, Game};
 
 /// Frames run at most: 50 seconds or so of the console's time, 5 to 10 of a
 /// computer's.
@@ -37,7 +38,7 @@ fn path_of(cache: &Path, game: &Game) -> PathBuf {
 
 /// Are this game's pictures its own?
 fn wanted(game: &Game) -> bool {
-    game.net_yaroze && game.console == Console::Ps1 && game.error.is_none()
+    game.net_yaroze && game.console == Platform::Ps1 && game.error.is_none()
 }
 
 /// A game's picture, when it has been taken.

@@ -1,6 +1,7 @@
 //! DAT files, for each console: Redump's game and BIOS DATs (XML), its CUE
-//! sheets and (PS1) SBI files, from redump.info, and libretro's
-//! Redump-derived DAT, which adds serial numbers.
+//! sheets and (PS1) SBI files, from redump.info; libretro's Redump-derived
+//! DATs, which add serial numbers to the PlayStations'; No-Intro's, for the
+//! PSP's discs Redump does not have.
 
 use std::collections::HashMap;
 use std::io::Read;
@@ -8,49 +9,114 @@ use std::path::Path;
 
 use anyhow::Context;
 
-use crate::scan::Console;
+use crate::platform::Platform;
 use crate::write_atomic;
 
-/// Where a console's files come from, and the files they are cached in.
+/// Where a console's files come from, each with the file it is cached in.
+/// Discs are Redump's to catalogue. No-Intro's catalogues are of cartridges
+/// and downloads, and of a few discs (PSP) Redump does not have: they come
+/// from libretro's copy, since No-Intro's site refuses programs.
+#[derive(Default)]
 pub struct Sources {
-    /// Redump's game DAT (a zip holding it; cached unzipped).
-    pub games_url: &'static str,
-    pub games_file: &'static str,
-    pub serials_url: &'static str,
-    pub serials_file: &'static str,
+    /// Redump's game DAT (a zip holding it; cached unzipped). None: `more`
+    /// is all there is.
+    pub games: Option<(&'static str, &'static str)>,
+    /// libretro's Redump-derived DAT, for its serial numbers. Without one:
+    /// Redump's own.
+    pub serials: Option<(&'static str, &'static str)>,
+    /// Another catalogue (No-Intro's), for the discs Redump's does not have.
+    pub more: Option<(&'static str, &'static str)>,
+    /// libretro's lists of facts about cartridges, by CRC-32: (what, url,
+    /// file).
+    pub facts: Vec<(&'static str, String, String)>,
     /// Redump's BIOS DAT (XML).
-    pub bios_url: &'static str,
-    pub bios_file: &'static str,
+    pub bios: Option<(&'static str, &'static str)>,
     /// Redump's CUE sheets (a zip, kept as it is).
-    pub cues_url: &'static str,
-    pub cues_file: &'static str,
+    pub cues: Option<(&'static str, &'static str)>,
     /// Redump's SBI files (a zip, kept as it is): PS1 discs only.
     pub sbi: Option<(&'static str, &'static str)>,
 }
 
-pub fn sources(console: Console) -> &'static Sources {
-    match console {
-        Console::Ps1 => &Sources {
-            games_url: "https://redump.info/datfile/PSX",
-            games_file: "redump-psx.dat",
-            serials_url: "https://raw.githubusercontent.com/libretro/libretro-database/master/metadat/redump/Sony%20-%20PlayStation.dat",
-            serials_file: "libretro-psx.dat",
-            bios_url: "https://redump.info/bios/PSX",
-            bios_file: "redump-psx-bios.dat",
-            cues_url: "https://redump.info/cues/PSX",
-            cues_file: "redump-psx-cues.zip",
+/// A cartridge console's: No-Intro's, and libretro's facts.
+macro_rules! cartridges {
+    ($key:literal, $name:literal) => {
+        Sources {
+            more: Some((
+                concat!(
+                    "https://raw.githubusercontent.com/libretro/libretro-database/master/metadat/no-intro/",
+                    $name,
+                    ".dat"
+                ),
+                concat!("nointro-", $key, ".dat"),
+            )),
+            facts: ["genre", "developer", "publisher", "releaseyear"]
+                .map(|what| {
+                    (
+                        what,
+                        format!(
+                            "https://raw.githubusercontent.com/libretro/libretro-database/master/metadat/{what}/{}.dat",
+                            $name
+                        ),
+                        format!("libretro-{}-{what}.dat", $key),
+                    )
+                })
+                .into(),
+            ..Sources::default()
+        }
+    };
+}
+
+pub fn sources(platform: Platform) -> Sources {
+    match platform {
+        Platform::Nes => cartridges!("nes", "Nintendo%20-%20Nintendo%20Entertainment%20System"),
+        Platform::Snes => cartridges!("snes", "Nintendo%20-%20Super%20Nintendo%20Entertainment%20System"),
+        Platform::N64 => cartridges!("n64", "Nintendo%20-%20Nintendo%2064"),
+        Platform::Sg1000 => cartridges!("sg1000", "Sega%20-%20SG-1000"),
+        Platform::MasterSystem => cartridges!("mastersystem", "Sega%20-%20Master%20System%20-%20Mark%20III"),
+        Platform::MegaDrive => cartridges!("megadrive", "Sega%20-%20Mega%20Drive%20-%20Genesis"),
+        Platform::Ps1 => Sources {
+            games: Some(("https://redump.info/datfile/PSX", "redump-psx.dat")),
+            serials: Some((
+                "https://raw.githubusercontent.com/libretro/libretro-database/master/metadat/redump/Sony%20-%20PlayStation.dat",
+                "libretro-psx.dat",
+            )),
+            bios: Some(("https://redump.info/bios/PSX", "redump-psx-bios.dat")),
+            cues: Some(("https://redump.info/cues/PSX", "redump-psx-cues.zip")),
             sbi: Some(("https://redump.info/sbi/PSX", "redump-psx-sbi.zip")),
+            ..Sources::default()
         },
-        Console::Ps2 => &Sources {
-            games_url: "https://redump.info/datfile/PS2",
-            games_file: "redump-ps2.dat",
-            serials_url: "https://raw.githubusercontent.com/libretro/libretro-database/master/metadat/redump/Sony%20-%20PlayStation%202.dat",
-            serials_file: "libretro-ps2.dat",
-            bios_url: "https://redump.info/bios/PS2",
-            bios_file: "redump-ps2-bios.dat",
-            cues_url: "https://redump.info/cues/PS2",
-            cues_file: "redump-ps2-cues.zip",
-            sbi: None,
+        Platform::Ps2 => Sources {
+            games: Some(("https://redump.info/datfile/PS2", "redump-ps2.dat")),
+            serials: Some((
+                "https://raw.githubusercontent.com/libretro/libretro-database/master/metadat/redump/Sony%20-%20PlayStation%202.dat",
+                "libretro-ps2.dat",
+            )),
+            bios: Some(("https://redump.info/bios/PS2", "redump-ps2-bios.dat")),
+            cues: Some(("https://redump.info/cues/PS2", "redump-ps2-cues.zip")),
+            ..Sources::default()
+        },
+        Platform::Psp => Sources {
+            games: Some(("https://redump.info/datfile/PSP", "redump-psp.dat")),
+            more: Some((
+                "https://raw.githubusercontent.com/libretro/libretro-database/master/metadat/no-intro/Sony%20-%20PlayStation%20Portable.dat",
+                "no-intro-psp.dat",
+            )),
+            ..Sources::default()
+        },
+        Platform::GameCube => Sources {
+            games: Some(("https://redump.info/datfile/GC", "redump-gc.dat")),
+            bios: Some(("https://redump.info/bios/GC", "redump-gc-bios.dat")),
+            ..Sources::default()
+        },
+        Platform::Saturn => Sources {
+            games: Some(("https://redump.info/datfile/SS", "redump-ss.dat")),
+            cues: Some(("https://redump.info/cues/SS", "redump-ss-cues.zip")),
+            ..Sources::default()
+        },
+        Platform::Dreamcast => Sources {
+            games: Some(("https://redump.info/datfile/DC", "redump-dc.dat")),
+            cues: Some(("https://redump.info/cues/DC", "redump-dc-cues.zip")),
+            ..Sources::default()
         },
     }
 }
@@ -58,16 +124,18 @@ pub fn sources(console: Console) -> &'static Sources {
 /// The DATs of every console.
 #[derive(Default)]
 pub struct AllDats {
-    pub ps1: Dats,
-    pub ps2: Dats,
+    by_platform: HashMap<Platform, Dats>,
+    /// Of a console without any.
+    none: Dats,
 }
 
 impl AllDats {
-    pub fn get(&self, console: Console) -> &Dats {
-        match console {
-            Console::Ps1 => &self.ps1,
-            Console::Ps2 => &self.ps2,
-        }
+    pub fn get(&self, platform: impl Into<Platform>) -> &Dats {
+        self.by_platform.get(&platform.into()).unwrap_or(&self.none)
+    }
+
+    pub fn insert(&mut self, platform: Platform, dats: Dats) {
+        self.by_platform.insert(platform, dats);
     }
 }
 
@@ -84,6 +152,8 @@ pub struct DatRom {
     pub name: String,
     pub size: u64,
     pub sha1: String,
+    /// In No-Intro's (as libretro copies it).
+    pub crc: Option<u32>,
 }
 
 impl DatGame {
@@ -98,11 +168,12 @@ impl DatGame {
 /// Every DAT, indexed.
 #[derive(Default)]
 pub struct Dats {
+    platform: Platform,
     pub games: Vec<DatGame>,
     by_name: HashMap<String, usize>,
     by_sizes: HashMap<Vec<u64>, Vec<usize>>,
     by_sha1s: HashMap<Vec<String>, usize>,
-    /// Serial → Redump names (libretro).
+    /// Serial (`Platform::serial_key`) → Redump names.
     serials: HashMap<String, Vec<SerialEntry>>,
     /// BIOS SHA-1 → description, e.g. "SCPH-1002/DTL-H1002 (Version 2.0 05/10/95 E)".
     pub bios: HashMap<String, String>,
@@ -112,6 +183,18 @@ pub struct Dats {
     pub cues: HashMap<String, String>,
     /// A track's Redump file name (lower case) → its game.
     by_bin: HashMap<String, usize>,
+    /// A cartridge's CRC-32 → its game and ROM.
+    by_crc: HashMap<u32, (usize, usize)>,
+    /// A cartridge's CRC-32 → what libretro's lists say.
+    facts: HashMap<u32, Facts>,
+}
+
+#[derive(Default)]
+struct Facts {
+    genre: Option<String>,
+    developer: Option<String>,
+    publisher: Option<String>,
+    year: Option<String>,
 }
 
 /// Redump's CUE sheet for BIN files found without one (`Dats::match_cues`):
@@ -131,13 +214,27 @@ struct SerialEntry {
 }
 
 impl Dats {
-    pub fn new(redump_games: Vec<DatGame>, libretro: Vec<DatGame>, bios: Vec<DatGame>) -> Self {
+    /// `serials`: the DAT whose serials are used.
+    pub fn new(platform: Platform, redump_games: Vec<DatGame>, serials: Vec<DatGame>, bios: Vec<DatGame>) -> Self {
         let mut d = Self {
+            platform,
             games: redump_games,
             ..Self::default()
         };
         for (i, g) in d.games.iter().enumerate() {
             d.by_name.insert(g.name.clone(), i);
+            if platform.is_cartridge() {
+                for (k, rom) in g.roms.iter().enumerate() {
+                    if let Some(crc) = rom.crc {
+                        d.by_crc.insert(crc, (i, k));
+                    }
+                    if crate::cartridge::is_bios(&rom.name) {
+                        d.bios
+                            .insert(rom.sha1.clone(), crate::cartridge::stem(&rom.name).to_owned());
+                    }
+                }
+                continue;
+            }
             for rom in g.bins() {
                 d.by_bin.insert(rom.name.to_lowercase(), i);
             }
@@ -148,13 +245,15 @@ impl Dats {
             sha1s.sort_unstable();
             d.by_sha1s.insert(sha1s, i);
         }
-        for g in libretro {
+        for g in serials {
             if let Some(serial) = &g.serial {
                 for s in serial.split([',', '/']).map(str::trim).filter(|s| !s.is_empty()) {
-                    d.serials.entry(s.to_ascii_uppercase()).or_default().push(SerialEntry {
-                        name: g.name.clone(),
-                        first_size: g.roms.first().map(|r| r.size),
-                    });
+                    for key in platform.catalogue_keys(s) {
+                        d.serials.entry(key).or_default().push(SerialEntry {
+                            name: g.name.clone(),
+                            first_size: g.bins().next().map(|r| r.size),
+                        });
+                    }
                 }
             }
         }
@@ -254,6 +353,76 @@ impl Dats {
         })
     }
 
+    pub fn is_cartridge(&self) -> bool {
+        self.platform.is_cartridge()
+    }
+
+    /// The cartridge of this content.
+    pub fn by_crc(&self, crc: u32, size: u64) -> Option<(&DatGame, &DatRom)> {
+        let &(game, rom) = self.by_crc.get(&crc)?;
+        let game = &self.games[game];
+        let rom = &game.roms[rom];
+        (rom.size == size).then_some((game, rom))
+    }
+
+    /// What libretro-thumbnails files a cartridge's pictures under.
+    pub fn artwork_name(&self, game: &crate::scan::Game) -> Option<String> {
+        let (crc, size) = game.rom()?;
+        match self.by_crc(crc, size) {
+            Some((known, _)) => Some(known.name.clone()),
+            None => Some(game.file_stem()),
+        }
+    }
+
+    /// Adds one of libretro's lists: `what` it says ("genre", "developer",
+    /// "publisher", "releaseyear") of each CRC-32.
+    pub fn add_facts(&mut self, what: &str, text: &str) {
+        for game in blocks(text) {
+            let mut value = None;
+            let mut crc = None;
+            for (k, v) in game {
+                match v {
+                    Value::Text(s) if k == what => value = Some(s),
+                    Value::Block(rom) if k == "rom" => {
+                        crc = rom.into_iter().find_map(|(k, v)| match v {
+                            Value::Text(s) if k == "crc" => u32::from_str_radix(&s, 16).ok(),
+                            _ => None,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            let (Some(value), Some(crc)) = (value, crc) else {
+                continue;
+            };
+            let facts = self.facts.entry(crc).or_default();
+            match what {
+                "genre" => facts.genre = Some(value),
+                "developer" => facts.developer = Some(value),
+                "publisher" => facts.publisher = Some(value),
+                "releaseyear" => facts.year = Some(value),
+                _ => {}
+            }
+        }
+    }
+
+    /// What libretro's lists say of a cartridge.
+    pub fn facts(&self, crc: u32) -> Option<crate::details::Details> {
+        let f = self.facts.get(&crc)?;
+        Some(crate::details::Details {
+            genres: f.genre.iter().cloned().collect(),
+            developers: f.developer.iter().cloned().collect(),
+            publishers: f.publisher.iter().cloned().collect(),
+            release_date: f.year.clone(),
+            ..Default::default()
+        })
+    }
+
+    /// Whether Redump has a BIOS DAT for this console.
+    pub fn has_bios_dat(&self) -> bool {
+        sources(self.platform).bios.is_some()
+    }
+
     pub fn game(&self, name: &str) -> Option<&DatGame> {
         self.by_name.get(name).map(|&i| &self.games[i])
     }
@@ -262,19 +431,19 @@ impl Dats {
     /// variants).
     pub fn serial_names(&self, serial: &str) -> impl Iterator<Item = &str> {
         self.serials
-            .get(&serial.to_ascii_uppercase())
+            .get(&self.platform.serial_key(serial))
             .into_iter()
             .flatten()
             .map(|e| e.name.as_str())
     }
 
-    /// Identifies a disc from its serial and file sizes. Returns a Redump
-    /// name.
-    pub fn identify(&self, serial: Option<&str>, sizes: &[u64]) -> Option<String> {
+    /// Identifies a disc from its serial, its file sizes and its file's
+    /// name (without the extension). Returns a Redump name.
+    pub fn identify(&self, serial: Option<&str>, sizes: &[u64], file: &str) -> Option<String> {
         let mut sorted = sizes.to_vec();
         sorted.sort_unstable();
         let size_matches = self.by_sizes.get(&sorted);
-        if let Some(entries) = serial.and_then(|s| self.serials.get(&s.to_ascii_uppercase())) {
+        if let Some(entries) = serial.and_then(|s| self.serials.get(&self.platform.serial_key(s))) {
             // Prefer the variant whose tracks all match, then the one whose
             // first track matches, then the first plain one.
             if let Some(m) = size_matches
@@ -286,12 +455,17 @@ impl Dats {
             if let Some(e) = entries.iter().find(|e| e.first_size.is_some() && e.first_size == first) {
                 return Some(e.name.clone());
             }
+            // Editions the disc does not tell apart: the file may.
+            if let Some(e) = entries.iter().find(|e| e.name == file) {
+                return Some(e.name.clone());
+            }
             return entries.first().map(|e| e.name.clone());
         }
         // No serial: only trust a unique size match.
         match size_matches.map(Vec::as_slice) {
             Some([i]) => Some(self.games[*i].name.clone()),
-            _ => None,
+            // A file named exactly as a disc nothing else tells.
+            _ => self.game(file).map(|g| g.name.clone()),
         }
     }
 
@@ -357,6 +531,22 @@ pub fn unzip_sbis(bytes: &[u8]) -> anyhow::Result<HashMap<String, std::sync::Arc
     Ok(out)
 }
 
+/// Adds to Redump's games those of another catalogue it does not have, by
+/// their content.
+fn add_missing(games: &mut Vec<DatGame>, more: Vec<DatGame>) {
+    let known: std::collections::HashSet<String> = games
+        .iter()
+        .flat_map(DatGame::bins)
+        .map(|r| r.sha1.to_ascii_lowercase())
+        .collect();
+    let names: std::collections::HashSet<String> = games.iter().map(|g| g.name.clone()).collect();
+    games.extend(more.into_iter().filter(|g| {
+        !names.contains(&g.name)
+            && !g.roms.is_empty()
+            && !g.bins().any(|r| known.contains(&r.sha1.to_ascii_lowercase()))
+    }));
+}
+
 /// Parses a Logiqx XML DAT (Redump's game and BIOS DATs: `game` or
 /// `machine` entries).
 pub fn parse_xml(xml: &str) -> anyhow::Result<Vec<DatGame>> {
@@ -366,6 +556,7 @@ pub fn parse_xml(xml: &str) -> anyhow::Result<Vec<DatGame>> {
     let mut games = Vec::new();
     let mut current: Option<DatGame> = None;
     let mut in_description = false;
+    let mut in_serial = false;
     loop {
         match reader.read_event().context("parsing the XML DAT")? {
             Event::Start(e) | Event::Empty(e) if e.name().as_ref() == "game" || e.name().as_ref() == "machine" => {
@@ -379,6 +570,13 @@ pub fn parse_xml(xml: &str) -> anyhow::Result<Vec<DatGame>> {
             }
             Event::Start(e) if e.name().as_ref() == "description" => in_description = true,
             Event::End(e) if e.name().as_ref() == "description" => in_description = false,
+            Event::Start(e) if e.name().as_ref() == "serial" => in_serial = true,
+            Event::End(e) if e.name().as_ref() == "serial" => in_serial = false,
+            Event::Text(t) if in_serial => {
+                if let Some(g) = current.as_mut() {
+                    g.serial = Some(t.xml_content(XmlVersion::Implicit1_0).into_owned());
+                }
+            }
             Event::Text(t) if in_description => {
                 if let Some(g) = current.as_mut() {
                     g.description = Some(t.xml_content(XmlVersion::Implicit1_0).into_owned());
@@ -413,13 +611,9 @@ pub fn parse_xml(xml: &str) -> anyhow::Result<Vec<DatGame>> {
 
 /// Parses a clrmamepro DAT (libretro's, Redump's BIOS DAT).
 pub fn parse_clrmamepro(text: &str) -> Vec<DatGame> {
-    let tokens = tokenize(text);
-    let mut games = Vec::new();
-    let mut i = 0;
-    while i < tokens.len() {
-        if tokens[i] == Token::Word("game".into()) && tokens.get(i + 1) == Some(&Token::Open) {
-            let (block, next) = parse_block(&tokens, i + 2);
-            i = next;
+    blocks(text)
+        .into_iter()
+        .map(|block| {
             let mut g = DatGame::default();
             for (k, v) in block {
                 match (k.as_str(), v) {
@@ -434,6 +628,7 @@ pub fn parse_clrmamepro(text: &str) -> Vec<DatGame> {
                                     "name" => rom.name = s,
                                     "size" => rom.size = s.parse().unwrap_or(0),
                                     "sha1" => rom.sha1 = s.to_ascii_lowercase(),
+                                    "crc" => rom.crc = u32::from_str_radix(&s, 16).ok(),
                                     _ => {}
                                 }
                             }
@@ -443,12 +638,26 @@ pub fn parse_clrmamepro(text: &str) -> Vec<DatGame> {
                     _ => {}
                 }
             }
-            games.push(g);
+            g
+        })
+        .collect()
+}
+
+/// A clrmamepro DAT's `game` blocks.
+fn blocks(text: &str) -> Vec<Vec<(String, Value)>> {
+    let tokens = tokenize(text);
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        if tokens[i] == Token::Word("game".into()) && tokens.get(i + 1) == Some(&Token::Open) {
+            let (block, next) = parse_block(&tokens, i + 2);
+            i = next;
+            out.push(block);
         } else {
             i += 1;
         }
     }
-    games
+    out
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -543,30 +752,41 @@ fn parse_block(tokens: &[Token], mut i: usize) -> (Vec<(String, Value)>, usize) 
     (out, i)
 }
 
-/// The DATs in `dir`, as downloaded (`refresh`).
-pub async fn load(dir: &Path) -> AllDats {
-    AllDats {
-        ps1: load_console(dir, Console::Ps1).await,
-        ps2: load_console(dir, Console::Ps2).await,
+/// These consoles' DATs in `dir`, as downloaded (`refresh`).
+pub async fn load(dir: &Path, platforms: &[Platform]) -> AllDats {
+    let mut all = AllDats::default();
+    for &platform in platforms {
+        all.insert(platform, load_platform(dir, platform).await);
     }
+    all
 }
 
-async fn load_console(dir: &Path, console: Console) -> Dats {
-    let src = sources(console);
-    let read = |name: &str| {
-        let path = dir.join(name);
-        async move { tokio::fs::read_to_string(path).await.ok() }
+async fn load_platform(dir: &Path, platform: Platform) -> Dats {
+    let src = sources(platform);
+    let read = |source: Option<(&str, &str)>| {
+        let path = source.map(|(_, file)| dir.join(file));
+        async move { tokio::fs::read_to_string(path?).await.ok() }
     };
-    let (games, serials, bios) = (
-        read(src.games_file).await,
-        read(src.serials_file).await,
-        read(src.bios_file).await,
+    let (games, serials, more, bios) = (
+        read(src.games).await,
+        read(src.serials).await,
+        read(src.more).await,
+        read(src.bios).await,
     );
     let sbi = match src.sbi {
         Some((_, file)) => tokio::fs::read(dir.join(file)).await.ok(),
         None => None,
     };
-    let cues = tokio::fs::read(dir.join(src.cues_file)).await.ok();
+    let cues = match src.cues {
+        Some((_, file)) => tokio::fs::read(dir.join(file)).await.ok(),
+        None => None,
+    };
+    let mut facts = Vec::new();
+    for (what, _, file) in &src.facts {
+        if let Ok(text) = tokio::fs::read_to_string(dir.join(file)).await {
+            facts.push((*what, text));
+        }
+    }
     let dats = tokio::task::spawn_blocking(move || {
         let games = games.map(|x| parse_xml(&x)).transpose().unwrap_or_else(|e| {
             tracing::warn!(error = %e, "invalid cached Redump DAT");
@@ -574,11 +794,18 @@ async fn load_console(dir: &Path, console: Console) -> Dats {
         });
         // XML; redump.org's were clrmamepro (a cache from before).
         let bios = bios.map(|s| parse_xml(&s).unwrap_or_else(|_| parse_clrmamepro(&s)));
-        let mut dats = Dats::new(
-            games.unwrap_or_default(),
-            serials.map(|s| parse_clrmamepro(&s)).unwrap_or_default(),
-            bios.unwrap_or_default(),
-        );
+        let mut games = games.unwrap_or_default();
+        if let Some(more) = more {
+            add_missing(&mut games, parse_clrmamepro(&more));
+        }
+        let serials = match src.serials {
+            Some(_) => serials.map(|s| parse_clrmamepro(&s)).unwrap_or_default(),
+            None => games.clone(),
+        };
+        let mut dats = Dats::new(platform, games, serials, bios.unwrap_or_default());
+        for (what, text) in facts {
+            dats.add_facts(what, &text);
+        }
         if let Some(zip) = sbi {
             match unzip_sbis(&zip) {
                 Ok(sbi) => dats.sbi = sbi,
@@ -596,7 +823,7 @@ async fn load_console(dir: &Path, console: Console) -> Dats {
     .await
     .unwrap_or_default();
     tracing::info!(
-        console = console.name(),
+        console = platform.name(),
         games = dats.games.len(),
         bios = dats.bios.len(),
         sbi = dats.sbi.len(),
@@ -611,8 +838,8 @@ async fn load_console(dir: &Path, console: Console) -> Dats {
 /// file is downloaded only when it is missing or its published version
 /// changed: Redump names each file after its version (the download's
 /// file name), libretro's are told by their ETag; a HEAD request asks.
-/// `force`: download them all. Returns whether any changed.
-pub async fn refresh(http: &reqwest::Client, dir: &Path, force: bool) -> bool {
+/// `platforms`: whose. `force`: download them all. Returns whether any changed.
+pub async fn refresh(http: &reqwest::Client, dir: &Path, platforms: &[Platform], force: bool) -> bool {
     let versions_path = dir.join("versions.json");
     let mut versions: HashMap<String, String> = tokio::fs::read(&versions_path)
         .await
@@ -622,18 +849,22 @@ pub async fn refresh(http: &reqwest::Client, dir: &Path, force: bool) -> bool {
     let unzip = |b: &[u8]| Ok(unzip_dat(b)?.into_bytes());
     let as_is = |b: &[u8]| Ok(b.to_vec());
     let mut changed = false;
-    for console in [Console::Ps1, Console::Ps2] {
-        let src = sources(console);
-        let mut files: Vec<(&str, &str, &Process)> = vec![
-            (src.games_file, src.games_url, &unzip),
-            (src.serials_file, src.serials_url, &as_is),
-            (src.bios_file, src.bios_url, &as_is),
-            (src.cues_file, src.cues_url, &as_is),
-        ];
-        if let Some((url, file)) = src.sbi {
-            files.push((file, url, &as_is));
+    for &platform in platforms {
+        let src = sources(platform);
+        let mut files: Vec<((&str, &str), &Process)> = Vec::new();
+        files.extend(src.games.map(|g| (g, &unzip as &Process)));
+        files.extend(
+            src.facts
+                .iter()
+                .map(|(_, url, file)| ((url.as_str(), file.as_str()), &as_is as &Process)),
+        );
+        for source in [src.serials, src.more, src.bios, src.cues, src.sbi]
+            .into_iter()
+            .flatten()
+        {
+            files.push((source, &as_is));
         }
-        for (file, url, process) in files {
+        for ((url, file), process) in files {
             let have = dir.join(file).is_file().then(|| versions.get(file)).flatten();
             if !force && let Some(have) = have {
                 match published_version(http, url).await {
@@ -729,6 +960,33 @@ game (
         assert_eq!(games[1].roms[0].sha1, "8d5de56a79954f29e9006929ba3fed9b6a418c1d");
     }
 
+    /// Another catalogue only adds discs Redump lacks, and Redump's own
+    /// serials find a disc, its file's name telling editions apart.
+    #[test]
+    fn a_second_catalogue_and_redump_serials() {
+        let mut games = parse_xml(
+            r#"<datafile><game name="A (Europe)"><serial>UCES-00044, UCES-00044/P</serial><rom name="A (Europe).iso" size="10" sha1="AA"/></game>
+<game name="A (Europe) (Rev 1)"><serial>UCES 00044</serial><rom name="A (Europe) (Rev 1).iso" size="11" sha1="AB"/></game></datafile>"#,
+        )
+        .unwrap();
+        let more = parse_clrmamepro(
+            r#"game ( name "A (EU)" serial "UCES-00044" rom ( name "A (EU).iso" size 10 sha1 aa ) )
+game ( name "B (Asia)" serial "UCAS-40001" rom ( name "B (Asia).iso" size 20 sha1 BB ) )"#,
+        );
+        add_missing(&mut games, more);
+        assert_eq!(games.len(), 3);
+        let dats = Dats::new(Platform::Psp, games.clone(), games, Vec::new());
+        let find = |serial, size, file| dats.identify(Some(serial), &[size], file);
+        assert_eq!(find("UCAS-40001", 20, ""), Some("B (Asia)".into()));
+        assert_eq!(find("UCES-00044", 11, ""), Some("A (Europe) (Rev 1)".into()));
+        assert_eq!(
+            find("UCES-00044", 5, "A (Europe) (Rev 1)"),
+            Some("A (Europe) (Rev 1)".into())
+        );
+        assert_eq!(find("UCES-00044", 5, "disc"), Some("A (Europe)".into()));
+        assert_eq!(dats.identify(None, &[5], "B (Asia)"), Some("B (Asia)".into()));
+    }
+
     #[test]
     fn clrmamepro_and_identification() {
         let libretro = parse_clrmamepro(
@@ -756,16 +1014,16 @@ game (
         let bios = parse_clrmamepro(
             r#"game ( name "ps-20e" description "SCPH-1002/DTL-H1002 (Version 2.0 05/10/95 E)" rom ( name ps-20e.bin size 524288 sha1 20b98f3d80f11cbf5a7bfd0779b0e63760ecc62c ) )"#,
         );
-        let dats = Dats::new(redump, libretro, bios);
+        let dats = Dats::new(Platform::Ps1, redump, libretro, bios);
         assert_eq!(
-            dats.identify(Some("SLES-00049"), &[100, 7]).as_deref(),
+            dats.identify(Some("SLES-00049"), &[100, 7], "").as_deref(),
             Some("Rayman (Europe) (En,Fr,De)")
         );
         assert_eq!(
-            dats.identify(None, &[7, 100]).as_deref(),
+            dats.identify(None, &[7, 100], "").as_deref(),
             Some("Rayman (Europe) (En,Fr,De)")
         );
-        assert!(dats.identify(None, &[1]).is_none());
+        assert!(dats.identify(None, &[1], "").is_none());
         assert!(dats.by_hashes(&["bb".into(), "aa".into()]).is_some());
         assert!(dats.bios["20b98f3d80f11cbf5a7bfd0779b0e63760ecc62c"].starts_with("SCPH-1002"));
     }
@@ -781,7 +1039,7 @@ game (
 		<rom name="ps-10j.bin" size="524288" crc="3b601fc8" sha1="343883A7B555646DA8CEE54AADD2795B6E7DD070" />
 	</machine>
 </datafile>"#;
-        let dats = Dats::new(Vec::new(), Vec::new(), parse_xml(xml).unwrap());
+        let dats = Dats::new(Platform::Ps1, Vec::new(), Vec::new(), parse_xml(xml).unwrap());
         assert_eq!(
             dats.bios["343883a7b555646da8cee54aadd2795b6e7dd070"],
             "SCPH-1000/DTL-H1000 (Version 1.0 J)"
@@ -804,6 +1062,7 @@ game (
             name: name.to_owned(),
             size,
             sha1: String::new(),
+            crc: None,
         };
         let game = |name: &str, roms: Vec<DatRom>| DatGame {
             name: name.to_owned(),
@@ -811,6 +1070,7 @@ game (
             ..Default::default()
         };
         let mut dats = Dats::new(
+            Platform::Ps1,
             vec![
                 game(
                     "One (Europe)",

@@ -3,6 +3,7 @@
 
 import type { User } from "./api";
 import { h } from "./dom";
+import { dropdown } from "./menu";
 
 /** Colours of avatars: `.avatar-c0` to `.avatar-c7` in style.css. */
 const COLOURS = 8;
@@ -48,22 +49,17 @@ export function avatar(user: Pick<User, "id" | "name" | "avatar">, size: "small"
   return img;
 }
 
-let menus = 0;
-
 /** The avatar button and its menu. */
 export function accountMenu(user: User, signOut: () => void): HTMLElement {
-  const id = `account-menu-${++menus}`;
+  let close: (focusButton: boolean) => void = () => undefined;
   const button = h(
     "button.avatar-button",
     {
-      type: "button",
-      "aria-haspopup": "menu",
-      "aria-expanded": "false",
       "aria-label": `Account: ${user.name}`,
       title: user.name,
     },
     avatar(user),
-  ) as HTMLButtonElement;
+  );
   const entry = (label: string, run: () => void) =>
     h(
       "button.menu-entry",
@@ -81,7 +77,7 @@ export function accountMenu(user: User, signOut: () => void): HTMLElement {
   const detail = user.email ?? (user.oidc ? "Single sign-on" : null);
   const menu = h(
     "div.account-menu",
-    { id, role: "menu", "aria-label": "Account", hidden: true },
+    { "aria-label": "Account" },
     h(
       "div.account-head",
       { role: "none" },
@@ -94,65 +90,7 @@ export function accountMenu(user: User, signOut: () => void): HTMLElement {
     user.role === "admin" ? entry("Admin", () => (location.hash = "#/admin")) : null,
     entry("Sign out", signOut),
   );
-  const root = h("div.account", {}, button, menu);
-  const items = () => Array.from(menu.querySelectorAll<HTMLElement>('[role="menuitem"]'));
-
-  // Closes on a click or focus outside it.
-  const outside = (e: Event) => {
-    if (!root.contains(e.target as Node)) close(false);
-  };
-  function open() {
-    menu.hidden = false;
-    button.setAttribute("aria-expanded", "true");
-    button.setAttribute("aria-controls", id);
-    items()[0]?.focus();
-    document.addEventListener("pointerdown", outside);
-    document.addEventListener("focusin", outside);
-  }
-  function close(focusButton: boolean) {
-    if (menu.hidden) return;
-    menu.hidden = true;
-    button.setAttribute("aria-expanded", "false");
-    button.removeAttribute("aria-controls");
-    document.removeEventListener("pointerdown", outside);
-    document.removeEventListener("focusin", outside);
-    if (focusButton) button.focus();
-  }
-
-  button.addEventListener("click", () => (menu.hidden ? open() : close(false)));
-  button.addEventListener("keydown", (e) => {
-    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
-      e.preventDefault();
-      open();
-    }
-  });
-  menu.addEventListener("keydown", (e) => {
-    const list = items();
-    const i = list.indexOf(document.activeElement as HTMLElement);
-    const focus = (n: number) => list[(n + list.length) % list.length]?.focus();
-    switch (e.key) {
-      case "ArrowDown":
-        focus(i + 1);
-        break;
-      case "ArrowUp":
-        focus(i - 1);
-        break;
-      case "Home":
-        focus(0);
-        break;
-      case "End":
-        focus(list.length - 1);
-        break;
-      case "Escape":
-        close(true);
-        break;
-      case "Tab":
-        close(false);
-        return;
-      default:
-        return;
-    }
-    e.preventDefault();
-  });
-  return root;
+  const made = dropdown("account", button, menu);
+  close = made.close;
+  return made.root;
 }

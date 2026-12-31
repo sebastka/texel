@@ -13,6 +13,10 @@ const CHD_FRAME: u32 = 2352 + 96;
 const CHD_TRACK_PADDING: u32 = 4;
 const CHT2: u32 = u32::from_be_bytes(*b"CHT2");
 const CHTR: u32 = u32::from_be_bytes(*b"CHTR");
+/// A track of a GD-ROM (the Dreamcast's discs).
+const CHGD: u32 = u32::from_be_bytes(*b"CHGD");
+/// The first track of a GD-ROM's high-density area.
+const HIGH_DENSITY_TRACK: u8 = 3;
 /// The metadata tag of DVD images (`chdman createdvd`).
 const DVD: u32 = u32::from_be_bytes(*b"DVD ");
 /// Bytes per CHD DVD unit: one 2048-byte sector, nothing else.
@@ -39,6 +43,9 @@ struct ChdMeta {
     number: u8,
     kind: String,
     frames: u32,
+    /// Of these, the filler at the track's end, up to the next area of a
+    /// GD-ROM: not in the track's file.
+    pad: u32,
     pregap: u32,
     pregap_stored: bool,
 }
@@ -52,6 +59,7 @@ fn parse_chd_meta(text: &str) -> Option<ChdMeta> {
         number: field("TRACK")?.parse().ok()?,
         kind: field("TYPE")?.to_owned(),
         frames: field("FRAMES")?.parse().ok()?,
+        pad: field("PAD").and_then(|v| v.parse().ok()).unwrap_or(0),
         pregap: field("PREGAP").and_then(|v| v.parse().ok()).unwrap_or(0),
         pregap_stored: field("PGTYPE").is_some_and(|t| t.starts_with('V')),
     })
@@ -76,12 +84,17 @@ pub fn open<R: Read + Seek>(source: R) -> anyhow::Result<Opened<ChdTrack>> {
     let mut files = Vec::new();
     let mut cue = String::new();
     let mut start = 0u32;
-    for m in metadata.iter().filter(|m| m.metatag == CHT2 || m.metatag == CHTR) {
+    for m in metadata.iter().filter(|m| matches!(m.metatag, CHT2 | CHTR | CHGD)) {
         let text = String::from_utf8_lossy(&m.value);
         let text = text.trim_end_matches('\0');
         let meta = parse_chd_meta(text).with_context(|| format!("bad track metadata {text:?}"))?;
         let (mode, data_size) = chd_track_type(&meta.kind)?;
         let name = format!("track{:02}.bin", meta.number);
+        if m.metatag == CHGD && matches!(meta.number, 1 | HIGH_DENSITY_TRACK) {
+            // As Redump's sheets say it.
+            let density = if meta.number == 1 { "SINGLE" } else { "HIGH" };
+            cue.push_str(&format!("REM {density}-DENSITY AREA\n"));
+        }
         cue.push_str(&format!("FILE \"{name}\" BINARY\n  TRACK {:02} {mode}\n", meta.number));
         if meta.pregap > 0 && meta.pregap_stored {
             cue.push_str(&format!("    INDEX 00 00:00:00\n    INDEX 01 {}\n", msf(meta.pregap)));
@@ -96,7 +109,7 @@ pub fn open<R: Read + Seek>(source: R) -> anyhow::Result<Opened<ChdTrack>> {
             ChdTrack {
                 number: meta.number,
                 start,
-                frames: meta.frames,
+                frames: meta.frames.saturating_sub(meta.pad),
                 data_size,
                 audio: meta.kind == "AUDIO",
                 stride: CHD_FRAME,
@@ -251,6 +264,10 @@ mod tests {
             (m.number, m.kind.as_str(), m.frames, m.pregap, m.pregap_stored),
             (2, "AUDIO", 850, 150, true)
         );
+        assert_eq!(m.pad, 0);
+        let gd =
+            parse_chd_meta("TRACK:2 TYPE:AUDIO SUBTYPE:NONE FRAMES:44700 PAD:38600 PREGAP:0 PGTYPE:MODE1").unwrap();
+        assert_eq!((gd.frames, gd.pad), (44700, 38600));
         assert_eq!(msf(150), "00:02:00");
     }
 }

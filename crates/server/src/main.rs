@@ -24,7 +24,7 @@ use std::time::Duration;
 use anyhow::Context;
 use axum::serve::ListenerExt;
 use clap::Parser;
-use texel_library::{artwork, codes, dat, details, images, names, openbios, scan as library, zipimage};
+use texel_library::{artwork, cartridge, codes, dat, details, images, names, openbios, scan as library, zipimage};
 
 #[derive(Parser, Debug, Clone)]
 #[command(version, about)]
@@ -73,6 +73,142 @@ pub struct Config {
         default_value = "/library/ps2/games"
     )]
     pub ps2_games: Vec<PathBuf>,
+
+    /// PlayStation Portable games (read-only; listed, not played): ISO,
+    /// CHD, zipped images. Several directories: as for `--ps1-bios`.
+    #[arg(
+        long,
+        env = "TEXEL_PSP_GAMES",
+        value_delimiter = ':',
+        default_value = "/library/psp/games"
+    )]
+    pub psp_games: Vec<PathBuf>,
+
+    /// NES and Famicom cartridges (read-only; listed, not played): `.nes`, with their header,
+    /// zipped or not; and their `[BIOS]` files. Several directories: as for
+    /// `--ps1-bios`.
+    #[arg(
+        long,
+        env = "TEXEL_NES_GAMES",
+        value_delimiter = ':',
+        default_value = "/library/nes/games"
+    )]
+    pub nes_games: Vec<PathBuf>,
+
+    /// Super Nintendo cartridges (read-only; listed, not played): `.sfc`, `.smc`,
+    /// zipped or not; and their `[BIOS]` files. Several directories: as for
+    /// `--ps1-bios`.
+    #[arg(
+        long,
+        env = "TEXEL_SNES_GAMES",
+        value_delimiter = ':',
+        default_value = "/library/snes/games"
+    )]
+    pub snes_games: Vec<PathBuf>,
+
+    /// Nintendo 64 cartridges (read-only; listed, not played): `.z64`, `.n64`, `.v64`,
+    /// zipped or not; and their `[BIOS]` files. Several directories: as for
+    /// `--ps1-bios`.
+    #[arg(
+        long,
+        env = "TEXEL_N64_GAMES",
+        value_delimiter = ':',
+        default_value = "/library/n64/games"
+    )]
+    pub n64_games: Vec<PathBuf>,
+
+    /// SG-1000 cartridges (read-only; listed, not played): `.sg`, `.sc`, `.sf`,
+    /// zipped or not; and their `[BIOS]` files. Several directories: as for
+    /// `--ps1-bios`.
+    #[arg(
+        long,
+        env = "TEXEL_SG1000_GAMES",
+        value_delimiter = ':',
+        default_value = "/library/sg1000/games"
+    )]
+    pub sg1000_games: Vec<PathBuf>,
+
+    /// Master System cartridges (read-only; listed, not played): `.sms`,
+    /// zipped or not; and their `[BIOS]` files. Several directories: as for
+    /// `--ps1-bios`.
+    #[arg(
+        long,
+        env = "TEXEL_MASTERSYSTEM_GAMES",
+        value_delimiter = ':',
+        default_value = "/library/mastersystem/games"
+    )]
+    pub mastersystem_games: Vec<PathBuf>,
+
+    /// Mega Drive cartridges (read-only; listed, not played): `.md`, `.gen`,
+    /// zipped or not; and their `[BIOS]` files. Several directories: as for
+    /// `--ps1-bios`.
+    #[arg(
+        long,
+        env = "TEXEL_MEGADRIVE_GAMES",
+        value_delimiter = ':',
+        default_value = "/library/megadrive/games"
+    )]
+    pub megadrive_games: Vec<PathBuf>,
+
+    /// GameCube BIOS images (read-only). Several directories: as for
+    /// `--ps1-bios`.
+    #[arg(
+        long,
+        env = "TEXEL_GAMECUBE_BIOS",
+        value_delimiter = ':',
+        default_value = "/library/gamecube/bios"
+    )]
+    pub gamecube_bios: Vec<PathBuf>,
+
+    /// GameCube games (read-only; listed, not played): ISO, GCM, RVZ, WIA,
+    /// zipped images. Several directories: as for `--ps1-bios`.
+    #[arg(
+        long,
+        env = "TEXEL_GAMECUBE_GAMES",
+        value_delimiter = ':',
+        default_value = "/library/gamecube/games"
+    )]
+    pub gamecube_games: Vec<PathBuf>,
+
+    /// Saturn BIOS images (read-only). Several directories: as for
+    /// `--ps1-bios`.
+    #[arg(
+        long,
+        env = "TEXEL_SATURN_BIOS",
+        value_delimiter = ':',
+        default_value = "/library/saturn/bios"
+    )]
+    pub saturn_bios: Vec<PathBuf>,
+
+    /// Saturn games (read-only; listed, not played): CUE/BIN, CHD, zipped
+    /// images. Several directories: as for `--ps1-bios`.
+    #[arg(
+        long,
+        env = "TEXEL_SATURN_GAMES",
+        value_delimiter = ':',
+        default_value = "/library/saturn/games"
+    )]
+    pub saturn_games: Vec<PathBuf>,
+
+    /// Dreamcast BIOS images (read-only). Several directories: as for
+    /// `--ps1-bios`.
+    #[arg(
+        long,
+        env = "TEXEL_DREAMCAST_BIOS",
+        value_delimiter = ':',
+        default_value = "/library/dreamcast/bios"
+    )]
+    pub dreamcast_bios: Vec<PathBuf>,
+
+    /// Dreamcast games (read-only; listed, not played): CUE/BIN, CHD,
+    /// zipped images. Several directories: as for `--ps1-bios`.
+    #[arg(
+        long,
+        env = "TEXEL_DREAMCAST_GAMES",
+        value_delimiter = ':',
+        default_value = "/library/dreamcast/games"
+    )]
+    pub dreamcast_games: Vec<PathBuf>,
 
     /// Writable state: memory cards and the metadata cache.
     #[arg(long, env = "TEXEL_STATE", default_value = "/state")]
@@ -272,18 +408,81 @@ impl Config {
     /// Each console's BIOS and game directories (empty paths, as in
     /// `a::b`, skipped).
     pub fn library_roots(&self) -> Vec<library::Root> {
-        use library::{Console, Root};
+        use library::{Platform, Root};
         let dirs = |given: &[PathBuf]| given.iter().filter(|p| !p.as_os_str().is_empty()).cloned().collect();
+        // Not every library has these: a default directory that is not there
+        // is left out, without the scan's warning.
+        let listed = |given: &[PathBuf]| {
+            let mut dirs: Vec<PathBuf> = dirs(given);
+            let default = |d: &PathBuf| {
+                Platform::ALL.iter().any(|p| {
+                    let of = std::path::Path::new("/library").join(p.key());
+                    *d == of.join("bios") || *d == of.join("games")
+                })
+            };
+            dirs.retain(|d| !default(d) || d.is_dir());
+            dirs
+        };
         vec![
             Root {
-                console: Console::Ps1,
+                console: Platform::Ps1,
                 bios: dirs(&self.ps1_bios),
                 games: dirs(&self.ps1_games),
             },
             Root {
-                console: Console::Ps2,
+                console: Platform::Ps2,
                 bios: dirs(&self.ps2_bios),
                 games: dirs(&self.ps2_games),
+            },
+            Root {
+                console: Platform::Psp,
+                bios: Vec::new(),
+                games: listed(&self.psp_games),
+            },
+            Root {
+                console: Platform::Nes,
+                bios: Vec::new(),
+                games: listed(&self.nes_games),
+            },
+            Root {
+                console: Platform::Snes,
+                bios: Vec::new(),
+                games: listed(&self.snes_games),
+            },
+            Root {
+                console: Platform::N64,
+                bios: Vec::new(),
+                games: listed(&self.n64_games),
+            },
+            Root {
+                console: Platform::GameCube,
+                bios: listed(&self.gamecube_bios),
+                games: listed(&self.gamecube_games),
+            },
+            Root {
+                console: Platform::Sg1000,
+                bios: Vec::new(),
+                games: listed(&self.sg1000_games),
+            },
+            Root {
+                console: Platform::MasterSystem,
+                bios: Vec::new(),
+                games: listed(&self.mastersystem_games),
+            },
+            Root {
+                console: Platform::MegaDrive,
+                bios: Vec::new(),
+                games: listed(&self.megadrive_games),
+            },
+            Root {
+                console: Platform::Saturn,
+                bios: listed(&self.saturn_bios),
+                games: listed(&self.saturn_games),
+            },
+            Root {
+                console: Platform::Dreamcast,
+                bios: listed(&self.dreamcast_bios),
+                games: listed(&self.dreamcast_games),
             },
         ]
     }
@@ -451,7 +650,9 @@ async fn background(state: Arc<state::AppState>) {
 async fn fetch_details(state: &state::AppState) {
     let (catalog, lib) = (state.catalog(), state.library.read().await.clone());
     let mut fetched = 0;
-    for game in &lib.games {
+    // Cartridges come by the thousand, with facts of their own: the rest is
+    // looked up as they are looked at.
+    for game in lib.games.iter().filter(|g| !g.console.is_cartridge()) {
         let identity = state.identify(game).await;
         let (title, overrides) = (&identity.title, game.overrides.as_ref());
         if game.looked_up(identity.name.as_deref()) && details::wanted(&catalog, game.console, title, overrides) {

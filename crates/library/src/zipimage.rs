@@ -34,6 +34,9 @@ impl std::ops::Deref for ZipEntry {
 #[derive(Serialize, Deserialize)]
 pub struct Listing {
     pub images: Vec<(String, ZipEntry)>,
+    /// Images of consoles without an emulator (not indexed).
+    #[serde(default)]
+    pub others: Vec<(String, ZipEntry)>,
     pub cues: Vec<(String, String)>,
     pub sbis: Vec<(String, String)>,
 }
@@ -68,8 +71,12 @@ pub fn list(path: &Path, index_dir: &Path) -> anyhow::Result<Listing> {
             (name, ZipEntry { entry, index })
         })
         .collect();
+    let others = listing.others.into_iter();
     Ok(Listing {
         images,
+        others: others
+            .map(|(name, entry)| (name, ZipEntry { entry, index: None }))
+            .collect(),
         cues: listing.cues,
         sbis: listing.sbis,
     })
