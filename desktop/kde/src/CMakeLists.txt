@@ -16,6 +16,7 @@ ecm_add_qml_module(texel-desktop
         qml/GameCard.qml
         qml/GameRow.qml
         qml/ConsoleTabs.qml
+        qml/ReleaseTabs.qml
         qml/Badge.qml
         qml/DumpBadge.qml
         qml/DownloadCard.qml

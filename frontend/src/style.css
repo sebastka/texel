@@ -1835,6 +1835,35 @@ main.join {
   text-align: center;
 }
 
+/* Under the PlayStation's tab: its official releases, or Net Yaroze games. */
+.release-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: -4px 0 16px;
+}
+
+.release-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 12px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  color: var(--muted);
+  font-size: 14px;
+  font-weight: 500;
+}
+
+.release-tab:hover {
+  color: var(--text);
+}
+
+.release-tab.active {
+  color: var(--text);
+  border-color: var(--accent);
+}
+
 .console-note {
   margin: -4px 0 12px;
 }

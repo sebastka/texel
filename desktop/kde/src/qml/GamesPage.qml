@@ -177,11 +177,16 @@ Kirigami.ScrollablePage {
             Layout.fillWidth: true
             counts: {
                 page.games.total;
-                return [page.games.countOf("ps1"), page.games.countOf("ps2")];
+                return [page.games.countOf("ps1") + page.games.countOfNetYaroze(), page.games.countOf("ps2")];
             }
-            netYaroze: {
+        }
+        ReleaseTabs {
+            Layout.fillWidth: true
+            Layout.topMargin: Kirigami.Units.largeSpacing
+            Layout.leftMargin: Kirigami.Units.largeSpacing
+            counts: {
                 page.games.total;
-                return page.games.countOfNetYaroze();
+                return [page.games.countOf("ps1"), page.games.countOfNetYaroze()];
             }
         }
         Flow {

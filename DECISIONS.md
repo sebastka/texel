@@ -2597,11 +2597,11 @@ A compiled VU1 program stops where a jump through a register goes to a place it 
 
 It named x86-64 to a computer with an ARM processor (D260). Firefox says `x86_64` on every Linux since version 123, to tell websites less, and nothing else it says gives the processor away. The link leads to a page with both builds anyway: the footer now says "for Linux (x86-64 and ARM64)" to every Linux, and Chromium's hints are no longer asked.
 
-## D289. Net Yaroze games have a tab of their own, with pictures taken from them
+## D289. Net Yaroze games have a tab of their own under the PlayStation's, with pictures taken from them
 
 The box of D266 mixed them, once ticked, with the games that were sold, in a table made for those: no cover, no year, no genre, and "Unknown to Redump" on each.
 
-- **A tab next to the consoles'**, on the website and in the desktop app, there when the library has such games. It shows pictures side by side, each with its title and author, and is searched, filtered and sorted by these. The other tabs never list them: a search no longer covers both.
+- **A tab under the PlayStation's**, "Net Yaroze" next to "Official releases", on the website and in the desktop app, there when the library has such games. (It first stood next to the consoles' tabs, as if it were a console; the PlayStation's tab counts both.) It shows pictures side by side, each with its title and author, and is searched, filtered and sorted by these. The official releases never list them: a search no longer covers both.
 - **Redump is not mentioned** on their pages, nor is their dump checked there: it lists what was sold. Net Yaroze discs it does list (a magazine's) keep all that. Their titles are not looked up on Wikipedia either, unless a YAML file says where: "Pong" or "Snake" found other games.
 - **The author comes from the file's name**, "Pong (Nick Slaven).exe". The programs do not say.
 - **The pictures are the games' own.** Nobody collects any. Each game runs for 45 to 54 seconds of its time without a screen, with Start, Cross and Circle pressed in turn from the fifteenth second on to leave titles and menus. Of a frame in twenty, the one with the most to see is kept: the most places of the screen with something drawn, and the most colours. Of a collection of 443, 440 have one, most of the game being played; the three others do not run.

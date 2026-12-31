@@ -71,7 +71,7 @@ class GameModel : public QSortFilterProxyModel
     /// "publisher", "region", "dump" → a value (empty: unknown).
     Q_PROPERTY(QVariantMap filters READ filters NOTIFY filterChanged)
     /// The PlayStation's games by hobbyists (Net Yaroze) are shown, not the
-    /// others: they have a tab of their own.
+    /// others: a tab under the PlayStation's.
     Q_PROPERTY(bool netYaroze MEMBER m_netYaroze WRITE setNetYaroze NOTIFY filterChanged)
     /// "title", "year", "genre", "developer", "region", "dump", "played".
     Q_PROPERTY(QString order MEMBER m_order WRITE setOrder NOTIFY orderChanged)

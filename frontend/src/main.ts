@@ -450,17 +450,26 @@ function discsTag(g: Game) {
 const gamesOf = (s: Section) =>
   games.filter((g) => (s === "yaroze" ? g.netYaroze : g.console === s && !g.netYaroze) && (!g.discs.length || g.discs[0]?.id === g.id));
 
-/** The Games page's tabs. */
-function gamesTabs(active: Section) {
-  const tabs = consoleTabs("games", active, me ? (c) => gamesOf(c).length : null);
+/** The Games page's tabs: the consoles and, under the PlayStation where the
+ * library has Net Yaroze games, those that were sold and these. */
+function gamesTabs(active: Section): Node[] {
   const yaroze = gamesOf("yaroze").length;
-  if (yaroze) {
-    tabs.append(
+  const count = (c: Console) => gamesOf(c).length + (c === "ps1" ? yaroze : 0);
+  const tabs: Node[] = [consoleTabs("games", active === "yaroze" ? "ps1" : active, me ? count : null)];
+  if (yaroze && active !== "ps2") {
+    const tab = (section: Section, name: string, title: string) =>
       h(
-        `a.subtab${active === "yaroze" ? ".active" : ""}`,
-        { href: "#/games/yaroze", title: "Games made by hobbyists with Sony's Net Yaroze kit", ...(active === "yaroze" ? { "aria-current": "page" } : {}) },
-        "Net Yaroze",
-        h("span.subtab-count", {}, String(yaroze)),
+        `a.release-tab${section === active ? ".active" : ""}`,
+        { href: `#/games/${section}`, title, ...(section === active ? { "aria-current": "page" } : {}) },
+        name,
+        h("span.subtab-count", {}, String(gamesOf(section).length)),
+      );
+    tabs.push(
+      h(
+        "nav.release-tabs",
+        { "aria-label": "PlayStation games" },
+        tab("ps1", "Official releases", "Games that were sold"),
+        tab("yaroze", "Net Yaroze", "Games made by hobbyists with Sony's Net Yaroze kit"),
       ),
     );
   }
@@ -925,7 +934,7 @@ function renderGames(platform: Console = shownConsole) {
         h("h1", {}, "Games"),
         count,
       ),
-      gamesTabs(platform),
+      ...gamesTabs(platform),
       filterBar,
       platform === "ps2"
         ? h("p.muted.small.console-note", {}, "The PlayStation 2 emulator is in progress: many games do not get far yet.")
@@ -1007,7 +1016,7 @@ function renderYaroze() {
       "main.page",
       {},
       h("div.page-head", {}, h("h1", {}, "Games"), count),
-      gamesTabs("yaroze"),
+      ...gamesTabs("yaroze"),
       h("p.muted.small.console-note", {}, YAROZE_EXPLAINED),
       h("div.filters", { role: "group", "aria-label": "Filters" }, author, order),
       grid,
