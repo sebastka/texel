@@ -18,7 +18,7 @@ async-trait = "0.1.95"
 base64 = "0.23.1"
 bytes = "1.12.2"
 etcetera = "0.11.0"
-futures-util = { version = "0.3.32", default-features = false, features = ["sink", "std"] }
+futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
 getrandom = "0.4.4"
 hex = "0.4.3"
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "json", "http2"] }
