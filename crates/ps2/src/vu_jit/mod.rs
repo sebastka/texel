@@ -331,14 +331,35 @@ impl VuJit {
         !self.find(vu.pc, vu) && self.compile(vu.pc, vu, Vec::new())
     }
 
+    /// Whether the program from `pc` can be called as it is, `find` and
+    /// `spare_flags` having nothing to do for it: its first version is the
+    /// one, found in micro memory as it is now.
+    #[inline]
+    pub(crate) fn ready(&self, pc: u32, vu: &Vu) -> bool {
+        let set = sticky_flags(vu.status);
+        self.coming.is_empty()
+            && self.exact == (vu.exact_adds, vu.exact_divider)
+            && self
+                .starts
+                .get(pc as usize)
+                .and_then(|s| s.programs.first())
+                .is_some_and(|p| p.generation == vu.micro_gen && (p.sticky == set || p.clears && p.fits(set)))
+    }
+
     /// Runs the program from `start`, found (`find`), at `vu.pc`: from its
     /// instruction `vu.run_n`, to `vu.run_limit` at most.
     pub(crate) fn call(&mut self, start: u32, vu: &mut Vu, gif: &mut Gif, gs: &mut Gs) -> Ran {
-        self.lost = 0;
         self.spare_flags(start, vu);
-        let programs = &mut self.starts[start as usize].programs;
+        self.call_ready(start, vu, gif, gs)
+    }
+
+    /// `call`, for a program that is `ready`.
+    #[inline]
+    pub(crate) fn call_ready(&mut self, start: u32, vu: &mut Vu, gif: &mut Gif, gs: &mut Gs) -> Ran {
+        self.lost = 0;
         let from = vu.run_n;
-        let ran = self.backend.call(programs[0].func, vu, gif, gs);
+        let func = self.starts[start as usize].programs[0].func;
+        let ran = self.backend.call(func, vu, gif, gs);
         let n = u64::from(vu.run_n - from);
         vu.steps += n;
         self.stats.runs += 1;
@@ -349,6 +370,14 @@ impl VuJit {
         if ran == compile::SPUN as u32 {
             return Ran::Spun;
         }
+        self.stopped(start, vu);
+        Ran::Stopped
+    }
+
+    /// The program from `start` stopped for the interpreter at `vu.pc`.
+    #[inline(never)]
+    fn stopped(&mut self, start: u32, vu: &Vu) {
+        let programs = &mut self.starts[start as usize].programs;
         self.stats.stopped += 1;
         // Stopped where no block starts (a jump through a register,
         // to a PC found at run time): compiled again with a block
@@ -370,10 +399,9 @@ impl VuJit {
             let mut p = programs.remove(k);
             p.generation = vu.micro_gen;
             programs.insert(0, p);
-            return Ran::Stopped;
+            return;
         }
         self.learn(start, at, vu);
-        Ran::Stopped
     }
 
     /// The program from `start` (its first version, as micro memory has it)

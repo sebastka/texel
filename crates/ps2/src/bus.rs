@@ -1878,6 +1878,28 @@ impl Bus {
         let mut madr = self.reg(base + MADR);
         let mut sadr = self.reg(base + 0x80);
         let mut done = 0;
+        // In one piece as far as memory and the scratchpad go: Jak and
+        // Daxter moves some megabytes a frame so.
+        while run == 0 && !ring && done < qwc && madr & 0x8000_0000 == 0 {
+            let at = Self::dma_address(madr) as usize;
+            let s = (sadr & 0x3FF0) as usize;
+            // (The address's top bit is the scratchpad's: not past it.)
+            let n = (16 * (qwc - done) as usize)
+                .min(RAM_SIZE - at)
+                .min(self.scratchpad.len() - s)
+                .min((0x8000_0000 - (madr & !15)) as usize);
+            if ch == 8 {
+                self.ram[at..at + n].copy_from_slice(&self.scratchpad[s..s + n]);
+                for line in at / CODE_LINE..(at + n).div_ceil(CODE_LINE) {
+                    self.wrote_ram((line * CODE_LINE) as u32);
+                }
+            } else {
+                self.scratchpad[s..s + n].copy_from_slice(&self.ram[at..at + n]);
+            }
+            sadr = sadr.wrapping_add(n as u32) & 0x3FF0;
+            madr = madr.wrapping_add(n as u32);
+            done += n as u32 / 16;
+        }
         while done < qwc && in_ring(madr) & 0x8000_0000 == 0 {
             let at = Self::dma_address(in_ring(madr)) as usize;
             let s = (sadr & 0x3FF0) as usize;
@@ -2471,6 +2493,59 @@ mod tests {
         // NTSC's values: 525 half-lines.
         bus.write64(0x1200_0060, 0x00C7_8006_01A0_1801);
         assert!(!bus.pal());
+    }
+
+    /// The scratchpad's channels move their quadwords as if one at a time:
+    /// round the scratchpad's end and memory's, the low bits of addresses
+    /// left out; and memory they write that holds compiled code is known.
+    #[test]
+    fn the_scratchpads_dma_wraps_where_quadwords_would() {
+        for (ch, madr, sadr, qwc) in [
+            (8, 0x0010_0000, 0x0000, 64),
+            (8, 0x0010_0040, 0x3FC0, 16),
+            (8, 0x01FF_FFE8, 0x3FF0, 5),
+            (9, 0x01FF_FFD0, 0x0010, 0x500),
+            (9, 0x0010_0008, 0x3F00, 0x440),
+        ] {
+            let base = CHANNELS[ch].0;
+            let mut bus = Bus::new(&[]);
+            for (k, b) in bus.scratchpad.iter_mut().enumerate() {
+                *b = (k / 16 * 7 + k) as u8;
+            }
+            for k in 0..0x6000 {
+                bus.ram[(0x01FF_FF00 + k) % RAM_SIZE] = (k / 16 * 5 + k) as u8;
+                bus.ram[0x000F_FF00 + k] = (k / 16 * 3 + k) as u8;
+            }
+            let watched = [0x0010_0000, 0x0010_0040, 0x0010_0080, 0x0010_0140, 0x01FF_FFC0, 0];
+            for line in watched {
+                bus.watch_code(line / CODE_LINE as u32);
+            }
+            let (mut ram, mut spr) = (bus.ram.clone(), bus.scratchpad.clone());
+            let mut lines = Vec::new();
+            for k in 0..qwc {
+                let at = ((madr & 0x01FF_FFF0) + 16 * k as usize) % RAM_SIZE;
+                let s = (sadr + 16 * k as usize) % 0x4000;
+                if ch == 8 {
+                    ram[at..at + 16].copy_from_slice(&spr[s..s + 16]);
+                    let line = at as u32 & !(CODE_LINE as u32 - 1);
+                    if watched.contains(&line) && !lines.contains(&(line / CODE_LINE as u32)) {
+                        lines.push(line / CODE_LINE as u32);
+                    }
+                } else {
+                    spr[s..s + 16].copy_from_slice(&ram[at..at + 16]);
+                }
+            }
+            bus.write32(base + MADR, madr as u32);
+            bus.write32(base + 0x80, sadr as u32);
+            bus.write32(base + QWC, qwc);
+            bus.write32(base, CHCR_STR);
+            assert!(bus.ram == ram, "channel {ch} from {madr:#x}: memory");
+            assert!(bus.scratchpad == spr, "channel {ch} from {madr:#x}: the scratchpad");
+            assert_eq!(bus.reg(base + QWC), 0);
+            assert_eq!(bus.reg(base + MADR), madr as u32 + 16 * qwc);
+            assert_eq!(bus.reg(base + 0x80), (sadr as u32 + 16 * qwc) & 0x3FF0);
+            assert_eq!(bus.written_code, lines, "channel {ch} from {madr:#x}: code");
+        }
     }
 
     /// A channel started in normal mode with no quadwords moves 0x10000:

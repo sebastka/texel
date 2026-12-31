@@ -1145,6 +1145,78 @@ impl Vu {
         }
     }
 
+    /// Whether `run_ready` may run the program at `pc`: VU0 with nothing
+    /// under way, no diagnostics, and the program compiled and `ready`.
+    /// (Whatever VU0's lag is.)
+    #[inline]
+    pub(crate) fn ready(&self, pc: u32) -> bool {
+        self.paused.is_none()
+            && self.trace_from.is_none()
+            && self.trace.is_empty()
+            && self.trace_snapshot.is_empty()
+            && self.kicks.is_none()
+            && self.shadow.is_none()
+            && self.is_vu0()
+            && self.cycle.wrapping_sub(self.vf_since) < 1 << 30
+            && self.jit.as_ref().is_some_and(|jit| jit.ready(pc & self.wrap(), self))
+    }
+
+    /// `run`, for a program that is `ready`, as nearly all are: the same,
+    /// without what cannot matter then. Jak and Daxter starts 21,000 a frame
+    /// on its title, of some 24 instructions.
+    pub(crate) fn run_ready(&mut self, pc: u32, gif: &mut Gif, gs: &mut Gs) {
+        let pc = pc & self.wrap();
+        let Some(mut jit) = self.jit.take() else {
+            return self.run(pc, gif, gs);
+        };
+        let before = self.steps;
+        self.start_at(pc);
+        (self.run_n, self.run_limit) = (0, MAX_STEPS as u32);
+        let ran = jit.call_ready(pc, self, gif, gs);
+        self.jit = Some(jit);
+        self.ran(ran, gif, gs);
+        self.lag += self.steps - before;
+        if self.paused.is_some() {
+            self.look();
+        } else {
+            self.waiting = false;
+            self.note();
+        }
+    }
+
+    /// A program starts at `pc`: the pipeline as it is then.
+    #[inline]
+    fn start_at(&mut self, pc: u32) {
+        self.pc = pc;
+        self.start = pc;
+        self.kicked = 0;
+        self.branch = None;
+        self.vi_before = ViBefore::default();
+        // The flags as they stand when the program starts.
+        self.flag_history = [self.flags(); 4];
+        self.flag_ready = [self.cycle; 4];
+    }
+
+    /// A compiled run from a program's start went so: the rest of it.
+    #[inline]
+    fn ran(&mut self, ran: crate::vu_jit::Ran, gif: &mut Gif, gs: &mut Gs) {
+        match ran {
+            // Ended: as the interpreter ends.
+            crate::vu_jit::Ran::Ended => {
+                self.flush_kick(gif, gs);
+                self.finish();
+            }
+            // Stopped at pc, for the interpreter to go on (`vi_before` as
+            // the compiled code left it).
+            crate::vu_jit::Ran::Stopped => self.interpret(u64::from(self.run_n), false, MAX_STEPS, gif, gs),
+            // VU0 waiting for the EE: paused, as `interpret` does.
+            crate::vu_jit::Ran::Spun => {
+                self.seen = Flags::default();
+                self.paused = Some((u64::from(self.run_n), false));
+            }
+        }
+    }
+
     /// Keeps `apart`.
     fn note(&mut self) {
         self.apart = u32::from(self.running()) | u32::from(self.lag != 0) << 1 | u32::from(self.waiting) << 2;
@@ -1326,8 +1398,7 @@ impl Vu {
                 self.finish();
             }
         }
-        self.pc = pc & self.wrap();
-        self.start = self.pc;
+        let pc = pc & self.wrap();
         // Once every 2^30 cycles, the results ready long ago made ready
         // now: 2^31 cycles on, the count wrapping, one would seem pending
         // again and stall about as long (a program is far shorter).
@@ -1339,7 +1410,7 @@ impl Vu {
             }
             self.vf_since = self.cycle;
         }
-        self.kicked = 0;
+        self.start_at(pc);
         self.trace.clear();
         self.trace_snapshot.clear();
         if self.trace_from == Some(self.start)
@@ -1347,12 +1418,6 @@ impl Vu {
         {
             self.trace_snapshot = (from..to).map(|q| self.read_q(q)).collect();
         }
-        self.branch = None;
-        self.vi_before = ViBefore::default();
-        // The flags as they stand when the program starts.
-        self.flag_history = [self.flags(); 4];
-        self.flag_ready = [self.cycle; 4];
-        let mut n = 0;
         if self.trace_from.is_none()
             && self.kicks.is_none()
             && let Some(mut jit) = self.jit.take()
@@ -1382,27 +1447,11 @@ impl Vu {
                 ran = Some(jit.call(start, self, gif, gs));
             }
             self.jit = Some(jit);
-            match ran {
-                // Ended: as the interpreter ends.
-                Some(crate::vu_jit::Ran::Ended) => {
-                    self.flush_kick(gif, gs);
-                    return self.finish();
-                }
-                // Stopped at pc, for the interpreter to go on (`vi_before`
-                // as the compiled code left it).
-                Some(crate::vu_jit::Ran::Stopped) => {
-                    n = u64::from(self.run_n);
-                }
-                // VU0 waiting for the EE: paused, as `interpret` does.
-                Some(crate::vu_jit::Ran::Spun) => {
-                    self.seen = Flags::default();
-                    self.paused = Some((u64::from(self.run_n), false));
-                    return;
-                }
-                None => {}
+            if let Some(ran) = ran {
+                return self.ran(ran, gif, gs);
             }
         }
-        self.interpret(n, false, MAX_STEPS, gif, gs);
+        self.interpret(0, false, MAX_STEPS, gif, gs);
     }
 
     /// VU0's paused program goes on, for `budget` instructions at most

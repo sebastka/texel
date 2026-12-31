@@ -1251,6 +1251,25 @@ impl Ee {
         }
     }
 
+    /// VCALLMS and VCALLMSR (`starts_vu0`), as `cop2_op` runs them, when
+    /// VU0 has nothing under way and the program is ready (`Vu::ready`).
+    /// False when not: nothing done.
+    #[inline]
+    fn call_vu0(&mut self, i: u32, bus: &mut Bus) -> bool {
+        let pc = if i & 1 == 0 { (i >> 6) & 0x7FFF } else { bus.cmsar0 };
+        if !bus.vu0.ready(pc) {
+            return false;
+        }
+        self.beside_vu0(bus);
+        let lag = bus.vu0.take_lag();
+        self.cycles += lag;
+        self.unticked += lag as u32;
+        self.vu0_stall = lag;
+        self.vu0_at = self.cycles;
+        bus.vu0.run_ready(pc, &mut bus.gif, &mut bus.gs);
+        true
+    }
+
     /// VU0 macro mode: VU instructions issued by the EE.
     fn vu0_macro(&mut self, i: u32, bus: &mut Bus) {
         let funct = i & 0x3F;

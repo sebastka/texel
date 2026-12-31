@@ -1108,7 +1108,8 @@ pub mod helpers {
     /// slice then passes at once, from right after it, as with the
     /// interpreter).
     pub fn exec(ee: &mut Ee, bus: &mut Bus, instr: u32, pc: u32, flags: u32) -> u32 {
-        if ee.ipu_load(instr, bus) {
+        let starts = starts_vu0(instr);
+        if !starts && ee.ipu_load(instr, bus) {
             ee.charged = 0;
             return 0;
         }
@@ -1124,14 +1125,16 @@ pub mod helpers {
         if stretch {
             (bus.stretch.now, bus.stretch.landed) = (ee.cycles, ee.last_landed());
         }
-        ee.execute(instr, bus);
+        if !starts || !ee.call_vu0(instr, bus) {
+            ee.execute(instr, bus);
+        }
         ee.may_interrupt(bus);
         let mut stop =
             ee.pc != p || ee.next_pc != n || ee.delay_pending || ee.polling || ee.pending_di || bus.code_written();
         // VU0 at work where the block's code takes it to be done
         // (`Gen::vu0_done`): one still paused after an instruction that
         // waits for it, or started by a store (VIF0).
-        if bus.vu0.apart != 0 && !starts_vu0(instr) && (apart == 0 || instr >> 26 == 0x12 && waits_for_vu0(instr)) {
+        if bus.vu0.apart != 0 && !starts && (apart == 0 || instr >> 26 == 0x12 && waits_for_vu0(instr)) {
             stop = true;
         }
         // Stalled for VU0: those cycles (counted already) are the slice's.

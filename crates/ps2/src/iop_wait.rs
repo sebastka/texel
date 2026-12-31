@@ -52,6 +52,11 @@ const PROBE_EVERY: [u32; 2] = [1, 4096];
 const WORTH: u64 = 4;
 /// Slices a place not worth it is set aside for.
 const NOT_WORTH: u64 = 1 << 16;
+/// Slices the last wait's anchor is watched for with no wait there, before
+/// it is forgotten: a slice watched runs some ten instructions one by one
+/// that compiled code would. A game that waits comes back within a few (Jak
+/// and Daxter's title kept one of its loading's, met twice a second).
+const WATCHED: u32 = 1024;
 /// How far ahead passes are checked, in slices: at least, at first, at most.
 const AHEAD: [u64; 3] = [1, 256, 8192];
 
@@ -364,6 +369,8 @@ pub struct Waits {
     /// The last wait's anchor (pc, sp): looked at whenever the IOP comes
     /// there.
     known: Option<(u32, u32)>,
+    /// Slices watched for it since the last wait there (`WATCHED`).
+    watched: u32,
     /// Places found not to be waits: until which slice not to try them
     /// again, and how long they were set aside.
     refused: Map<(u64, u64)>,
@@ -391,6 +398,7 @@ impl Default for Waits {
             rest: 0,
             every: 0,
             known: None,
+            watched: 0,
             refused: Map::default(),
             worth: Map::default(),
             idled: false,
@@ -521,7 +529,14 @@ impl IopSide<'_> {
     pub(crate) fn wait_slice(&mut self, now: u64, timing: (u64, u64, u64)) -> (bool, bool, bool) {
         let held = self.waits.waiting() && self.hold(now, timing);
         let looking = !held && self.waits.look();
-        let watch = looking || (!held && self.waits.known.is_some() && !self.waits.idled);
+        let mut watch = looking || (!held && self.waits.known.is_some() && !self.waits.idled);
+        if watch && !looking {
+            self.waits.watched += 1;
+            if self.waits.watched > WATCHED {
+                self.waits.known = None;
+                watch = false;
+            }
+        }
         self.waits.idled = false;
         if let Some(jit) = self.jit {
             jit.set_stop(self.waits.stop());
@@ -548,6 +563,7 @@ impl IopSide<'_> {
 
             self.waits.refused.remove(&anchor);
             self.waits.known = Some((anchor, self.cpu.reg(29)));
+            self.waits.watched = 0;
             self.waits.active = Some(w);
             *self.budget = 0;
         } else {
@@ -837,8 +853,9 @@ mod tests {
     }
 
     /// `code` at `CODE`, run `slices` slices (`waits`: skipping them), out of
-    /// any wait at the end: the machine, its memory, the timers' counts.
-    fn run(code: &[u32], regs: &[(usize, u32)], slices: u64, waits: bool) -> (Cpu, Vec<u8>, [u32; 6], Stats) {
+    /// any wait at the end: the machine, its memory, the timers' counts, and
+    /// what was found.
+    fn run(code: &[u32], regs: &[(usize, u32)], slices: u64, waits: bool) -> (Cpu, Vec<u8>, [u32; 6], Waits) {
         let mut cpu = Cpu::new();
         let mut bus = IopBus::new(&[]);
         for (k, w) in code.iter().enumerate() {
@@ -883,16 +900,42 @@ mod tests {
         }
         side.settle(*side.slices + 1);
         let counts = bus.timers.counts();
-        (cpu, bus.ram.to_vec(), counts, w.stats)
+        (cpu, bus.ram.to_vec(), counts, w)
     }
 
     fn check(code: &[u32], regs: &[(usize, u32)], slices: u64) -> Stats {
         let (a, ram_a, counts_a, _) = run(code, regs, slices, false);
-        let (b, ram_b, counts_b, stats) = run(code, regs, slices, true);
+        let (b, ram_b, counts_b, w) = run(code, regs, slices, true);
         assert!(a.same_as(&b), "pc {:08X} / {:08X}", a.pc, b.pc);
         assert!(ram_a == ram_b, "memory");
         assert_eq!(counts_a, counts_b);
-        stats
+        w.stats
+    }
+
+    /// A wait, then work for good: the wait's place is watched for a while
+    /// only, the machine the same as if no wait were looked for.
+    #[test]
+    fn a_wait_long_over_is_forgotten() {
+        let code = [
+            i(0x0F, 0, 8, 0x1F80), // lui t0, 0x1F80
+            i(0x23, 8, 9, 0x1490), // lw t1, timer 4's count
+            0,
+            r(0x2B, 9, 11, 10), // sltu t2, t1, t3
+            i(0x05, 10, 0, -5), // bne t2, zero, back
+            0,
+            i(0x23, 0, 8, 0x300), // work: lw t0, 0x300
+            0,
+            i(0x09, 8, 8, 1),               // addiu t0, t0, 1
+            0x0800_0000 | (CODE + 24) >> 2, // j work
+            i(0x2B, 0, 8, 0x300),           // sw t0, 0x300
+        ];
+        let regs = [(11, 5_000)];
+        for (slices, watched) in [(200, true), (200 + WATCHED, false)] {
+            let stats = check(&code, &regs, u64::from(slices));
+            assert!(stats.found > 0 && stats.skipped > 0, "{stats:?}");
+            let known = run(&code, &regs, u64::from(slices), true).3.known;
+            assert_eq!(known.is_some(), watched, "after {slices} slices");
+        }
     }
 
     /// From each place in a pass, the instructions to the next landing,

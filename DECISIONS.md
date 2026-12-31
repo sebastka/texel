@@ -2669,4 +2669,25 @@ On a laptop with Apple's graphics (Mesa's asahi driver), Firefox showed WebGPU p
 - **The cause**, from Firefox's source: a canvas in the preferred format (BGRA) is handed to the compositor as the card's own memory, before the card is done with it. The compositor waits in OpenGL for WebGPU's work (`GL_EXT_semaphore_fd`), and where the driver has no such extension, it shows the picture without waiting. Mesa 26.3 has none for asahi; its next version does.
 - **The way around it.** That path is only for BGRA. A canvas in RGBA (`picturesCopied`, canvas-format.ts) makes Firefox wait for the picture and copy it. No preference has to be changed.
 - **Only where needed.** The copy costs little at 640x448, but Nightfire, as fast as it goes, fell from 108 to 88 frames per second at 2800x2100 (the browser's preference, same build). WebGPU does not name the card in Firefox, but WebGL tells its family: AMD's, Intel's and NVIDIA's keep the shared path, a card Firefox does not know ("Generic Renderer") gets the copy. Other browsers and systems are left alone.
-- **Checks.** With the browser's preference set to copy, the pink was gone on that laptop. In a Firefox window on an AMD card, both formats give the same colours, and Firefox says it dropped the shared path for the second. Still to be seen on the laptop: this version, with the preference back as it was.
+- **Checks.** With the browser's preference set to copy, the pink was gone on that laptop. In a Firefox window on an AMD card, both formats give the same colours, and Firefox says it dropped the shared path for the second. Then with this version and the preference back as it was: no pink either, and games as fast.
+
+## D296. Jak and Daxter's title: three things the emulation worker did too often
+
+The title screen ran at 42 to 45 frames per second in Firefox, on a fast desktop too. The emulation worker is the limit, at 22 to 24 ms a frame; VU1's and the GS's have 13 to 16, and the first never waits for them. The EE runs up to 4.8 million instructions a frame there, all of them the game's drawing.
+
+- **A wait remembered too long.** The IOP's last wait is watched for: compiled code stops where it began, and some ten instructions a slice run one by one. The title kept one from its loading, met twice a second, and paid for it in half its slices: 32,000 instructions a frame. It is now forgotten after 1,024 slices without a wait (`WATCHED`), a tenth of a frame, and found again by the usual looks.
+- **The scratchpad's DMA in one piece.** Channels 8 and 9 moved a quadword at a time, looking for compiled code under each. Jak moves 140,000 a frame, in runs of 90. Each run is now one copy, up to the scratchpad's end or memory's, and the code looked for once a line of 64 bytes. Interleave mode and the memory FIFO's ring go one at a time as before.
+- **VU0's programs started directly.** Jak starts 21,000 a frame (VCALLMS), of 24 instructions each. Each went through the interpreter's dispatch, the search for its compiled version, the choice by sticky flags and the look at whether it waits. `Vu::ready` now asks once whether all of it has nothing to do, and the program is called. When it has, all goes as before.
+- **Measured**, frames per second (the emulation worker's ms a frame), medians of three runs, old and new alternated:
+
+| Scene | Firefox before | Firefox after | Chromium before | Chromium after |
+| --- | --- | --- | --- | --- |
+| Title, 36 s in, the heaviest for the IOP | 43 (22.6) | 46.5 (20.7) | 49 (19.9) | 55.5 (17.5) |
+| Title, 52 s in | 43.5 (22.3) | 46 (20.9) | 50 (19.5) | 53.5 (18.3) |
+| Title, 58 s in | 57 (17.1) | 60 (16.3) | 66 (14.7) | 69 (14.0) |
+| Introduction, the creatures | 48 (20.3) | 52.5 (18.5) | 56.5 (17.4) | 62 (15.8) |
+| Jungle, in play | 60 (16.3) | 63 (15.4) | 67 (14.5) | 73 (13.4) |
+
+- **Elsewhere**: Kya, Colin McRae Rally 2005 and R-Type Final stay within the noise. Instructions run natively, all threads: Jak's title 4% fewer, SSX 3 2.5% fewer, Colin McRae, Kya and Pro Skater 4 within 0.3%.
+- **What is left there.** Of the emulation worker's time in Firefox: the EE's own blocks some 35%, VIF1's lists and the DMA 18%, the IOP 18%, VU0's programs 10%. VU1's worker runs the game's own programs, the GS's reads vertices: neither has a line that stands out. Heaviest, the title is still 7% short of 50 in Firefox.
+- **Checks.** The machine's state is the same each second in 34 scenes of 21 games, three ways each: VU1 at once, VU1 on its own thread, VU0 interpreted. Tests: the scratchpad's DMA round the ends of memory and with the low bits of addresses set (it passes with the old loop too), and a wait long over, forgotten.
