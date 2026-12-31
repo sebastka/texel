@@ -3875,6 +3875,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "texel-gb"
+version = "0.1.0"
+dependencies = [
+ "png",
+ "postcard",
+ "serde",
+ "zip",
+]
+
+[[package]]
 name = "texel-images"
 version = "0.1.0"
 dependencies = [

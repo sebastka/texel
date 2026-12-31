@@ -44,6 +44,7 @@ The emulators run entirely in the browser, or in the desktop app: the server ser
 | `crates/ps1-gpu` | The PlayStation's scaled drawing on the GPU (wgpu compute shaders), replaying what the software GPU records |
 | `crates/ps2` | The PlayStation 2 emulator, in progress: the Emotion Engine (interpreted, and compiled to WebAssembly in browsers), the vector units (likewise), the VIFs, the GIF, the Graphics Synthesizer, the IPU, and the I/O processor (on `crates/ps1`'s CPU) with its devices |
 | `crates/ps2-gpu` | The PlayStation 2's Graphics Synthesizer on the GPU (wgpu compute shaders), drawing what the software GS records |
+| `crates/gb` | The Game Boy and Game Boy Color emulator: CPU, picture dot by dot, sound, cartridges and their clock (D303). Not in the website yet |
 | `crates/disc` | Disc layouts (CUE/BIN, ISO), discs made up around PlayStation programs (D261), raw sectors, ISO 9660, `SYSTEM.CNF`, SBI files, DuckStation's build hash |
 | `crates/images` | Compressed disc images: CHD, PBP, zips (with their seek indexes), for the server and the browser (D194) |
 | `crates/cards` | Memory card images: their saves listed, copied, deleted, for the server and the browser (D122, D194) |
@@ -252,6 +253,8 @@ It prints what the BIOS kernel writes to its debug port (its start-up log) and w
 | `TEXDUMP=TEX0` (hex) | That texture as it is in GS memory, at the end (`texture.pgm`: indices; `texture.ppm`: colours), and its first texels' raw values |
 
 The GS on the GPU (`crates/ps2-gpu`, with wgpu: Vulkan, Metal or DirectX 12 natively, WebGPU in browsers) is checked against the software GS: `cargo run --release -p texel-ps2-gpu --example compare-ps2 -- PS2-BIOS [SECONDS] [OUT_DIR]` boots a BIOS with both and prints, every second, how many GS memory words differ (`PAGES=1`: by page), writing both displayed frames (`GPU_ONLY=1`: the GPU alone, to measure it; it takes `DISC`, `MC1` and `PRESS` too). It is a rasteriser in compute shaders: a batch of primitives is one dispatch over the 64×32 tiles they touch, each 8×8 group first marks which pixels each primitive covers, then each pixel shades those that cover it, in order (D249). Its tests (`cargo test -p texel-ps2-gpu`) draw with both and compare the whole GS memory; without a GPU, they pass and say so.
+
+The Game Boys' core (`crates/gb`) is checked with public test ROMs, those of [game-boy-test-roms](https://github.com/c-sp/game-boy-test-roms) whose licences allow keeping them here (`crates/gb/tests/roms/roms.zip`): `cargo test -p texel-gb --test roms -- --nocapture`. With `TEXEL_GB_TESTS=folder`, the whole collection unpacked, Blargg's run too. For a new release, raise `version.txt` (Renovate proposes it) and run `python3 crates/gb/tests/roms/update.py`. Any result other than `failing.txt`'s fails the test. `TEXEL_GB_ONLY=part,part` runs those with such names, `TEXEL_GB_PICTURES=folder` keeps the pictures of those that fail, beside the ones expected. `cargo run --release -p texel-gb --example survey -- SECONDS FOLDER ROM...` runs games, pressing Start and A now and then, and tells which lock up, stay blank or silent.
 
 The compilers and VU1's worker are checked in WebAssembly with Node.js (in `frontend`, after `pnpm run wasm`), each failing unless both machines reach the same state every second:
 

@@ -1,0 +1,140 @@
+# Test ROMs that fail, one a line (see roms.rs). None is known to matter to a
+# game. By suite:
+# - Blargg's oam_bug: the first consoles' corruption of the sprites' memory by
+#   16-bit increments during a line's search is not emulated (nor should it be
+#   seen on a Game Boy Color).
+# - mbc3-tester on a Game Boy Color: every check passes; its picture was taken
+#   with a green other than the one the collection says to use.
+# - boot_sclk_align: the serial clock's phase as the console starts.
+# - Mealybug's and AGE's m3_*: registers changed while a line is drawn, some of
+#   them a few dots off on a Game Boy Color.
+# - SameSuite's apu: single cycles in what PCM12 and PCM34 read, and the ways of
+#   the first Game Boy Colors. Its sgb: the Super Game Boy.
+# - AGE's others: single cycles after HALT and changes of speed.
+age-test-roms/halt/halt-m0-interrupt-dmgC-cgbBCE Cgb
+age-test-roms/halt/halt-m0-interrupt-dmgC-cgbBCE Dmg
+age-test-roms/lcd-align-ly/lcd-align-ly-cgbBC Cgb
+age-test-roms/lcd-align-ly/lcd-align-ly-cgbE Cgb
+age-test-roms/ly/ly-cgbE Cgb
+age-test-roms/ly/ly-dmgC-cgbBC Cgb
+age-test-roms/ly/ly-ncmE Cgb
+age-test-roms/m3-bg-bgp/m3-bg-bgp Dmg
+age-test-roms/m3-bg-lcdc/m3-bg-lcdc Cgb
+age-test-roms/m3-bg-lcdc/m3-bg-lcdc-ds Cgb
+age-test-roms/m3-bg-lcdc/m3-bg-lcdc-nocgb Cgb
+age-test-roms/m3-bg-scx/m3-bg-scx Cgb
+age-test-roms/m3-bg-scx/m3-bg-scx Dmg
+age-test-roms/m3-bg-scx/m3-bg-scx-ds Cgb
+age-test-roms/m3-bg-scx/m3-bg-scx-nocgb Cgb
+age-test-roms/oam/oam-read-cgbE Cgb
+age-test-roms/oam/oam-read-dmgC-cgbBC Cgb
+age-test-roms/oam/oam-read-dmgC-cgbBC Dmg
+age-test-roms/oam/oam-read-ncmBC Cgb
+age-test-roms/oam/oam-read-ncmE Cgb
+age-test-roms/oam/oam-write-cgbBCE Cgb
+age-test-roms/oam/oam-write-dmgC Dmg
+age-test-roms/oam/oam-write-ncmBCE Cgb
+age-test-roms/speed-switch/caution/spsw-interrupts-cgbBC Cgb
+age-test-roms/speed-switch/caution/spsw-interrupts-cgbE Cgb
+age-test-roms/speed-switch/spsw-ch2-lc-delay-cgbBCE Cgb
+age-test-roms/speed-switch/spsw-mode0-cgbBCE Cgb
+age-test-roms/speed-switch/spsw-stop-prefetch-cgbBCE Cgb
+age-test-roms/speed-switch/spsw-tima-cgbBC Cgb
+age-test-roms/speed-switch/spsw-tima-cgbE Cgb
+age-test-roms/stat-interrupt/stat-int-dmgC-cgbBCE Cgb
+age-test-roms/stat-interrupt/stat-int-dmgC-cgbBCE Dmg
+age-test-roms/stat-interrupt/stat-int-ncmBCE Cgb
+age-test-roms/stat-mode-sprites/stat-mode-sprites-dmgC-cgbBCE Cgb
+age-test-roms/stat-mode-sprites/stat-mode-sprites-dmgC-cgbBCE Dmg
+age-test-roms/stat-mode-sprites/stat-mode-sprites-ds-cgbBCE Cgb
+age-test-roms/stat-mode-window/stat-mode-window-cgbBCE Cgb
+age-test-roms/stat-mode-window/stat-mode-window-dmgC Dmg
+age-test-roms/stat-mode-window/stat-mode-window-ds-cgbBCE Cgb
+age-test-roms/stat-mode-window/stat-mode-window-ncmBCE Cgb
+age-test-roms/stat-mode/stat-mode-cgbE Cgb
+age-test-roms/stat-mode/stat-mode-dmgC-cgbBC Cgb
+age-test-roms/stat-mode/stat-mode-dmgC-cgbBC Dmg
+age-test-roms/stat-mode/stat-mode-ds-cgbBCE Cgb
+age-test-roms/stat-mode/stat-mode-ncmBC Cgb
+age-test-roms/stat-mode/stat-mode-ncmE Cgb
+age-test-roms/vram/vram-read-cgbBCE Cgb
+age-test-roms/vram/vram-read-dmgC Dmg
+age-test-roms/vram/vram-read-ncmBCE Cgb
+blargg/oam_bug/oam_bug Cgb
+blargg/oam_bug/oam_bug Dmg
+cgb-acid-hell/cgb-acid-hell Cgb
+mbc3-tester/mbc3-tester Cgb
+mealybug-tearoom-tests/dma/hdma_timing-C Cgb
+mealybug-tearoom-tests/ppu/m3_bgp_change_sprites Cgb
+mealybug-tearoom-tests/ppu/m3_lcdc_bg_en_change Cgb
+mealybug-tearoom-tests/ppu/m3_lcdc_bg_en_change Dmg
+mealybug-tearoom-tests/ppu/m3_lcdc_bg_en_change2 Cgb
+mealybug-tearoom-tests/ppu/m3_lcdc_bg_map_change Cgb
+mealybug-tearoom-tests/ppu/m3_lcdc_bg_map_change2 Cgb
+mealybug-tearoom-tests/ppu/m3_lcdc_obj_en_change Cgb
+mealybug-tearoom-tests/ppu/m3_lcdc_obj_en_change Dmg
+mealybug-tearoom-tests/ppu/m3_lcdc_obj_en_change_variant Cgb
+mealybug-tearoom-tests/ppu/m3_lcdc_obj_en_change_variant Dmg
+mealybug-tearoom-tests/ppu/m3_lcdc_obj_size_change Cgb
+mealybug-tearoom-tests/ppu/m3_lcdc_obj_size_change Dmg
+mealybug-tearoom-tests/ppu/m3_lcdc_obj_size_change_scx Cgb
+mealybug-tearoom-tests/ppu/m3_lcdc_obj_size_change_scx Dmg
+mealybug-tearoom-tests/ppu/m3_lcdc_tile_sel_change Cgb
+mealybug-tearoom-tests/ppu/m3_lcdc_tile_sel_change2 Cgb
+mealybug-tearoom-tests/ppu/m3_lcdc_tile_sel_win_change Cgb
+mealybug-tearoom-tests/ppu/m3_lcdc_tile_sel_win_change2 Cgb
+mealybug-tearoom-tests/ppu/m3_lcdc_win_en_change_multiple_wx Dmg
+mealybug-tearoom-tests/ppu/m3_lcdc_win_map_change Cgb
+mealybug-tearoom-tests/ppu/m3_lcdc_win_map_change2 Cgb
+mealybug-tearoom-tests/ppu/m3_obp0_change Cgb
+mealybug-tearoom-tests/ppu/m3_scx_high_5_bits Cgb
+mealybug-tearoom-tests/ppu/m3_scx_high_5_bits_change2 Cgb
+mealybug-tearoom-tests/ppu/m3_scx_low_3_bits Cgb
+mealybug-tearoom-tests/ppu/m3_scx_low_3_bits Dmg
+mealybug-tearoom-tests/ppu/m3_scy_change Cgb
+mealybug-tearoom-tests/ppu/m3_scy_change2 Cgb
+mealybug-tearoom-tests/ppu/m3_window_timing_wx_0 Cgb
+mealybug-tearoom-tests/ppu/m3_window_timing_wx_0 Dmg
+mealybug-tearoom-tests/ppu/m3_wx_4_change Dmg
+mealybug-tearoom-tests/ppu/m3_wx_4_change_sprites Cgb
+mealybug-tearoom-tests/ppu/m3_wx_4_change_sprites Dmg
+mealybug-tearoom-tests/ppu/m3_wx_5_change Dmg
+mealybug-tearoom-tests/ppu/m3_wx_6_change Dmg
+mooneye-test-suite/acceptance/serial/boot_sclk_align-dmgABCmgb Dmg
+same-suite/apu/channel_1/channel_1_align Cgb
+same-suite/apu/channel_1/channel_1_align_cpu Cgb
+same-suite/apu/channel_1/channel_1_duty Cgb
+same-suite/apu/channel_1/channel_1_duty_delay Cgb
+same-suite/apu/channel_1/channel_1_extra_length_clocking-cgb0B Cgb
+same-suite/apu/channel_1/channel_1_freq_change Cgb
+same-suite/apu/channel_1/channel_1_freq_change_timing-cgb0BC Cgb
+same-suite/apu/channel_1/channel_1_freq_change_timing-cgbDE Cgb
+same-suite/apu/channel_1/channel_1_nrx2_glitch Cgb
+same-suite/apu/channel_1/channel_1_nrx2_speed_change Cgb
+same-suite/apu/channel_1/channel_1_sweep Cgb
+same-suite/apu/channel_1/channel_1_sweep_restart Cgb
+same-suite/apu/channel_1/channel_1_sweep_restart_2 Cgb
+same-suite/apu/channel_1/channel_1_volume Cgb
+same-suite/apu/channel_2/channel_2_align Cgb
+same-suite/apu/channel_2/channel_2_align_cpu Cgb
+same-suite/apu/channel_2/channel_2_duty Cgb
+same-suite/apu/channel_2/channel_2_duty_delay Cgb
+same-suite/apu/channel_2/channel_2_extra_length_clocking-cgb0B Cgb
+same-suite/apu/channel_2/channel_2_freq_change Cgb
+same-suite/apu/channel_2/channel_2_nrx2_glitch Cgb
+same-suite/apu/channel_2/channel_2_nrx2_speed_change Cgb
+same-suite/apu/channel_3/channel_3_extra_length_clocking-cgbB Cgb
+same-suite/apu/channel_4/channel_4_align Cgb
+same-suite/apu/channel_4/channel_4_delay Cgb
+same-suite/apu/channel_4/channel_4_equivalent_frequencies Cgb
+same-suite/apu/channel_4/channel_4_extra_length_clocking-cgb0B Cgb
+same-suite/apu/channel_4/channel_4_freq_change Cgb
+same-suite/apu/channel_4/channel_4_frequency_alignment Cgb
+same-suite/apu/channel_4/channel_4_lfsr_7_15 Cgb
+same-suite/apu/channel_4/channel_4_lfsr_restart Cgb
+same-suite/apu/channel_4/channel_4_lfsr_restart_fast Cgb
+same-suite/apu/div_trigger_volume_10 Cgb
+same-suite/apu/div_write_trigger_10 Cgb
+same-suite/apu/div_write_trigger_volume_10 Cgb
+same-suite/sgb/command_mlt_req Cgb
+same-suite/sgb/command_mlt_req_1_incrementing Cgb

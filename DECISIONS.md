@@ -2770,3 +2770,15 @@ The title screen ran at 42 to 45 frames per second in Firefox, on a fast desktop
 - **Their boot ROMs** are on the BIOS pages, from the files No-Intro names `[BIOS]`.
 - **"No description found" was said when Wikipedia had refused** (429). The page now says that it did, and that Texel tries again.
 - **Checks.** On a real library: 2,180 Game Boy and 2,464 Game Boy Color games, 1,370 and 1,356 releases by title, all but two of each known to No-Intro. The Game Boy Advance was not tried with files.
+
+## D303: the Game Boys' core (2026-12-31)
+
+- **One core for the Game Boy and the Game Boy Color** (`crates/gb`), as they share the processor, the sound and most of the picture. Not in the website yet.
+- **An interpreter only.** The processor runs at 4 or 8 MHz: natively, games run 11 to 33 times faster than the console with a dozen side by side. No compiler, no graphics card.
+- **Time goes by at each access to memory**, for everything else in the console, and the picture is drawn dot by dot through the console's two queues of pixels: what a game changes in the middle of a line shows from there on (Prehistorik Man, the pictures of Alone in the Dark).
+- **No boot ROM needed.** The registers, the sound, the video memory and the colours are as it leaves them; with one, the console starts by it.
+- **Cartridges**: without a chip, MBC1 (several games in one included), MBC2, MBC3 with its clock, MBC5, HuC1 without its infrared. Others are refused with the chip's name. Some headers are not believed: "no chip" on a ROM larger than such a cartridge can hold (prototypes), and MBC1 on the demos of Pokémon Gold and Silver (1997) and of Zelda: Link's Awakening DX.
+- **The battery's data as other emulators keep it**: the RAM, then the clock's registers and the time, so that saves can come and go.
+- **Test ROMs in the repository.** `crates/gb/tests/roms/roms.zip` (600 KB) holds the suites of c-sp/game-boy-test-roms that have a licence allowing it; Blargg's and the MBC3 tester have none, and run from an unpacked copy. CI downloads nothing. Renovate raises `version.txt`, which fails the tests until `update.py` has made the archive again: Renovate cannot do that itself. What fails is listed in `failing.txt`, with why; another result fails the test.
+- **Checks.** 255 of the 379 tests in the repository pass, 270 of 397 with the others: all of Blargg's but the sprites' memory corruption, all of Mooneye's but one, both acid2 pictures. The others are single cycles in the sound's debug registers and registers changed in the middle of a line on a Game Boy Color.
+- **A real library**: 4,655 files, each played for 40 seconds with Start and A pressed now and then, and those that showed nothing for a minute again. Every released, licensed game with a chip we emulate gets to a picture (told by the tool; a few dozen were looked at). What does not: about 60 unlicensed cartridges with chips of their own, a few prototypes (Mythri, Primal Rage's beta, Tyrannosaurus Tex), service tools.

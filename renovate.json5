@@ -97,6 +97,12 @@
       matchUpdateTypes: ["minor", "patch", "digest", "pin", "pinDigest"],
     },
     {
+      description: "Renovate only raises version.txt: CI fails until crates/gb/tests/roms/update.py made the archive again.",
+      matchPackageNames: ["c-sp/game-boy-test-roms"],
+      automerge: false,
+      labels: ["manual"],
+    },
+    {
       description: "The project's own image in the deployment example tracks `edge` on purpose.",
       matchPackageNames: ["ghcr.io/sebastka/texel"],
       enabled: false,
@@ -104,6 +110,14 @@
   ],
 
   customManagers: [
+    {
+      description: "The Game Boys' test ROMs (crates/gb/tests/roms).",
+      customType: "regex",
+      managerFilePatterns: ["/^crates/gb/tests/roms/version\\.txt$/"],
+      matchStrings: ["(?<currentValue>v[\\d.]+)"],
+      depNameTemplate: "c-sp/game-boy-test-roms",
+      datasourceTemplate: "github-releases",
+    },
     {
       description: "Rust toolchain in rust-toolchain.toml.",
       customType: "regex",

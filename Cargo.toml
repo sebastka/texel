@@ -1,10 +1,10 @@
 [workspace]
 resolver = "3"
-members = ["crates/disc", "crates/ps1", "crates/ps2", "crates/web", "crates/ps2-gpu", "crates/ps1-gpu", "crates/web-ps2", "crates/web-disc", "crates/server", "crates/cards", "crates/images", "crates/web-files", "crates/native-jit", "crates/library", "crates/player", "crates/desktop", "crates/desktop-ffi"]
+members = ["crates/disc", "crates/ps1", "crates/ps2", "crates/web", "crates/ps2-gpu", "crates/ps1-gpu", "crates/web-ps2", "crates/web-disc", "crates/server", "crates/cards", "crates/images", "crates/web-files", "crates/native-jit", "crates/library", "crates/gb", "crates/player", "crates/desktop", "crates/desktop-ffi"]
 
 # The desktop application's crates need SDL and Qt: checked and built on their own
 # (`nix build .#texel-desktop`, `nix develop .#desktop`).
-default-members = ["crates/disc", "crates/ps1", "crates/ps2", "crates/web", "crates/ps2-gpu", "crates/ps1-gpu", "crates/web-ps2", "crates/web-disc", "crates/server", "crates/cards", "crates/images", "crates/web-files", "crates/native-jit", "crates/library"]
+default-members = ["crates/disc", "crates/ps1", "crates/ps2", "crates/web", "crates/ps2-gpu", "crates/ps1-gpu", "crates/web-ps2", "crates/web-disc", "crates/server", "crates/cards", "crates/images", "crates/web-files", "crates/native-jit", "crates/library", "crates/gb"]
 
 [workspace.package]
 version = "0.1.0"
@@ -48,6 +48,9 @@ strip = "none"
 debug = "line-tables-only"
 
 # The emulators are unusably slow without optimisations, even when debugging.
+[profile.dev.package.texel-gb]
+opt-level = 3
+
 [profile.dev.package.texel-ps1]
 opt-level = 3
 
