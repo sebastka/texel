@@ -755,13 +755,15 @@ impl Playing {
         self.app.room().is_some_and(|r| r.in_game())
     }
 
-    /// Links a second console with this cartridge, or takes it away (None).
+    /// Links a second console with this cartridge (empty: one without), or
+    /// takes it away (None).
     /// In a room: beside the host's, for everyone. Blocking: a moment.
     pub fn link(&self, id: Option<&str>) -> anyhow::Result<()> {
         let app = &self.app;
         let entry = |id: &str| app.entry(id).context("the game is no longer in the library");
         if let Some(room) = app.room().filter(|r| r.in_game()) {
             let game = match id {
+                Some("") => Some(RoomGame::default()),
                 Some(id) => {
                     let e = entry(id)?;
                     let key = app.key_of_cartridge(&e)?;
@@ -772,7 +774,11 @@ impl Playing {
             room.link_console(game.as_ref());
             return Ok(());
         }
-        let second = id.map(|id| app.second(&entry(id)?, true)).transpose()?;
+        let second = match id {
+            Some("") => Some(App::bare(true)),
+            Some(id) => Some(app.second(&entry(id)?, true)?),
+            None => None,
+        };
         app.seconds(second.as_ref());
         self.player.line().link(second);
         Ok(())

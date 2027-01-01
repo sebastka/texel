@@ -690,6 +690,7 @@ fn senses_of(s: player::Senses) -> Vec<&'static str> {
         (s.gyro, "gyro"),
         (s.light, "light"),
         (s.zapper, "zapper"),
+        (s.bare, "bare"),
         (s.link, "link"),
     ];
     all.into_iter().filter_map(|(has, name)| has.then_some(name)).collect()

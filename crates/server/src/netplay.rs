@@ -97,7 +97,8 @@ struct Playing {
 struct Linked {
     /// Who brought it: it leaves with them.
     by: u8,
-    /// As `Playing::game` and `Playing::local`.
+    /// As `Playing::game` and `Playing::local`; empty: none, the first
+    /// console sends this one a game.
     game: String,
     local: Option<Value>,
 }
@@ -110,6 +111,15 @@ impl Linked {
 }
 
 impl Playing {
+    /// Whether a second console needs no cartridge: some of this one's games
+    /// are sent over the cable.
+    fn sends_games(&self, lib: &crate::library::Library) -> bool {
+        match &self.local {
+            Some(l) => l["console"] == Platform::Gba.key(),
+            None => lib.game(&self.game).is_some_and(|g| g.console == Platform::Gba),
+        }
+    }
+
     /// Whether the room's code lets its members read `game` or `bios`:
     /// a library game's both; a local disc's BIOS only when the host who
     /// loaded it has an account (`bios_granted`).
@@ -117,6 +127,7 @@ impl Playing {
         // The second cartridge, of the library: as the first.
         if let (Some(g), None, Some(l)) = (game, bios, &self.link)
             && l.local.is_none()
+            && !g.is_empty()
             && l.game == g
         {
             return true;
@@ -977,17 +988,19 @@ async fn load(state: &AppState, code: &str, from: u8, msg: &serde_json::Map<Stri
 }
 
 /// A member puts its cartridge in a second console, linked to the host's
-/// (`game`, as in `load`), or the host or that member takes it away (`game`
-/// null): everyone hears of it.
+/// (`game`, as in `load`; empty: a console without one), or the host or that
+/// member takes it away (`game` null): everyone hears of it.
 async fn link(state: &AppState, code: &str, from: u8, msg: &serde_json::Map<String, Value>) -> Vec<u8> {
     let request = msg.get("game").and_then(Value::as_str).map(|game| LoadRequest {
         game: game.to_owned(),
         bios: String::new(),
         local: msg.get("local").filter(|v| !v.is_null()).cloned(),
     });
+    let lib = state.library.read().await.clone();
+    let bare = request.as_ref().is_some_and(|r| r.game.is_empty());
     let checked = match &request {
-        Some(r) => Some(loadable(&state.library.read().await.clone(), r)),
-        None => None,
+        Some(r) if !bare => Some(loadable(&lib, r)),
+        _ => None,
     };
     let mut rooms = state.rooms.lock();
     let Some(room) = rooms.get_mut(code) else {
@@ -1001,6 +1014,7 @@ async fn link(state: &AppState, code: &str, from: u8, msg: &serde_json::Map<Stri
         (Some(p), _) if p.link.as_ref().is_some_and(|l| l.by != from) && from != host => {
             Some("Another player's console is linked already.")
         }
+        (Some(p), _) if bare && !p.sends_games(&lib) => Some("This console plays no game without a cartridge."),
         (_, Some(Err(why))) => Some(*why),
         // (The host's own game they may read already.)
         (Some(p), Some(Ok(Loadable::Library)))
@@ -1017,11 +1031,11 @@ async fn link(state: &AppState, code: &str, from: u8, msg: &serde_json::Map<Stri
     let Some(playing) = &mut room.playing else {
         return Vec::new();
     };
-    playing.link = request.zip(checked).map(|(r, c)| Linked {
+    playing.link = request.map(|r| Linked {
         by: from,
         game: r.game,
-        local: match c {
-            Ok(Loadable::Local { identity, .. }) => Some(identity),
+        local: match checked {
+            Some(Ok(Loadable::Local { identity, .. })) => Some(identity),
             _ => None,
         },
     });
@@ -1456,6 +1470,29 @@ mod tests {
             local: Some(Value::Null),
         });
         assert!(!two.grants(Some("rom-0123abcd-8000"), None, false));
+        // None in it.
+        two.link = Some(Linked {
+            by: 1,
+            game: String::new(),
+            local: None,
+        });
+        assert!(!two.grants(Some(""), None, false));
+    }
+
+    /// Only a Game Boy Advance sends its games to one without a cartridge.
+    #[test]
+    fn who_sends_games() {
+        let lib = crate::library::Library {
+            bios: Vec::new(),
+            firmware: Vec::new(),
+            games: Vec::new(),
+        };
+        let mut p = playing(true);
+        for (console, may) in [("gba", true), ("gbc", false)] {
+            p.local = Some(json!({ "console": console }));
+            assert_eq!(p.sends_games(&lib), may);
+        }
+        assert!(!playing(false).sends_games(&lib));
     }
 
     #[test]

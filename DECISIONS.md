@@ -2941,3 +2941,15 @@ Descriptions were kept on the server all along, 30 days (a day for "nothing foun
 - What IGDB says while Wikipedia refuses is remembered until the next try, as nothing waits for it any more.
 - The desktop application asks once: for it (without `?wait=false`), the server still waits up to 1.5 s for a game nobody looked up.
 - Cartridges are still not looked up beforehand: thousands of games, at several requests each.
+
+## D320: two consoles, one cartridge (2027-01-01)
+
+Hundreds of Game Boy Advance games let friends without the cartridge play: their console starts empty, waits, and gets a small version of the game over the cable. The second console on the link cable can now be such a one: "No cartridge" under Accessories, on the website, in rooms and in the desktop application. In a room, a visitor without an account, a game or a save can join that way. Nothing is saved on that console.
+
+- **Our own start-up program does the waiting and the sending** (`crates/gba/src/bios/bios.s`), written from public descriptions of the protocol: no BIOS of Nintendo's is needed. Both transfers it has are there, over the multiplayer mode and the normal one; all the games of the library that ask the BIOS to send ask for the first, so a test program of ours (`crates/gba/tests/send.s`) covers both.
+- **Nothing moved in it**: the new code comes after the old, and save states made before still load.
+- **The cable's wires had to be right.** Games look at the shared data wire to know that the others are ready: it is up unless someone holds it down, so also while a console that just got its game has not opened its port yet. We had it up only once both were in the multiplayer mode: games that had sent themselves gave up there ("ERROR"). And the first console's input wire is tied to the ground by the cable, which tells it that it is the first.
+- **In a room**, the second console is told as a cartridge with an empty name. The server takes it for Game Boy Advance games only.
+- Played so far from one cartridge: Super Mario Advance (Mario Bros.) and ChuChu Rocket, up to play on both consoles; Mario Kart Super Circuit up to the choice of a track, Kirby: Nightmare in Dream Land up to the choice of a level.
+
+Measured for three or four consoles: in a room every member runs them all. Two take 2.6 ms of a frame's 16.7 in Chromium's engine and 3.2 in Firefox's, on a fast desktop; four, as two pairs side by side, 5.3 and 6.4, in menus (one console alone takes twice as long in a race as in a menu). Correcting a guess of three frames would then take longer than a frame.

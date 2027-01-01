@@ -9,7 +9,7 @@
 //!
 //! `BIOS`: a console's own to run it with. `CODES`: cheat codes. `SAVE`:
 //! what the cartridge keeps, a `.sav`. `LINK`: a second console
-//! with the same ROM and a cable; `1:A` and `2:A` are for one of them only.
+//! with the same ROM (`LINK=empty`: without one) and a cable; `1:A` and `2:A` are for one of them only.
 
 use std::io::Read;
 
@@ -102,7 +102,9 @@ fn main() {
         s
     };
     let mut all = if std::env::var_os("LINK").is_some() {
-        Consoles::Two(Box::new(Link::new([console(), console()])))
+        let empty = std::env::var("LINK").is_ok_and(|v| v == "empty");
+        let second = if empty { System::empty().unwrap() } else { console() };
+        Consoles::Two(Box::new(Link::new([console(), second])))
     } else {
         Consoles::One(Box::new(console()))
     };
@@ -122,8 +124,9 @@ fn main() {
                 println!("{at:08x}: {bytes:02x?}");
             }
         } else if let Some(file) = what.strip_prefix("dump:") {
+            let last = all.all().len() - 1;
             let bytes: Vec<u8> = (0x0200_0000..0x0204_0000)
-                .map(|at| all.all()[0].debug_read(at))
+                .map(|at| all.all()[last].debug_read(at))
                 .collect();
             std::fs::write(file, bytes).unwrap();
         } else if let Some(file) = what.strip_prefix("sound:") {

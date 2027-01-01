@@ -675,6 +675,15 @@ impl App {
         })
     }
 
+    /// A second console without a cartridge, which the first sends a game.
+    pub(crate) fn bare(mine: bool) -> player::Second {
+        player::Second {
+            cartridge: player::Cartridge::default(),
+            colours: player::Colours::default(),
+            mine,
+        }
+    }
+
     /// A cartridge as a room's members are told of it: the server's, when it
     /// has the same; else one each of them has a copy of. Blocking.
     pub(crate) fn as_room_cartridge(&self, e: &Entry, key: &str) -> RoomGame {

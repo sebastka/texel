@@ -43,7 +43,7 @@ const DATAGRAMS_LASTED: Duration = Duration::from_secs(30);
 const DATAGRAMS_WITHIN: Duration = Duration::from_secs(25);
 
 /// What the room plays, as its messages have it.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct RoomGame {
     /// The library's id; a disc of the members' own: its hash.
     pub game: String,
@@ -76,6 +76,8 @@ pub struct LinkedConsole {
     pub by: u8,
     /// None: not known yet.
     pub title: Option<String>,
+    /// Without a cartridge.
+    pub bare: bool,
 }
 
 /// The codes of a room's game: the host's, everyone's.
@@ -316,6 +318,7 @@ impl Inner {
         self.status.second = there.map(|l| LinkedConsole {
             by: l.by,
             title: l.local.as_ref().and_then(|l| l.title.clone()),
+            bare: l.game.is_empty(),
         });
     }
 
@@ -547,12 +550,18 @@ impl Room {
         let room = self.clone();
         self.runtime.spawn_blocking(move || {
             let still = |inner: &Inner| inner.playing.as_ref().and_then(|p| p.link.as_ref()) == Some(&there);
-            let found = app.room_entry(&there.game, there.local.as_ref()).and_then(|e| {
+            let mine = there.by == me;
+            let with = |e: crate::Entry| {
                 if let Some(l) = lock(&room.inner).status.second.as_mut().filter(|l| l.by == there.by) {
                     l.title = Some(e.title.clone());
                 }
-                line.as_ref().map(|_| app.second(&e, there.by == me)).transpose()
-            });
+                line.as_ref().map(|_| app.second(&e, mine)).transpose()
+            };
+            let found = if there.game.is_empty() {
+                Ok(line.as_ref().map(|_| App::bare(mine)))
+            } else {
+                app.room_entry(&there.game, there.local.as_ref()).and_then(with)
+            };
             let mut inner = lock(&room.inner);
             if !still(&inner) {
                 return;

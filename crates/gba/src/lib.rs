@@ -60,6 +60,11 @@ const STATE_VERSION: u32 = 1;
 /// What runs without a BIOS of the console's: see `bios/bios.s`.
 const OWN_BIOS: &[u8] = include_bytes!("bios/bios.bin");
 const BIOS_SIZE: usize = 0x4000;
+/// Where it waits for a game over the cable (`await_game`).
+const AWAIT_GAME: u32 = 0x1800;
+/// `hash` of it from before it did: nothing else differs, and states made
+/// with it go on.
+const OWN_BIOS_BEFORE: u64 = 0x7158_E220_6C36_C7F5;
 /// Seconds from 1970 to 2000, where the cartridges' clocks start.
 const YEAR_2000: u64 = 946_684_800;
 
@@ -138,7 +143,16 @@ impl System {
     /// `bios`: the console's own, which then starts as it does; without one,
     /// the game starts as it would after.
     pub fn new(rom: &[u8], bios: Option<&[u8]>) -> Result<Self, Error> {
-        let header = Header::read(rom)?;
+        Self::with(Header::read(rom)?, rom, bios)
+    }
+
+    /// One without a cartridge: it waits for another to send it a game over
+    /// the cable, as those do that several can play from one cartridge.
+    pub fn empty() -> Result<Self, Error> {
+        Self::with(Header::none(), &[], None)
+    }
+
+    fn with(header: Header, rom: &[u8], bios: Option<&[u8]>) -> Result<Self, Error> {
         if bios.is_some_and(|b| b.len() != BIOS_SIZE) {
             return Err(Error::BadBios);
         }
@@ -191,7 +205,9 @@ impl System {
         } else {
             self.cpu = Cpu::after_boot();
             self.bus.after_boot();
-            self.cpu.start_at(&mut self.bus, 0x0800_0000);
+            let empty = self.bus.cart.rom().is_empty();
+            self.cpu
+                .start_at(&mut self.bus, if empty { AWAIT_GAME } else { 0x0800_0000 });
         }
     }
 
@@ -410,7 +426,8 @@ impl System {
         if state.rom != self.rom_hash {
             return Err(Error::StateMismatch);
         }
-        if state.bios != self.bios_hash {
+        let before = state.bios == OWN_BIOS_BEFORE && !self.has_bios;
+        if state.bios != self.bios_hash && !before {
             return Err(Error::BadState("made with another BIOS".to_owned()));
         }
         let now = state.bus.now;
@@ -441,5 +458,29 @@ impl System {
 
     pub fn debug_read(&self, at: u32) -> u8 {
         self.bus.look(at)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// States from before consoles waited for a game go on.
+    #[test]
+    fn states_of_the_bios_before() {
+        let mut rom = vec![0; 0x200];
+        rom[..4].copy_from_slice(&0xEAFF_FFFEu32.to_le_bytes());
+        rom[0xB2] = 0x96;
+        let mut s = System::new(&rom, None).unwrap();
+        s.run_frame();
+        let now = std::mem::replace(&mut s.bios_hash, OWN_BIOS_BEFORE);
+        let before = s.save_state();
+        s.bios_hash = now;
+        s.load_state(&before).unwrap();
+        assert!(s.save_state() != before);
+        s.bios_hash = 1;
+        let another = s.save_state();
+        s.bios_hash = now;
+        assert!(s.load_state(&another).is_err());
     }
 }

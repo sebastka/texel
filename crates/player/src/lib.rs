@@ -37,7 +37,8 @@ pub fn cartridges(p: Platform) -> Option<Kind> {
     Kind::from_name(p.key()).filter(|_| p.is_cartridge())
 }
 
-/// A cartridge.
+/// A cartridge; without a `rom`, none (see `Second`).
+#[derive(Default)]
 pub struct Cartridge {
     /// Its file's name.
     pub name: String,

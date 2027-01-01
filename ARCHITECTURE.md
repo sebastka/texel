@@ -186,7 +186,7 @@ One Rust library (`crates/desktop-ffi`) does everything but the interface, which
 | Console | What is there | What is missing |
 |---|---|---|
 | Game Boy, Game Boy Color | Picture dot by dot, four sound channels, the licensed cartridges' chips and clocks, the camera and the printer, Super Game Boy frames and colours, the link cable and infrared (D303 to D311) | The chips of some unlicensed cartridges |
-| Game Boy Advance | The whole console, its own start-up program instead of Nintendo's BIOS, every kind of save, clocks, the tilt, turn, light and rumble cartridges, the link cable between two (D313) | A few cycles' exactness where the processor and a copy want the bus at once; the wireless adapter, the e-Reader, one cartridge for two consoles |
+| Game Boy Advance | The whole console, its own start-up program instead of Nintendo's BIOS, every kind of save, clocks, the tilt, turn, light and rumble cartridges, the link cable between two (D313), also with one cartridge for both (D320) | A few cycles' exactness where the processor and a copy want the bus at once; the wireless adapter, the e-Reader, three or four consoles on a cable |
 | NES, Famicom | Every board of licensed releases and the commonest others, both regions' speeds, two controllers, the light gun (D314) | Keyboards and other peripherals; ROMs without their header |
 
 Determinism matters throughout: save states, netplay and the compilers' checks (a compiled and an interpreted machine must reach the same state) need a run to go the same way each time. VU1's worker syncs at points that depend on the EE's side only, so a machine with the worker and one without go the same way (D57).

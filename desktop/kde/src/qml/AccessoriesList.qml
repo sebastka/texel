@@ -46,6 +46,9 @@ Controls.ScrollView {
         }
         if (linked) {
             const who = mine ? i18n("Your console is linked") : i18nc("%1: a name", "%1's console is linked", (Backend.room.members ?? []).find(m => m.id === theirs.by)?.name ?? "?");
+            if (theirs.bare) {
+                return i18nc("%1: Your console is linked", "%1, without a cartridge: choose the game's single-cartridge mode, and it is sent over the cable.", who);
+            }
             return theirs.title ? i18nc("%1: Your console is linked; %2: a game", "%1, with %2.", who, theirs.title) : who + ".";
         }
         return host ? i18n("A player of the room can link their console to yours, from here on their own computer.") : i18n("Link your own console to the host's, with a cartridge of yours and what you saved in it: you then play on it, with controller 2.");
@@ -132,6 +135,14 @@ Controls.ScrollView {
             visible: root.has("link") && !root.linked && (!root.player.together || !root.host)
             placeholderText: i18nc("@info:placeholder", "A cartridge for it")
             onTextChanged: root.find()
+        }
+        Controls.ItemDelegate {
+            Layout.fillWidth: true
+            visible: search.visible && root.has("bare")
+            enabled: !root.linking
+            icon.name: "network-connect-symbolic"
+            text: i18nc("@action:button a second console with nothing in it", "No cartridge (for the game's Single-Pak mode)")
+            onClicked: root.plug("")
         }
         Repeater {
             model: search.visible ? root.choices : []

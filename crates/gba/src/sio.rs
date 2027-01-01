@@ -50,7 +50,7 @@ pub struct Sio {
     joystat: u16,
     /// Nothing plugged in: none.
     place: Option<Place>,
-    /// All consoles of the cable are in the multiplayer mode.
+    /// The other consoles leave the shared wire up (`lets_go`).
     together: bool,
     /// The wire from the other console's output, between transfers.
     held: bool,
@@ -87,22 +87,7 @@ impl Sio {
                     self.send
                 }
             }
-            0x134 => {
-                // What the wires show, by who pulls them.
-                let wires = match self.mode() {
-                    Mode::Normal { .. } => 0b0101 | (self.cnt & 8),
-                    Mode::Multiplayer | Mode::Uart => 0b1111,
-                    Mode::General => self.rcnt & 15,
-                    Mode::JoyBus => 0b1100,
-                };
-                self.rcnt & 0xC1F0
-                    | wires
-                        & if matches!(self.mode(), Mode::Normal { .. }) {
-                            7
-                        } else {
-                            15
-                        }
-            }
+            0x134 => self.rcnt & 0xC1F0 | self.wires(),
             0x140 => self.joycnt,
             0x150 | 0x152 => self.joy[(reg as usize >> 1) & 3],
             // (What goes out is not read back.)
@@ -111,6 +96,27 @@ impl Sio {
             0x136 | 0x142 | 0x15A => 0,
             _ => return None,
         })
+    }
+
+    /// What the four wires show, by who pulls them: the shared clock and
+    /// data, from the console before, to the one after.
+    fn wires(&self) -> u16 {
+        // (The cable ties the first console's third to the ground: games
+        // know by it that there is a cable, and that they are first.)
+        let before = self.place.is_none_or(|p| p.id > 0);
+        let outside = 0b1001 | u16::from(self.together) << 1 | u16::from(before) << 2;
+        match (self.mode(), self.place) {
+            (Mode::Normal { .. }, _) => 0b0001 | u16::from(self.held || self.place.is_none()) << 2,
+            (Mode::General, None) => self.rcnt & 15,
+            (Mode::General, Some(_)) => {
+                let out = self.rcnt >> 4 & 15;
+                self.rcnt & out | outside & !out
+            }
+            (Mode::JoyBus, None) => 0b1100,
+            (Mode::JoyBus, Some(_)) => outside & 0b1100,
+            (Mode::Multiplayer | Mode::Uart, None) => 0b1111,
+            (Mode::Multiplayer | Mode::Uart, Some(_)) => outside,
+        }
     }
 
     fn control(&self) -> u16 {
@@ -238,9 +244,21 @@ impl Sio {
         self.place.is_some()
     }
 
+    /// Whether the wire all share for their data is up, as far as this
+    /// console goes: it is unless someone holds it down, and games take it
+    /// for all being ready.
+    fn lets_go(&self) -> bool {
+        match self.mode() {
+            Mode::Multiplayer => true,
+            // (An input, or put up.)
+            Mode::General => self.rcnt & 0x20 == 0 || self.rcnt & 2 != 0,
+            _ => false,
+        }
+    }
+
     /// What the other console's port shows between transfers.
     pub fn see(&mut self, other: &Self) {
-        self.together = self.mode() == Mode::Multiplayer && other.mode() == Mode::Multiplayer;
+        self.together = other.lets_go();
         self.held = other.cnt & 8 != 0;
     }
 

@@ -39,6 +39,7 @@ export interface RoomGame {
 export interface LinkedCartridge {
   /** Whose: it goes with them. */
   by: number;
+  /** Empty: it has none. */
   game: string;
   local: LocalIdentity | null;
 }

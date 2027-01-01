@@ -82,6 +82,8 @@ pub struct Senses {
     pub printer: bool,
     /// A second console can be linked.
     pub link: bool,
+    /// It can be one without a cartridge: the first sends it a game.
+    pub bare: bool,
     /// Takes cheat codes.
     pub codes: bool,
     /// Feels how fast it is turned.
@@ -170,7 +172,7 @@ pub trait Core {
     /// The codes from now on, each checked before.
     fn set_codes(&mut self, _codes: &[&str]) {}
 
-    /// Links a second console, with this cartridge and what was saved in it.
+    /// Links a second console, with this cartridge (empty: none).
     fn plug(&mut self, _rom: &[u8], _look: Look) -> Result<()> {
         Err("this console cannot be linked to another".to_owned())
     }
@@ -389,8 +391,8 @@ impl Machine {
 
     // The second console.
 
-    /// Keeps the cartridge of a second console at hand: for `plug`, or for a
-    /// state that has it.
+    /// Keeps the cartridge of a second console at hand (empty: it has none):
+    /// for `plug`, or for a state that has it.
     pub fn prepare(&mut self, rom: Vec<u8>, look: Look) {
         self.second = Some(Second { rom, look });
     }
@@ -645,6 +647,27 @@ mod tests {
         rom[0xB2] = 0x96;
         rom[0x100..0x10A].copy_from_slice(b"SRAM_V113\0");
         rom
+    }
+
+    #[test]
+    fn one_without_a_cartridge() {
+        let new = || {
+            let mut m = Machine::new(Kind::Gba, &gba_rom(), &Start::default(), 1e12).unwrap();
+            m.prepare(Vec::new(), Look::default());
+            m
+        };
+        let (mut a, mut b) = (new(), new());
+        a.plug(&[]).unwrap();
+        a.run_frame(1e12);
+        assert!(a.take_save(1, true).is_none());
+        b.load_state(&a.save_state()).unwrap();
+        assert_eq!(a.checksum(), b.checksum());
+        a.unplug();
+        assert!(!a.is_linked());
+        // A Game Boy waits for nobody.
+        let mut gb = machine();
+        gb.prepare(Vec::new(), Look::Greys);
+        assert!(gb.plug(&[]).is_err() && !gb.is_linked());
     }
 
     #[test]

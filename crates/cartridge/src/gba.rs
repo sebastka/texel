@@ -123,6 +123,7 @@ impl Core for Gba {
             gyro: one.has_gyro(),
             light: one.has_light(),
             link: true,
+            bare: true,
             codes: true,
             ..Senses::default()
         }
@@ -151,7 +152,12 @@ impl Core for Gba {
     }
 
     fn plug(&mut self, rom: &[u8], _look: Look) -> Result<()> {
-        let mut second = System::new(rom, None).map_err(|e| e.to_string())?;
+        let second = if rom.is_empty() {
+            System::empty()
+        } else {
+            System::new(rom, None)
+        };
+        let mut second = second.map_err(|e| e.to_string())?;
         second.set_clock(self.time);
         self.consoles = match std::mem::replace(&mut self.consoles, Consoles::None) {
             Consoles::One(first) => Consoles::Two(Box::new(Link::new([*first, second]))),

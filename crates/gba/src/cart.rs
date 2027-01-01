@@ -42,6 +42,21 @@ pub struct Header {
 const FILM: u8 = b'M';
 
 impl Header {
+    /// No cartridge's.
+    pub fn none() -> Self {
+        Self {
+            title: String::new(),
+            code: String::new(),
+            maker: String::new(),
+            version: 0,
+            save: Save::None,
+            clock: false,
+            rumble: false,
+            sensor: None,
+            repeats: false,
+        }
+    }
+
     pub fn read(rom: &[u8]) -> Result<Self, Error> {
         if rom.len() < 0xC0 {
             return Err(Error::NotARom);

@@ -16,6 +16,7 @@ export interface AccessoriesParts {
   game: string;
   /** The cartridges to link a console with. */
   cartridges: () => Promise<Choice[]>;
+  /** Empty: a console without one. */
   link: (id: string) => void;
   unlink: () => void;
   plugPrinter: (on: boolean) => void;
@@ -445,12 +446,26 @@ function linkSection(parts: AccessoriesParts) {
     titles,
     plug,
   );
+  const bare = h(
+    "p.muted.small",
+    { hidden: true },
+    "Or ",
+    h("button.ghost.small-button", { type: "button", onclick: () => parts.link("") }, "No cartridge"),
+    " for games that several can play from one cartridge: choose “Single-Pak”, or what the game calls it, and it is sent over the cable.",
+  );
+  let mayBeBare = false;
   const unplug = h("button.ghost.small-button", { onclick: () => parts.unlink() }, "Unplug the cable");
   return {
-    element: h("section.accessory", {}, h("h3", {}, "Link cable"), text, form, unplug, error),
+    element: h("section.accessory", {}, h("h3", {}, "Link cable"), text, form, bare, unplug, error),
+    /** Whether the second console can be without a cartridge. */
+    setBare(on: boolean) {
+      mayBeBare = on;
+      bare.hidden = form.hidden || !on;
+    },
     show(now: LinkState) {
       text.textContent = now.state === "none" ? now.where : now.text;
       form.hidden = now.state !== "none" || !now.may;
+      bare.hidden = form.hidden || !mayBeBare;
       unplug.hidden = now.state !== "linked" || !now.may;
       if (now.state === "linked") say(null);
     },
@@ -492,6 +507,7 @@ export function accessories(parts: AccessoriesParts) {
         ...(senses.includes("codes") ? [codes.element] : []),
         ...(senses.includes("printer") ? [printer.element] : []),
       );
+      link.setBare(senses.includes("bare"));
       button.hidden = !panel.childElementCount;
       if (senses.includes("zapper")) gun.begin();
     },

@@ -3031,7 +3031,7 @@ function renderCartridge(id: string, platform: CartridgeConsole, roomGame = fals
       const what = there.local?.title ?? titles.get(there.game) ?? games.find((g) => g.id === there.game)?.title ?? null;
       extras.link.show({
         state: "linked",
-        text: `${who} is linked${what ? `, with ${shownTitle(what)}` : ""}.`,
+        text: `${who} is linked${there.game ? (what ? `, with ${shownTitle(what)}` : "") : ", without a cartridge: choose the game's single-cartridge mode, and it is sent over the cable"}.`,
         may: mine || room!.isHost,
       });
     } else if (linked) extras.link.show({ state: "linked", text: "Two consoles side by side: this one is played by player 1, the other by player 2 (see Players).", may: true });
@@ -3052,6 +3052,10 @@ function renderCartridge(id: string, platform: CartridgeConsole, roomGame = fals
     lock();
   };
   const secondOf = async (wanted: string, mine: boolean): Promise<SecondCartridge> => {
+    if (!wanted) {
+      secondKept = null;
+      return { shades, rom: new Uint8Array(), gameId: null, size: 0, mine, saveId: null, save: null, kept: false };
+    }
     const hash = wanted.startsWith("local-") ? wanted.slice(6) : null;
     // The host's own game again: a guest with an account of their own has
     // another save of it. (Else the same save twice: kept once.)
@@ -3092,7 +3096,7 @@ function renderCartridge(id: string, platform: CartridgeConsole, roomGame = fals
   /** The room's second console, on this member's machine. */
   const takeLink = () => {
     const there = room?.game?.link ?? null;
-    if (there && !there.local && !titles.has(there.game))
+    if (there?.game && !there.local && !titles.has(there.game))
       void api.game(there.game).then((d) => (titles.set(there.game, d.title), showLink()), () => undefined);
     showLink();
     if (!there) {

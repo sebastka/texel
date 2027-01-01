@@ -70,6 +70,7 @@ impl CartridgeEmulator {
             (s.gyro, "gyro"),
             (s.light, "light"),
             (s.zapper, "zapper"),
+            (s.bare, "bare"),
         ]
         .into_iter()
         .filter_map(|(has, name)| has.then_some(name))
@@ -212,8 +213,8 @@ impl CartridgeEmulator {
 
     // A second console.
 
-    /// Keeps the second console's cartridge at hand: for `plug`, or for a
-    /// state that has it.
+    /// Keeps the second console's cartridge at hand (empty: it has none): for
+    /// `plug`, or for a state that has it.
     pub fn prepare(&mut self, rom: Vec<u8>, look: &str) {
         self.machine.prepare(rom, Look::from_name(look));
     }

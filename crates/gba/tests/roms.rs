@@ -515,6 +515,39 @@ fn linked() {
     assert_ne!(heard(&alone), all);
 }
 
+/// A console without a cartridge gets its program from the other, which has
+/// one: by the protocol of the console's BIOS, and by its call.
+#[test]
+fn sent_over_the_cable() {
+    let program = include_bytes!("send.bin");
+    for (kind, told) in [(1, 0x0103), (0, 0x0102)] {
+        let mut rom = vec![0; 0x2000];
+        rom[..4].copy_from_slice(&0xEA00_002Eu32.to_le_bytes());
+        rom[0xB2] = 0x96;
+        rom[0xC0..][..program.len()].copy_from_slice(program);
+        rom[0xC0 + program.len() - 4] = kind;
+        let new = || Link::new([System::new(&rom, None).unwrap(), System::empty().unwrap()]);
+        let mut link = new();
+        assert!(!link.consoles[1].has_battery());
+        let word = |l: &Link, k: usize, at: u32| {
+            u32::from_le_bytes([0, 1, 2, 3].map(|i| l.consoles[k].debug_read(0x0200_0000 + at + i)))
+        };
+        // In the middle of it, another takes over.
+        let mut frames = 0;
+        while word(&link, 1, 0xD8) == 0 {
+            link.run_frame();
+            frames += 1;
+            assert!(frames < 200, "nothing came ({kind})");
+        }
+        let mut other = new();
+        other.load_state(&link.save_state()).unwrap();
+        (0..60).for_each(|_| other.run_frame());
+        assert_eq!([0, 1].map(|k| word(&other, k, 0)), [0x100, told], "{kind}");
+        assert_eq!(word(&other, 1, 0x10), 0x5A00_0010);
+        assert_eq!(word(&other, 1, 0x8D4), 0x8D4 * 0x0001_0101);
+    }
+}
+
 /// A copy in the middle of a call: the BIOS still reads itself.
 #[test]
 fn copies_in_calls() {

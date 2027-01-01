@@ -33,4 +33,5 @@ node_modules/
 *.sav
 # Texel's own start-up program for the Game Boy Advance, made from bios.s.
 !/crates/gba/src/bios/bios.bin
+!/crates/gba/tests/send.bin
 /data/

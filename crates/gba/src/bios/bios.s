@@ -95,7 +95,7 @@ table:
     .word diff_halves, sound_bias, sound_init, sound_mode
     .word sound_main, sound_vsync, sound_clear, midi_frequency
     .word nothing, nothing, nothing, nothing
-    .word nothing, multiboot, hard_reset, custom_halt
+    .word nothing, send_game, hard_reset, custom_halt
     .word sound_vsync_off, sound_vsync_on, sound_jumps
     .word nothing
 table_end:
@@ -949,8 +949,8 @@ midi_frequency:
     mov r0, r0, lsr r1
     bx lr
 
-@ 25: nobody is there.
-multiboot:
+@ (Where 25 was before `send_game`: save states know addresses, so that what
+@ is new comes at the end, and nothing moves.)
     mov r0, #1
     bx lr
 
@@ -1485,3 +1485,532 @@ sines:
     .hword -15136, -14978, -14810, -14634, -14449, -14255, -14053, -13842, -13622, -13395, -13159, -12916, -12665, -12406, -12139, -11866
     .hword -11585, -11297, -11002, -10701, -10393, -10079, -9759, -9434, -9102, -8765, -8423, -8075, -7723, -7366, -7005, -6639
     .hword -6269, -5896, -5519, -5139, -4756, -4369, -3980, -3589, -3196, -2801, -2404, -2005, -1605, -1205, -803, -402
+
+    .ltorg
+
+@ A console without a cartridge: waits for another to send it a game over the
+@ cable, and starts it. (By the public descriptions of what goes both ways.)
+@ `await_game` has a fixed address: lib.rs starts there.
+@
+@ Each transfer brings a word of the sender's, and takes one of this
+@ console's, set before. Both kinds of transfer are listened to in turn: 16
+@ bits for up to four consoles, and 32 bits between two.
+    .equ VARS, 0x03007F10   @ (cleared before the game starts)
+    .equ KEY, 0             @ the palette, and three random bytes
+    .equ LAST, 4            @ the sum of those, and three more
+    .equ DONE, 8            @ for the bar: so far, the whole, and its end
+    .equ SIOCNT, 0x28       @ from IO + 100h
+    .equ SEND, 0x2A
+    .equ MULTI0, 0x20
+    .equ RCNT, 0x34
+    .equ BAR, 0x06000000 + 480 * 108 + 2 * 40
+
+    .org 0x1800
+await_game:
+    mov r4, #IO
+    ldr r0, =0x0403
+    strh r0, [r4]
+    mov r0, #8          @ wakes at each picture's end as well
+    strh r0, [r4, #4]
+    add r4, r4, #0x100
+    add r0, r4, #0x100
+    mov r1, #0x81
+    strh r1, [r0]
+    mov r5, #1
+    @ The picture.
+    ldr r0, =0x10841084
+    mov r1, #0x06000000
+    add r2, r1, #0x12C00
+1:  str r0, [r1], #4
+    cmp r1, r2
+    blo 1b
+    ldr r0, =waiting_text
+    ldr r1, =0x06000000 + 480 * 60 + 2 * 12
+    bl draw
+    ldr r1, =0x06000000 + 480 * 80 + 2 * 36
+    bl draw
+lost:
+    @ Nobody for a while: the other kind. (Long enough for a game that asks
+    @ once a picture, fifteen times over; most ask for 16 bits.)
+    eor r5, r5, #1
+idle:
+    mov r0, #0
+    strh r0, [r4, #RCNT]
+    strh r0, [r4, #SIOCNT]
+    cmp r5, #0
+    movne r0, #0x1000
+    moveq r0, #0x6000
+    orreq r0, r0, #3
+    strh r0, [r4, #SIOCNT]
+    mov r0, #0
+    ldr r1, =VARS
+    str r0, [r1, #DONE]
+    mov r9, #0
+1:  cmp r5, #0
+    moveq r11, #48
+    movne r11, #12
+    mov r0, #0
+    bl swap
+    mov r1, r0, lsr #8
+    cmp r1, #0x62
+    bne 1b
+    @ Which console this is: a bit.
+    mov r6, #2
+    cmp r5, #0
+    bne asked
+    ldrh r1, [r4, #SIOCNT]
+    mov r1, r1, lsr #4
+    and r1, r1, #3
+    mov r6, #1
+    mov r6, r6, lsl r1
+
+asked:
+    orr r0, r6, #0x7200
+    bl swap_slowly
+    mov r1, r0, lsr #8
+    cmp r1, #0x62
+    beq asked
+    cmp r1, #0x63
+    beq keys
+    cmp r1, #0x61
+    bne idle
+    tst r0, r6
+    beq asked
+
+    @ The game's first C0h bytes.
+    mov r8, #0x02000000
+    mov r7, #0x60
+1:  orr r0, r6, r7, lsl #8
+    bl swap_slowly
+    strh r0, [r8], #2
+    subs r7, r7, #1
+    bne 1b
+    mov r0, r6
+    bl swap_slowly
+    b asked
+
+keys:
+    mov r1, #IO
+    ldrb r7, [r1, #6]
+    add r7, r7, r0, lsl #3
+    and r7, r7, #0xFF
+1:  orr r0, r7, #0x7300
+    bl swap_slowly
+    mov r1, r0, lsr #8
+    cmp r1, #0x64
+    beq 2f
+    cmp r1, #0x63
+    bne idle
+    ldr r1, =VARS + KEY
+    bl keep
+    b 1b
+2:  @ How long it is.
+    mov r8, r0
+    mov r1, #IO
+    ldrb r1, [r1, #6]
+    eor r7, r7, r1, lsl #1
+    and r7, r7, #0xFF
+    orr r0, r7, #0x7300
+    bl swap_slowly
+    mov r10, r0
+    mov r0, r8
+    ldr r1, =VARS + LAST
+    bl keep
+    add r10, r10, #0x34
+    ldr r1, =VARS
+    mov r0, #0
+    str r0, [r1, #DONE]
+    str r10, [r1, #DONE + 4]
+    ldr r0, =BAR
+    str r0, [r1, #DONE + 8]
+    ldr r8, [r1, #KEY]
+    bl sum_start
+    mov r3, #0xC0
+    mov r10, r10, lsl #2
+    add r10, r10, #0xC0
+
+    @ The rest of it: r3: where, r10: the end, r7: the sum, r8: the key.
+load:
+    bic r0, r3, #0xFF0000
+    bl swap_slowly
+    cmp r5, #0
+    bne 1f
+    stmfd sp!, {r0}
+    add r0, r3, #2
+    bic r0, r0, #0xFF0000
+    bl swap_slowly
+    ldmfd sp!, {r1}
+    orr r0, r1, r0, lsl #16
+    b 2f
+1:  mov r0, r9
+2:  bl scramble
+    add r1, r3, #0x02000000
+    str r0, [r1]
+    bl sum
+    @ The bar: 160 points for all of it.
+    ldr r12, =VARS + DONE
+    ldmia r12, {r0, r1, r2}
+    add r0, r0, #160
+1:  cmp r0, r1
+    blo 2f
+    sub r0, r0, r1
+    mvn lr, #0
+    add r11, r2, #0x1E0
+    strh lr, [r11]
+    add r11, r11, #0x1E0
+    strh lr, [r11]
+    strh lr, [r2], #2
+    b 1b
+2:  str r0, [r12]
+    str r2, [r12, #8]
+    add r3, r3, #4
+    cmp r3, r10
+    blo load
+
+    bic r0, r3, #0xFF0000
+    bl swap_slowly
+    ldr r0, =VARS
+    ldr r0, [r0, #LAST]
+    bl sum
+1:  mov r0, #0x75
+    bl swap_slowly
+    cmp r0, #0x65
+    beq 1b
+    cmp r0, #0x66
+    bne idle
+    mov r7, r7, lsl #16
+    mov r7, r7, lsr #16
+    mov r0, r7
+    bl swap_slowly
+    cmp r0, r7
+    bne idle
+
+    @ It is whole. What it is told: how it came, and which console this is.
+    mov r1, #0x02000000
+    cmp r5, #0
+    moveq r0, #3
+    movne r0, #2
+    strb r0, [r1, #0xC4]
+    mov r0, #0
+1:  add r0, r0, #1
+    mov r6, r6, lsr #1
+    cmp r6, #1
+    bhi 1b
+    strb r0, [r1, #0xC5]
+    @ (The cable's port stays as it is: games go on with it.)
+    mov r0, #0xDE
+    bl ram_reset
+    @ As `soft_reset`, but for where it goes.
+    ldr r1, =0x03007E00
+    mov r2, #0
+    mov r0, #0x80
+1:  str r2, [r1], #4
+    subs r0, r0, #1
+    bne 1b
+    ldr sp, =0x03007F00
+    ldr lr, =0x020000C0
+    mov r0, #0
+    mov r1, #0
+    mov r3, #0
+    mov r4, #0
+    mov r5, #0
+    mov r6, #0
+    mov r7, #0
+    mov r8, #0
+    mov r9, #0
+    mov r10, #0
+    mov r11, #0
+    mov r12, #0
+    bx lr
+
+@ Answers r0 to the next transfer; r0: what it brought, 16 bits (r9: all).
+@ Once the two are talking: the other may take a second.
+swap_slowly:
+    mov r11, #60
+swap:
+    cmp r5, #0
+    strheq r0, [r4, #SEND]
+    beq 1f
+    mov r1, r9, lsl #16     @ (and what came last)
+    mov r1, r1, lsr #16
+    orr r0, r1, r0, lsl #16
+    str r0, [r4, #MULTI0]
+    mov r0, #0x5000
+    strh r0, [r4, #SIOCNT]
+    orr r0, r0, #0x80
+    strh r0, [r4, #SIOCNT]
+1:  mov r2, #0
+    add r1, r4, #0x200
+    strb r2, [r1, #1]
+    sub r1, r1, #0x100
+    ldrh r0, [r1, #2]
+    tst r0, #0x80
+    bne 2f
+    mov r0, #1
+    strh r0, [r1, #2]
+    subs r11, r11, #1
+    bne 1b
+    b lost
+2:  mov r0, #0x80
+    strh r0, [r1, #2]
+    cmp r5, #0
+    ldrheq r9, [r4, #MULTI0]
+    ldrne r9, [r4, #MULTI0]
+    mov r0, r9, lsl #16
+    mov r0, r0, lsr #16
+    bx lr
+
+@ Keeps r0's byte at r1, and after it each console's own: r7 is this one's.
+keep:
+    strb r0, [r1]
+    cmp r5, #0
+    bne 1f
+    ldrh r0, [r4, #MULTI0 + 2]
+    strb r0, [r1, #1]
+    ldrh r0, [r4, #MULTI0 + 4]
+    strb r0, [r1, #2]
+    ldrh r0, [r4, #MULTI0 + 6]
+    strb r0, [r1, #3]
+    bx lr
+1:  strb r7, [r1, #1]
+    mov r0, #0xFF
+    strb r0, [r1, #2]
+    strb r0, [r1, #3]
+    bx lr
+
+@ r7: the sum of what was sent before, r0 added. (r1, r2 are used.)
+sum_start:
+    cmp r5, #0
+    ldreq r7, =0xFFF8
+    ldrne r7, =0xC387
+    bx lr
+sum:
+    cmp r5, #0
+    ldreq r2, =0xA517
+    ldrne r2, =0xC37B
+    eor r7, r7, r0
+    mov r1, #32
+1:  movs r7, r7, lsr #1
+    eorcs r7, r7, r2
+    subs r1, r1, #1
+    bne 1b
+    bx lr
+
+@ r0 as it is on the wires, or back; r3: where it goes, r8: the key, which
+@ changes each time.
+scramble:
+    ldr r1, =0x6F646573
+    mul r2, r1, r8
+    add r8, r2, #1
+    eor r0, r0, r8
+    add r1, r3, #0x02000000
+    rsb r1, r1, #0
+    eor r0, r0, r1
+    cmp r5, #0
+    ldreq r1, =0x6465646F
+    ldrne r1, =0x43202F2F
+    eor r0, r0, r1
+    bx lr
+
+@ Seven rows of 128 points at r0, each point four, to r1. r0: what follows.
+draw:
+    stmfd sp!, {r4, r5}
+    mvn r3, #0
+    mov r5, #28
+1:  ldr r2, [r0], #4
+    mov r4, #32
+2:  movs r2, r2, lsl #1
+    strcs r3, [r1]
+    strcs r3, [r1, #480]
+    add r1, r1, #4
+    subs r4, r4, #1
+    bne 2b
+    sub r5, r5, #1
+    tst r5, #3
+    addeq r1, r1, #448
+    cmp r5, #0
+    bne 1b
+    ldmfd sp!, {r4, r5}
+    bx lr
+
+waiting_text:
+    .word 0x89C73E72, 0x2700F9CF, 0x70071C, 0x8BE00000
+    .word 0x8A220823, 0x28808228, 0x808808A2, 0xDA000000
+    .word 0x8A220822, 0xA8008228, 0x80880822, 0xAA000000
+    .word 0xABE20822, 0x6B80F22F, 0xF80BBE, 0xABC00000
+    .word 0xAA220822, 0x2880822A, 0x8808A2, 0x8A000000
+    .word 0xDA220822, 0x28808229, 0x8808A2, 0x8A000000
+    .word 0x8A270872, 0x278081C8, 0x808807A2, 0x8BE00000
+    .word 0x722FBC03, 0xE8BE01C7, 0x3C83E000, 0x0
+    .word 0x8A282200, 0x88A00228, 0xA2820000, 0x0
+    .word 0x8A282200, 0x88A00208, 0xA2820000, 0x0
+    .word 0x8A2F3C00, 0x8FBC020F, 0xBC83C000, 0x0
+    .word 0x8A282800, 0x88A00208, 0xA2820000, 0x0
+    .word 0x89482400, 0x88A00228, 0xA2820000, 0x0
+    .word 0x708FA200, 0x88BE01C8, 0xBCFBE000, 0x0
+
+    .ltorg
+
+@ 25: sends a game to the consoles that wait for one, which the caller has
+@ talked to already. r0: the caller's table; r1: 1 for 16 bits to up to three
+@ consoles, else 32 bits to one, slowly (0) or fast (2). r0: 0 when they have
+@ it.
+send_game:
+    stmfd sp!, {r3-r11, lr}
+    mov r10, r0
+    mov r4, #IO
+    add r4, r4, #0x100
+    cmp r1, #1
+    moveq r5, #0
+    movne r5, #1
+    orrne r6, r1, #0x1000
+    orrne r6, r6, #1
+    ldreq r6, =0x2003
+    ldrb r11, [r10, #0x1E]
+    ands r11, r11, #0xE
+    beq not_sent
+    ldr r0, [r10, #0x20]
+    ldr r9, [r10, #0x24]
+    sub r9, r9, r0
+    add r9, r9, #0xF
+    bic r9, r9, #0xF
+    cmp r9, #0x100
+    blo not_sent
+    ldr r1, =0x3FF40
+    cmp r9, r1
+    bhi not_sent
+    mov r0, #0
+    strh r0, [r4, #RCNT]
+    strh r6, [r4, #SIOCNT]
+    @ How long it is; each answers with a byte of its own.
+    mov r0, r9, lsr #2
+    sub r0, r0, #0x34
+    bl send
+    ldrb r8, [r10, #0x14]
+    mov r3, #1
+1:  mov r0, #0xFF
+    mov r1, #1
+    tst r11, r1, lsl r3
+    beq 2f
+    bl answer
+    mov r1, r0, lsr #8
+    cmp r1, #0x73
+    bne not_sent
+    and r0, r0, #0xFF
+2:  mov r1, r3, lsl #3
+    orr r8, r8, r0, lsl r1
+    add r3, r3, #1
+    cmp r3, #4
+    bne 1b
+    stmfd sp!, {r8}
+    ldrb r8, [r10, #0x1C]
+    ldrb r0, [r10, #0x19]
+    orr r8, r8, r0, lsl #8
+    ldrb r0, [r10, #0x1A]
+    orr r8, r8, r0, lsl #16
+    ldrb r0, [r10, #0x1B]
+    orr r8, r8, r0, lsl #24
+    bl sum_start
+    mov r3, #0xC0
+    add r9, r9, #0xC0
+1:  ldr r0, [r10, #0x20]
+    add r0, r0, r3
+    ldr r0, [r0, #-0xC0]
+    stmfd sp!, {r0}
+    bl sum
+    ldmfd sp!, {r0}
+    bl scramble
+    cmp r5, #0
+    bne 2f
+    stmfd sp!, {r0}
+    bl send
+    mov r0, r3
+    bl all_answer
+    ldmfd sp!, {r0}
+    bne cut_short
+    mov r0, r0, lsr #16
+    bl send
+    add r0, r3, #2
+    b 3f
+2:  bl send
+    mov r0, r3
+3:  bl all_answer
+    bne cut_short
+    add r3, r3, #4
+    cmp r3, r9
+    blo 1b
+    @ The sum, once they are ready.
+    ldmfd sp!, {r0}
+    bl sum
+    mov r0, #0x65
+    bl send
+    mov r3, #0x1000
+1:  subs r3, r3, #1
+    beq not_sent
+    mov r0, #0x65
+    bl send
+    mov r0, #0x75
+    bl all_answer
+    bne 1b
+    mov r0, #0x66
+    bl send
+    mov r0, r7, lsl #16
+    mov r0, r0, lsr #16
+    bl send
+    mov r0, r7
+    bl all_answer
+    bne not_sent
+    mov r0, #0
+    b 1f
+cut_short:
+    add sp, sp, #4
+not_sent:
+    mov r0, #1
+1:  ldmfd sp!, {r3-r11, lr}
+    bx lr
+
+@ One transfer, and the time for the others to set their next answer.
+send:
+    cmp r5, #0
+    strheq r0, [r4, #SEND]
+    strne r0, [r4, #MULTI0]
+    orr r0, r6, #0x80
+    strh r0, [r4, #SIOCNT]
+1:  ldrh r0, [r4, #SIOCNT]
+    tst r0, #0x80
+    bne 1b
+    mov r0, #0x100
+1:  subs r0, r0, #1
+    bne 1b
+    bx lr
+
+@ What console r3 answered.
+answer:
+    cmp r5, #0
+    ldrhne r0, [r4, #MULTI0 + 2]
+    add r1, r4, #MULTI0
+    add r1, r1, r3, lsl #1
+    ldrheq r0, [r1]
+    bx lr
+
+@ Whether all (r11) answered r0's 16 bits: equal. (r1, r2, r12 are used.)
+all_answer:
+    mov r0, r0, lsl #16
+    mov r0, r0, lsr #16
+    mov r12, #1
+1:  mov r1, #1
+    tst r11, r1, lsl r12
+    beq 2f
+    add r1, r4, #MULTI0
+    cmp r5, #0
+    addeq r1, r1, r12, lsl #1
+    addne r1, r1, #2
+    ldrh r2, [r1]
+    cmp r2, r0
+    bxne lr
+2:  add r12, r12, #1
+    cmp r12, #4
+    bne 1b
+    bx lr
+
+    .ltorg
