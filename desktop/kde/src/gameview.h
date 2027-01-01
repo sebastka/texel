@@ -4,7 +4,10 @@
 
 #include <QTimer>
 #include <QWindow>
+#include <memory>
 #include <qqmlregistration.h>
+
+#include <KSystemInhibitor>
 
 #include "mousecapture.h"
 
@@ -65,6 +68,9 @@ private:
 
     bool m_shown = false;
     bool m_playing = false;
+    /// Keeps the screen on, and the computer awake, while the game runs: the
+    /// system does not see a controller being played with.
+    std::unique_ptr<KSystemInhibitor> m_awake;
     QTimer m_pointer;
     bool m_mouse = false;
     bool m_gun = false;

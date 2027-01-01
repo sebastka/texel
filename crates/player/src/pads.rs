@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::ffi::CStr;
-use std::sync::{Mutex, Once};
+use std::sync::{Mutex, Once, mpsc};
 use std::time::{Duration, Instant};
 
 #[allow(clippy::wildcard_imports)]
@@ -497,28 +497,18 @@ impl Drop for Playing {
     }
 }
 
-/// Starts SDL, once: sound and controllers.
-#[allow(unsafe_code)]
-pub(crate) fn start_sdl() {
+/// Starts SDL, once, in the controllers' thread: its loop, which is how it
+/// hears of controllers plugged in later, runs only in its first thread.
+pub(crate) fn start() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
-        // SAFETY: constant strings; before anything else of SDL's runs.
-        unsafe {
-            // The application's signals are its own.
-            SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, c"1".as_ptr());
-            // SDL has no window here: it would take us for never focused.
-            SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, c"1".as_ptr());
-            SDL_SetAppMetadata(c"Texel".as_ptr(), std::ptr::null(), std::ptr::null());
-        }
-    });
-}
-
-fn start() {
-    static ONCE: Once = Once::new();
-    ONCE.call_once(|| {
-        start_sdl();
-        if let Err(e) = std::thread::Builder::new().name("controllers".into()).spawn(watch) {
-            tracing::warn!(error = %e, "no controllers");
+        let (started, wait) = mpsc::channel();
+        match std::thread::Builder::new()
+            .name("controllers".into())
+            .spawn(move || watch(&started))
+        {
+            Ok(_) => _ = wait.recv(),
+            Err(e) => tracing::warn!(error = %e, "no controllers"),
         }
     });
 }
@@ -530,11 +520,20 @@ pub(crate) fn sdl_error() -> String {
     unsafe { CStr::from_ptr(SDL_GetError()) }.to_string_lossy().into_owned()
 }
 
+/// Says once SDL has started, then follows the controllers.
 #[allow(unsafe_code)]
-fn watch() {
-    // SAFETY: SDL's own thread-safe calls; the gamepads opened here are
-    // used in this thread only.
+fn watch(started: &mpsc::Sender<()>) {
+    // SAFETY: constant strings, before anything else of SDL's runs; its loop
+    // in its first thread, this one; the gamepads opened here are used in
+    // this thread only.
     unsafe {
+        // The application's signals are its own.
+        SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, c"1".as_ptr());
+        // SDL has no window here: it would take us for never focused.
+        SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, c"1".as_ptr());
+        SDL_SetAppMetadata(c"Texel".as_ptr(), std::ptr::null(), std::ptr::null());
+        SDL_InitSubSystem(SDL_INIT_EVENTS);
+        _ = started.send(());
         if !SDL_InitSubSystem(SDL_INIT_GAMEPAD) {
             tracing::warn!(error = sdl_error(), "no controllers");
             return;
@@ -542,6 +541,9 @@ fn watch() {
         let mut rumbling = [(0, 0); 2];
         let mut rumbled = Instant::now();
         loop {
+            // Nobody reads the events: the controllers are, below.
+            SDL_PumpEvents();
+            SDL_FlushEvents(SDL_EVENT_FIRST.0, SDL_EVENT_LAST.0);
             SDL_UpdateGamepads();
             let ids = gamepads();
             let mut state = lock(&STATE);

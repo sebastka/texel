@@ -1,6 +1,6 @@
 # Texel
 
-PlayStation and PlayStation 2 emulators that run in the browser, with a self-hosted game library.
+PlayStation, PlayStation 2, NES and Game Boy emulators that run in the browser, with a self-hosted game library.
 
 > [!NOTE]
 > This project was created with [Claude](https://www.anthropic.com/claude).

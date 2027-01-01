@@ -2897,3 +2897,10 @@ The title screen ran at 42 to 45 frames per second in Firefox, on a fast desktop
 - **Accessories and rooms**: `Machine::senses()` decides what the pause menu offers: the sun, the light gun aimed with the mouse, a second console on the link cable; tilting and turning follow the left stick. Rooms use the website's messages (D311), so the app and browsers play together. States, rewind and codes are off in rooms, as there. The printer and the camera stay on the website.
 - **Fast forward stops at 8 times** for cartridges: an NES ran at 45 times.
 - **A script's callback never leaves the script's thread**: requests carry a number instead. One was copied on another thread, which crashed the app once in a long while (older than this work).
+
+## D316: the desktop app with controllers the system sees (2027-01-01)
+
+Tried in a virtual machine with a Plasma session, the app as packaged, and controllers made through the kernel (an Xbox 360's, a PlayStation 4's).
+
+- **Controllers plugged in while the app runs are found.** SDL learns of them in its event loop, which the app did not run: only those there at the start played, and one that dropped out never came back. The loop now runs in the controllers' thread, which starts SDL before sound does, as SDL wants it in its first thread. Its events are thrown away: the controllers' state is read, as before.
+- **The screen stays on, and the computer awake, while a game runs**, as on the website: a controller is no activity for the system, which locked the screen in the middle of a game. `KSystemInhibitor` (KDE Frameworks 6.23) does it; the game's menu lets go.

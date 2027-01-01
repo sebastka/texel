@@ -5,7 +5,7 @@
 #[allow(clippy::wildcard_imports)]
 use sdl3_sys::everything::*;
 
-use crate::pads::{sdl_error, start_sdl};
+use crate::pads::{sdl_error, start};
 
 /// Sound kept ahead: long enough for a frame that takes twice its time.
 const AHEAD_MS: f32 = 45.0;
@@ -25,7 +25,7 @@ impl Sound {
     /// None when the computer has no sound.
     #[allow(unsafe_code)]
     pub fn open(rate: u32, volume: f32) -> Option<Self> {
-        start_sdl();
+        start();
         let spec = SDL_AudioSpec {
             format: SDL_AUDIO_S16LE,
             channels: 2,

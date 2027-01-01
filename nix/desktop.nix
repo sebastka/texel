@@ -151,6 +151,7 @@ stdenv.mkDerivation {
     kcoreaddons
     kcrash
     kdbusaddons
+    kguiaddons
     ki18n
     kiconthemes
     kirigami

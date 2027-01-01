@@ -47,7 +47,7 @@ target_link_libraries(texel-desktop PRIVATE
     texel_app
     Qt6::WaylandClient Wayland::Client
     Qt6::Core Qt6::Gui Qt6::GuiPrivate Qt6::Qml Qt6::Quick Qt6::QuickControls2 Qt6::Widgets
-    KF6::CoreAddons KF6::Crash KF6::DBusAddons KF6::I18n KF6::I18nQml KF6::IconThemes KF6::Kirigami KF6::WindowSystem)
+    KF6::CoreAddons KF6::Crash KF6::DBusAddons KF6::GuiAddons KF6::I18n KF6::I18nQml KF6::IconThemes KF6::Kirigami KF6::WindowSystem)
 if(TARGET texel_cargo)
     add_dependencies(texel-desktop texel_cargo)
 endif()

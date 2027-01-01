@@ -1,5 +1,7 @@
 #include "gameview.h"
 
+#include <KLocalizedString>
+
 #include <QGuiApplication>
 #include <QKeyEvent>
 #include <QLoggingCategory>
@@ -208,6 +210,8 @@ void GameView::setPlaying(bool on)
         return;
     }
     m_playing = on;
+    using Inhibit = KSystemInhibitor;
+    m_awake = on ? std::make_unique<Inhibit>(i18n("Playing a game"), Inhibit::Types(Inhibit::Type::Idle) | Inhibit::Type::Suspend, parent()) : nullptr;
     if (!on && Backend::self()) {
         texel_keys_up(Backend::self()->app());
     }
