@@ -7,18 +7,31 @@
 mod apu;
 mod bus;
 mod cart;
+mod chips;
+pub mod codes;
 mod colours;
 mod cpu;
+pub mod link;
 mod ppu;
+mod printer;
+mod sgb;
 mod synth;
 mod timer;
 
 pub use bus::button;
 pub use cart::{Chip, Header};
+pub use chips::SEEN;
+pub use printer::Print;
+pub use sgb::{FULL_HEIGHT, FULL_WIDTH};
 
 use bus::Bus;
 use cart::Cart;
+use cart::Many;
+use chips::Extra;
+use codes::Code;
 use cpu::Cpu;
+use printer::Printer;
+use sgb::Sgb;
 
 /// Clocks a second, of the picture and the sound.
 pub const CLOCK: u32 = 4_194_304;
@@ -64,6 +77,8 @@ impl std::error::Error for Error {}
 pub enum Model {
     Dmg,
     Cgb,
+    /// The first one in a Super Nintendo.
+    Sgb,
 }
 
 #[derive(serde::Serialize)]
@@ -82,6 +97,20 @@ struct State {
     bus: Bus,
 }
 
+/// What came after the format of `State`, behind it: older states end
+/// before.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Later {
+    extra: Extra,
+    many: Many,
+    light: [bool; 2],
+    lit: bool,
+    sending: u8,
+    sgb: Option<Box<Sgb>>,
+    pads: [u8; 4],
+    printer: Option<Printer>,
+}
+
 pub struct System {
     model: Model,
     header: Header,
@@ -90,6 +119,10 @@ pub struct System {
     boot: Option<Vec<u8>>,
     /// Of the ROM, for save states to be told apart.
     rom_hash: u64,
+    /// Without what codes change.
+    rom: std::sync::Arc<[u8]>,
+    codes: Vec<Code>,
+    printer: Option<Printer>,
     /// The shades of the first Game Boy, as RGB: the background's, OBP0's
     /// and OBP1's.
     shades: [[[u8; 3]; 4]; 3],
@@ -118,7 +151,7 @@ impl System {
     pub fn new(rom: &[u8], model: Model, boot: Option<&[u8]>) -> Result<Self, Error> {
         let header = Header::read(rom)?;
         let size = match model {
-            Model::Dmg => 0x100,
+            Model::Dmg | Model::Sgb => 0x100,
             Model::Cgb => 0x900,
         };
         if boot.is_some_and(|b| b.len() != size) {
@@ -132,6 +165,9 @@ impl System {
             bus: Bus::new(model == Model::Cgb, cart),
             boot: boot.map(<[u8]>::to_vec),
             rom_hash: fnv1a(rom),
+            rom: rom.into(),
+            codes: Vec::new(),
+            printer: None,
             shades: [GREENS; 3],
             corrected: true,
         };
@@ -154,9 +190,10 @@ impl System {
 
     /// Off and on again: the battery's data stays.
     pub fn reset(&mut self) {
-        let mut cart = Cart::new(self.bus.cart.rom(), &self.header);
+        let mut cart = Cart::new(&self.rom, &self.header);
         let now = 0;
         _ = cart.set_battery(&self.bus.cart.battery(now), now);
+        cart.patch(&self.codes);
         cart.written = self.bus.cart.written;
         self.bus = Bus::new(self.model == Model::Cgb, cart);
         self.cpu = Cpu::default();
@@ -164,15 +201,19 @@ impl System {
     }
 
     fn start(&mut self) {
+        if self.model == Model::Sgb {
+            self.bus.sgb = Some(Box::new(Sgb::new()));
+        }
         if let Some(boot) = &self.boot {
             self.bus.boot.clone_from(boot);
             self.bus.booting = true;
             return;
         }
-        let rom = self.bus.cart.rom().clone();
+        let whole = self.bus.cart.rom().clone();
+        let rom = &whole[self.header.at..];
         let bus = &mut self.bus;
         // The registers and the sound as the boot ROMs leave them.
-        bus.apu.after_boot();
+        bus.apu.after_boot(self.model != Model::Sgb);
         bus.ppu.bgp = 0xFC;
         bus.ppu.after_boot();
         bus.if_ = 1;
@@ -185,7 +226,16 @@ impl System {
                 self.cpu.set_pair(i, v);
             }
             bus.timer.div = 0xABC8;
-            draw_logo(&mut bus.ppu.vram, &rom);
+            draw_logo(&mut bus.ppu.vram, rom);
+            return;
+        }
+        if self.model == Model::Sgb {
+            (self.cpu.a, self.cpu.f) = (0x01, 0x00);
+            for (i, v) in [0x0014, 0x0000, 0xC060].into_iter().enumerate() {
+                self.cpu.set_pair(i, v);
+            }
+            bus.timer.div = 0xD85C;
+            draw_logo(&mut bus.ppu.vram, rom);
             return;
         }
         (self.cpu.a, self.cpu.f) = (0x11, 0x80);
@@ -196,11 +246,11 @@ impl System {
             }
         } else {
             bus.set_plain();
-            let b = colours::title_sum(&rom);
+            let b = colours::title_sum(rom);
             for (i, v) in [u16::from(b) << 8, 0x0008, 0x007C].into_iter().enumerate() {
                 self.cpu.set_pair(i, v);
             }
-            let [background, first, second] = colours::colours(&rom);
+            let [background, first, second] = colours::colours(rom);
             for (which, at, four) in [(0, 0, background), (1, 0, first), (1, 8, second)] {
                 for (to, colour) in bus.ppu.palettes[which][at..at + 8]
                     .as_chunks_mut::<2>()
@@ -221,19 +271,97 @@ impl System {
 
     /// Runs an instruction. True: a frame ended.
     pub fn run_step(&mut self) -> bool {
+        let (_, done) = self.advance();
+        if let Some(sent) = self.bus.serial.sent.take()
+            && let Some(p) = &mut self.printer
+        {
+            self.bus.serial.data = p.exchange(sent);
+        }
+        done
+    }
+
+    /// The same, with what is on the cable left to the caller; and the
+    /// clocks it took.
+    fn advance(&mut self) -> (u32, bool) {
+        let before = self.bus.clocks;
         self.cpu.step(&mut self.bus);
+        let took = self.bus.clocks - before;
         let done = std::mem::take(&mut self.bus.ppu.done);
         if done || self.bus.clocks >= FRAME && !self.bus.ppu.is_on() || self.bus.clocks >= 2 * FRAME {
             self.bus.clocks = 0;
             self.bus.apu.end_frame();
-            return true;
+            self.frame_ended();
+            return (took, true);
         }
-        false
+        (took, false)
+    }
+
+    fn frame_ended(&mut self) {
+        let bus = &mut self.bus;
+        // (Off, the screen keeps its picture there.)
+        if let Some(s) = &mut bus.sgb
+            && bus.ppu.is_on()
+        {
+            s.picture(&bus.ppu.frame);
+        }
+        if let Some(p) = &mut self.printer {
+            p.wait();
+        }
+        for c in &self.codes {
+            if let Code::Ram { bank, at, value } = *c {
+                bus.poke(bank, at, value);
+            }
+        }
     }
 
     /// The buttons held (`button`).
     pub fn set_buttons(&mut self, pressed: u8) {
-        self.bus.press(pressed);
+        self.set_pads([pressed, 0, 0, 0]);
+    }
+
+    /// Those of a Super Game Boy's four controllers (the first: any
+    /// console's).
+    pub fn set_pads(&mut self, pads: [u8; 4]) {
+        self.bus.press_pads(pads);
+    }
+
+    /// How the console is held, for a cartridge that feels it: to the left
+    /// and up, in 1/256ths of the earth's pull.
+    pub fn set_tilt(&mut self, held: [i16; 2]) {
+        self.bus.cart.set_tilt(held);
+    }
+
+    pub fn has_tilt(&self) -> bool {
+        matches!(self.bus.cart.extra, Extra::Tilt(_))
+    }
+
+    pub fn has_camera(&self) -> bool {
+        matches!(self.bus.cart.extra, Extra::Camera(_))
+    }
+
+    /// What is before the Game Boy Camera: 128 by 112 (`SEEN`), from black
+    /// to white.
+    pub fn set_view(&mut self, view: &[u8]) {
+        self.bus.cart.set_view(view);
+    }
+
+    /// Cheat codes, from now on.
+    pub fn set_codes(&mut self, codes: Vec<Code>) {
+        self.codes = codes;
+        self.bus.cart.restore(&self.rom);
+        self.bus.cart.patch(&self.codes);
+    }
+
+    /// Plugs in a printer, or takes it away.
+    pub fn plug_printer(&mut self, on: bool) {
+        if on != self.printer.is_some() {
+            self.printer = on.then(Printer::default);
+        }
+    }
+
+    /// The next strip of paper it printed.
+    pub fn take_print(&mut self) -> Option<Print> {
+        self.printer.as_mut()?.take()
     }
 
     pub fn rumble(&self) -> bool {
@@ -250,8 +378,27 @@ impl System {
         self.corrected = on;
     }
 
-    /// The last picture, RGBA, 160 by 144.
+    /// The picture's size: with a Super Game Boy's frame once there is one.
+    pub fn size(&self) -> (usize, usize) {
+        if self.bus.sgb.as_ref().is_some_and(|s| s.has_frame()) {
+            (FULL_WIDTH, FULL_HEIGHT)
+        } else {
+            (WIDTH, HEIGHT)
+        }
+    }
+
+    /// The last picture, RGBA, of `size`.
     pub fn frame(&self) -> Vec<u8> {
+        if let Some(s) = &self.bus.sgb {
+            return s
+                .colours_shown()
+                .into_iter()
+                .flat_map(|v| {
+                    let [r, g, b] = [v & 31, v >> 5 & 31, v >> 10 & 31].map(|c| (c << 3 | c >> 2) as u8);
+                    [r, g, b, 0xFF]
+                })
+                .collect();
+        }
         let mut out = Vec::with_capacity(4 * WIDTH * HEIGHT);
         for &v in &self.bus.ppu.frame {
             let [r, g, b] = if self.model == Model::Cgb {
@@ -290,7 +437,7 @@ impl System {
 
     /// Whether the cartridge keeps anything with the console off.
     pub fn has_battery(&self) -> bool {
-        self.header.battery && (self.header.clock || !self.bus.cart.ram.is_empty())
+        self.header.battery && (self.header.clock || self.bus.cart.kept_size() > 0)
     }
 
     /// The battery's data, `now` in Unix seconds. It counts as kept then.
@@ -306,7 +453,7 @@ impl System {
 
     /// Of its memory alone.
     pub fn battery_size(&self) -> usize {
-        self.bus.cart.ram.len()
+        self.bus.cart.kept_size()
     }
 
     /// Whether a file of `len` bytes may be one of this cartridge's: its
@@ -314,6 +461,11 @@ impl System {
     /// bytes or 8). Without a clock, some leave more room than there is.
     pub fn is_battery_size(&self, len: usize) -> bool {
         let ram = self.bus.cart.ram.len();
+        // (HuC3, TAMA5 and MBC6: what follows may be missing, or another
+        // emulator's.)
+        if self.has_battery() && self.bus.cart.kept_size() > ram {
+            return len == ram || len == self.bus.cart.kept_size();
+        }
         let more = !self.header.clock && ram > 0 && len.is_power_of_two() && (ram..=0x2_0000).contains(&len);
         self.has_battery()
             && len > 0
@@ -358,7 +510,17 @@ impl System {
         let mut out = postcard::to_extend(&state, out).unwrap_or_default();
         // (Came after the format: older states end here.)
         out.extend(self.bus.apu.charge());
-        out
+        let later = Later {
+            extra: self.bus.cart.extra.clone(),
+            many: self.bus.cart.many,
+            light: self.bus.cart.light,
+            lit: self.bus.lit,
+            sending: self.bus.serial.out,
+            sgb: self.bus.sgb.clone(),
+            pads: self.bus.pads,
+            printer: self.printer.clone(),
+        };
+        postcard::to_extend(&later, out).unwrap_or_default()
     }
 
     /// One of the same game; of either console, which this one then is.
@@ -381,6 +543,29 @@ impl System {
         if !state.bus.is_whole() || !state.bus.cart.take_rom(&self.bus.cart) {
             return Err(Error::BadState("damaged".to_owned()));
         }
+        let (charge, later) = charge
+            .split_first_chunk::<4>()
+            .map_or((None, charge), |(c, later)| (Some(*c), later));
+        if later.is_empty() {
+            // One from before there were any of these.
+            state.bus.cart.extra = Extra::new(&self.header);
+        } else {
+            let later: Later = postcard::from_bytes(later).map_err(|e| Error::BadState(e.to_string()))?;
+            let whole = later.extra.fits(&self.bus.cart.extra)
+                && later.sgb.is_some() == (state.model == Model::Sgb)
+                && later.sgb.as_ref().is_none_or(|s| s.is_whole());
+            if !whole {
+                return Err(Error::BadState("damaged".to_owned()));
+            }
+            let cart = &mut state.bus.cart;
+            (cart.extra, cart.many, cart.light) = (later.extra, later.many, later.light);
+            cart.extra.settle(&self.bus.cart.extra);
+            (state.bus.lit, state.bus.serial.out) = (later.lit, later.sending);
+            (state.bus.sgb, state.bus.pads) = (later.sgb, later.pads);
+            if self.printer.is_some() {
+                self.printer = Some(later.printer.unwrap_or_default());
+            }
+        }
         if state.model != self.model {
             // Its boot ROM is not here: resets start without.
             if state.bus.booting {
@@ -392,7 +577,7 @@ impl System {
             state.bus.boot = std::mem::take(&mut self.bus.boot);
         }
         state.bus.apu.synth = std::mem::take(&mut self.bus.apu.synth);
-        state.bus.apu.settle(charge.try_into().ok());
+        state.bus.apu.settle(charge);
         state.bus.cart.written = true;
         (self.cpu, self.bus) = (state.cpu, state.bus);
         Ok(())

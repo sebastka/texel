@@ -227,7 +227,8 @@ impl Apu {
 
     /// As the console's own start leaves it: its sound has died away, its
     /// channel still on.
-    pub fn after_boot(&mut self) {
+    /// `chime`: played by this console (the Super Nintendo plays its own).
+    pub fn after_boot(&mut self, chime: bool) {
         for (reg, v) in [
             (0x26, 0x80),
             (0x11, 0x80),
@@ -235,7 +236,7 @@ impl Apu {
             (0x25, 0xF3),
             (0x24, 0x77),
             (0x13, 0xC1),
-            (0x14, 0x87),
+            (0x14, if chime { 0x87 } else { 0x07 }),
         ] {
             self.write(reg, v);
         }

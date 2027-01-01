@@ -385,7 +385,10 @@ impl Dats {
             let mut crc = None;
             for (k, v) in game {
                 match v {
-                    Value::Text(s) if k == what => value = Some(s),
+                    // ("Nintendo ???": a guess, of its publisher most often.)
+                    Value::Text(s) if k == what => {
+                        value = Some(s.trim_end_matches(" ???").to_owned()).filter(|s| s != "???");
+                    }
                     Value::Block(rom) if k == "rom" => {
                         crc = rom.into_iter().find_map(|(k, v)| match v {
                             Value::Text(s) if k == "crc" => u32::from_str_radix(&s, 16).ok(),

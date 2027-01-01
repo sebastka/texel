@@ -184,7 +184,7 @@ fn bios_of(platform: Platform, path: &Path, rel: &str, entry: Option<String>, na
 
 /// A file's name without its extension. (Not `rsplit_once` alone: in "Dr.
 /// Mario (Europe)", what follows the dot is no extension.)
-pub(crate) fn stem(name: &str) -> &str {
+pub fn stem(name: &str) -> &str {
     match name.rsplit_once('.') {
         Some((stem, ext)) if ext.len() <= 4 && ext.bytes().all(|b| b.is_ascii_alphanumeric()) => stem,
         _ => name,

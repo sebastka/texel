@@ -1,13 +1,15 @@
-//! Plays PlayStation and PlayStation 2 games natively: the same emulators
-//! as the web app's, their compiled code run by `texel_native_jit`, their
-//! pictures drawn by the graphics card (`video`), sound and controllers
-//! through SDL (`sound`, `pads`). It has no interface of its own: an
+//! Plays games natively: the same emulators as the web app's, the
+//! PlayStations' compiled code run by `texel_native_jit`, their pictures
+//! drawn by the graphics card (`video`), sound and controllers through SDL
+//! (`sound`, `pads`). It has no interface of its own: an
 //! application gives it a window to show pictures in (`Player::show`), and
 //! learns what happens from `Event`s.
 //!
 //! The program using it must have `Heap` as its global allocator (see
 //! `texel_native_jit::window`).
 
+mod aim;
+mod clock;
 mod console;
 pub mod disc;
 mod mouse;
@@ -19,6 +21,9 @@ mod video;
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+pub use aim::Aim;
+pub use texel_cartridge::{Kind, Look as Colours, Senses, check_save};
+pub use texel_library::platform::Platform;
 pub use texel_library::scan::Console;
 pub use texel_native_jit::window::Heap;
 pub use texel_ps1::cheats::Activation;
@@ -27,10 +32,41 @@ pub use video::Window;
 /// A disc to put in the drive.
 pub type Disc = texel_disc::Disc<Box<dyn texel_disc::FileReader + Send>>;
 
+/// What plays a console's cartridges, if they can be played.
+pub fn cartridges(p: Platform) -> Option<Kind> {
+    Kind::from_name(p.key()).filter(|_| p.is_cartridge())
+}
+
+/// A cartridge.
+pub struct Cartridge {
+    /// Its file's name.
+    pub name: String,
+    pub rom: Vec<u8>,
+    /// What was saved in it.
+    pub save: Option<Vec<u8>>,
+    /// What its saves are kept under, for `Event::Cartridge`; empty: not
+    /// kept, nor told.
+    pub key: String,
+}
+
+/// A second console, linked to the first.
+pub struct Second {
+    pub cartridge: Cartridge,
+    /// As `Settings::colours`.
+    pub colours: Colours,
+    /// This player's; else another's of the room, whose save comes from
+    /// them.
+    pub mine: bool,
+}
+
 /// A game to play.
 pub struct Game {
-    pub console: Console,
+    pub console: Platform,
+    /// (Empty for a cartridge.)
     pub bios: Vec<u8>,
+    /// Of a console with cartridges; the discs and cards below are the
+    /// others'.
+    pub cartridge: Option<Cartridge>,
     /// None: the BIOS's own menu.
     pub disc: Option<Disc>,
     /// The memory cards' images (None: no card; empty: a new one).
@@ -42,6 +78,18 @@ pub struct Game {
     pub settings: Settings,
 }
 
+/// The shape of the picture.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Shape {
+    /// As on the console: a television's, or its own screen's.
+    #[default]
+    Own,
+    /// Width over height.
+    Ratio(f32),
+    /// The window's.
+    Fill,
+}
+
 /// What can change while a game runs (`Player::set`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
@@ -49,14 +97,16 @@ pub struct Settings {
     pub volume: f32,
     /// Pictures scaled smoothly, or with sharp pixels.
     pub smooth: bool,
-    /// The shape of the picture (None: it fills the window).
-    pub ratio: Option<f32>,
+    pub shape: Shape,
     /// The PlayStation's resolution, 1 to 4 times its own.
     pub scale: u8,
     /// The PlayStation's polygons without its rounding.
     pub precise: bool,
     /// The PlayStation's 3D games drawn for a 16:9 picture.
     pub widescreen: bool,
+    /// An old Game Boy game's: which console it is in is chosen when it
+    /// starts, its shades at any time.
+    pub colours: Colours,
     pub codes: Codes,
 }
 
@@ -65,16 +115,17 @@ impl Default for Settings {
         Self {
             volume: 1.0,
             smooth: true,
-            ratio: Some(4.0 / 3.0),
+            shape: Shape::Own,
             scale: 1,
             precise: false,
             widescreen: false,
+            colours: Colours::default(),
             codes: Codes::default(),
         }
     }
 }
 
-/// Cheat and patch codes (the PlayStation's).
+/// Cheat and patch codes.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Codes {
     /// Name, code, when it runs.
@@ -88,12 +139,21 @@ pub struct Codes {
 /// What a player tells its application, from its own threads.
 #[derive(Debug)]
 pub enum Event {
-    /// The game runs; what draws it (the graphics card's name).
-    Started { renderer: String },
+    /// The game runs; what draws it (the graphics card's name); what its
+    /// cartridge and console have.
+    Started { renderer: String, senses: Senses },
+    /// The picture's width over its height, as on the console: a
+    /// television's (4:3) until told.
+    Ratio(f32),
+    /// A second console is linked, or no more, or why it cannot be.
+    Linked { on: bool, error: Option<String> },
     /// Each second: the frames run in it, and the picture's own size.
     Speed { fps: f32, full: f32, size: (u32, u32) },
     /// The game wrote to a memory card: its image.
     Card { slot: usize, image: Vec<u8> },
+    /// The game wrote to a cartridge: its memory, whole, and what it is kept
+    /// under (`Cartridge::key`).
+    Cartridge { key: String, save: Vec<u8> },
     /// Codes that cannot run, and why.
     CodesRefused(Vec<(String, String)>),
     /// How the room's game goes, when that changes.
@@ -122,6 +182,8 @@ enum Do {
     Reset,
     Disc(Disc, Reply<()>),
     Analog(usize),
+    Light(u8),
+    Link(Option<Box<Second>>),
     Room(netplay::Room, Arc<dyn Fn(netplay::Out) + Send + Sync>),
     Net(netplay::In),
     Stop,
@@ -133,6 +195,7 @@ pub struct Player {
     video: video::Handle,
     keys: Arc<Mutex<pads::Pad>>,
     mouse: Arc<Mutex<mouse::Mouse>>,
+    aim: Arc<Mutex<Option<Aim>>>,
     console: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -145,11 +208,17 @@ impl Player {
         let video = video::Handle::spawn(game.console);
         let keys = Arc::<Mutex<pads::Pad>>::default();
         let mouse = Arc::<Mutex<mouse::Mouse>>::default();
-        let (draw, inputs, moves) = (video.clone(), keys.clone(), mouse.clone());
+        let aim = Arc::<Mutex<Option<Aim>>>::default();
+        let hands = console::Hands {
+            keys: keys.clone(),
+            mouse: mouse.clone(),
+            aim: aim.clone(),
+        };
+        let draw = video.clone();
         let console = std::thread::Builder::new()
             .name("console".into())
             .spawn(move || {
-                if let Err(e) = console::run(game, &from, &draw, &inputs, &moves, &*events) {
+                if let Err(e) = console::run(game, &from, &draw, &hands, &*events) {
                     tracing::error!(error = e, "the game stopped");
                     events(Event::Failed(e));
                 }
@@ -160,6 +229,7 @@ impl Player {
             video,
             keys,
             mouse,
+            aim,
             console,
         }
     }
@@ -197,6 +267,17 @@ impl Player {
     /// The mouse plays no more: the stick comes to rest.
     pub fn mouse_rests(&self) {
         lock(&self.mouse).rest();
+    }
+
+    /// Where a light gun points, for a console that takes one (None: it is
+    /// not plugged in). Not in a room: the others would not know.
+    pub fn aim(&self, aim: Option<Aim>) {
+        *lock(&self.aim) = aim;
+    }
+
+    /// The sun on a cartridge's sensor, from night (0) to noon.
+    pub fn light(&self, light: u8) {
+        self.send(Do::Light(light));
     }
 
     pub fn pause(&self, on: bool) {
@@ -256,6 +337,14 @@ impl Line {
     /// already, its session starts again.
     pub fn join(&self, room: netplay::Room, out: impl Fn(netplay::Out) + Send + Sync + 'static) {
         let _ = self.0.send(Do::Room(room, Arc::new(out)));
+    }
+
+    /// A second console linked to this one, or none any more:
+    /// `Event::Linked` tells. In a room: one of its members brought it. The
+    /// host links it once it has its cartridge and what that saved; the
+    /// others need the cartridge for the host's state.
+    pub fn link(&self, second: Option<Second>) {
+        let _ = self.0.send(Do::Link(second.map(Box::new)));
     }
 
     /// What came from the room.

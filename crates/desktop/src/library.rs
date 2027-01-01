@@ -8,18 +8,22 @@ use std::time::Duration;
 
 use serde::Serialize;
 use texel_library::artwork::{self, ImageKind};
+use texel_library::cartridge::Titles;
 use texel_library::codes::{CodeDb, GameCodes};
 use texel_library::dat::{self, AllDats};
 use texel_library::details::Details;
 use texel_library::names::{self, DiscGroup, Identity};
 use texel_library::overrides::Overrides;
+use texel_library::platform::Platform;
 use texel_library::scan::{self, Bios, Console, Firmware, Game, Library, Root};
 use texel_library::seen::Seen;
+use texel_library::verify::FileCheck;
 use texel_library::words::{self, BiosFacts, Dump, Tags};
 use texel_library::{codes, openbios, preview};
 
 use crate::about::Hashes;
-use crate::server::{self, PREFIX, Remote, RemoteBios, RemoteFirmware};
+use crate::cartridges;
+use crate::server::{self, PREFIX, Remote, RemoteBios, RemoteFirmware, RemoteGame};
 use crate::{App, Event, lock};
 
 /// What a look through the directories found.
@@ -32,6 +36,8 @@ pub(crate) struct Known {
     identities: HashMap<String, Identity>,
     groups: HashMap<String, DiscGroup>,
     entries: Vec<Entry>,
+    /// The cartridges' other versions, which the lists do not show.
+    versions: Vec<Entry>,
     /// Those here, then the server's others.
     bioses: Vec<BiosEntry>,
     firmware: Vec<FirmwareEntry>,
@@ -45,9 +51,9 @@ pub(crate) struct Known {
 pub struct Entry {
     pub id: String,
     /// What its saves and settings are kept under: its serial, which stays
-    /// when its files move, else its id.
+    /// when its files move, or what a cartridge holds; else its id.
     pub key: String,
-    pub console: Console,
+    pub console: Platform,
     pub title: String,
     /// What the list is sorted by ("Sims, The": under S).
     pub sort: String,
@@ -81,8 +87,30 @@ pub struct Entry {
     pub server: Option<String>,
     /// Listed apart.
     pub net_yaroze: bool,
+    /// A cartridge: its saves are in it, and it needs no BIOS.
+    pub cartridge: bool,
+    /// A cartridge's versions here, itself included, if there are others.
+    pub versions: Vec<Version>,
     /// Who made a Net Yaroze game, when its file's name says.
     pub author: Option<String>,
+}
+
+/// A version of a cartridge game: another region's, a revision...
+#[derive(Clone, Debug, Serialize)]
+pub struct Version {
+    pub id: String,
+    pub name: String,
+}
+
+impl Version {
+    pub(crate) fn new(id: String, tags: &[String]) -> Self {
+        let name = if tags.is_empty() {
+            "No marks in its name".to_owned()
+        } else {
+            tags.join(" · ")
+        };
+        Self { id, name }
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -215,13 +243,23 @@ pub(crate) fn region(tags: &[String], serial: Option<&str>) -> Option<&'static s
 }
 
 impl Entry {
+    /// No more than its catalogue's facts is known of it.
+    pub(crate) fn undescribed(&self) -> bool {
+        let no_words = |d: &Details| self.cartridge && d.summary.is_none();
+        self.details.as_ref().is_none_or(no_words)
+    }
+
     /// With what was found of it since the library was looked through.
     fn describe(&mut self, found: &HashMap<String, Details>) {
-        if self.details.is_none()
-            && let Some(d) = found.get(&self.id)
+        if self.undescribed()
+            && let Some(d) = found.get(&self.id).cloned()
         {
-            self.about = about(Some(d));
-            self.details = Some(d.clone());
+            let d = match self.details.take() {
+                Some(facts) => d.or(facts),
+                None => d,
+            };
+            self.about = about(Some(&d));
+            self.details = Some(d);
         }
     }
 
@@ -240,7 +278,8 @@ impl Entry {
     }
 
     /// A room's game that the library does not list.
-    pub(crate) fn of_room(console: Console, disc: &str) -> Self {
+    pub(crate) fn of_room(console: impl Into<Platform>, disc: &str) -> Self {
+        let console = console.into();
         Self {
             id: disc.to_owned(),
             key: disc.to_owned(),
@@ -263,6 +302,8 @@ impl Entry {
             here: false,
             server: None,
             net_yaroze: false,
+            cartridge: console.is_cartridge(),
+            versions: Vec::new(),
             author: None,
         }
     }
@@ -289,6 +330,7 @@ impl Known {
             identities,
             groups,
             entries: Vec::new(),
+            versions: Vec::new(),
             bioses: Vec::new(),
             firmware: Vec::new(),
             remote: remote.clone(),
@@ -297,6 +339,7 @@ impl Known {
             .library
             .games
             .iter()
+            .filter(|g| !g.console.is_cartridge())
             .filter(|g| {
                 known
                     .groups
@@ -306,6 +349,7 @@ impl Known {
             })
             .filter_map(|g| known.entry(g))
             .collect();
+        known.add_cartridges();
         known.bioses = known.library.bios.iter().filter_map(|b| known.bios_entry(b)).collect();
         known.firmware = known.library.firmware.iter().map(|f| known.firmware_entry(f)).collect();
         known.add_remote(&remote);
@@ -416,7 +460,10 @@ impl Known {
     /// (None: of a console without an emulator, which its folders cannot
     /// be of.)
     fn entry(&self, g: &Game) -> Option<Entry> {
-        let console = g.console.console()?;
+        let console = g.console;
+        if console.console().is_none() && texel_player::cartridges(console).is_none() {
+            return None;
+        }
         let identity = self.identities.get(&g.id);
         let title = identity.map_or_else(|| g.fallback_title(), |i| i.title.clone());
         let tags = identity.map(|i| i.tags.clone()).unwrap_or_default();
@@ -427,7 +474,9 @@ impl Known {
         );
         Some(Entry {
             id: g.id.clone(),
-            key: g.serial.clone().unwrap_or_else(|| g.id.clone()),
+            key: cartridges::key_of(g)
+                .or_else(|| g.serial.clone())
+                .unwrap_or_else(|| g.id.clone()),
             console,
             title: shown_title(&title),
             sort: title,
@@ -449,13 +498,115 @@ impl Known {
             here: true,
             server: None,
             net_yaroze: g.net_yaroze,
+            cartridge: console.is_cartridge(),
+            versions: Vec::new(),
             author: identity.and_then(|i| i.author.clone()),
         })
     }
 
+    /// A title each, with its versions.
+    fn add_cartridges(&mut self) {
+        let titles = Titles::new(&self.library, &self.dats);
+        for t in cartridges::played().flat_map(|p| titles.of(p)) {
+            let all = t.versions.iter().filter_map(|id| self.library.game(id));
+            let mut all: Vec<Entry> = all.filter_map(|g| self.entry(g)).collect();
+            let list: Vec<Version> = all.iter().map(|e| Version::new(e.id.clone(), &e.tags)).collect();
+            for e in &mut all {
+                e.about = about(t.details.as_ref());
+                e.details.clone_from(&t.details);
+                if list.len() > 1 {
+                    e.versions.clone_from(&list);
+                }
+            }
+            let mut all = all.into_iter();
+            if let Some(mut first) = all.next() {
+                first.told.regions.clone_from(&t.regions);
+                self.entries.push(first);
+            }
+            self.versions.extend(all);
+        }
+    }
+
+    /// A cartridge of the server's.
+    pub fn remote_cartridge(&self, g: &RemoteGame, details: Option<Details>, files: &[FileCheck]) -> Entry {
+        let details = g.details.clone().or(details);
+        // (Its checksum, by its name in No-Intro's list, when the server
+        // does not say.)
+        let listed = || {
+            let rom = self.dats.get(g.console).game(g.name.as_deref()?)?.roms.first()?;
+            Some(cartridges::rom_key(rom.crc?, rom.size))
+        };
+        let key = cartridges::key_in(files).or_else(listed);
+        let id = format!("{PREFIX}{}", g.id);
+        let mut told = words::tags(&g.tags);
+        if !g.regions.is_empty() {
+            told.regions.clone_from(&g.regions);
+        }
+        Entry {
+            key: key.unwrap_or_else(|| g.id.clone()),
+            title: shown_title(&g.title),
+            sort: g.title.clone(),
+            tags: g.tags.clone(),
+            told,
+            name: g.name.clone(),
+            dump: Dump::new(g.error.as_deref(), g.verified, g.name.is_some(), Dump::Unchecked),
+            about: about(details.as_ref()),
+            details,
+            error: g.error.clone(),
+            size: files.first().map_or(g.size, |f| f.size),
+            server: Some(g.id.clone()),
+            ..Entry::of_room(g.console, &id)
+        }
+    }
+
+    /// The game of this cartridge (`cartridges::rom_key`).
+    pub fn cartridge(&self, key: &str) -> Option<&Entry> {
+        self.entries
+            .iter()
+            .chain(&self.versions)
+            .find(|e| e.cartridge && e.key == key)
+    }
+
+    /// Those of the server's that are not here; what is saved in those that
+    /// are is kept there too.
+    fn add_remote_cartridges(&mut self, remote: &Remote) {
+        if remote.cartridges {
+            for e in self
+                .entries
+                .iter_mut()
+                .chain(&mut self.versions)
+                .filter(|e| e.cartridge)
+            {
+                e.server = Some(e.key.clone());
+            }
+        }
+        let here: HashSet<(Platform, String)> = self
+            .entries
+            .iter()
+            .chain(&self.versions)
+            .filter(|e| e.cartridge)
+            .flat_map(|e| {
+                // (A server without No-Intro's list names none.)
+                let as_listed = format!("{} {:?}", e.sort, e.tags);
+                [e.name.clone(), Some(as_listed)]
+                    .into_iter()
+                    .flatten()
+                    .map(|n| (e.console, n))
+            })
+            .collect();
+        for g in remote.games.iter().filter(|g| g.console.is_cartridge()) {
+            let name = g.name.clone().unwrap_or_else(|| format!("{} {:?}", g.title, g.tags));
+            if !here.contains(&(g.console, name)) {
+                let e = self.remote_cartridge(g, None, &[]);
+                self.entries.push(e);
+            }
+        }
+    }
+
     /// Adds what the server has: a game on both is played from here.
     fn add_remote(&mut self, remote: &Remote) {
-        for g in &remote.games {
+        self.add_remote_cartridges(remote);
+        for g in remote.games.iter().filter(|g| !g.console.is_cartridge()) {
             if g.discs.first().is_some_and(|first| first.id != g.id) {
                 continue;
             }
@@ -498,6 +649,8 @@ impl Known {
                 here: false,
                 server: Some(g.id.clone()),
                 net_yaroze: g.net_yaroze,
+                cartridge: false,
+                versions: Vec::new(),
                 author: g.author.clone(),
             });
         }
@@ -543,7 +696,7 @@ impl Known {
     }
 
     pub fn find(&self, id: &str) -> Option<&Entry> {
-        self.entries.iter().find(|e| e.id == id)
+        self.entries.iter().chain(&self.versions).find(|e| e.id == id)
     }
 
     fn bios_entry(&self, b: &Bios) -> Option<BiosEntry> {
@@ -582,7 +735,7 @@ impl Known {
         chosen: Option<&str>,
         among: impl Fn(&BiosEntry) -> bool,
     ) -> Option<&BiosEntry> {
-        let of_console = || self.bioses.iter().filter(|b| b.console == e.console && among(b));
+        let of_console = || self.bioses.iter().filter(|b| e.console == b.console && among(b));
         if let Some(b) = chosen.and_then(|id| of_console().find(|b| b.id == id)) {
             return Some(b);
         }
@@ -691,7 +844,8 @@ impl App {
         self.runtime.spawn(async move {
             app.scanning(true, (0, 0));
             let catalog = app.catalog();
-            let dats = Arc::new(dat::load(&catalog.dat_dir(), &texel_library::platform::Platform::EMULATED).await);
+            let played: Vec<Platform> = cartridges::played().collect();
+            let dats = Arc::new(dat::load(&catalog.dat_dir(), &played).await);
             // What is here at once (what was downloaded of the server's
             // too), then with the server's.
             let mut remote = Arc::new(app.kept_remote().unwrap_or_default());
@@ -704,18 +858,11 @@ impl App {
                 app.resume_downloads();
             }
             if catalog.online {
-                let mut changed = dat::refresh(
-                    &catalog.http,
-                    &catalog.dat_dir(),
-                    &texel_library::platform::Platform::EMULATED,
-                    false,
-                )
-                .await;
+                let mut changed = dat::refresh(&catalog.http, &catalog.dat_dir(), &played, false).await;
                 changed |= codes::refresh(&catalog).await;
                 changed |= openbios::refresh(&catalog.http, &catalog.cache.join("openbios")).await;
                 if changed {
-                    let dats =
-                        Arc::new(dat::load(&catalog.dat_dir(), &texel_library::platform::Platform::EMULATED).await);
+                    let dats = Arc::new(dat::load(&catalog.dat_dir(), &played).await);
                     app.scan_with(dats, remote).await;
                     app.fetch_details();
                 }
@@ -736,21 +883,25 @@ impl App {
         let watched = seen.clone();
         let mut known = tokio::task::spawn_blocking(move || {
             let open = catalog.cache.join("openbios");
-            // Any directory may hold both consoles' games.
-            let roots = [(Console::Ps1, "ps1"), (Console::Ps2, "ps2")].map(|(console, sub)| {
-                let mut bios = settings.bioses.clone();
-                let own = open.join(sub);
-                if own.is_dir() {
-                    bios.push(own);
-                }
-                Root {
-                    console: console.into(),
-                    bios,
-                    games: settings.games.clone(),
-                }
-            });
+            // Any directory may hold any console's games.
+            let roots: Vec<Root> = cartridges::played()
+                .map(|console| {
+                    let mut bios = Vec::new();
+                    if console.console().is_some() {
+                        bios.clone_from(&settings.bioses);
+                        bios.extend(Some(open.join(console.key())).filter(|own| own.is_dir()));
+                    }
+                    Root {
+                        console,
+                        bios,
+                        games: settings.games.clone(),
+                    }
+                })
+                .collect();
             let mut library = scan::scan(&roots, &catalog.cache.join("zip-index"), &dats, &seen);
-            library.games.retain(|g| !g.other_console);
+            library
+                .games
+                .retain(|g| !g.other_console && (!g.console.is_cartridge() || cartridges::is_rom(g)));
             // Unreadable by either: listed once.
             let mut seen = HashSet::new();
             let refused = |g: &Game| g.error.is_some() || g.files.is_empty();
@@ -792,7 +943,7 @@ impl App {
     }
 
     pub fn game(&self, id: &str) -> Option<Entry> {
-        let mut e = self.known().find(id).cloned()?;
+        let mut e = self.entry(id)?;
         e.played = self.settings().own.get(&e.key).and_then(|o| o.played);
         e.describe(&lock(&self.details));
         Some(e)
@@ -810,7 +961,7 @@ impl App {
     /// The BIOS a game is played with.
     pub fn bios_of(&self, id: &str) -> Option<BiosEntry> {
         let known = self.known();
-        let e = known.find(id)?;
+        let e = known.find(id).filter(|e| !e.cartridge)?;
         let own = self.settings().own.get(&e.key).and_then(|o| o.bios.clone());
         known.bios_for(e, own.as_deref()).cloned()
     }
@@ -892,6 +1043,10 @@ impl App {
 
     /// A game's codes. Blocking (it may read its disc).
     pub(crate) fn file_codes(&self, id: &str) -> GameCodes {
+        if let Some(e) = self.entry(id).filter(|e| e.cartridge) {
+            let own = self.settings().own.get(&e.key).map(|o| o.codes.clone());
+            return cartridges::typed(&own.unwrap_or_default());
+        }
         if let Some(id) = server::id_of(id) {
             return self.remote_codes(id).unwrap_or_else(|e| {
                 tracing::warn!(error = format!("{e:#}"), "reading a game's codes failed");

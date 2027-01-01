@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail, ensure};
 use serde::{Deserialize, Serialize};
-use texel_library::scan::Console;
+use texel_library::platform::Platform;
 
 use crate::server::{self, PREFIX, Remote, RemoteFiles, RemoteGame, plain};
 use crate::stream::{self, Disc, KEEP, PLAYING, WAITING};
@@ -40,7 +40,7 @@ struct Keep {
     /// The game it is of: its id in the library.
     game: String,
     title: String,
-    console: Console,
+    console: Platform,
     /// Its place among the game's discs.
     disc: usize,
     /// Not stopped by the user.
@@ -65,7 +65,7 @@ pub struct Download {
     /// The game's id in the library.
     pub id: String,
     pub title: String,
-    pub console: Console,
+    pub console: Platform,
     /// In bytes: here, and in all (0: not known yet).
     pub have: u64,
     pub size: u64,
@@ -203,6 +203,10 @@ impl App {
         let mut games: Vec<RemoteGame> = self.listed("games")?;
         // (Most have nothing here: asked of each disc once.)
         games.retain(|g| self.disc_dir(&g.id).join(KEEP).exists() && self.whole(&g.id));
+        for p in crate::cartridges::played().filter(|p| p.is_cartridge()) {
+            let listed: Vec<RemoteGame> = self.listed(&format!("cartridges-{}", p.key())).unwrap_or_default();
+            games.extend(listed.into_iter().filter(|g| self.has_rom(&g.id)));
+        }
         let ids: Vec<String> = games.iter().map(|g| g.id.clone()).collect();
         for g in &mut games {
             g.discs.retain(|d| ids.contains(&d.id));
@@ -213,6 +217,7 @@ impl App {
             games,
             bioses,
             firmware: Vec::new(),
+            cartridges: true,
         })
     }
 
@@ -501,8 +506,10 @@ impl App {
             self.remote_bios(&b.id)?;
         }
         self.runtime.block_on(self.ask_last_cards(&e));
-        for card in self.cards_of(&e).iter().filter(|c| c.starts_with(PREFIX)) {
-            self.card(e.console, card)?;
+        if let Some(console) = e.console.console() {
+            for card in self.cards_of(&e).iter().filter(|c| c.starts_with(PREFIX)) {
+                self.card(console, card)?;
+            }
         }
         if let Some(id) = server::id_of(game) {
             self.runtime.block_on(self.remote_cover(id));

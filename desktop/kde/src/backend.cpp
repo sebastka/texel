@@ -66,6 +66,12 @@ Backend::Backend()
         texel_free(error);
         return;
     }
+    m_consoles = answer(u"consoles"_s, {})[u"ok"_s].toList();
+    QStringList ids;
+    for (const QVariant &c : std::as_const(m_consoles)) {
+        ids.append(c.toMap()[u"id"_s].toString());
+    }
+    m_games.setConsoles(ids);
     // Each game's cover is looked for once it is seen.
     connect(&m_games, &GameModel::coverWanted, this, [this](const QString &id) {
         answer(u"cover"_s, {{u"id"_s, id}});
@@ -111,10 +117,15 @@ QVariant Backend::call(const QString &name, const QVariantMap &arguments)
 
 void Backend::ask(const QString &name, const QVariantMap &arguments, const QJSValue &done)
 {
-    m_asking.start([this, name, given = plain(arguments).toMap(), done] {
+    // (`done` stays here: even a copy of it, made or dropped in another
+    // thread, breaks the script's memory.)
+    const quint64 id = ++m_asked;
+    m_done.insert(id, done);
+    m_asking.start([this, name, given = plain(arguments).toMap(), id] {
         const QVariantMap a = answer(name, given);
         // Back to this thread, where JavaScript runs.
-        QMetaObject::invokeMethod(this, [this, a, done] {
+        QMetaObject::invokeMethod(this, [this, a, id] {
+            const QJSValue done = m_done.take(id);
             if (done.isCallable()) {
                 QJSEngine *engine = qjsEngine(this);
                 done.call({engine->toScriptValue(a[u"ok"_s]), engine->toScriptValue(a[u"error"_s])});

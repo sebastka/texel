@@ -14,6 +14,7 @@ Kirigami.ScrollablePage {
     readonly property bool yaroze: games.netYaroze
     readonly property bool covers: wantsCovers || yaroze
     readonly property GameModel games: Backend.games
+    readonly property bool cartridges: !!Backend.consoles.find(c => c.id === games.console)?.cartridge
     /// The table's columns, those there is room for.
     readonly property var columns: {
         const u = Kirigami.Units.gridUnit;
@@ -40,6 +41,8 @@ Kirigami.ScrollablePage {
         {id: "dump", name: i18nc("@title:column A copy of a disc", "Dump")},
         {id: "played", name: i18nc("@title:column", "Last Played")}
     ]
+    /// "GB, GBC": as the consoles are called.
+    readonly property string cartridgeFiles: Backend.consoles.filter(c => c.cartridge).map(c => c.id.toUpperCase()).join(", ")
     readonly property bool filtered: Object.keys(games.filters).length > 0
 
     onOrdersChanged: if (!orders.some(o => o.id === games.order)) {
@@ -177,7 +180,11 @@ Kirigami.ScrollablePage {
             Layout.fillWidth: true
             counts: {
                 page.games.total;
-                return [page.games.countOf("ps1") + page.games.countOfNetYaroze(), page.games.countOf("ps2")];
+                const counts = {};
+                for (const c of Backend.consoles) {
+                    counts[c.id] = page.games.countOf(c.id) + (c.id === "ps1" ? page.games.countOfNetYaroze() : 0);
+                }
+                return counts;
             }
         }
         ReleaseTabs {
@@ -225,6 +232,7 @@ Kirigami.ScrollablePage {
                     DumpBadge {
                         id: names
                         visible: false
+                        cartridge: page.cartridges
                     }
                     width: filters.wide
                     popup.width: Math.max(width, Kirigami.Units.gridUnit * 14)
@@ -363,7 +371,7 @@ Kirigami.ScrollablePage {
             visible: !(Backend.scanning && none) && page.games.count === 0
             icon.name: narrowed && !none ? "edit-find" : "applications-games"
             text: none ? i18n("No games yet") : narrowed ? i18n("No game matches") : i18n("No games of this console")
-            explanation: none ? i18n("Choose a folder with your PlayStation and PlayStation 2 discs: CUE/BIN, ISO, CHD, PBP or zip files, or PlayStation programs (EXE).") : ""
+            explanation: none ? i18nc("%1: kinds of files", "Choose a folder with your PlayStation and PlayStation 2 discs (CUE/BIN, ISO, CHD, PBP or zip files, or PlayStation programs, EXE), or with cartridges (%1 files, zipped or not).", cartridgeFiles) : ""
             helpfulAction: Kirigami.Action {
                 enabled: page.games.total === 0
                 text: i18nc("@action:button", "Add a Folder…")

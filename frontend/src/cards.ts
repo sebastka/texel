@@ -1,15 +1,19 @@
-// The user's memory cards, per console: their own, named, inserted in
+// The Saves page. The PlayStations' memory cards, per console: their own, named, inserted in
 // whichever game they play (chosen before it starts). Here: creating,
 // renaming and deleting cards, and their saves (with their icons): delete
 // a save, copy or move it to another card, download or replace a card.
-// Administrators see and manage anyone's, the same way (`owner`).
+// The other consoles' games save in their cartridges: one save a game,
+// listed here too. Administrators see and manage anyone's, the same way
+// (`owner`).
 
-import { ApiError, api, type Card, type CardSave, type DiscConsole } from "./api";
+import { ApiError, api, type Card, type CardSave, type CartridgeConsole, type CartridgeSave, type Console, type DiscConsole } from "./api";
+import { listedSave, localRomSave } from "./cartridge-save";
 import { h } from "./dom";
 import { localCardsSection } from "./local-page";
 import { animate } from "./save-icon";
 import * as store from "./local-store";
 import type { Shell } from "./main";
+import { isCartridgeConsole } from "./platforms";
 
 const CONSOLE_NAMES: Record<DiscConsole, string> = { ps1: "PlayStation", ps2: "PlayStation 2" };
 
@@ -75,7 +79,6 @@ export function confirmButton(label: string, run: () => void): HTMLElement {
   return b;
 }
 
-/** `owner`: another user's cards (administrators). */
 /** A visitor's memory cards: those kept in this browser. */
 async function renderBrowserCards(shell: Shell, platform: DiscConsole) {
   const status = h("p.error", { hidden: true, role: "alert" });
@@ -84,13 +87,14 @@ async function renderBrowserCards(shell: Shell, platform: DiscConsole) {
     status.hidden = false;
   };
   const kept = await store.all("cards").catch(() => [] as store.LocalCard[]);
+  const roms = await savedRoms();
   shell.app.replaceChildren(
-    shell.header("cards"),
+    shell.header("saves"),
     h(
       "main.page",
       {},
-      h("div.page-head", {}, h("h1", {}, "Memory cards")),
-      shell.consoleTabs("cards", platform, (c) => kept.filter((k) => k.console === c).length),
+      h("div.page-head", {}, h("h1", {}, "Saves")),
+      shell.consoleTabs("saves", platform, (c) => (isCartridgeConsole(c) ? roms : kept).filter((k) => k.console === c).length),
       h(
         "p.muted",
         {},
@@ -103,7 +107,8 @@ async function renderBrowserCards(shell: Shell, platform: DiscConsole) {
   );
 }
 
-export async function renderCards(shell: Shell, platform: DiscConsole, owner?: number) {
+/** `owner`: another user's cards (administrators). */
+async function renderCards(shell: Shell, platform: DiscConsole, owner?: number) {
   const me = shell.me();
   if (!me) return renderBrowserCards(shell, platform);
   const user = owner !== undefined && owner !== me?.id ? owner : undefined;
@@ -137,7 +142,7 @@ export async function renderCards(shell: Shell, platform: DiscConsole, owner?: n
     name,
     h("button.primary", { type: "submit" }, "New card"),
   );
-  const title = h("h1", {}, "Memory cards");
+  const title = h("h1", {}, "Saves");
   // Cards left in this browser (from discs played before their saves went
   // to the server): copied to the account on request.
   const browser = h("div");
@@ -167,7 +172,7 @@ export async function renderCards(shell: Shell, platform: DiscConsole, owner?: n
     }
   }
   shell.app.replaceChildren(
-    shell.header("cards"),
+    shell.header("saves"),
     h(
       "main.page",
       {},
@@ -189,18 +194,19 @@ export async function renderCards(shell: Shell, platform: DiscConsole, owner?: n
     ),
   );
   let all: Card[];
+  let cartridges: CartridgeSave[];
   try {
-    all = await api.cards(undefined, user);
+    [all, cartridges] = await Promise.all([api.cards(undefined, user), api.cartridgeSaves(user)]);
     if (user !== undefined) {
       const name = (await api.users()).find((u) => u.id === user)?.name ?? `user ${user}`;
-      title.textContent = `Memory cards of ${name}`;
+      title.textContent = `Saves of ${name}`;
     }
   } catch (e) {
     body.replaceChildren();
     return fail(e);
   }
   const suffix = user === undefined ? "" : `/${user}`;
-  tabs.replaceChildren(shell.consoleTabs("cards", platform, (c) => all.filter((card) => card.console === c).length, suffix));
+  tabs.replaceChildren(shell.consoleTabs("saves", platform, (c) => (isCartridgeConsole(c) ? cartridges : all).filter((x) => x.console === c).length, suffix));
   const cards = all.filter((c) => c.console === platform);
   name.value = `Card ${cards.length + 1}`;
   if (!cards.length) {
@@ -334,3 +340,123 @@ export async function renderCards(shell: Shell, platform: DiscConsole, owner?: n
 
   body.replaceChildren(...cards.map(cardBox));
 }
+
+/** This browser's cartridges with a save. */
+const savedRoms = async () => (await store.all("roms").catch(() => [] as store.LocalRom[])).filter((r) => r.save);
+
+/** A cartridge's save, in a list: its cover and title, a link to its page. */
+function cartridgeBox(save: { key: string; console: Console | null; title: string; tags: string[]; page: string | null }, controls: HTMLElement, ...more: (Node | null)[]) {
+  const cover = h("img.save-cover", { alt: "", loading: "lazy", hidden: true });
+  if (save.console) {
+    cover.onload = () => (cover.hidden = false);
+    cover.src = api.catalogImage(save.console, save.key);
+  }
+  const title = save.page ? h("a", { href: save.page }, save.title) : save.title;
+  return h(
+    "section.card-box.cartridge-box",
+    {},
+    h("div.save-cover-box", {}, cover),
+    h("div.save-name", {}, h("h2", {}, title), save.tags.length ? h("div.muted.small", {}, save.tags.join(" · ")) : null, controls, ...more),
+  );
+}
+
+/** What the games of a console of cartridges saved. */
+async function renderCartridges(shell: Shell, platform: CartridgeConsole, owner?: number) {
+  const me = shell.me();
+  const user = owner !== undefined && owner !== me?.id ? owner : undefined;
+  const title = h("h1", {}, "Saves");
+  const tabs = h("div");
+  const status = h("p.error", { hidden: true, role: "alert" });
+  const body = h("div.cards", {}, h("p.muted", {}, "Loading…"));
+  const reload = () => void renderCartridges(shell, platform, owner);
+  const fail = (e: unknown) => {
+    status.textContent = e instanceof Error ? e.message : String(e);
+    status.hidden = false;
+  };
+  shell.app.replaceChildren(
+    shell.header("saves"),
+    h(
+      "main.page",
+      {},
+      h("div.page-head", {}, title),
+      tabs,
+      h(
+        "p.muted",
+        {},
+        user !== undefined
+          ? "What another user's games saved in their cartridges, as an administrator: what you change here is theirs (and in the activity log)."
+          : `What your games saved in their cartridges, ${me ? "kept in your account" : "kept in this browser"}: one save for each game. ` +
+              "Download one as a file other emulators read, or put such a file in its place.",
+      ),
+      status,
+      body,
+    ),
+  );
+  try {
+    const [cards, all, roms] = await Promise.all([
+      me ? api.cards(undefined, user) : store.all("cards"),
+      me ? api.cartridgeSaves(user) : ([] as CartridgeSave[]),
+      user === undefined ? savedRoms() : [],
+    ]);
+    if (user !== undefined) title.textContent = `Saves of ${(await api.users()).find((u) => u.id === user)?.name ?? `user ${user}`}`;
+    const suffix = user === undefined ? "" : `/${user}`;
+    const counted = me ? all : roms;
+    tabs.replaceChildren(
+      shell.consoleTabs("saves", platform, (c) => (isCartridgeConsole(c) ? counted : cards).filter((x) => x.console === c).length, suffix),
+    );
+    // (One that no list knows goes with the consoles that are shown first.)
+    const mine = all.filter((s) => (s.console ?? "gb") === platform);
+    const here = roms.filter((r) => r.console === platform);
+    const local = (r: store.LocalRom) =>
+      cartridgeBox(
+        { key: r.hash, console: r.known ? r.console : null, title: r.title, tags: [], page: me ? null : `#/game/local-${r.hash}` },
+        localRomSave(r, null, { size: r.save!.length, changed: reload }),
+        me
+          ? h(
+              "button.ghost.small-button",
+              {
+                title: "In place of the game's save in your account, if it has one (this one stays here until you delete it)",
+                onclick: () => void api.uploadCartridgeSave(r.hash, r.save!.slice().buffer).then(reload, fail),
+              },
+              "Copy to my account",
+            )
+          : null,
+      );
+    const listed = mine.map((s) =>
+      cartridgeBox(
+        {
+          key: s.key,
+          console: s.console as Console | null,
+          title: s.title ?? "A cartridge Texel does not know",
+          tags: s.tags,
+          page: s.game && user === undefined ? `#/game/${s.game}` : null,
+        },
+        listedSave(s, user, reload),
+      ),
+    );
+    const none = h("p.muted", {}, "No game saved here yet.");
+    body.replaceChildren(
+      ...(me
+        ? [
+            ...(listed.length ? listed : [none]),
+            ...(here.length
+              ? [
+                  h("h2", {}, "In this browser"),
+                  h("p.muted.small", {}, "From games played here without an account."),
+                  ...here.map(local),
+                ]
+              : []),
+          ]
+        : here.length
+          ? here.map(local)
+          : [none]),
+    );
+  } catch (e) {
+    body.replaceChildren();
+    fail(e);
+  }
+}
+
+/** A console's saves: memory cards, or its cartridges'. */
+export const renderSaves = (shell: Shell, platform: Console, owner?: number) =>
+  void (isCartridgeConsole(platform) ? renderCartridges(shell, platform, owner) : renderCards(shell, platform, owner));

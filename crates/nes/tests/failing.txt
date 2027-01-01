@@ -1,0 +1,6 @@
+# The colours the palette holds when one console was turned on: they vary.
+blargg_ppu_tests_2005.09.15b/power_up_palette.nes
+# The MMC2's and MMC4's banks changed by reads of $2007, which no game does.
+holy-mapperel/M10_P128K_C64K_S8K.nes
+holy-mapperel/M10_P128K_C64K_W8K.nes
+holy-mapperel/M9_P128K_C64K.nes

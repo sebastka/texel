@@ -56,7 +56,7 @@ fn extension(console: Console) -> &'static str {
     }
 }
 
-fn changed(path: &Path) -> Option<u64> {
+pub(crate) fn changed(path: &Path) -> Option<u64> {
     let t = std::fs::metadata(path).ok()?.modified().ok()?;
     Some(t.duration_since(UNIX_EPOCH).ok()?.as_secs())
 }
@@ -152,11 +152,12 @@ impl App {
     /// Whether a card has saves of a game: their names start with its
     /// serial, after two letters.
     pub(crate) fn has_saves(&self, e: &Entry, card: &str) -> bool {
-        let Some(serial) = e.serial.as_deref().filter(|_| !card.is_empty()) else {
+        let (Some(serial), Some(console)) = (e.serial.as_deref().filter(|_| !card.is_empty()), e.console.console())
+        else {
             return false;
         };
-        let image = self.card(e.console, card).ok();
-        let info = image.and_then(|i| texel_cards::list(e.console.into(), &i).ok());
+        let image = self.card(console, card).ok();
+        let info = image.and_then(|i| texel_cards::list(console.into(), &i).ok());
         info.is_some_and(|i| i.saves.iter().any(|s| s.id.contains(serial)))
     }
 
@@ -355,7 +356,9 @@ impl App {
                 let _ = std::fs::remove_file(picture);
             }
         }
-        crate::write(&self.state_path(key, slot, "bios"), bios.as_bytes())?;
+        if !bios.is_empty() {
+            crate::write(&self.state_path(key, slot, "bios"), bios.as_bytes())?;
+        }
         crate::write(&self.state_path(key, slot, "state"), &saved.state)?;
         Ok(())
     }

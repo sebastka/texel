@@ -35,7 +35,10 @@ FocusScope {
     readonly property bool together: player.together
     /// The tabs there are. In a room, the others would not follow a state
     /// loaded or a cheat.
-    readonly property var places: player.biosId ? [2] : together ? [2, 3] : [0, 1, 2, 3]
+    readonly property var places: (player.biosId ? [2] : together ? [2, 3] : [0, 1, 2, 3]).concat(accessories ? [4] : [])
+    /// Something can be plugged in (in a room: the cable, which everyone
+    /// has).
+    readonly property bool accessories: player.senses.some(s => s === "link" || (!together && (s === "light" || s === "zapper")))
     readonly property int place: places[tabs.currentIndex] ?? places[0]
 
     Kirigami.Theme.inherit: false
@@ -167,7 +170,7 @@ FocusScope {
                     model: menu.places
                     delegate: Controls.TabButton {
                         required property int modelData
-                        text: [i18nc("@title:tab", "Save States"), i18nc("@title:tab", "Cheats"), i18nc("@title:tab", "Settings"), i18nc("@title:tab", "Play Together")][modelData]
+                        text: [i18nc("@title:tab", "Save States"), i18nc("@title:tab", "Cheats"), i18nc("@title:tab", "Settings"), i18nc("@title:tab", "Play Together"), i18nc("@title:tab", "Accessories")][modelData]
                     }
                 }
             }
@@ -203,6 +206,7 @@ FocusScope {
                                         anchors.centerIn: parent
                                         height: parent.height
                                         width: height * 4 / 3
+                                        fillMode: menu.player.cartridge ? Image.PreserveAspectFit : Image.Stretch
                                         asynchronous: true
                                         cache: false
                                         source: state.modelData.picture ? Backend.url(state.modelData.picture) + "?" + state.modelData.saved : ""
@@ -233,6 +237,8 @@ FocusScope {
                                     }
                                     Controls.Button {
                                         text: i18nc("@action:button Save here", "Save")
+                                        // (States of two consoles are not kept.)
+                                        enabled: !menu.player.linked
                                         onClicked: {
                                             menu.player.slot = state.modelData.slot;
                                             Backend.call("saveState", {slot: state.modelData.slot});
@@ -240,7 +246,7 @@ FocusScope {
                                     }
                                     Controls.Button {
                                         text: i18nc("@action:button Load this", "Load")
-                                        enabled: !!state.modelData.saved
+                                        enabled: !!state.modelData.saved && !menu.player.linked
                                         onClicked: {
                                             menu.player.slot = state.modelData.slot;
                                             menu.player.load(state.modelData.slot);
@@ -255,6 +261,10 @@ FocusScope {
 
                 CodesList {
                     gameId: menu.player.gameId
+                    typed: menu.player.cartridge
+                    kinds: menu.game.console === "gba" ? i18n("CodeBreaker code") : menu.game.console === "nes" ? i18n("Game Genie or Pro Action Replay code") : i18n("Game Genie or GameShark code")
+                    own: menu.own
+                    onChangeWanted: settings => menu.changeGame(settings)
                     active: menu.visible && menu.place === 1
                 }
 
@@ -284,7 +294,7 @@ FocusScope {
                             Kirigami.FormData.label: i18nc("@label:listbox", "Picture:")
                             // (Kept with a game.)
                             visible: !!menu.player.gameId
-                            model: ["4:3", "16:9", i18nc("@item:inlistbox A picture's shape", "The whole window")]
+                            model: [menu.player.cartridge ? i18nc("@item:inlistbox A picture's shape", "As on the console") : "4:3", "16:9", i18nc("@item:inlistbox A picture's shape", "The whole window")]
                             currentIndex: Math.max(0, shapes.indexOf(menu.own.shape ?? (menu.own.widescreen ? "16:9" : "4:3")))
                             onActivated: i => menu.changeGame({shape: shapes[i]})
                         }
@@ -306,14 +316,20 @@ FocusScope {
                             currentIndex: (menu.settings.scale ?? 1) - 1
                             onActivated: i => menu.change({scale: i + 1})
                         }
+                        Controls.Label {
+                            visible: menu.player.cartridge && !menu.together && !menu.player.linked
+                            Kirigami.FormData.label: i18nc("@label", "Back in time:")
+                            text: i18n("Hold L2, or the key 1")
+                        }
                         Controls.CheckBox {
+                            visible: !menu.player.cartridge
                             text: i18nc("@option:check", "The mouse is the right stick")
                             checked: !!menu.settings.mouse
                             onToggled: menu.change({mouse: checked})
                         }
                         Controls.Slider {
                             Kirigami.FormData.label: i18nc("@label:slider", "Mouse speed:")
-                            visible: !!menu.settings.mouse
+                            visible: !!menu.settings.mouse && !menu.player.cartridge
                             from: 0.2
                             to: 3
                             value: menu.settings.mouseSpeed ?? 1
@@ -391,6 +407,11 @@ FocusScope {
                             }
                         }
                     }
+                }
+
+                AccessoriesList {
+                    player: menu.player
+                    active: menu.visible && menu.place === 4
                 }
             }
         }

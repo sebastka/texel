@@ -1,0 +1,6 @@
+# The commits of the test ROMs (see update.py); mgba: its file's SHA-256.
+jsmolka a7113b67e63f83a9b321696ddd7042ccfad6c881
+alyosha 1a56d4fea3f00e18552a2a640353908eb836ea1f
+destoer d714cda49375b84183f8437b35848adb80c19562
+nba bdaa0b14ac102feb170e391706b583d4f406d448
+mgba 8cf68cd31c5468a70aca8a1c5b63dc372fe755c40b446cf6aa6d0fc6e3a1f035

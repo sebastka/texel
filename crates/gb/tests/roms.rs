@@ -158,11 +158,14 @@ fn tests(files: &Files) -> Vec<Test> {
                 (true, false) => &[Model::Dmg],
                 _ => &[Model::Cgb],
             }
+        } else if short.contains("/sgb/") {
+            &[Model::Sgb]
         } else if short.starts_with("same-suite/") || short.contains("/misc/") {
             &[Model::Cgb]
         } else {
             match tag {
-                "dmg0" | "mgb" | "sgb" | "sgb2" | "S" | "A" | "cgb0" => continue,
+                "dmg0" | "mgb" | "sgb2" | "A" | "cgb0" => continue,
+                "sgb" | "S" => &[Model::Sgb],
                 "GS" | "dmgABC" | "dmgABCmgb" => &[Model::Dmg],
                 "C" | "cgb" | "cgbABCDE" => &[Model::Cgb],
                 _ => &[Model::Dmg, Model::Cgb],
@@ -411,7 +414,9 @@ fn headers() {
     large[0x134..0x140].copy_from_slice(b"POKEMON2GOLD");
     assert_eq!(Header::read(&large).unwrap().chip, Chip::Mbc3);
     rom[0x147] = 0x22;
-    assert_eq!(Header::read(&rom), Err(texel_gb::Error::Chip("MBC7")));
+    assert_eq!(Header::read(&rom).unwrap().chip, Chip::Mbc7);
+    rom[0x147] = 0x15;
+    assert_eq!(Header::read(&rom), Err(texel_gb::Error::Chip("MBC4")));
     assert_eq!(Header::read(&rom[..100]), Err(texel_gb::Error::NotARom));
 }
 
@@ -435,9 +440,11 @@ fn volume_is_heard() {
         let mut s = System::new(&rom, Model::Dmg, None).unwrap();
         (0..60).for_each(|_| s.run_frame());
         if state {
-            // An older state, without the converters' charge.
+            // Older states, without the converters' charge, and without what
+            // came after it (18 bytes here).
             let kept = s.save_state();
-            s.load_state(&kept[..kept.len() - 4]).unwrap();
+            s.load_state(&kept[..kept.len() - 18]).unwrap();
+            s.load_state(&kept[..kept.len() - 18 - 4]).unwrap();
         }
         s.take_audio();
         (0..60).for_each(|_| s.run_frame());
@@ -447,4 +454,37 @@ fn volume_is_heard() {
     assert_eq!(loudest(0xF0, true), loudest(0xF0, false));
     // (The boot leaves the others off.)
     assert_eq!(loudest(0x00, false), 0);
+}
+
+/// A byte each way through the cable, and two consoles that go on from a
+/// state as they would have.
+#[test]
+fn linked() {
+    use texel_gb::link::Link;
+    let console = |byte: u8, control: u8, wait: u8| {
+        let mut rom = small();
+        // LD B, wait; (LD C, 0; DEC C; JR NZ) as often; the transfer; until
+        // it is done; what came, to FF80.
+        let code = [
+            0x06, wait, 0x0E, 0x00, 0x0D, 0x20, 0xFD, 0x05, 0x20, 0xF8, 0x3E, byte, 0xE0, 0x01, 0x3E, control, 0xE0,
+            0x02, 0xF0, 0x02, 0xCB, 0x7F, 0x20, 0xFA, 0xF0, 0x01, 0xE0, 0x80, 0x18, 0xFE,
+        ];
+        rom[0x150..0x150 + code.len()].copy_from_slice(&code);
+        System::new(&rom, Model::Dmg, None).unwrap()
+    };
+    // (The one that gives the clock last.)
+    let mut link = Link::new([console(0x42, 0x81, 40), console(0x99, 0x80, 1)]);
+    link.run_frame();
+    let kept = link.save_state();
+    let ends = |l: &mut Link| {
+        (0..20).for_each(|_| l.run_frame());
+        l.consoles
+            .each_ref()
+            .map(|c| (c.debug_read(0xFF80), c.state_checksum()))
+    };
+    let first = ends(&mut link);
+    assert_eq!(first.map(|e| e.0), [0x99, 0x42]);
+    link.load_state(&kept).unwrap();
+    assert_eq!(ends(&mut link), first);
+    assert!(link.load_state(&kept[..100]).is_err());
 }

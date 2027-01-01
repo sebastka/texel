@@ -86,7 +86,7 @@ export function accountMenu(user: User, signOut: () => void): HTMLElement {
       user.role === "admin" ? h("span.badge.accent", {}, "Administrator") : null,
     ),
     entry("Your account", () => (location.hash = "#/account")),
-    entry("Memory cards", () => (location.hash = "#/cards")),
+    entry("Saves", () => (location.hash = "#/saves")),
     user.role === "admin" ? entry("Admin", () => (location.hash = "#/admin")) : null,
     entry("Sign out", signOut),
   );

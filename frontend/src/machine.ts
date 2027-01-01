@@ -44,13 +44,46 @@ export interface Machine {
   setWidescreen?(on: boolean): void;
   /** A cartridge's memory, if the game wrote to it and it is time to keep
    * it (`now`: at once). To be asked every few seconds. */
-  takeSave?(now: boolean): Uint8Array | undefined;
+  takeSave?(now: boolean, which: number): Uint8Array | undefined;
   /** Goes back a little, and shows it. False: no further. */
   rewind?(): boolean;
-  /** The first Game Boy in greys rather than greens. */
-  setGreys?(on: boolean): void;
+  /** The first Game Boy's shades. */
+  setLook?(look: string): void;
+  readonly senses?: string;
+  setView?(view: Uint8Array): void;
+  /** The sun on the cartridge's sensor, 0 to 255. */
+  setLight?(light: number): void;
+  /** A light gun's aim on the picture (255 down: away from it); -1 across:
+   * none is plugged in. */
+  setGun?(x: number, y: number, trigger: boolean): void;
+  plugPrinter?(on: boolean): void;
+  takePrint?(): Uint8Array | undefined;
+  /** The second console: its cartridge at hand, linked with what it saved,
+   * gone; which one is seen and heard (2: both). */
+  prepare?(rom: Uint8Array, look: string): void;
+  plug?(save: Uint8Array): void;
+  unplug?(): void;
+  show?(which: number): void;
+  /** In a room: nothing of this computer's own counts. */
+  setTogether?(on: boolean): void;
   /** Cheat and patch codes; those refused, and why. */
   setCodes?(codes: string): string;
   setOverclock?(percent: number): void;
   setRamSize?(mib: number): void;
+}
+
+/** What a room asks of one besides (netplay.ts). */
+export interface RoomMachine extends Machine {
+  /** Of the whole machine, for members to compare. */
+  stateChecksum(): number;
+  /** The states kept to go back to, by slot (rollback). */
+  rewindSave(slot: number): void;
+  rewindLoad(slot: number): void;
+  rewindChecksum(slot: number): number | undefined;
+  /** Frames run again are drawn scaled only when they are shown. */
+  redrawScaled?(): void;
+  holdScaled?(on: boolean): void;
+  memoryCard?(slot: number): Uint8Array | undefined;
+  /** SingStar's microphones (the PS2). */
+  microphoneSamples?(rate: number, samples: Int16Array): void;
 }

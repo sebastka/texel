@@ -3822,6 +3822,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "texel-cartridge"
+version = "0.1.0"
+dependencies = [
+ "texel-gb",
+ "texel-gba",
+ "texel-nes",
+]
+
+[[package]]
 name = "texel-desktop"
 version = "0.1.0"
 dependencies = [
@@ -3830,6 +3839,7 @@ dependencies = [
  "base64 0.23.1",
  "bytes",
  "etcetera",
+ "flate2",
  "futures-util",
  "getrandom 0.4.4",
  "hex",
@@ -3876,6 +3886,16 @@ dependencies = [
 
 [[package]]
 name = "texel-gb"
+version = "0.1.0"
+dependencies = [
+ "png",
+ "postcard",
+ "serde",
+ "zip",
+]
+
+[[package]]
+name = "texel-gba"
 version = "0.1.0"
 dependencies = [
  "png",
@@ -3938,6 +3958,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "texel-nes"
+version = "0.1.0"
+dependencies = [
+ "png",
+ "postcard",
+ "serde",
+ "zip",
+]
+
+[[package]]
 name = "texel-player"
 version = "0.1.0"
 dependencies = [
@@ -3949,6 +3979,7 @@ dependencies = [
  "sdl3-sys",
  "serde",
  "serde_json",
+ "texel-cartridge",
  "texel-disc",
  "texel-library",
  "texel-native-jit",
@@ -4065,6 +4096,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "texel-web-cartridge"
+version = "0.1.0"
+dependencies = [
+ "js-sys",
+ "texel-cartridge",
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "texel-web-disc"
 version = "0.1.0"
 dependencies = [
@@ -4082,15 +4122,6 @@ dependencies = [
  "serde_json",
  "texel-cards",
  "texel-images",
- "wasm-bindgen",
-]
-
-[[package]]
-name = "texel-web-gb"
-version = "0.1.0"
-dependencies = [
- "js-sys",
- "texel-gb",
  "wasm-bindgen",
 ]
 

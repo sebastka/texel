@@ -4,6 +4,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::Error;
+use crate::chips::{Extra, SEEN};
+use crate::codes::Code;
 
 const ROM_BANK: usize = 0x4000;
 const RAM_BANK: usize = 0x2000;
@@ -18,6 +20,13 @@ pub enum Chip {
     Mbc3,
     Mbc5,
     HuC1,
+    HuC3,
+    Mbc6,
+    Mbc7,
+    Camera,
+    Tama5,
+    /// Several games with a menu, which then plays one as an MBC1.
+    Mmm01,
 }
 
 /// What a cartridge says of itself.
@@ -34,6 +43,8 @@ pub struct Header {
     /// Has something for the Super Game Boy.
     pub sgb: bool,
     pub ram: usize,
+    /// Where it is in the ROM: at its start, but for an MMM01.
+    pub at: usize,
 }
 
 pub(crate) const LOGO: [u8; 48] = [
@@ -47,6 +58,14 @@ impl Header {
         if rom.len() < 0x150 {
             return Err(Error::NotARom);
         }
+        let whole = rom;
+        // The menu is at the end, the first game's own header at the start.
+        let menu = rom.len().saturating_sub(0x8000);
+        let many = menu > 0
+            && rom.get(menu + 0x104..menu + 0x134) == Some(&LOGO[..])
+            && matches!(rom[menu + 0x147], 0x0B..=0x0D);
+        let at = if many { menu } else { 0 };
+        let rom = &rom[at..];
         let kind = rom[0x147];
         let (chip, battery) = match kind {
             0x00 => (Chip::None, false),
@@ -55,18 +74,24 @@ impl Header {
             0x05 | 0x06 => (Chip::Mbc2, kind == 6),
             0x0F..=0x13 => (Chip::Mbc3, !matches!(kind, 0x11 | 0x12)),
             0x19..=0x1E => (Chip::Mbc5, matches!(kind, 0x1B | 0x1E)),
+            0x0B..=0x0D if many => (Chip::Mmm01, kind == 0x0D),
+            0x20 => (Chip::Mbc6, true),
+            0x22 => (Chip::Mbc7, true),
+            0xFC => (Chip::Camera, true),
+            0xFD => (Chip::Tama5, true),
+            0xFE => (Chip::HuC3, true),
             0xFF => (Chip::HuC1, true),
             other => return Err(Error::Chip(chip_name(other))),
         };
-        let logo_at = |at: usize| rom.get(at + 0x104..at + 0x134) == Some(&LOGO[..]);
-        let chip = if chip == Chip::Mbc1 && rom.len() == 1 << 20 && (1..4).any(|k| logo_at(k << 18)) {
+        let logo_at = |at: usize| whole.get(at + 0x104..at + 0x134) == Some(&LOGO[..]);
+        let chip = if chip == Chip::Mbc1 && whole.len() == 1 << 20 && (1..4).any(|k| logo_at(k << 18)) {
             Chip::Mbc1Many
         } else {
             chip
         };
         let chip = match chip {
             // Prototypes whose header was not filled in.
-            Chip::None if rom.len() > 2 * ROM_BANK => Chip::Mbc1,
+            Chip::None if whole.len() > 2 * ROM_BANK => Chip::Mbc1,
             // The demos of Pokémon Gold and Silver of 1997, and a copy of Red:
             // they choose their banks as an MBC3 takes them.
             Chip::Mbc1
@@ -85,6 +110,9 @@ impl Header {
         let title = title.iter().take_while(|&&c| c != 0);
         let ram = match rom[0x149] {
             _ if chip == Chip::Mbc2 => 512,
+            _ if chip == Chip::Mbc7 => 256,
+            _ if chip == Chip::Tama5 => 32,
+            _ if chip == Chip::Camera => 0x2_0000,
             // (0: none. Some made by hobbyists say 1, 2 KiB.)
             0 => 0,
             1 => 0x800,
@@ -101,12 +129,13 @@ impl Header {
                 .to_owned(),
             chip,
             battery,
-            clock: matches!(kind, 0x0F | 0x10),
+            clock: matches!(kind, 0x0F | 0x10 | 0xFD | 0xFE),
             rumble: matches!(kind, 0x1C..=0x1E),
             cgb,
             cgb_only: rom[0x143] & 0xC0 == 0xC0,
             sgb: rom[0x146] == 3 && rom[0x14B] == 0x33,
             ram,
+            at,
         })
     }
 }
@@ -115,11 +144,6 @@ fn chip_name(kind: u8) -> &'static str {
     match kind {
         0x0B..=0x0D => "MMM01",
         0x15..=0x17 => "MBC4",
-        0x20 => "MBC6",
-        0x22 => "MBC7",
-        0xFC => "Game Boy Camera",
-        0xFD => "TAMA5",
-        0xFE => "HuC3",
         _ => "an unlicensed cartridge's",
     }
 }
@@ -212,6 +236,28 @@ pub struct Cart {
     pub written: bool,
     pub rumble: bool,
     has_rumble: bool,
+    /// What its chip has besides (in a save state's later part).
+    #[serde(skip)]
+    pub extra: Extra,
+    /// Infrared light: given out, and seen.
+    #[serde(skip)]
+    pub light: [bool; 2],
+    #[serde(skip)]
+    pub many: Many,
+}
+
+/// An MMM01's: fixed once its menu has chosen a game.
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+pub struct Many {
+    chosen: bool,
+    /// The bank's two bits above the game's, and the two above those.
+    mid: u8,
+    high: u8,
+    ram_high: u8,
+    /// The bits the game cannot change.
+    mask: u8,
+    ram_mask: u8,
+    mode_locked: bool,
 }
 
 impl Cart {
@@ -224,7 +270,7 @@ impl Cart {
             chip: header.chip,
             rom: rom.into(),
             ram: vec![0xFF; header.ram],
-            clock: header.clock.then(Clock::default),
+            clock: (header.clock && header.chip == Chip::Mbc3).then(Clock::default),
             enabled: false,
             bank: 1,
             high: 0,
@@ -232,6 +278,39 @@ impl Cart {
             written: false,
             rumble: false,
             has_rumble: header.rumble,
+            extra: Extra::new(header),
+            light: [false; 2],
+            many: Many::default(),
+        }
+    }
+
+    /// The ROM as it is, without any code.
+    pub fn restore(&mut self, rom: &[u8]) {
+        if self.rom[..rom.len()] != *rom {
+            let mut whole = self.rom.to_vec();
+            whole[..rom.len()].copy_from_slice(rom);
+            self.rom = whole.into();
+        }
+    }
+
+    /// With what codes change in it.
+    pub fn patch(&mut self, codes: &[Code]) {
+        let mut rom = None;
+        for c in codes {
+            let Code::Rom { at, value, old } = *c else { continue };
+            let rom = rom.get_or_insert_with(|| self.rom.to_vec());
+            let first = usize::from(at & 0x3FFF);
+            // (Below 4000 the first bank shows.)
+            let banks = if at < 0x4000 { 0..1 } else { 1..rom.len() / ROM_BANK };
+            for bank in banks {
+                let b = &mut rom[bank * ROM_BANK + first];
+                if old.is_none_or(|o| o == *b) {
+                    *b = value;
+                }
+            }
+        }
+        if let Some(rom) = rom {
+            self.rom = rom.into();
         }
     }
 
@@ -258,6 +337,32 @@ impl Cart {
                     upper
                 } else {
                     0
+                }
+            }
+            Chip::Tama5 if high => match &self.extra {
+                Extra::Tama5(c) => usize::from(c.bank()),
+                _ => 1,
+            },
+            Chip::Mbc6 if high => {
+                let Extra::Flash(f) = &self.extra else { return 0xFF };
+                let (bank, flash) = f.banks[usize::from(at >> 13 & 1)];
+                if flash {
+                    return f.read(at);
+                }
+                return self.rom[(usize::from(bank) << 13 | usize::from(at & 0x1FFF)) & (self.rom.len() - 1)];
+            }
+            Chip::Mmm01 => {
+                let m = &self.many;
+                if m.chosen {
+                    let low = self.bank as u8;
+                    usize::from(match (high, low & !m.mask & 0x1F) {
+                        (false, _) => low & m.mask,
+                        (true, 0) => low | 1,
+                        _ => low,
+                    }) | usize::from(m.mid) << 5
+                        | usize::from(m.high) << 7
+                } else {
+                    self.rom.len() / ROM_BANK - 2 + usize::from(high)
                 }
             }
             _ if high => usize::from(self.bank),
@@ -311,6 +416,42 @@ impl Cart {
                 }
                 _ => {}
             },
+            Chip::HuC3 => match at >> 13 {
+                0 => {
+                    if let Extra::HuC3(c) = &mut self.extra {
+                        c.mode = v & 15;
+                    }
+                }
+                1 => self.bank = u16::from(v & 0x7F),
+                2 => self.high = v & 3,
+                _ => {}
+            },
+            Chip::Mbc7 => match at >> 13 {
+                0 => self.enabled = v == 0x0A,
+                1 => self.bank = u16::from(v & 0x7F),
+                2 => self.mode = v == 0x40,
+                _ => {}
+            },
+            Chip::Camera => match at >> 13 {
+                0 => self.enabled = v & 15 == 0x0A,
+                1 => self.bank = u16::from(v & 0x3F),
+                2 => self.high = v & 0x1F,
+                _ => {}
+            },
+            Chip::Mbc6 => {
+                if at < 0x400 {
+                    self.enabled = v & 15 == 0x0A;
+                } else if let Extra::Flash(f) = &mut self.extra {
+                    if at < 0x4000 {
+                        f.register(at, v);
+                    } else if f.banks[usize::from(at >> 13 & 1)].1 && f.write(at, v) {
+                        self.written = true;
+                    }
+                }
+            }
+            // (Its registers are at A000.)
+            Chip::Tama5 => {}
+            Chip::Mmm01 => self.write_many(at, v),
             Chip::HuC1 => match at >> 13 {
                 // (0xE: the infrared port instead of the RAM.)
                 0 => self.enabled = v & 0xF != 0xE,
@@ -321,6 +462,42 @@ impl Cart {
         }
     }
 
+    fn write_many(&mut self, at: u16, v: u8) {
+        let m = &mut self.many;
+        match at >> 13 {
+            0 => {
+                self.enabled = v & 15 == 0x0A;
+                if !m.chosen {
+                    m.ram_mask = v >> 4 & 3;
+                    m.chosen = v & 0x40 != 0;
+                }
+            }
+            1 => {
+                let kept = m.mask & 0x1F;
+                self.bank = self.bank & u16::from(kept) | u16::from(v & 0x1F & !kept);
+                if !m.chosen {
+                    m.mid = v >> 5 & 3;
+                }
+            }
+            2 => {
+                self.high = self.high & m.ram_mask | v & 3 & !m.ram_mask;
+                if !m.chosen {
+                    m.ram_high = v >> 2 & 3;
+                    m.high = v >> 4 & 3;
+                    m.mode_locked = v & 0x40 != 0;
+                }
+            }
+            _ => {
+                if !m.mode_locked {
+                    self.mode = v & 1 != 0;
+                }
+                if !m.chosen {
+                    m.mask = v >> 1 & 0x1E;
+                }
+            }
+        }
+    }
+
     fn ram_at(&self, at: u16) -> Option<usize> {
         if self.ram.is_empty() {
             return None;
@@ -328,14 +505,57 @@ impl Cart {
         let bank = match self.chip {
             Chip::Mbc1 | Chip::Mbc1Many if !self.mode => 0,
             Chip::Mbc2 | Chip::None => 0,
+            Chip::Mbc6 => {
+                let Extra::Flash(f) = &self.extra else { return None };
+                let bank = usize::from(f.ram_banks[usize::from(at >> 12 & 1)]);
+                return Some((bank << 12 | usize::from(at & 0xFFF)) & (self.ram.len() - 1));
+            }
+            Chip::Mmm01 => {
+                let low = if self.mode {
+                    self.high
+                } else {
+                    self.high & self.many.ram_mask
+                };
+                usize::from(self.many.ram_high << 2 | low)
+            }
             _ => usize::from(self.high),
         };
         Some((bank * RAM_BANK + usize::from(at & 0x1FFF)) & (self.ram.len() - 1))
     }
 
     pub fn read_ram(&self, at: u16) -> u8 {
-        if !self.enabled && self.chip != Chip::None {
-            return if self.chip == Chip::HuC1 { 0xC0 } else { 0xFF };
+        match &self.extra {
+            Extra::None | Extra::Flash(_) => {}
+            Extra::HuC3(c) => match c.mode {
+                0 | 0xA => {}
+                0xE => return 0xC0 | u8::from(self.light[1]),
+                _ => return c.read(),
+            },
+            Extra::Tama5(c) => return c.read(at, &self.ram),
+            Extra::Tilt(t) => {
+                return if self.enabled && self.mode && at < 0xB000 {
+                    t.read(at)
+                } else {
+                    0xFF
+                };
+            }
+            Extra::Camera(c) => {
+                if self.high & 0x10 != 0 {
+                    return c.read(at);
+                }
+                // (Its RAM is read without being enabled.)
+                return match self.ram_at(at) {
+                    Some(i) if !c.is_busy() => self.ram[i],
+                    _ => 0,
+                };
+            }
+        }
+        if !self.enabled && !matches!(self.chip, Chip::None | Chip::HuC3) {
+            return if self.chip == Chip::HuC1 {
+                0xC0 | u8::from(self.light[1])
+            } else {
+                0xFF
+            };
         }
         if let (Chip::Mbc3, 8..) = (self.chip, self.high) {
             let reg = usize::from(self.high - 8);
@@ -351,7 +571,43 @@ impl Cart {
     }
 
     pub fn write_ram(&mut self, at: u16, v: u8) {
-        if !self.enabled && self.chip != Chip::None {
+        match &mut self.extra {
+            Extra::None | Extra::Flash(_) => {}
+            Extra::HuC3(c) => match c.mode {
+                0xA => {}
+                0xE => {
+                    self.light[0] = v & 1 != 0;
+                    return;
+                }
+                _ => {
+                    self.written |= c.write(v);
+                    return;
+                }
+            },
+            Extra::Tama5(c) => {
+                self.written |= c.write(at, v, &mut self.ram);
+                return;
+            }
+            Extra::Tilt(t) => {
+                if self.enabled && self.mode && at < 0xB000 {
+                    self.written |= t.write(at, v, &mut self.ram);
+                }
+                return;
+            }
+            Extra::Camera(c) => {
+                if self.high & 0x10 != 0 {
+                    c.write(at, v);
+                    return;
+                }
+                if c.is_busy() {
+                    return;
+                }
+            }
+        }
+        if !self.enabled && !matches!(self.chip, Chip::None | Chip::HuC3) {
+            if self.chip == Chip::HuC1 {
+                self.light[0] = v & 1 != 0;
+            }
             return;
         }
         if let (Chip::Mbc3, 8..) = (self.chip, self.high) {
@@ -379,18 +635,44 @@ impl Cart {
         if let Some(c) = &mut self.clock {
             c.pass(clocks);
         }
+        if !matches!(self.extra, Extra::None) {
+            self.extra.pass(clocks, &mut self.ram);
+        }
+    }
+
+    /// How the console is held, in 1/256ths of the earth's pull: to the left
+    /// and up.
+    pub fn set_tilt(&mut self, held: [i16; 2]) {
+        if let Extra::Tilt(t) = &mut self.extra {
+            t.held = held;
+        }
+    }
+
+    /// What is before the camera: 128 by 112, from black to white.
+    pub fn set_view(&mut self, view: &[u8]) {
+        debug_assert_eq!(view.len(), SEEN);
+        if let Extra::Camera(c) = &mut self.extra {
+            c.look(view);
+        }
     }
 
     pub fn hold_clock(&mut self, held: bool) {
         if let Some(c) = &mut self.clock {
             c.held = held;
         }
+        self.extra.hold(held);
     }
 
     pub fn skip_clock(&mut self, seconds: u64) {
         if let Some(c) = &mut self.clock {
             c.skip(seconds);
         }
+        self.extra.skip(seconds);
+    }
+
+    /// Of its battery's data, without an MBC3's clock.
+    pub fn kept_size(&self) -> usize {
+        self.ram.len() + self.extra.battery_size()
     }
 
     /// The battery's data as other emulators keep it: the RAM, then the
@@ -403,6 +685,7 @@ impl Cart {
             }
             out.extend(now.to_le_bytes());
         }
+        out.extend(self.extra.battery(now));
         out
     }
 
@@ -410,7 +693,7 @@ impl Cart {
     pub fn set_battery(&mut self, data: &[u8], now: u64) -> Result<(), Error> {
         let n = self.ram.len();
         // (Some emulators keep more than there is, or the time in 4 bytes.)
-        if data.len() < n || data.len() > n.max(0x2_0000) + 48 {
+        if data.len() < n || data.len() > n.max(0x2_0000).max(self.kept_size()) + 48 {
             return Err(Error::BadBattery);
         }
         self.ram.copy_from_slice(&data[..n]);
@@ -426,6 +709,7 @@ impl Cart {
             time[..long.len()].copy_from_slice(long);
             c.skip(now.saturating_sub(u64::from_le_bytes(time)));
         }
+        self.extra.set_battery(&data[n..], now);
         self.written = false;
         Ok(())
     }

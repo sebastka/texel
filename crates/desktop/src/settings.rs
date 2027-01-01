@@ -33,6 +33,8 @@ pub struct Settings {
     pub mouse_speed: f32,
     /// Buttons moved, by kind of controller (`pads::Mapping`).
     pub mappings: BTreeMap<String, Vec<u8>>,
+    /// The colours of a console's games, by its id (`consoles`).
+    pub colours: BTreeMap<String, String>,
     /// Games' own settings, by `Entry::key`.
     pub own: BTreeMap<String, GameSettings>,
 }
@@ -53,6 +55,7 @@ impl Default for Settings {
             mouse: false,
             mouse_speed: 1.0,
             mappings: BTreeMap::new(),
+            colours: BTreeMap::new(),
             own: BTreeMap::new(),
         }
     }
@@ -70,6 +73,10 @@ pub struct GameSettings {
     pub shape: Option<String>,
     /// The PlayStation's 3D games drawn for 16:9.
     pub widescreen: bool,
+    /// The codes typed for it (cartridges).
+    pub codes: Vec<crate::Typed>,
+    /// The light gun is plugged in (the consoles that take one).
+    pub gun: bool,
     /// When it was last played (Unix seconds).
     pub played: Option<u64>,
 }

@@ -8,7 +8,7 @@
 // as datagrams, over a WebTransport session next to the WebSocket: they
 // come sooner when packets are lost (see the server's webtransport.rs).
 
-import type { DiscConsole } from "./api";
+import type { CartridgeConsole, DiscConsole } from "./api";
 import { record, recordRoom, TOLD } from "./diagnostics";
 import { type PeerStatus, Peers } from "./peers";
 import { type ChatLine, type CodeSet, type Ports, type RoomSnapshot, type SplitView, sharedNow } from "./protocol";
@@ -31,12 +31,22 @@ export interface RoomGame {
    * hash), rather than the library's; `bios` then a server's id or
    * `local:<hash>`, each member's own. */
   local?: LocalIdentity | null;
+  /** The cartridge of a second console, linked to the host's. */
+  link?: LinkedCartridge | null;
+}
+
+/** A member's cartridge, on the second console. */
+export interface LinkedCartridge {
+  /** Whose: it goes with them. */
+  by: number;
+  game: string;
+  local: LocalIdentity | null;
 }
 
 /** A local disc, as a room describes it to its members (the server keeps
  * these fields only). */
 export interface LocalIdentity {
-  console: DiscConsole;
+  console: DiscConsole | CartridgeConsole;
   title: string | null;
   serial: string | null;
   size: number;
@@ -53,6 +63,7 @@ function gameOf(msg: Record<string, unknown>): RoomGame | null {
     bios: String(msg.bios),
     codes: (msg.codes as CodeSet | null) ?? null,
     local: (msg.local as LocalIdentity | null) ?? null,
+    link: (msg.link as LinkedCartridge | null) ?? null,
   };
 }
 
@@ -64,6 +75,8 @@ export interface RoomEvents {
   welcome: () => void;
   /** The host started a game, or stopped it (null). */
   game: (game: RoomGame | null) => void;
+  /** A member linked a second console, or it is gone (`RoomGame.link`). */
+  link: () => void;
   /** Another member hosts now (this one, maybe). */
   host: () => void;
   /** The host changed the room's settings; `restarted`: rollback changed
@@ -230,6 +243,12 @@ export class Room {
   load(game: RoomGame | null) {
     if (!this.isHost) return;
     this.sendText({ type: "load", game: game?.game ?? null, bios: game?.bios ?? null, codes: game?.codes ?? null, local: game?.local ?? null });
+  }
+
+  /** Links a second console with this member's cartridge; null: takes the
+   * one there away. */
+  link(cartridge: { game: string; local: LocalIdentity | null } | null) {
+    this.sendText({ type: "link", game: cartridge?.game ?? null, local: cartridge?.local ?? null });
   }
 
   /** This member left the game (not the room): nobody waits for it. */
@@ -594,6 +613,10 @@ export class Room {
         this.epoch = Number(msg.epoch);
         this.game = gameOf(msg);
         this.on.game(this.game);
+        break;
+      case "link":
+        if (this.game) this.game.link = (msg.link as LinkedCartridge | null) ?? null;
+        this.on.link();
         break;
       case "view":
         if (from === this.host) {

@@ -7,6 +7,7 @@
 //! takes time ends with an `Event`, from other threads.
 
 mod about;
+mod cartridges;
 mod diagnostics;
 mod library;
 mod offline;
@@ -24,10 +25,12 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use serde::Serialize;
 use texel_library::Catalog;
+pub use texel_library::platform::Platform;
 pub use texel_library::scan::Console;
 pub use texel_player as player;
 
 pub use about::{About, Checking, Source};
+pub use cartridges::{CartridgeSave, Listed, Saved, Typed, consoles};
 pub use library::{BiosEntry, Code, CodeList, Entry, FirmwareEntry, shown_title};
 pub use offline::{Download, DownloadStage};
 pub use peers::{PeerState, PeerStatus};
@@ -129,6 +132,8 @@ pub struct App {
     places: Places,
     settings: Mutex<Settings>,
     library: Mutex<Arc<library::Known>>,
+    /// Versions of the server's games opened, by id (`App::version`).
+    others: Mutex<std::collections::HashMap<String, Entry>>,
     catalog: Mutex<Catalog>,
     covers: Mutex<library::Covers>,
     /// The descriptions found, by game; the search for others.
@@ -182,6 +187,7 @@ impl App {
             places,
             settings: Mutex::new(settings),
             library: Mutex::default(),
+            others: Mutex::default(),
             catalog: Mutex::new(catalog),
             covers: Mutex::default(),
             details: Mutex::default(),

@@ -110,6 +110,13 @@ pub struct Serial {
     left: u8,
     /// What comes in meanwhile.
     incoming: u8,
+    /// What goes out, whole. (In a save state's later part.)
+    #[serde(skip)]
+    pub out: u8,
+    /// A byte went out: for what is at the cable's other end to answer,
+    /// before the next instruction.
+    #[serde(skip)]
+    pub sent: Option<u8>,
 }
 
 impl Serial {
@@ -132,7 +139,18 @@ impl Serial {
             self.left = 8;
             // Nobody there: the line stays high.
             self.incoming = 0xFF;
+            self.out = self.data;
         }
+    }
+
+    /// A byte comes from the console at the other end, which gives the clock:
+    /// what goes back at the same time, and whether this one waited for it.
+    pub fn hear(&mut self, v: u8) -> (u8, bool) {
+        if self.control & 0x81 != 0x80 {
+            return (0xFF, false);
+        }
+        self.control &= 0x7F;
+        (std::mem::replace(&mut self.data, v), true)
     }
 
     /// The divider went from `before` to `after`. True: interrupt.
@@ -149,6 +167,7 @@ impl Serial {
         self.left -= 1;
         if self.left == 0 {
             self.control &= 0x7F;
+            self.sent = Some(self.out);
             return true;
         }
         false

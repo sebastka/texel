@@ -1,0 +1,483 @@
+// What plugs into a cartridge's console, in the player: a second console on
+// the link cable, the printer, a camera, a light gun, and cheat codes. A button of the
+// player's bar opens the panel.
+
+import { h } from "./dom";
+import type { EnabledCode } from "./protocol";
+
+/** A cartridge the second console may have. */
+export interface Choice {
+  id: string;
+  title: string;
+}
+
+export interface AccessoriesParts {
+  /** The game's id, for its codes to be found again. */
+  game: string;
+  /** The cartridges to link a console with. */
+  cartridges: () => Promise<Choice[]>;
+  link: (id: string) => void;
+  unlink: () => void;
+  plugPrinter: (on: boolean) => void;
+  seen: (view: Uint8Array<ArrayBuffer>) => void;
+  setCodes: (codes: EnabledCode[]) => void;
+  /** Which codes the console takes, for people; one, as an example. */
+  codes: { kinds: string; example: string };
+  setLight: (light: number) => void;
+  plugGun: (on: boolean) => void;
+}
+
+/** The link cable, as the page knows it. */
+export type LinkState =
+  /** None; `where`: what linking one does here. */
+  | { state: "none"; where: string; may: boolean }
+  /** Linked, or about to be: whose, and with what. */
+  | { state: "linked"; text: string; may: boolean };
+
+// --- Codes -----------------------------------------------------------------
+
+interface KeptCode {
+  name: string;
+  body: string;
+}
+
+const codesKey = (game: string) => `texel.codes.${game}`;
+
+function keptCodes(game: string): KeptCode[] {
+  try {
+    const all = JSON.parse(localStorage.getItem(codesKey(game)) ?? "[]") as unknown;
+    return Array.isArray(all) ? all.filter((c): c is KeptCode => typeof c?.name === "string" && typeof c?.body === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+function keepCodes(game: string, codes: KeptCode[]) {
+  try {
+    if (codes.length) localStorage.setItem(codesKey(game), JSON.stringify(codes));
+    else localStorage.removeItem(codesKey(game));
+  } catch {
+    // Private mode: for this session.
+  }
+}
+
+/** The codes the player types, kept with the game in this browser; none on
+ * when it starts. */
+function codesSection(game: string, { kinds, example }: AccessoriesParts["codes"], set: (codes: EnabledCode[]) => void) {
+  const codes = keptCodes(game);
+  const on = new Set<KeptCode>();
+  const refused = new Map<string, string>();
+  let locked = false;
+  const list = h("ul.accessory-codes");
+  const name = h("input", { placeholder: "Name (infinite lives…)", maxLength: 60, "aria-label": "The code's name" }) as HTMLInputElement;
+  const body = h("input", { placeholder: example, maxLength: 400, "aria-label": "The code", spellcheck: false }) as HTMLInputElement;
+  const apply = () => {
+    refused.clear();
+    set([...on].map((c) => ({ name: c.name, body: c.body, activation: "" })));
+  };
+  const render = () => {
+    list.replaceChildren(
+      ...codes.map((c) => {
+        const box = h("input", {
+          type: "checkbox",
+          checked: on.has(c),
+          disabled: locked,
+          onchange: () => {
+            if (box.checked) on.add(c);
+            else on.delete(c);
+            apply();
+            render();
+          },
+        }) as HTMLInputElement;
+        const why = refused.get(c.name);
+        return h(
+          "li",
+          {},
+          h("label.check", {}, box, h("span", {}, c.name), h("code", {}, c.body)),
+          h(
+            "button.ghost.small-button",
+            {
+              disabled: locked,
+              onclick: () => {
+                codes.splice(codes.indexOf(c), 1);
+                if (on.delete(c)) apply();
+                keepCodes(game, codes);
+                render();
+              },
+            },
+            "Remove",
+          ),
+          why ? h("span.error.small", {}, `Refused: ${why}`) : null,
+        );
+      }),
+    );
+  };
+  const form = h(
+    "form.accessory-add",
+    {
+      onsubmit: (e: Event) => {
+        e.preventDefault();
+        const text = body.value.trim().replace(/\s+/g, " ");
+        if (!text || locked) return;
+        // (Names tell them apart.)
+        let called = name.value.trim() || text;
+        while (codes.some((c) => c.name === called)) called += "′";
+        const code = { name: called, body: text };
+        codes.push(code);
+        on.add(code);
+        keepCodes(game, codes);
+        name.value = body.value = "";
+        apply();
+        render();
+      },
+    },
+    name,
+    body,
+    h("button.ghost.small-button", { type: "submit" }, "Add"),
+  );
+  render();
+  return {
+    element: h(
+      "section.accessory",
+      {},
+      h("h3", {}, "Cheat codes"),
+      h("p.muted.small", {}, `${kinds} codes. They stay in this browser with the game, off when it starts.`),
+      list,
+      form,
+    ),
+    refused(why: [string, string][]) {
+      for (const [called, reason] of why) {
+        refused.set(called, reason);
+        for (const c of on) if (c.name === called) on.delete(c);
+      }
+      render();
+    },
+    lock(now: boolean) {
+      if (now === locked) return;
+      locked = now;
+      if (now && on.size) {
+        on.clear();
+        apply();
+      }
+      form.hidden = now;
+      render();
+    },
+  };
+}
+
+// --- The camera --------------------------------------------------------------
+
+/** What the Game Boy Camera's sensor sees. */
+const [SEEN_WIDTH, SEEN_HEIGHT] = [128, 112];
+const SEEN_EVERY_MS = 66;
+
+function cameraSection(seen: (view: Uint8Array<ArrayBuffer>) => void) {
+  let stream: MediaStream | null = null;
+  let timer = 0;
+  const error = h("p.error.small", { hidden: true, role: "alert" });
+  const stop = () => {
+    clearInterval(timer);
+    stream?.getTracks().forEach((t) => t.stop());
+    stream = null;
+    button.textContent = "Use my camera";
+  };
+  const start = async () => {
+    error.hidden = true;
+    if (!navigator.mediaDevices) throw new Error("This browser gives no camera here.");
+    stream = await navigator.mediaDevices.getUserMedia({ video: { width: 320, height: 240, facingMode: "user" } });
+    button.textContent = "Stop my camera";
+    const video = document.createElement("video");
+    video.muted = true;
+    video.playsInline = true;
+    video.srcObject = stream;
+    await video.play();
+    const canvas = new OffscreenCanvas(SEEN_WIDTH, SEEN_HEIGHT);
+    const ctx = canvas.getContext("2d", { willReadFrequently: true })!;
+    timer = window.setInterval(() => {
+      const [w, h] = [video.videoWidth, video.videoHeight];
+      if (!w || !h) return;
+      // The middle of the picture, as large as the sensor's shape allows.
+      const times = Math.min(w / SEEN_WIDTH, h / SEEN_HEIGHT);
+      const [sw, sh] = [SEEN_WIDTH * times, SEEN_HEIGHT * times];
+      ctx.drawImage(video, (w - sw) / 2, (h - sh) / 2, sw, sh, 0, 0, SEEN_WIDTH, SEEN_HEIGHT);
+      const { data } = ctx.getImageData(0, 0, SEEN_WIDTH, SEEN_HEIGHT);
+      const view = new Uint8Array(SEEN_WIDTH * SEEN_HEIGHT);
+      for (let k = 0; k < view.length; k++) view[k] = (data[4 * k]! * 77 + data[4 * k + 1]! * 150 + data[4 * k + 2]! * 29) >> 8;
+      seen(view);
+    }, SEEN_EVERY_MS);
+  };
+  const button = h(
+    "button.ghost.small-button",
+    {
+      onclick: () => {
+        if (stream) stop();
+        else
+          start().catch((e: unknown) => {
+            stop();
+            error.textContent = e instanceof Error ? e.message : String(e);
+            error.hidden = false;
+          });
+      },
+    },
+    "Use my camera",
+  );
+  window.addEventListener("hashchange", stop, { once: true });
+  return h(
+    "section.accessory",
+    {},
+    h("h3", {}, "Camera"),
+    h("p.muted.small", {}, "The cartridge takes its pictures with your computer's camera. They go nowhere but into the game."),
+    button,
+    error,
+  );
+}
+
+// --- The sun ------------------------------------------------------------------
+
+/** For the cartridges with a sensor of sunlight. Locked in rooms, where it
+ * stays as the host left it. */
+function sunSection(set: (light: number) => void) {
+  const range = h("input", { type: "range", min: "0", max: "255", value: "0", "aria-label": "How strong the sun is", oninput: () => set(Number(range.value)) }) as HTMLInputElement;
+  const element = h(
+    "section.accessory",
+    {},
+    h("h3", {}, "The sun"),
+    h("p.muted.small", {}, "The cartridge feels sunlight: from night, on the left, to the sun at noon. In a room, it stays as it was."),
+    range,
+  );
+  return {
+    element,
+    lock(on: boolean) {
+      range.disabled = on;
+    },
+  };
+}
+
+// --- The light gun ----------------------------------------------------------------
+
+const gunKey = (game: string) => `texel.zapper.${game}`;
+
+function gunSection(game: string, plug: (on: boolean) => void) {
+  let plugged = false;
+  let locked = false;
+  const show = () => {
+    button.textContent = plugged ? "Unplug" : "Plug in";
+    button.disabled = locked;
+  };
+  const set = (on: boolean) => {
+    plugged = on;
+    plug(on);
+    show();
+  };
+  const button = h(
+    "button.ghost.small-button",
+    {
+      onclick: () => {
+        set(!plugged);
+        try {
+          if (plugged) localStorage.setItem(gunKey(game), "1");
+          else localStorage.removeItem(gunKey(game));
+        } catch {
+          // Private mode: not remembered.
+        }
+      },
+    },
+    "Plug in",
+  ) as HTMLButtonElement;
+  return {
+    element: h(
+      "section.accessory",
+      {},
+      h("h3", {}, "Light gun"),
+      h("p.muted.small", {}, "The Zapper, in the second controller's place: aim with the mouse, click to shoot (the right button shoots away from the screen)."),
+      button,
+    ),
+    /** As it was the last time the game was played. */
+    begin() {
+      try {
+        if (!locked && !plugged && localStorage.getItem(gunKey(game))) set(true);
+      } catch {
+        // Private mode.
+      }
+    },
+    /** In a room, each player has a controller only. */
+    lock(on: boolean) {
+      if (on === locked) return;
+      locked = on;
+      if (on && plugged) set(false);
+      show();
+    },
+  };
+}
+
+// --- The printer ---------------------------------------------------------------
+
+const PAPER_WIDTH = 160;
+const INKS = [0xff, 0xaa, 0x55, 0x00];
+
+function printerSection(plug: (on: boolean) => void) {
+  let paper = new Uint8Array();
+  let plugged = false;
+  const strip = h("div.paper", { hidden: true });
+  const canvas = document.createElement("canvas");
+  strip.append(canvas);
+  const draw = () => {
+    const height = paper.length / PAPER_WIDTH;
+    strip.hidden = tools.hidden = height === 0;
+    if (!height) return;
+    canvas.width = PAPER_WIDTH;
+    canvas.height = height;
+    const image = new ImageData(PAPER_WIDTH, height);
+    paper.forEach((ink, k) => image.data.set([INKS[ink & 3]!, INKS[ink & 3]!, INKS[ink & 3]!, 0xff], 4 * k));
+    canvas.getContext("2d")!.putImageData(image, 0, 0);
+  };
+  const save = () =>
+    canvas.toBlob((blob) => {
+      if (!blob) return;
+      const url = URL.createObjectURL(blob);
+      h("a", { href: url, download: "print.png" }).click();
+      setTimeout(() => URL.revokeObjectURL(url), 10_000);
+    });
+  const tools = h(
+    "div.card-actions",
+    { hidden: true },
+    h("button.ghost.small-button", { onclick: save }, "Download"),
+    h("button.ghost.small-button", { onclick: () => ((paper = new Uint8Array()), draw()) }, "Tear off"),
+  );
+  const button = h(
+    "button.ghost.small-button",
+    {
+      onclick: () => {
+        plugged = !plugged;
+        show();
+        plug(plugged);
+      },
+    },
+    "Plug in",
+  ) as HTMLButtonElement;
+  const show = () => (button.textContent = plugged ? "Unplug" : "Plug in");
+  return {
+    element: h(
+      "section.accessory",
+      {},
+      h("h3", {}, "Printer"),
+      h("p.muted.small", {}, "For the games that print: pictures, a Pokédex page, a diploma. The paper comes out here."),
+      button,
+      strip,
+      tools,
+    ),
+    print(lines: Uint8Array) {
+      const longer = new Uint8Array(paper.length + lines.length);
+      longer.set(paper);
+      longer.set(lines, paper.length);
+      paper = longer;
+      draw();
+    },
+    /** The cable has one end: no printer with a second console. */
+    lock(on: boolean) {
+      button.disabled = on;
+      if (!on || !plugged) return;
+      plugged = false;
+      show();
+    },
+  };
+}
+
+// --- The link cable --------------------------------------------------------------
+
+function linkSection(parts: AccessoriesParts) {
+  const text = h("p.muted.small");
+  const error = h("p.error.small", { hidden: true, role: "alert" });
+  const titles = h("datalist", { id: "link-cartridges" });
+  const input = h("input", { list: "link-cartridges", placeholder: "A cartridge for it", "aria-label": "The second console's cartridge" }) as HTMLInputElement;
+  let choices: Choice[] | null = null;
+  const wanted = async () => {
+    if (choices) return choices;
+    choices = await parts.cartridges();
+    titles.replaceChildren(...choices.map((c) => h("option", { value: c.title })));
+    return choices;
+  };
+  input.addEventListener("focus", () => void wanted().catch(() => undefined), { once: true });
+  const say = (why: string | null) => {
+    error.textContent = why ?? "";
+    error.hidden = !why;
+  };
+  const plug = h(
+    "button.ghost.small-button",
+    {
+      type: "submit",
+    },
+    "Link",
+  );
+  const form = h(
+    "form.accessory-add",
+    {
+      onsubmit: (e: Event) => {
+        e.preventDefault();
+        void wanted().then(
+          (all) => {
+            const typed = input.value.trim().toLowerCase();
+            const found = all.find((c) => c.title.toLowerCase() === typed) ?? (typed ? all.find((c) => c.title.toLowerCase().includes(typed)) : all[0]);
+            say(found ? null : "No such cartridge here.");
+            if (found) parts.link(found.id);
+          },
+          (err: unknown) => say(String(err)),
+        );
+      },
+    },
+    input,
+    titles,
+    plug,
+  );
+  const unplug = h("button.ghost.small-button", { onclick: () => parts.unlink() }, "Unplug the cable");
+  return {
+    element: h("section.accessory", {}, h("h3", {}, "Link cable"), text, form, unplug, error),
+    show(now: LinkState) {
+      text.textContent = now.state === "none" ? now.where : now.text;
+      form.hidden = now.state !== "none" || !now.may;
+      unplug.hidden = now.state !== "linked" || !now.may;
+      if (now.state === "linked") say(null);
+    },
+    say,
+  };
+}
+
+/** The button and its panel: what it offers follows what the cartridge and
+ * its console have (`has`, once they are known). */
+export function accessories(parts: AccessoriesParts) {
+  const panel = h("div.accessories", { hidden: true });
+  const button = h(
+    "button.ghost",
+    {
+      hidden: true,
+      onclick: () => (panel.hidden = !panel.hidden),
+    },
+    "Accessories",
+  ) as HTMLButtonElement;
+  const link = linkSection(parts);
+  const printer = printerSection(parts.plugPrinter);
+  const gun = gunSection(parts.game, parts.plugGun);
+  const sun = sunSection(parts.setLight);
+  const codes = codesSection(parts.game, parts.codes, parts.setCodes);
+  return {
+    panel,
+    button,
+    link,
+    printer,
+    codes,
+    gun,
+    sun,
+    has(senses: string[]) {
+      panel.replaceChildren(
+        ...(senses.includes("camera") ? [cameraSection(parts.seen)] : []),
+        ...(senses.includes("light") ? [sun.element] : []),
+        ...(senses.includes("zapper") ? [gun.element] : []),
+        ...(senses.includes("link") ? [link.element] : []),
+        ...(senses.includes("codes") ? [codes.element] : []),
+        ...(senses.includes("printer") ? [printer.element] : []),
+      );
+      button.hidden = !panel.childElementCount;
+      if (senses.includes("zapper")) gun.begin();
+    },
+  };
+}

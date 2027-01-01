@@ -277,65 +277,146 @@ function drawLabels(svg: SVGSVGElement, labels: Label[]) {
   }
 }
 
-/** A Game Boy's controls, drawn. */
-function handheldDiagram(): SVGSVGElement {
+/** The controllers of the consoles played from cartridges. */
+export type SmallPad = "gb" | "gba" | "nes";
+
+/** Where things are on each, by their middles: the body and the screen's
+ * outlines, the directional pad, the buttons. */
+const SMALL_PADS: Record<
+  SmallPad,
+  {
+    body: string;
+    screen: [number, number, number, number] | null;
+    cross: [number, number];
+    a: [number, number];
+    b: [number, number];
+    select: [number, number];
+    start: [number, number];
+    /** Start and Select are at an angle. */
+    turn: number;
+    shoulders: boolean;
+  }
+> = {
+  // Its lower right corner rounder.
+  gb: {
+    body: "M 278 8 H 442 Q 450 8 450 16 V 264 Q 450 306 408 306 H 278 Q 270 306 270 298 V 16 Q 270 8 278 8 Z",
+    screen: [310, 35, 100, 90],
+    cross: [308, 190],
+    a: [424, 180],
+    b: [388, 198],
+    select: [334, 255],
+    start: [374, 255],
+    turn: -25,
+    shoulders: false,
+  },
+  gba: {
+    body: "M 262 62 H 458 Q 492 62 496 100 V 190 Q 496 236 452 240 L 268 240 Q 224 236 224 190 V 100 Q 228 62 262 62 Z",
+    screen: [294, 92, 132, 88],
+    cross: [259, 136],
+    a: [474, 126],
+    b: [446, 142],
+    select: [262, 210],
+    start: [262, 192],
+    turn: 0,
+    shoulders: true,
+  },
+  nes: {
+    body: "M 222 88 H 498 Q 504 88 504 94 V 214 Q 504 220 498 220 H 222 Q 216 220 216 214 V 94 Q 216 88 222 88 Z",
+    screen: null,
+    cross: [258, 154],
+    a: [474, 166],
+    b: [436, 166],
+    select: [330, 168],
+    start: [376, 168],
+    turn: 0,
+    shoulders: false,
+  },
+};
+
+function smallPadDiagram(pad: SmallPad): SVGSVGElement {
   const svg = el("svg", { viewBox: "0 0 720 322", class: "controls-diagram", role: "img" });
+  const at = SMALL_PADS[pad];
   const a = [...keysFor(Button.Circle), ...keysFor(Button.Triangle)];
   const b = [...keysFor(Button.Square), ...keysFor(Button.Cross)];
   const [start, select] = [keysFor(Button.Start), keysFor(Button.Select)];
+  const [l, r] = [keysFor(Button.L1), keysFor(Button.R1)];
   svg.append(
     el(
       "title",
       {},
       `Keyboard controls. D-pad: ${[...ARROWS, ...LEFT_HAND].join(" or ")}, A: ${a.join(" or ")}, B: ${b.join(" or ")}, ` +
+        (at.shoulders ? `L: ${l.join(" or ")}, R: ${r.join(" or ")}, ` : "") +
         `Start: ${start.join(" or ")}, Select: ${select.join(" or ")}.`,
     ),
-    // Body, its lower right corner rounder; the screen in its frame.
-    el("path", { class: "pad-body", d: "M 278 8 H 442 Q 450 8 450 16 V 264 Q 450 306 408 306 H 278 Q 270 306 270 298 V 16 Q 270 8 278 8 Z" }),
-    el("rect", { class: "pad-stick-well", x: 286, y: 24, width: 148, height: 112, rx: 8 }),
-    el("rect", { class: "pad-screen", x: 310, y: 35, width: 100, height: 90 }),
   );
-  const [dx, dy] = [308, 190];
+  if (at.shoulders)
+    svg.append(
+      el("path", { class: "pad-button", d: "M 234 76 Q 240 48 272 48 H 306 V 62 H 262 Q 244 64 234 76 Z" }),
+      el("path", { class: "pad-button", d: "M 486 76 Q 480 48 448 48 H 414 V 62 H 458 Q 476 64 486 76 Z" }),
+    );
+  svg.append(el("path", { class: "pad-body", d: at.body }));
+  if (at.screen) {
+    const [x, y, width, height] = at.screen;
+    svg.append(
+      el("rect", { class: "pad-stick-well", x: x - 20, y: y - 11, width: width + 40, height: height + 22, rx: 8 }),
+      el("rect", { class: "pad-screen", x, y, width, height }),
+    );
+  } else svg.append(el("rect", { class: "pad-stick-well", x: 300, y: 130, width: 106, height: 62, rx: 6 }));
+  const [dx, dy] = at.cross;
   svg.append(
     el("path", { class: "pad-button", d: `M ${dx - 8} ${dy - 24} h 16 v 16 h 16 v 16 h -16 v 16 h -16 v -16 h -16 v -16 h 16 Z` }),
   );
-  for (const [x, y, letter] of [
-    [424, 180, "A"],
-    [388, 198, "B"],
+  for (const [[x, y], letter] of [
+    [at.a, "A"],
+    [at.b, "B"],
   ] as const) {
     svg.append(
       el("circle", { class: "pad-button", cx: x, cy: y, r: 13 }),
       el("text", { class: "pad-legend", x, y: y + 3.5, "text-anchor": "middle" }, letter),
     );
   }
-  for (const [x, label] of [
-    [334, "SELECT"],
-    [374, "START"],
+  for (const [[x, y], label] of [
+    [at.select, "SELECT"],
+    [at.start, "START"],
   ] as const) {
     svg.append(
-      el("rect", { class: "pad-button", x: x - 12, y: 252, width: 24, height: 7, rx: 3.5, transform: `rotate(-25 ${x} 255.5)` }),
-      el("text", { class: "pad-legend small", x: x + 3, y: 277, "text-anchor": "middle" }, label),
+      el("rect", { class: "pad-button", x: x - 12, y: y - 3.5, width: 24, height: 7, rx: 3.5, transform: `rotate(${at.turn} ${x} ${y})` }),
+      // (Beside them on the Advance, where they are one above the other.)
+      pad === "gba"
+        ? el("text", { class: "pad-legend small", x: x + 17, y: y + 3 }, label)
+        : el("text", { class: "pad-legend small", x: x + (at.turn ? 3 : 0), y: y + (at.turn ? 21 : 17), "text-anchor": "middle" }, label),
     );
   }
+  const [ax, ay] = at.a;
+  const [bx, by] = at.b;
+  const [left, right] = pad === "gb" ? [215, 505] : [160, 560];
   drawLabels(svg, [
-    { keys: ARROWS, cluster: ARROWS, caption: "D-pad", x: 215, y: 160, side: "left", path: [[215, 160], [284, 188]] },
-    { keys: LEFT_HAND, cluster: LEFT_HAND, caption: "D-pad", x: 215, y: 225, side: "left", path: [[215, 225], [250, 225], [284, 192]] },
-    { keys: a, caption: "A", x: 505, y: 165, side: "right", path: [[505, 165], [437, 178]] },
-    { keys: b, caption: "B", x: 505, y: 210, side: "right", path: [[505, 210], [401, 201]] },
-    { keys: select, caption: "Select", x: 215, y: 285, side: "left", path: [[215, 285], [250, 285], [322, 261]] },
-    { keys: start, caption: "Start", x: 505, y: 255, side: "right", path: [[505, 255], [386, 252]] },
+    { keys: ARROWS, cluster: ARROWS, caption: "D-pad", x: left, y: dy - 30, side: "left", path: [[left, dy - 30], [dx - 24, dy - 2]] },
+    { keys: LEFT_HAND, cluster: LEFT_HAND, caption: "D-pad", x: left, y: dy + 35, side: "left", path: [[left, dy + 35], [left + 20, dy + 35], [dx - 24, dy + 2]] },
+    { keys: a, caption: "A", x: right, y: ay - 15, side: "right", path: [[right, ay - 15], [ax + 13, ay - 2]] },
+    { keys: b, caption: "B", x: right, y: by + 24, side: "right", path: [[right, by + 24], [bx + 10, by + 9]] },
+    { keys: select, caption: "Select", x: 215, y: 285, side: "left", path: [[215, 285], [250, 285], [at.select[0] - 12, at.select[1] + 5]] },
+    pad === "gba"
+      ? { keys: start, caption: "Start", x: 215, y: 242, side: "left", path: [[215, 242], [232, 242], [at.start[0] - 12, at.start[1] + 2]] }
+      : { keys: start, caption: "Start", x: right, y: 262, side: "right", path: [[right, 262], [at.start[0] + 12, at.start[1] + 2]] },
+    ...(at.shoulders
+      ? [
+          { keys: l, caption: "L", x: 160, y: 40, side: "left", path: [[160, 40], [256, 54]] },
+          { keys: r, caption: "R", x: 560, y: 40, side: "right", path: [[560, 40], [464, 54]] },
+        ] satisfies Label[]
+      : []),
   ]);
   return svg;
 }
 
-/** The controls' drawing, kept to what plays now; `handheld`: a Game
- * Boy's. */
-export function controlsView(analog: boolean, handheld = false) {
+/** The controls' drawing, kept to what plays now: `pad`, the
+ * console's controller. */
+export function controlsView(analog: boolean, pad: "playstation" | SmallPad = "playstation") {
   const view = document.createElement("div");
   const now = { analog, mouse: false };
   const show = (change: Partial<typeof now>) => {
     Object.assign(now, change);
-    view.replaceChildren(handheld ? handheldDiagram() : controlsDiagram(now));
+    view.replaceChildren(pad === "playstation" ? controlsDiagram(now) : smallPadDiagram(pad));
   };
   show({});
   return { view, show };

@@ -17,7 +17,8 @@ use futures_util::{SinkExt, StreamExt};
 use reqwest::{StatusCode, Url, header};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use texel_library::scan::{Console, Game};
+use texel_library::platform::Platform;
+use texel_library::scan::Game;
 use texel_player::netplay::{Half, In, Member as Seat, Out, Ports, Room as Seats, Stage, Status};
 use texel_player::{Activation, Codes, Line};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -54,6 +55,27 @@ pub(crate) struct RoomGame {
     /// A disc each member has a copy of, not the library's.
     #[serde(default)]
     pub local: Option<Identity>,
+    /// A member's cartridge, on a second console linked to the host's. (Not
+    /// the host's to say: `Room::link_console`.)
+    #[serde(default, skip_serializing)]
+    pub link: Option<Linked>,
+}
+
+/// As `RoomGame::game` and `RoomGame::local`, and who brought it.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub(crate) struct Linked {
+    pub by: u8,
+    pub game: String,
+    #[serde(default)]
+    pub local: Option<Identity>,
+}
+
+/// The same, for the interface.
+#[derive(Clone, Debug, Serialize)]
+pub struct LinkedConsole {
+    pub by: u8,
+    /// None: not known yet.
+    pub title: Option<String>,
 }
 
 /// The codes of a room's game: the host's, everyone's.
@@ -118,7 +140,7 @@ impl CodeSet {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Identity {
-    pub console: Console,
+    pub console: Platform,
     pub title: Option<String>,
     pub serial: Option<String>,
     pub size: u64,
@@ -187,6 +209,8 @@ pub struct RoomStatus {
     pub chat: VecDeque<Said>,
     /// What it plays.
     pub title: Option<String>,
+    /// A cartridge's game: a member's console linked to the host's.
+    pub second: Option<LinkedConsole>,
     /// How the game goes, once this member runs it.
     pub game: Option<Status>,
 }
@@ -287,6 +311,14 @@ impl Inner {
         });
     }
 
+    fn show_link(&mut self) {
+        let there = self.playing.as_ref().and_then(|p| p.link.as_ref());
+        self.status.second = there.map(|l| LinkedConsole {
+            by: l.by,
+            title: l.local.as_ref().and_then(|l| l.title.clone()),
+        });
+    }
+
     /// The running game is the room's as it is now.
     fn in_game(&self) -> bool {
         self.relay.as_ref().is_some_and(|r| r.1 == self.epoch)
@@ -308,6 +340,8 @@ struct After {
     /// About one of them, from a member.
     rtc: Option<(u8, Value)>,
     ice: Option<Value>,
+    /// Another console is linked, or none.
+    link: bool,
     /// The key of what is recorded here.
     recorded: Option<String>,
     end: Option<String>,
@@ -484,6 +518,58 @@ impl Room {
         self.send(&v);
     }
 
+    /// A second console with this member's cartridge, linked to the host's;
+    /// None: none any more.
+    pub fn link_console(&self, game: Option<&RoomGame>) {
+        self.send(&json!({
+            "type": "link",
+            "game": game.map(|g| &g.game),
+            "local": game.and_then(|g| g.local.as_ref()),
+        }));
+    }
+
+    /// Gives the running game the second console the room has now, if any,
+    /// once its cartridge is here.
+    pub fn take_link(self: &Arc<Self>) {
+        let (line, there, me) = {
+            let inner = lock(&self.inner);
+            let line = inner.relay.as_ref().map(|r| r.0.clone());
+            let there = inner.playing.as_ref().and_then(|p| p.link.clone());
+            (line, there, inner.status.me)
+        };
+        // (At once: what its member sends the host comes after this.)
+        if let Some(line) = &line {
+            line.link(None);
+        }
+        let Some(app) = self.app.upgrade() else { return };
+        app.seconds(None);
+        let Some(there) = there else { return };
+        let room = self.clone();
+        self.runtime.spawn_blocking(move || {
+            let still = |inner: &Inner| inner.playing.as_ref().and_then(|p| p.link.as_ref()) == Some(&there);
+            let found = app.room_entry(&there.game, there.local.as_ref()).and_then(|e| {
+                if let Some(l) = lock(&room.inner).status.second.as_mut().filter(|l| l.by == there.by) {
+                    l.title = Some(e.title.clone());
+                }
+                line.as_ref().map(|_| app.second(&e, there.by == me)).transpose()
+            });
+            let mut inner = lock(&room.inner);
+            if !still(&inner) {
+                return;
+            }
+            match (found, line) {
+                (Ok(Some(second)), Some(line)) => {
+                    app.seconds(Some(&second));
+                    line.link(Some(second));
+                }
+                (Ok(_), _) => {}
+                (Err(e), _) => inner.notice(format!("The second console cannot be linked here: {e:#}")),
+            }
+            drop(inner);
+            app.tell(Event::Room);
+        });
+    }
+
     /// Host: who holds the controllers.
     pub fn set_ports(&self, ports: Ports) {
         {
@@ -568,6 +654,7 @@ impl Room {
                 s.ports = [vec![s.host], Vec::new()];
                 inner.epoch = msg["epoch"].as_u64().unwrap_or(0) as u32;
                 inner.playing = game();
+                inner.show_link();
                 if let Some(key) = msg["diagnostics"].as_str() {
                     after.recorded = Some(key.to_owned());
                     inner.notice(
@@ -651,6 +738,14 @@ impl Room {
                     after.offer = inner.offer.is_some();
                 }
             }
+            "link" => {
+                let there = serde_json::from_value(msg["link"].clone()).ok();
+                if let Some(p) = &mut inner.playing {
+                    p.link = there;
+                }
+                inner.show_link();
+                after.link = true;
+            }
             // Setting up a direct connection: not the game's.
             "rtc" => after.rtc = from.map(|f| (f, msg)),
             // A new TURN login, for the next attempts.
@@ -720,6 +815,7 @@ impl Room {
                         inner.epoch = msg["epoch"].as_u64().unwrap_or(0) as u32;
                         inner.playing = game();
                         inner.status.title = None;
+                        inner.show_link();
                         after.game = Some(inner.playing.is_some());
                     }
                     "view" if from == Some(inner.status.host) => {
@@ -900,6 +996,9 @@ impl Room {
                         if let Some((port, path)) = offer {
                             self.runtime.spawn(self.clone().keep_datagrams(port, path));
                         }
+                    }
+                    if after.link {
+                        self.take_link();
                     }
                     if let (Some(on), Some(app)) = (after.game, self.app.upgrade()) {
                         app.room_game(self, on).await;
@@ -1191,6 +1290,20 @@ mod tests {
     }
 
     #[test]
+    fn a_members_cartridge_is_read_but_never_told_with_the_game() {
+        let theirs = json!({"type": "game", "game": "rom-0a1b2c3d-8000", "bios": "", "codes": null, "epoch": 1,
+            "local": {"console": "gb", "title": "Red", "serial": null, "size": 32768, "hash": "rom-0a1b2c3d-8000",
+                "biosName": null},
+            "link": {"by": 2, "game": "g2", "local": null}});
+        let game: RoomGame = serde_json::from_value(theirs.clone()).unwrap();
+        let link = game.link.clone().unwrap();
+        assert_eq!((link.by, link.game.as_str(), link.local), (2, "g2", None));
+        let ours = serde_json::to_value(&game).unwrap();
+        assert!(ours.get("link").is_none());
+        assert_eq!(ours["local"], theirs["local"]);
+    }
+
+    #[test]
     fn discs_are_known_by_their_files_ends() {
         use sha2::Digest;
         let dir = tempfile::tempdir().unwrap();
@@ -1199,7 +1312,7 @@ mod tests {
         std::fs::write(dir.path().join("a.iso"), &data).unwrap();
         let game = Game {
             id: "x".into(),
-            console: Console::Ps2.into(),
+            console: Platform::Ps2,
             rel: "a.iso".into(),
             files: vec![texel_library::scan::GameFile {
                 name: "a.iso".into(),

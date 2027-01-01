@@ -10,6 +10,8 @@ struct Toy {
     cards: [Vec<u8>; 2],
     sung: Vec<i16>,
     ran: u32,
+    /// States do not load yet.
+    lacks: bool,
 }
 
 impl Toy {
@@ -45,7 +47,13 @@ impl Machine for Toy {
     fn save(&mut self) -> Result<Vec<u8>, String> {
         Ok(self.memory.to_le_bytes().to_vec())
     }
+    fn may_lack(&self) -> bool {
+        self.lacks
+    }
     fn load(&mut self, state: &[u8]) -> Result<(), String> {
+        if self.lacks {
+            return Err("no cartridge".into());
+        }
         self.memory = u64::from_le_bytes(state.try_into().map_err(|_| "a bad state")?);
         Ok(())
     }
@@ -261,6 +269,78 @@ fn a_room_plays_in_step() {
 #[test]
 fn a_room_plays_with_rollback() {
     a_room_plays(true);
+}
+
+/// A guest brings a cartridge: the host links it, and everyone has it.
+fn a_member_brings_a_cartridge(rollback: bool) {
+    let mut net = Net::new();
+    net.enter(
+        room(0, 3, rollback),
+        Toy {
+            memory: 42,
+            ..Toy::default()
+        },
+    );
+    net.enter(room(1, 3, rollback), Toy::default());
+    net.enter(room(2, 3, rollback), Toy::default());
+    net.rounds(300);
+    net.players[1].session.bring(vec![9; 32]);
+    net.rounds(20);
+    assert!(net.players[2].session.brought().is_none(), "for the host alone");
+    let host = &mut net.players[0];
+    let save = host.session.brought().expect("it came");
+    assert_eq!(save, [9; 32]);
+    host.session.change(&mut host.toy, |t| t.eat(99));
+    // Only the host changes it.
+    let guest = &mut net.players[2];
+    guest.session.change(&mut guest.toy, |t| t.eat(1));
+    net.rounds(50);
+    for p in &net.players[1..] {
+        assert!(p.session.note.as_ref().is_some_and(|n| n.0.contains("state again")));
+    }
+    for p in &mut net.players {
+        p.session.note = None;
+    }
+    net.rounds(400);
+    net.agree();
+}
+
+#[test]
+fn a_cartridge_is_brought_in_step() {
+    a_member_brings_a_cartridge(false);
+}
+
+#[test]
+fn a_cartridge_is_brought_with_rollback() {
+    a_member_brings_a_cartridge(true);
+}
+
+/// A state that needs a cartridge still on its way: asked for again once it
+/// is here.
+#[test]
+fn a_state_waits_for_its_cartridge() {
+    let mut net = Net::new();
+    net.enter(
+        room(0, 2, true),
+        Toy {
+            memory: 42,
+            ..Toy::default()
+        },
+    );
+    let lacks = Toy {
+        lacks: true,
+        ..Toy::default()
+    };
+    net.enter(room(1, 2, true), lacks);
+    net.rounds(100);
+    let guest = &mut net.players[1];
+    assert!(guest.session.waiting() && guest.session.lacking);
+    guest.toy.lacks = false;
+    // (The host sends a member its state every few seconds at most.)
+    net.players[0].session.sent_at.clear();
+    net.players[1].session.no_longer_lacks();
+    net.rounds(400);
+    net.agree();
 }
 
 fn drifting(rollback: bool) {

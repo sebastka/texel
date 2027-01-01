@@ -23,6 +23,8 @@ pub struct UserRow {
     /// Their memory cards, per console.
     pub cards_ps1: u64,
     pub cards_ps2: u64,
+    /// Cartridges with a save of theirs.
+    pub cartridge_saves: u64,
 }
 
 #[derive(Serialize)]
@@ -502,7 +504,8 @@ impl Db {
              CAST(UNIX_TIMESTAMP(created_at) AS UNSIGNED) AS created_at, \
              CAST(UNIX_TIMESTAMP(last_seen_at) AS UNSIGNED) AS last_seen_at, \
              (SELECT COUNT(*) FROM cards c WHERE c.user_id = users.id AND c.console = 'ps1') AS cards_ps1, \
-             (SELECT COUNT(*) FROM cards c WHERE c.user_id = users.id AND c.console = 'ps2') AS cards_ps2 \
+             (SELECT COUNT(*) FROM cards c WHERE c.user_id = users.id AND c.console = 'ps2') AS cards_ps2, \
+             (SELECT COUNT(*) FROM cartridge_saves s WHERE s.user_id = users.id) AS cartridge_saves \
              FROM users ORDER BY name",
         )
         .fetch_all(&self.pool)
@@ -521,6 +524,7 @@ impl Db {
                     last_seen_at: r.try_get("last_seen_at")?,
                     cards_ps1: r.try_get::<i64, _>("cards_ps1")?.unsigned_abs(),
                     cards_ps2: r.try_get::<i64, _>("cards_ps2")?.unsigned_abs(),
+                    cartridge_saves: r.try_get::<i64, _>("cartridge_saves")?.unsigned_abs(),
                 })
             })
             .collect()

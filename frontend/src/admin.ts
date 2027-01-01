@@ -58,11 +58,17 @@ function describe(e: ActivityEntry): string {
   return e.owner ? `${text} (${e.owner}'s)` : text;
 }
 
-/** A user's cards, as a link to them. */
-function cardsCell(u: UserRow): Node {
-  const parts = [u.cardsPs1 ? `${u.cardsPs1} PS1` : null, u.cardsPs2 ? `${u.cardsPs2} PS2` : null].filter(Boolean);
+/** A user's saves, as links to them. */
+function savesCell(u: UserRow): Node {
+  const link = (console: string, text: string) =>
+    h("a", { href: `#/saves/${console}/${u.id}`, title: `${u.name}'s saves: see and manage them` }, text);
+  const parts = [
+    u.cardsPs1 ? link("ps1", `${u.cardsPs1} PS1`) : null,
+    u.cardsPs2 ? link("ps2", `${u.cardsPs2} PS2`) : null,
+    u.cartridgeSaves ? link("gb", `${u.cartridgeSaves} cartridge${u.cartridgeSaves === 1 ? "" : "s"}`) : null,
+  ].filter((x) => x !== null);
   if (!parts.length) return h("span.muted", {}, "—");
-  return h("a", { href: `#/cards/${u.cardsPs1 ? "ps1" : "ps2"}/${u.id}`, title: `${u.name}'s memory cards: see and manage them` }, parts.join(" · "));
+  return h("span", {}, ...parts.flatMap((p, i) => (i ? [" · ", p] : [p])));
 }
 
 /** A token just created: shown once, with its link and copy buttons. */
@@ -219,7 +225,7 @@ export async function renderAdmin(shell: Shell, tab: AdminTab) {
       h("td", { "data-label": "Signs in with" }, u.kind === "oidc" ? "Sign-in provider" : (u.email ?? "—")),
       h("td", { "data-label": "Since" }, when(u.createdAt)),
       h("td", { "data-label": "Last seen" }, when(u.lastSeenAt)),
-      h("td", { "data-label": "Memory cards" }, cardsCell(u)),
+      h("td", { "data-label": "Saves" }, savesCell(u)),
       h(
         "td",
         {},
@@ -293,9 +299,9 @@ export async function renderAdmin(shell: Shell, tab: AdminTab) {
         "p.muted",
         {},
         "Administrators are the sign-in provider's users the configuration names; everyone else is a guest. " +
-          "Deleting a user deletes their memory cards and save states.",
+          "Deleting a user deletes their saves and save states.",
       ),
-      table(["Name", "Signs in with", "Since", "Last seen", "Memory cards", ""], usersBody),
+      table(["Name", "Signs in with", "Since", "Last seen", "Saves", ""], usersBody),
     ],
     settings: [
       h(

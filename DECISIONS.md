@@ -2830,3 +2830,70 @@ The title screen ran at 42 to 45 frames per second in Firefox, on a fast desktop
 - **No licensed release crashes or stays blank**, but for the 18 files whose chips are not there yet (HuC3, Game Boy Camera, MBC7, MBC6, TAMA5), which say so. What stops or shows nothing is unlicensed, with chips of its own, or a prototype (Mythri, Tyrannosaurus Tex, a beta of Primal Rage). The survey tells crashes, blank pictures and silence, not a wrong colour or a wrong note.
 - **A channel that is on gives a level even when silent**, so that changing the volume is heard: Chessmaster speaks that way, and was silent. The level comes and goes over some 16 ms, so that turning a channel on or off does not click. It is kept at the end of save states; older ones, without it, still load.
 - **The picture unit advances many dots at once when nothing else can notice** (`Ppu::pass`): at the quiet end of a line, between frames, during the sprite search, and while drawing away from the line's end. A frame takes 18 to 27% less time for old games and 7 to 13% less for Color ones, in Chromium and Firefox; the heaviest games need 1.4 ms of the 16.7 there are. Checked on every file, 15 seconds each: the console ends in the same state to the byte. No compiler for the processor, then: the picture is most of the work, and there is time to spare.
+
+## D309: cartridge games from the player's computer (2027-01-01)
+
+- **Who plays what**, as on the PlayStations: signed-in users have the server's library, and may add games of their own; visitors, when they are allowed, play their own only. Visitors now see the brands and consoles Texel plays, not those it only lists.
+- **"Add games from this computer…"** takes ROMs or zips of them, several at once. Nothing is sent to the server but the ROM's checksum, for its name, description and pictures (`/api/catalog/{console}/rom-…`).
+- **The ROM itself is kept in the browser** (IndexedDB), unlike a disc image, which is read from the player's file as the game runs: a cartridge is a few megabytes at most, and plays again without being chosen again. "Forget" removes it with what was saved here.
+- **Saves and save states**: on the account for a user, in the browser for a visitor. A user's are under the same key as the library's (`rom-<CRC-32>-<size>`): the same game added from a computer goes on from the same save.
+- **Written for any cartridge**: a console of this kind has a list of file name endings (`local-rom.ts`) and a worker, and nothing else here.
+- **Along the way**: libretro's "Nintendo ???" as a developer is read as "Nintendo", and a name made of question marks as none.
+
+## D310: the Game Boys' rare cartridges, Super Game Boy, printer, codes (2027-01-01)
+
+- **The last chips of released games**: HuC3 (with its clock), MBC6, MBC7 (the cartridge that feels how it is held), the Game Boy Camera, TAMA5 (its calendar), MMM01 (collections of games with a menu) and the infrared of HuC1 and of the Game Boy Color. All 18 files refused until now play. Their saves are laid out as other emulators' where there is a custom (the clock behind the memory).
+- **The Super Game Boy is a third console** (`Model::Sgb`) rather than an effect on the picture: games look for it with its two controllers and send it packets through the joypad's port, which `sgb.rs` reads (palettes, colours by square, the frame, masks, up to four controllers). The picture becomes 256 by 224 once a game has sent its frame. What a game sends to the Super Nintendo itself (sounds, programs) is ignored. Of 687 licensed games with something for it, 683 play and 634 show their frame within a minute.
+- **A packet given up in the middle is forgotten**: Pokémon Gold sends one of these first, and would be taken for the start of the next.
+- **Save states stay loadable**: what is new comes behind the format there was, in a part older states do not have.
+- **Cheat codes are typed by the player** (Game Genie, GameShark) and kept with the game in the browser, off when it starts, as the PlayStation's. Game Genie's change the ROM the console reads, not the one that is kept.
+- **The printer's paper comes out on the page**, to be downloaded as a picture. **The camera** is the computer's own, asked for by a button; without it, a light in a dark room.
+
+## D311: one layer for the cartridge consoles, and the link cable (2027-01-01)
+
+- **`crates/cartridge` is what surrounds any cartridge console**: saves and when to send them, the clock, going back, the states a room goes back to, and a second console. Each console is a small adapter (`Core`). The browser's module (`crates/web-cartridge`, in place of `web-gb`) and the desktop app use the same. One module for all of them: 230 KB with the Game Boys alone, which is not worth splitting.
+- **Linked consoles run in one process** (`texel_gb::link`), in step to the instruction, and pass whole bytes at once: no game notices, and nothing waits for the network between two bits. Sending the cable's bytes between computers instead would make each byte take a round trip, which games do not survive.
+- **In a room, every member runs both consoles**, as they run one PlayStation, with the same inputs, rollback included. Each sees and hears the console they hold; who holds none sees both, side by side.
+- **A player brings a cartridge of their own**, and what they saved in it: the room's server tells everyone which game it is, they fetch it (or need the file, for a game that is not in the library), and its owner sends the host the save. The host plugs the console in between two frames and sends everyone the result. The save goes back to its owner only. So two people trade Pokémon from their own saves.
+- **On one computer**, the same link gives two consoles side by side, for two players, or to trade with yourself. The same cartridge twice saves the first one only.
+- **Save states and rewinding are off while two consoles are linked**, and codes are off in rooms: each would need every member's agreement.
+- **A game in a room runs by its own time**: a cartridge's clock counts frames there, or the members' consoles would drift apart.
+- **Checked** in Chromium: two-player Tetris between a user and a visitor; Pokémon Red and Blue linked between two visitors with their own files.
+
+## D312: one page for saves, and consoles on one line (2027-01-01)
+
+- **"Memory cards" is now "Saves"**: a tab for each console that plays, memory cards for the PlayStations, and for cartridge consoles one save for each game, with its cover, title, size and date; to download, replace with a file, or delete. Administrators see another user's, as their cards. Old links (`#/cards/…`) lead there.
+- **A save is kept under its ROM's checksum and size**, so its title comes from the library, else from No-Intro's lists; one that neither knows is listed all the same.
+- **Console tabs shrink with the window** to stay on one line, by what they hold (`--ems`, and container units), down to about 11 pixels; then they wrap.
+
+## D313: the Game Boy Advance (2027-01-01)
+
+- **`crates/gba`**: the whole console, interpreted, with the sensors and clocks that cartridges hold. All 3,559 files were played for 40 seconds each, and each went on from a save state in a second console half-way: nothing crashed, the states all matched, 3,395 files play plainly, and the others mostly wait for a cable or a second player, need hardware of their own, or are prototypes.
+- **Texel's own start-up program in place of the BIOS** (`src/bios/bios.s`, 6 KB, built by `build.sh`): games call the BIOS all the time, for divisions, copies, waits and sound. It is a program for the console's processor rather than Rust functions, so that its calls take about the console's time, and interrupts and copies can land in the middle of one. It was written without reading Nintendo's: a copy of the real one was only run, to compare what calls return and how long they take. So no BIOS image is needed.
+- **Two linked consoles do not skip their waiting loops**, or they would no longer be exactly in step. They cost more, which a desktop computer has to spare.
+- **Codes are CodeBreaker's**, not encrypted. GameShark's and Action Replay's are refused with a message: their two versions are encrypted differently, and cannot be told apart.
+- **L2 alone goes back in time on a gamepad**, as L1 is the console's own L button.
+- **Sunlight is a slider** in the Accessories panel, and the stick turns the cartridges that feel turning.
+- **Tests**: public test ROMs with licences are in the repository, updated by Renovate. 92 of 200 pass fully; most of the others look at single cycles when the processor, a copy and an interrupt want the bus at once. `failing.txt` holds what each gives, so that any change shows.
+- **Speed**: 0.55 to 0.8 ms a frame on a desktop computer, natively, 1.4 ms at worst; 1 to 4 ms of 16.7 in the browsers.
+
+## D314: the NES and Famicom (2027-01-01)
+
+- **`crates/nes`**: every board that licensed releases use, and the commonest others; a ROM's header says which (files without one are not read). 2,546 licensed files were played for 36 seconds each: none is refused, and the nine or so that do not play need a keyboard or a machine of their own, or were altered for another emulator. Of the 3,948 others (prototypes, homebrew, pirated boards), 520 are refused by the number of their board.
+- **The console's region** (60 pictures a second, or Europe's 50) is the header's where it has one, else the file name's. A save state of another region changes the console's, so that members of a room with other file names follow the host.
+- **The picture chip listens from the first instant**, as on a Famicom: ignoring writes for a frame, as the American console does, left about 15 Japanese games blank.
+- **Eight lines are cropped at the top and at the bottom**, which televisions hid and games left untidy; pixels are 8/7 as wide as high.
+- **Cartridges that write to their own flash memory** save all of it in the `.sav`, but only the changed sectors in a state.
+- **The light gun is the mouse**, plugged in from the Accessories panel. Two controllers, in rooms too. Game Genie codes.
+- **Tests**: Holy Mapperel's ROMs are in the repository (zlib licence, updated by Renovate); the larger collections have no licence, and are read from `TEXEL_NES_TESTS` when it is set (171 of 175 pass).
+- **Speed**: 0.5 ms a frame on a desktop computer, natively; 0.6 to 1.5 ms of 16.7 in the browsers.
+
+## D315: cartridges in the desktop app (2027-01-01)
+
+- **The desktop app plays cartridges through the same `texel_cartridge::Machine` as the website.** Consoles come from `Kind::from_name`, so a new one needs no code there unless it has colours to choose.
+- **The pictures are shown by the PlayStation's renderer**, as a 24-bit picture in its video memory: no second renderer to keep.
+- **A save is filed by the ROM's checksum and size**, as on the server, with a copy of what the server last had: that tells a save deleted there from one never sent. One not sent yet wins over the server's; one made before signing in gives way to it; the one set aside is always kept as a file.
+- **The server's ROMs are fetched whole and kept**: they are small, and play offline afterwards.
+- **Accessories and rooms**: `Machine::senses()` decides what the pause menu offers: the sun, the light gun aimed with the mouse, a second console on the link cable; tilting and turning follow the left stick. Rooms use the website's messages (D311), so the app and browsers play together. States, rewind and codes are off in rooms, as there. The printer and the camera stay on the website.
+- **Fast forward stops at 8 times** for cartridges: an NES ran at 45 times.
+- **A script's callback never leaves the script's thread**: requests carry a number instead. One was copied on another thread, which crashed the app once in a long while (older than this work).

@@ -6,14 +6,15 @@
 //! Start, A and B are pressed now and then, to get past the title. Half-way, the
 //! game is also continued from a save state in another console, which must do
 //! the same. The checksum is the whole console's at the end, to compare two
-//! builds. With `SURVEY_COLOR=1`, all games run in a Game Boy Color.
+//! builds. With `SURVEY_COLOR=1`, all games run in a Game Boy Color; with
+//! `SURVEY_SUPER=1`, in a Super Game Boy.
 
 use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
-use texel_gb::{HEIGHT, Header, Model, System, WIDTH, button};
+use texel_gb::{Header, Model, System, button};
 
 fn buttons(frame: u32) -> u8 {
     match frame % 240 {
@@ -46,8 +47,14 @@ fn state_holds(s: &System, rom: &[u8], frame: u32) -> Result<bool, String> {
 fn run(path: &Path, seconds: u32, out: &Path) -> Result<String, String> {
     let rom = std::fs::read(path).map_err(|e| e.to_string())?;
     let header = Header::read(&rom).map_err(|e| e.to_string())?;
-    let color = std::env::var_os("SURVEY_COLOR").is_some();
-    let model = if color { Model::Cgb } else { System::model_for(&header) };
+    let asked = |name: &str| std::env::var_os(name).is_some();
+    let model = if asked("SURVEY_COLOR") {
+        Model::Cgb
+    } else if asked("SURVEY_SUPER") {
+        Model::Sgb
+    } else {
+        System::model_for(&header)
+    };
     let mut s = System::new(&rom, model, None).map_err(|e| e.to_string())?;
     let mut start = Instant::now();
     let mut holds = true;
@@ -77,7 +84,8 @@ fn run(path: &Path, seconds: u32, out: &Path) -> Result<String, String> {
     let frame = s.frame();
     let name = path.file_stem().unwrap_or_default().to_string_lossy();
     let file = std::fs::File::create(out.join(format!("{name}.png"))).map_err(|e| e.to_string())?;
-    let mut e = png::Encoder::new(file, WIDTH as u32, HEIGHT as u32);
+    let (width, height) = s.size();
+    let mut e = png::Encoder::new(file, width as u32, height as u32);
     e.set_color(png::ColorType::Rgba);
     e.write_header()
         .and_then(|mut w| w.write_image_data(&frame))

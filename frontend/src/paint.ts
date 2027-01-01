@@ -29,12 +29,12 @@ export interface Painter {
 }
 
 /** A painter for `canvas`: WebGL 2 where the browser has it, else 2D.
- * `whole`: a sharp picture is enlarged by a whole number, so that its pixels
- * are all the same size, in the middle of the canvas; it fills it
- * otherwise. */
-export function painter(canvas: OffscreenCanvas, whole = false): Painter {
+ * `pixel`: the picture's pixels keep that shape (see `placed`), in the middle of the canvas and, when
+ * sharp, enlarged by a whole number, so that they are all the same size; any
+ * other fills it. */
+export function painter(canvas: OffscreenCanvas, pixel = 0): Painter {
   const gl = canvas.getContext("webgl2", { alpha: false, antialias: false, depth: false, stencil: false });
-  return gl ? new GlPainter(canvas, gl, whole) : new Painter2d(canvas, whole);
+  return gl ? new GlPainter(canvas, gl, pixel) : new Painter2d(canvas, pixel);
 }
 
 function fitCanvas(canvas: OffscreenCanvas, viewport: Viewport) {
@@ -44,11 +44,16 @@ function fitCanvas(canvas: OffscreenCanvas, viewport: Viewport) {
   }
 }
 
-/** Where a picture `w` by `h` goes on the canvas: x, y, width and height. */
-function placed(canvas: OffscreenCanvas, w: number, h: number, whole: boolean): [number, number, number, number] {
-  const times = Math.floor(Math.min(canvas.width / w, canvas.height / h));
-  if (!whole || times < 1) return [0, 0, canvas.width, canvas.height];
-  return [Math.floor((canvas.width - times * w) / 2), Math.floor((canvas.height - times * h) / 2), times * w, times * h];
+/** Where a picture `w` by `h` goes on the canvas: x, y, width and height.
+ * `pixel`: a pixel's width, its height being 1, kept so; a whole number of
+ * times larger while it is sharp (in height, when pixels are not square). 0:
+ * the picture fills the canvas. */
+export function placed(canvas: OffscreenCanvas, w: number, h: number, pixel: number, smooth: boolean): [number, number, number, number] {
+  if (!pixel) return [0, 0, canvas.width, canvas.height];
+  const fits = Math.min(canvas.width / (w * pixel), canvas.height / h);
+  const times = smooth || fits < 1 ? fits : Math.floor(fits);
+  const [width, height] = [Math.round(times * w * pixel), Math.round(times * h)];
+  return [Math.floor((canvas.width - width) / 2), Math.floor((canvas.height - height) / 2), width, height];
 }
 
 /** The hidden half's rectangle in a canvas `cw` by `ch`, from its top left,
@@ -85,7 +90,7 @@ class Painter2d implements Painter {
 
   constructor(
     readonly canvas: OffscreenCanvas,
-    private readonly whole: boolean,
+    private readonly pixel: number,
   ) {
     const ctx = canvas.getContext("2d", { alpha: false });
     const stagingCtx = this.staging.getContext("2d", { alpha: false });
@@ -108,7 +113,7 @@ class Painter2d implements Painter {
     ctx.imageSmoothingQuality = "high";
     // The picture fills the screen, whatever the resolution (but for the
     // margins of a whole number of times).
-    const at = placed(canvas, w, h, this.whole && !smooth);
+    const at = placed(canvas, w, h, this.pixel, smooth);
     if (at[0] || at[1]) ctx.clearRect(0, 0, canvas.width, canvas.height);
     ctx.drawImage(staging, ...at);
     if (hidden) {
@@ -201,7 +206,7 @@ class GlPainter implements Painter {
   constructor(
     readonly canvas: OffscreenCanvas,
     private readonly gl: WebGL2RenderingContext,
-    private readonly whole: boolean,
+    private readonly pixel: number,
   ) {
     this.unpack = compile(gl, UNPACK);
     this.show = compile(gl, SHOW);
@@ -288,7 +293,7 @@ class GlPainter implements Painter {
     if (smooth && shrunk) gl.generateMipmap(gl.TEXTURE_2D);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, smooth ? (shrunk ? gl.LINEAR_MIPMAP_LINEAR : gl.LINEAR) : gl.NEAREST);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, smooth ? gl.LINEAR : gl.NEAREST);
-    const at = placed(canvas, this.size[0], this.size[1], this.whole && !smooth);
+    const at = placed(canvas, this.size[0], this.size[1], this.pixel, smooth);
     if (at[0] || at[1]) gl.clear(gl.COLOR_BUFFER_BIT);
     gl.viewport(...at);
     gl.useProgram(this.show);

@@ -180,7 +180,12 @@ void GameModel::set(const QVariantList &games)
     m_list.set(games);
     // The console there are games of.
     if (first && total() > 0 && countOf(m_console) == 0) {
-        setConsole(m_console == "ps1"_L1 ? u"ps2"_s : u"ps1"_s);
+        const auto one = std::ranges::find_if(m_consoles, [this](const QString &c) {
+            return countOf(c) > 0;
+        });
+        if (one != m_consoles.cend()) {
+            setConsole(*one);
+        }
     }
     Q_EMIT totalChanged();
     Q_EMIT gamesChanged();

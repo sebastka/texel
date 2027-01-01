@@ -32,7 +32,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .next()
         .ok_or("not a disc image")?;
     let game = Game {
-        console,
+        console: console.into(),
+        cartridge: None,
         bios: std::fs::read(bios)?,
         disc: Some(texel_player::disc::from_library(&found, None)?),
         cards: [Some(Vec::new()), None],

@@ -5,7 +5,9 @@ import type { Theme } from "./theme";
 /** A console with discs, memory cards and a BIOS. */
 export type DiscConsole = "ps1" | "ps2";
 /** A console Texel emulates. */
-export type Console = DiscConsole | "gb" | "gbc";
+export type Console = DiscConsole | CartridgeConsole;
+/** One whose games are cartridges. */
+export type CartridgeConsole = "gb" | "gbc" | "gba" | "nes";
 /** The console a game or a BIOS belongs to: emulated, or listed only. */
 export type Platform = Console | "psp" | "gamecube" | "saturn" | "dreamcast" | Cartridges;
 /** A console of cartridges: they are listed by title, apart from the discs. */
@@ -233,6 +235,23 @@ export interface UserRow {
   /** Their memory cards, per console. */
   cardsPs1: number;
   cardsPs2: number;
+  /** Cartridges with a save of theirs. */
+  cartridgeSaves: number;
+}
+
+/** A cartridge's save, as the Saves page lists it. */
+export interface CartridgeSave {
+  /** `rom-<crc>-<size>`: a game's id for the save's routes. */
+  key: string;
+  /** Null: a cartridge nobody lists. */
+  console: Platform | null;
+  title: string | null;
+  tags: string[];
+  /** The library's game, if it is there. */
+  game: string | null;
+  size: number;
+  /** Unix seconds. */
+  savedAt: number;
 }
 
 /** What a user did (the server's activity.rs), for administrators. */
@@ -424,17 +443,19 @@ export const api = {
   authConfig: () => json<AuthConfig>("/api/auth/config"),
   /** The open-source BIOSes (for visitors too, when they are allowed). */
   openBios: () => json<Bios[]>("/api/bios/open"),
-  catalog: (console: DiscConsole, serial: string) =>
+  /** What a serial, or a cartridge's checksum (`rom-…`, see local-rom.ts), is
+   * known as. */
+  catalog: (console: Console, serial: string) =>
     json<CatalogEntry>(`/api/catalog/${console}/${encodeURIComponent(serial)}`),
-  /** A serial's picture (its cover: "boxart"), for discs from computers. */
   /** A serial's Redump name, tags and details (a disc from the computer). */
-  catalogDetails: (console: DiscConsole, serial: string) =>
+  catalogDetails: (console: Console, serial: string) =>
     json<CatalogEntry & { details: Details | null }>(`/api/catalog/${console}/${encodeURIComponent(serial)}/details`),
   /** The BIOS and memory cards a game, or a disc from the computer
    * (`serial-<serial>`, `disc-<hash>`), was last played with. */
   lastUsed: (id: string) =>
-    json<{ lastBios: string | null; lastCards: [number | null, number | null] }>(`/api/games/${encodeURIComponent(id)}/last`),
-  catalogImage: (console: DiscConsole, serial: string, kind: "boxart" | "title" | "snap" = "boxart") =>
+    json<{ lastBios: string | null; lastCards: [number | null, number | null]; savedAt: number | null }>(`/api/games/${encodeURIComponent(id)}/last`),
+  /** A serial's picture (its cover: "boxart"), for games from computers. */
+  catalogImage: (console: Console, serial: string, kind: "boxart" | "title" | "snap" = "boxart") =>
     `/api/catalog/${console}/${encodeURIComponent(serial)}/images/${kind}`,
   /** A PlayStation serial's LibCrypt data (Redump's), when the serial
    * tells it; null otherwise. */
@@ -471,11 +492,13 @@ export const api = {
   createCard: (console: DiscConsole, name: string, user?: number) => send<Card>("POST", `/api/cards${owner(user)}`, { console, name }),
   renameCard: (id: number, name: string, user?: number) => send("PATCH", `/api/cards/${id}${owner(user)}`, { name }),
   deleteCard: (id: number, user?: number) => send("DELETE", `/api/cards/${id}${owner(user)}`),
+  /** What the user's games saved in their cartridges, the latest first. */
+  cartridgeSaves: (user?: number) => json<CartridgeSave[]>(`/api/cartridge-saves${owner(user)}`),
   /** What a game saved in its cartridge. */
-  cartridgeSaveUrl: (game: string) => `/api/games/${encodeURIComponent(game)}/save`,
-  uploadCartridgeSave: (game: string, data: ArrayBuffer) =>
-    fetch(`/api/games/${encodeURIComponent(game)}/save?upload=true`, { method: "PUT", body: data }).then(check),
-  deleteCartridgeSave: (game: string) => send("DELETE", `/api/games/${encodeURIComponent(game)}/save`),
+  cartridgeSaveUrl: (game: string, user?: number) => `/api/games/${encodeURIComponent(game)}/save${owner(user)}`,
+  uploadCartridgeSave: (game: string, data: ArrayBuffer, user?: number) =>
+    fetch(`/api/games/${encodeURIComponent(game)}/save${owner(user, { upload: "true" })}`, { method: "PUT", body: data }).then(check),
+  deleteCartridgeSave: (game: string, user?: number) => send("DELETE", `/api/games/${encodeURIComponent(game)}/save${owner(user)}`),
   deleteSave: (card: number, save: string, user?: number) =>
     send("DELETE", `/api/cards/${card}/saves/${encodeURIComponent(save)}${owner(user)}`),
   /** Copies (or moves) a save to another card of the same console. */

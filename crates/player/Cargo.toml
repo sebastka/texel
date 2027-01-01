@@ -1,6 +1,6 @@
 [package]
 name = "texel-player"
-description = "Plays PlayStation and PlayStation 2 games natively: the emulators, compiled code, pictures on the graphics card, sound and controllers; no interface of its own"
+description = "Plays games natively: the emulators, compiled code, pictures on the graphics card, sound and controllers; no interface of its own"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,6 +8,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+texel-cartridge.workspace = true
 texel-disc.workspace = true
 texel-library.workspace = true
 texel-native-jit.workspace = true

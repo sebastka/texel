@@ -3,7 +3,7 @@
 // handles, to open them again), BIOS files of their own, memory cards and
 // save states. Nothing of it goes to the server.
 
-import type { DiscConsole } from "./api";
+import type { CartridgeConsole, DiscConsole } from "./api";
 import type { LocalArchive } from "./protocol";
 
 /** A disc chosen on this computer: its identity (see local-disc.ts). */
@@ -78,6 +78,31 @@ export interface LocalState {
   savedAt: number;
 }
 
+/** A cartridge game chosen on this computer (its bytes are in `romData`). */
+export interface LocalRom {
+  /** Its checksum and size: `rom-<crc>-<size>` (see local-rom.ts). */
+  hash: string;
+  console: CartridgeConsole;
+  /** No-Intro's title, else the file's name. */
+  title: string;
+  /** No-Intro knows it. */
+  known: boolean;
+  /** The file it came in. */
+  file: string;
+  size: number;
+  /** What the game saved in its cartridge (a visitor's: a user's is on the
+   * server). */
+  save: Uint8Array | null;
+  savedAt: number | null;
+  addedAt: number;
+  playedAt: number | null;
+}
+
+export interface LocalRomData {
+  hash: string;
+  bytes: Uint8Array;
+}
+
 /** A zipped disc's seek indexes (by track), built once (seconds per GB):
  * apart from the disc's record, being larger. */
 export interface LocalIndexes {
@@ -85,22 +110,37 @@ export interface LocalIndexes {
   indexes: [number, Uint8Array][];
 }
 
-type Stores = { discs: LocalDisc; bioses: LocalBios; cards: LocalCard; states: LocalState; indexes: LocalIndexes };
+type Stores = {
+  discs: LocalDisc;
+  bioses: LocalBios;
+  cards: LocalCard;
+  states: LocalState;
+  indexes: LocalIndexes;
+  roms: LocalRom;
+  romData: LocalRomData;
+};
 type Store = keyof Stores;
-const KEYS: Record<Store, string> = { discs: "hash", bioses: "hash", cards: "id", states: "key", indexes: "hash" };
+const KEYS: Record<Store, string> = { discs: "hash", bioses: "hash", cards: "id", states: "key", indexes: "hash", roms: "hash", romData: "hash" };
 
 let opened: Promise<IDBDatabase> | null = null;
 
 function db(): Promise<IDBDatabase> {
   opened ??= new Promise((resolve, reject) => {
-    // 2: the zipped discs' seek indexes.
-    const req = indexedDB.open("texel", 2);
+    // 2: the zipped discs' seek indexes. 3: cartridges.
+    const req = indexedDB.open("texel", 3);
     req.onupgradeneeded = () => {
       for (const [name, keyPath] of Object.entries(KEYS)) {
         if (!req.result.objectStoreNames.contains(name)) req.result.createObjectStore(name, { keyPath });
       }
     };
-    req.onsuccess = () => resolve(req.result);
+    req.onsuccess = () => {
+      // Another tab has a newer version of the site: let it in.
+      req.result.onversionchange = () => {
+        req.result.close();
+        opened = null;
+      };
+      resolve(req.result);
+    };
     req.onerror = () => reject(req.error ?? new Error("IndexedDB unavailable"));
   });
   // Unavailable (private mode in some browsers): asked again next time.

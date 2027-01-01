@@ -6,20 +6,19 @@ import init, { Emulator } from "./wasm/texel_web.js";
 // Types only: the PS2's module is imported when a PS2 session starts.
 import type { Ps2Emulator } from "./wasm/texel_web_ps2.js";
 import { Downsampler, RING_FRAMES, Ring } from "./audio";
-import { Button } from "./buttons";
 import { TRAITS } from "./consoles";
-import type { Machine } from "./machine";
+import type { Machine, RoomMachine } from "./machine";
 import type { FromDrawer, ToDrawer } from "./draw-worker";
 import { GS_DATA_BYTES, OPS_BYTES, Pipe, RECORDS_BYTES, Vu1Link } from "./vu1-pipe";
 import { GsClient } from "./gs-client";
 import type { ToGs } from "./gs-worker";
 import type { ToVu1 } from "./vu1-worker";
 import { optimisesLate, Warmer } from "./warmer";
-import { type Painter, painter as makePainter } from "./paint";
+import { type Painter, painter as makePainter, placed } from "./paint";
 import { SOUND_RATE, Session } from "./netplay";
 import { cardUrl } from "./api";
 import { ServerDisc, START } from "./disc-reader";
-import { type Axes, type CodeSet, type DiscFile, type FromWorker, HIDDEN_CODES, type RoomSnapshot, type Slots, type StartMessage, type ToWorker } from "./protocol";
+import { type Axes, type CodeSet, type DiscFile, type FromWorker, HIDDEN_CODES, type Ports, type RoomSnapshot, type SecondCartridge, type Slots, type StartMessage, type ToWorker } from "./protocol";
 
 const scope = self as unknown as DedicatedWorkerGlobalScope;
 const post = (msg: FromWorker) => scope.postMessage(msg);
@@ -123,6 +122,8 @@ let localFiles: File[] | null = null;
 let localArchive: { read(file: number, offset: number, length: number): Uint8Array } | null = null;
 let localReader: FileReaderSync | null = null;
 let localKept: [boolean, boolean] = [false, false];
+/** A visitor's game from their computer: the page keeps what it saves. */
+let pageKeeps = false;
 /** The user's memory cards in the two slots (ids; null: a blank card,
  * not kept). */
 let cards: Slots = [null, null];
@@ -175,10 +176,19 @@ function joinRoom(room: RoomSnapshot) {
   net?.close();
   net = new Session(room, {
     // (Rooms play the consoles whose modules have what the session asks.)
-    emu: () => ps1 ?? (ps2 as unknown as Emulator | null),
+    emu: () => emu as RoomMachine | null,
     runFrame,
     spent: (ms) => (spentMs += ms),
-    status: (status) => post({ type: "net", status }),
+    status: (status) => {
+      post({ type: "net", status });
+      if (status.state === "ended") leftRoom();
+      else showMine(status.ports, status.me);
+    },
+    ready: () => secondReady,
+    onCartridge: (save) => {
+      secondSave = save;
+      void linkInRoom();
+    },
     send: (data) => scope.postMessage({ type: "net-out", data } satisfies FromWorker, typeof data === "string" ? [] : [data.buffer]),
     sendDatagram: (data) => scope.postMessage({ type: "net-out", data, datagram: true } satisfies FromWorker, [data.buffer]),
     // The PS2's states at once (see its gzip), the PlayStation's streamed.
@@ -198,12 +208,83 @@ function joinRoom(room: RoomSnapshot) {
       return roomSound.take(frames);
     },
   }, ps2 !== null);
+  emu?.setTogether?.(true);
   // Rollback keeps the machine every frame: VRAM drawn here, where it is
   // read (the core fetches it before then).
   updateDeferral();
   net.input = { buttons: local.buttons[0], axes: local.axes[0] };
   for (const data of netQueue) net.receive(data);
   netQueue = [];
+}
+
+/** The cartridge of a second console, linked to the first or about to be;
+ * once it is at hand in the module; and, in a room, what its member says it
+ * has saved. */
+let second: SecondCartridge | null = null;
+let secondReady: Promise<void> = Promise.resolve();
+let secondSave: Uint8Array | null = null;
+/** Linked by this player, alone at this computer: no room's. */
+let linkedHere = false;
+
+async function setSecond(next: SecondCartridge | null) {
+  const e = emu;
+  if (!e?.prepare || !e.plug || !e.unplug) return;
+  await uploadSecond(e, true);
+  second = next;
+  secondSave = null;
+  if (!next) {
+    linkedHere = false;
+    if (!net || net.ended) e.unplug();
+    else net.change((m) => m.unplug?.());
+    post({ type: "linked", on: false });
+    return;
+  }
+  const loading = (async () => {
+    const rom = next.rom ?? (await fetchBytes(fileUrl(next.gameId!), `bytes=0-${next.size - 1}`));
+    if (!rom) throw new Error("the second cartridge's file was not found");
+    if (second === next) e.prepare!(rom, next.shades);
+  })();
+  secondReady = loading.catch(() => undefined);
+  await loading;
+  const save = next.mine ? (next.save ?? (next.saveId ? await fetchBytes(saveUrl(next.saveId)) : null)) : null;
+  if (second !== next) return;
+  if (net && !net.ended) {
+    if (next.mine) await net.sendCartridge(save ?? new Uint8Array());
+    else await linkInRoom();
+    return;
+  }
+  e.plug(save ?? new Uint8Array());
+  linkedHere = true;
+  e.show?.(2);
+  post({ type: "linked", on: true });
+}
+
+/** Host: links a member's console once its cartridge is at hand, and what
+ * it saved has come. */
+async function linkInRoom() {
+  await secondReady;
+  if (!net?.isHost || !second || !secondSave) return;
+  const save = secondSave;
+  secondSave = null;
+  net.change((m) => m.plug?.(save));
+  post({ type: "linked", on: true });
+}
+
+/** In a room, each sees and hears the console they play on; who holds none
+ * (or both), the two. */
+function showMine(ports: Ports, me: number) {
+  const mine = [0, 1].filter((port) => ports[port]!.includes(me));
+  emu?.show?.(mine.length === 1 ? mine[0]! : 2);
+}
+
+/** The room is left: a host plays on, alone. */
+function leftRoom() {
+  emu?.setTogether?.(false);
+  if (emu?.unplug && !linkedHere) {
+    second = null;
+    emu.unplug();
+    post({ type: "linked", on: false });
+  }
 }
 
 /** The running game's disc, on the server. */
@@ -228,6 +309,9 @@ function readFile(file: number, offset: number, length: number): Uint8Array {
 function serverDisc(id: string, files: DiscFile[]): ServerDisc {
   return new ServerDisc(id, files, (kept) => post({ type: "disc-kept", ...kept }), (waiting) => post({ type: "disc-wait", waiting }));
 }
+
+/** A library's cartridge, whole. */
+const fileUrl = (id: string) => `/api/games/${encodeURIComponent(id)}/files/0`;
 
 async function fetchBytes(url: string, range?: string): Promise<Uint8Array | null> {
   const resp = await fetch(url, { cache: "no-store", headers: range ? { range } : {} });
@@ -333,7 +417,7 @@ async function start(msg: StartMessage) {
       emu = await startDiscConsole(msg);
       break;
     default:
-      emu = await startGameBoy(msg);
+      emu = await startCartridge(msg);
   }
   if (pendingCodes?.codes.length) applyCodes(emu, pendingCodes);
   canvas = msg.canvas;
@@ -343,7 +427,7 @@ async function start(msg: StartMessage) {
   } else if (!gpu && !gsPaint) {
     // On the GPU, the canvas is WebGPU's: no 2D context. (With the GS
     // worker, it is that worker's.)
-    painter = makePainter(canvas, traits.handheld);
+    painter = makePainter(canvas, traits.pixel);
   }
   smooth = msg.smooth;
   ring = msg.audio ? new Ring(msg.audio) : null;
@@ -364,6 +448,7 @@ async function startDiscConsole(msg: StartMessage): Promise<Machine> {
   gameId = msg.gameId;
   localFiles = msg.local?.files ?? null;
   localKept = msg.local?.kept ?? [false, false];
+  pageKeeps = localFiles !== null && !gameId;
   localArchive = null;
   const archive = msg.local?.archive;
   if (archive && localFiles?.[0]) {
@@ -492,29 +577,34 @@ async function startPs2(msg: StartMessage, bios: Uint8Array): Promise<Ps2Emulato
   return made;
 }
 
-/** A Game Boy, or a Game Boy Color: which one, the cartridge and the player
- * say. */
-async function startGameBoy(msg: StartMessage): Promise<Machine> {
+/** A console played from cartridges; for the Game Boys, which one the
+ * cartridge and the player say. */
+async function startCartridge(msg: StartMessage): Promise<Machine> {
   const id = (gameId = msg.gameId);
+  pageKeeps = !id;
   const file = msg.files[0];
-  if (!id || !file || !msg.cartridge) throw new Error("no cartridge");
+  if (!msg.cartridge || !(msg.cartridge.rom || (id && file))) throw new Error("no cartridge");
   const [module, rom] = await Promise.all([
-    import("./wasm/texel_web_gb.js").then(async (m) => (await m.default(), m)),
+    import("./wasm/texel_web_cartridge.js").then(async (m) => (await m.default(), m)),
     // (Whole: a zipped one is unpacked by parts, the server wants them named.)
-    fetchBytes(`/api/games/${encodeURIComponent(id)}/files/0`, `bytes=0-${file.size - 1}`),
+    msg.cartridge.rom ?? fetchBytes(fileUrl(id!), `bytes=0-${file!.size - 1}`),
   ]);
   if (!rom) throw new Error("the cartridge's file was not found");
   const { shades, boot } = msg.cartridge;
-  const color = shades === "color" || module.isForColor(rom);
-  const bootId = boot?.[color ? "gbc" : "gb"];
-  const start = bootId ? await fetchBytes(`/api/bios/${encodeURIComponent(bootId)}/data`) : null;
+  const gameBoy = msg.console === "gb" || msg.console === "gbc";
+  const color = gameBoy && (shades === "color" || module.isForColor(rom));
+  // (None to start a Super Game Boy by.)
+  const bootId = shades === "super" ? null : boot?.[color ? "gbc" : "gb"];
+  const start = gameBoy && bootId ? await fetchBytes(`/api/bios/${encodeURIComponent(bootId)}/data`) : null;
+  // A guest plays on the host's console: what it saved comes with its state.
+  const guest = msg.room !== null && msg.room.me !== msg.room.host;
   // (Not started without it when it cannot be read: a new one would take its
   // place.)
-  const kept = await fetchBytes(saveUrl(id));
-  const made = new module.GbEmulator(rom, color, start ?? undefined);
+  const kept = guest ? null : id ? await fetchBytes(saveUrl(id)) : msg.cartridge.save;
+  const made = new module.CartridgeEmulator(msg.console, rom, shades, start ?? undefined, file?.name ?? msg.cartridge.name);
   if (kept?.length) made.loadSave(kept);
-  ownCards = true;
-  made.setGreys(shades === "greys");
+  ownCards = !guest;
+  post({ type: "senses", senses: made.senses.split(" ") });
   return made;
 }
 
@@ -630,6 +720,11 @@ function schedule(ms: number) {
 
 /** Fast-forward runs frames for this long, then lets messages in. */
 const FAST_SLICE_MS = 15;
+/** How many times its speed a cartridge console goes at most: they could do
+ * 15 and more, too fast to see where to stop. */
+const FAST_MOST = 8;
+/** When fast-forward may run its next frame. */
+let fastAt = 0;
 
 function frameInterval(): number {
   return 1000 / (emu?.isPal ? traits.palRate : traits.rate);
@@ -668,8 +763,8 @@ const REWIND_MS = 33;
 /** Goes back a step while asked to: by the page's button, or the left
  * shoulder, which such a console does not have. */
 function rewound(e: Machine): boolean {
-  const held = rewindAsked || local.buttons.some((b) => (b & Button.L1) !== 0);
-  if (!e.rewind || !held || inStep()) {
+  const held = rewindAsked || local.buttons.some((b) => (b & traits.rewind) !== 0);
+  if (!e.rewind || !traits.rewind || !held || inStep()) {
     if (rewinding) {
       // Forward again, from now.
       rewinding = false;
@@ -695,7 +790,13 @@ function tick() {
     let ran = 0;
     if (fast && !inStep()) {
       // As many frames as fit in a slice of time, then the page's turn.
-      while (performance.now() - now < FAST_SLICE_MS && advance()) ran++;
+      const each = emu.senses === undefined ? 0 : frameInterval() / FAST_MOST;
+      // (No catching up what a slow moment lost.)
+      fastAt = Math.max(fastAt, now - 2 * FAST_SLICE_MS);
+      while (performance.now() - now < FAST_SLICE_MS && fastAt <= now && advance()) {
+        fastAt += each;
+        ran++;
+      }
     } else if (ring && audioRunning) {
       // Keep the audio queue filled; the audio clock paces emulation. A
       // frame a tick, each shown (the next tick is 4 ms away); several, of
@@ -741,7 +842,7 @@ function tick() {
     paused = true;
     return;
   }
-  if (fast && !inStep()) schedule(0);
+  if (fast && !inStep()) schedule(Math.max(0, fastAt - performance.now()));
   else schedule(ring && audioRunning ? 4 : Math.max(0, nextFrameAt - performance.now()));
 }
 
@@ -795,6 +896,8 @@ function runFrame() {
   frameMsTotal += took;
   frameMsMax = Math.max(frameMsMax, took);
   reportPads();
+  const print = emu.takePrint?.();
+  if (print) post({ type: "print", lines: print });
   frames++;
   // Alone, the microphones go to the console here; in a room, with the
   // inputs (`takeSound`), for every member's console the same.
@@ -854,12 +957,32 @@ function draw() {
     return;
   }
   if (!painter) return;
+  if (traits.pixel && (emu.frameWidth !== shownSize[0] || emu.frameHeight !== shownSize[1])) {
+    shownSize = [emu.frameWidth, emu.frameHeight];
+    post({ type: "size", width: emu.frameWidth * traits.pixel, height: emu.frameHeight });
+  }
   // The PlayStation's 15-bit picture, unconverted, where the painter takes
   // it (WebGL); else RGBA (the PS2's pictures, 24-bit ones, a 2D canvas).
   const layout = painter.takes15 && ps1Memory ? ps1?.picture() : undefined;
   if (layout && ps1Memory) painter.paint15(ps1Memory.buffer, layout, viewport, smooth, hidden);
   else painter.paint(emu.frame() as Uint8ClampedArray<ArrayBuffer>, emu.frameWidth, emu.frameHeight, viewport, smooth, hidden);
 }
+
+/** The light gun, where the page's pointer is. (Not in a room: the others
+ * would not know.) */
+function aim(at: { x: number; y: number; trigger: boolean } | null) {
+  if (!emu?.setGun || !canvas) return;
+  if (!at || net) return emu.setGun(-1, 0, false);
+  const [w, h] = [emu.frameWidth, emu.frameHeight];
+  const [left, top, width, height] = placed(canvas, w, h, traits.pixel, smooth);
+  const x = Math.floor(((at.x * canvas.width - left) / width) * w);
+  const y = Math.floor(((at.y * canvas.height - top) / height) * h);
+  const on = x >= 0 && x < w && y >= 0 && y < h;
+  emu.setGun(on ? x : 0, on ? y : 255, at.trigger);
+}
+
+/** The picture's size the page knows (a cartridge's console). */
+let shownSize = [0, 0];
 
 async function compress(data: Uint8Array, format: "gzip", decompress = false): Promise<Uint8Array> {
   const stream = new Blob([data as Uint8Array<ArrayBuffer>])
@@ -1018,14 +1141,13 @@ function setAutoScale(scale: number) {
 }
 
 async function saveState(slot: number) {
-  if (!emu || (!gameId && !localFiles)) return;
+  if (!emu || (!gameId && !pageKeeps)) return;
   // Taken between frames, so the state and the screenshot match.
   const state = await emu.saveState();
   if (vramLost) throw new Error("not saved: the drawing worker lost the game's VRAM");
   const shot = await screenshot();
   const body = await compress(state, "gzip");
-  // A visitor's disc from their computer: the page keeps its states.
-  if (localFiles && !gameId) {
+  if (pageKeeps) {
     scope.postMessage({ type: "local-state", slot, state: body, shot } satisfies FromWorker, [body.buffer]);
     return;
   }
@@ -1039,10 +1161,10 @@ async function saveState(slot: number) {
 }
 
 async function loadState(slot: number, data?: Uint8Array) {
-  if (!emu || (!gameId && !localFiles)) return;
+  if (!emu || (!gameId && !pageKeeps)) return;
   let packed = data;
   if (!packed) {
-    if (localFiles && !gameId) throw new Error(`slot ${slot} is empty`);
+    if (pageKeeps) throw new Error(`slot ${slot} is empty`);
     const resp = await fetch(stateUrl(slot), { cache: "no-store" });
     if (!resp.ok) throw new Error(resp.status === 404 ? `slot ${slot} is empty` : `loading the state: HTTP ${resp.status}`);
     packed = new Uint8Array(await resp.arrayBuffer());
@@ -1068,31 +1190,47 @@ function saveMemoryCards(now = false): Promise<void> {
 }
 
 const saveUrl = (id: string) => `/api/games/${encodeURIComponent(id)}/save`;
-/** A cartridge's memory whose upload failed, to send again. */
-let unsavedCartridge: Uint8Array | null = null;
+/** The cartridges' memories whose upload failed, to send again. */
+const unsavedCartridges: (Uint8Array | null)[] = [null, null];
 
 async function uploadCartridge(e: Machine, now: boolean) {
-  const data = e.takeSave?.(now) ?? unsavedCartridge;
-  if (!data || !gameId) return;
+  if (ownCards) await keepCartridge(e, now, 0, pageKeeps, gameId);
+  await uploadSecond(e, now);
+}
+
+/** The linked console's cartridge, if it is this player's. */
+async function uploadSecond(e: Machine, now: boolean) {
+  if (second?.mine && second.kept) await keepCartridge(e, now, 1, !second.saveId, second.saveId);
+}
+
+async function keepCartridge(e: Machine, now: boolean, which: 0 | 1, byPage: boolean, id: string | null) {
+  const data = e.takeSave?.(now, which) ?? unsavedCartridges[which];
+  if (!data) return;
+  if (byPage) {
+    scope.postMessage({ type: "cartridge-written", data, second: which === 1 } satisfies FromWorker, [data.buffer]);
+    post({ type: "cartridge-saved" });
+    return;
+  }
+  if (!id) return;
   let failed: string | null = null;
   try {
-    const resp = await fetch(saveUrl(gameId), { method: "PUT", body: data as Uint8Array<ArrayBuffer> });
+    const resp = await fetch(saveUrl(id), { method: "PUT", body: data as Uint8Array<ArrayBuffer> });
     if (!resp.ok) failed = `HTTP ${resp.status}`;
   } catch (err) {
     failed = String(err);
   }
-  unsavedCartridge = failed ? data : null;
+  unsavedCartridges[which] = failed ? data : null;
   if (failed) post({ type: "error", message: `saving the cartridge: ${failed} (tried again soon)` });
   else post({ type: "cartridge-saved" });
 }
 
 async function uploadCards(now: boolean) {
-  // The cards' owner keeps the saves: a guest's cards are copies.
-  if (!emu || !ownCards) return;
+  if (!emu) return;
   await uploadCartridge(emu, now);
+  // The cards' owner keeps the saves: a guest's cards are copies.
+  if (!ownCards) return;
   for (const slot of MEMCARD_SLOTS) {
-    // A visitor's disc from their computer: its kept cards go to the page.
-    if (localFiles && !gameId) {
+    if (pageKeeps) {
       const data = emu.takeWrittenMemoryCard?.(slot);
       if (data && localKept[slot]) {
         scope.postMessage({ type: "card-written", slot, data } satisfies FromWorker, [data.buffer]);
@@ -1200,9 +1338,27 @@ scope.onmessage = (e: MessageEvent<ToWorker>) => {
     case "rewind":
       rewindAsked = msg.on;
       break;
-    case "greys":
-      emu?.setGreys?.(msg.on);
+    case "look":
+      emu?.setLook?.(msg.look);
       draw();
+      break;
+    case "second":
+      setSecond(msg.second).catch((err: unknown) => {
+        second = null;
+        post({ type: "linked", on: false, error: err instanceof Error ? err.message : String(err) });
+      });
+      break;
+    case "seen":
+      emu?.setView?.(msg.view);
+      break;
+    case "light":
+      emu?.setLight?.(msg.light);
+      break;
+    case "gun":
+      aim(msg.aim);
+      break;
+    case "printer":
+      emu?.plugPrinter?.(msg.on);
       break;
     case "save-state":
       saveState(msg.slot).catch((err: unknown) => post({ type: "error", message: String(err) }));

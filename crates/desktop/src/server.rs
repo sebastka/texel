@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use sha2::Digest;
 use texel_library::codes::GameCodes;
 use texel_library::details::Details;
+use texel_library::platform::Platform;
 use texel_library::scan::Console;
 use texel_library::verify::FileCheck;
 
@@ -49,12 +50,13 @@ struct Kept {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct RemoteGame {
     pub id: String,
-    pub console: Console,
+    pub console: Platform,
     pub serial: Option<String>,
     pub title: String,
     pub tags: Vec<String>,
     pub error: Option<String>,
     pub discs: Vec<RemoteDisc>,
+    #[serde(default)]
     pub size: u64,
     /// Redump's name for it.
     #[serde(default)]
@@ -70,6 +72,26 @@ pub(crate) struct RemoteGame {
     pub author: Option<String>,
     #[serde(default)]
     pub details: Option<Details>,
+    /// A cartridge's: all its versions'.
+    #[serde(default)]
+    pub regions: Vec<String>,
+}
+
+/// A cartridge, from its page there (`RemoteDetail` is the rest).
+#[derive(Deserialize)]
+pub(crate) struct RemoteVersion {
+    #[serde(flatten)]
+    pub game: RemoteGame,
+    #[serde(skip)]
+    pub details: Option<Details>,
+    pub files: Vec<FileCheck>,
+}
+
+/// Another version of a cartridge.
+#[derive(Deserialize)]
+pub(crate) struct OtherVersion {
+    pub id: String,
+    pub tags: Vec<String>,
 }
 
 /// A game of the server's, as its page there has it.
@@ -87,6 +109,8 @@ pub(crate) struct RemoteDetail {
     #[serde(default)]
     pub links: std::collections::BTreeMap<String, String>,
     pub overrides_error: Option<String>,
+    #[serde(default)]
+    pub versions: Vec<OtherVersion>,
 }
 
 /// PS2 firmware other than BIOSes.
@@ -148,7 +172,7 @@ pub(crate) struct RemoteFiles {
 
 #[derive(Deserialize)]
 pub(crate) struct RemoteConsole {
-    pub console: Console,
+    pub console: Platform,
 }
 
 #[derive(Deserialize)]
@@ -178,6 +202,8 @@ pub(crate) struct Remote {
     pub games: Vec<RemoteGame>,
     pub bioses: Vec<RemoteBios>,
     pub firmware: Vec<RemoteFirmware>,
+    /// It keeps what games save in their cartridges.
+    pub cartridges: bool,
 }
 
 /// The server signed in to.
@@ -249,6 +275,12 @@ impl Link {
         }
     }
 
+    /// To a test's own.
+    #[cfg(test)]
+    pub fn at(url: String) -> Self {
+        Self { url, ..Self::nowhere() }
+    }
+
     pub fn url(&self) -> &str {
         &self.url
     }
@@ -303,7 +335,28 @@ impl Link {
         Ok(self.send(Method::GET, path, None).await?.bytes().await?.to_vec())
     }
 
-    async fn put(&self, path: &str, body: Vec<u8>) -> anyhow::Result<()> {
+    /// A part of a file.
+    pub async fn range(&self, path: &str, from: u64, size: u64) -> anyhow::Result<Vec<u8>> {
+        let r = self
+            .http
+            .get(format!("{}/api/{path}", self.url))
+            .bearer_auth(&self.token)
+            .header(
+                reqwest::header::RANGE,
+                format!("bytes={from}-{}", (from + size).saturating_sub(1)),
+            );
+        let r = r.send().await.map_err(reqwest::Error::without_url)?;
+        if !r.status().is_success() {
+            return Err(Refused(r.status(), String::new()).into());
+        }
+        Ok(r.bytes().await?.to_vec())
+    }
+
+    pub async fn delete(&self, path: &str) -> anyhow::Result<()> {
+        self.send(Method::DELETE, path, None).await.map(drop)
+    }
+
+    pub async fn put(&self, path: &str, body: Vec<u8>) -> anyhow::Result<()> {
         let body = Some(("application/octet-stream", body));
         self.send(Method::PUT, path, body).await.map(drop)
     }
@@ -532,6 +585,8 @@ impl App {
         };
         let _ = std::fs::remove_file(self.session_file());
         self.forget_listed();
+        self.forget_bases();
+        lock(&self.others).clear();
         self.tell(Event::Server);
         if let Some(link) = link {
             self.runtime.spawn(async move {
@@ -551,11 +606,25 @@ impl App {
             let (games, bioses) = tokio::try_join!(link.bytes("games"), link.bytes("bios"))?;
             // (Only listed: a server without it is as good.)
             let firmware = link.json("firmware").await.unwrap_or_default();
-            let remote = Remote {
+            let mut remote = Remote {
                 games: serde_json::from_slice(&games)?,
                 bioses: serde_json::from_slice(&bioses)?,
                 firmware,
+                cartridges: false,
             };
+            for p in crate::cartridges::played().filter(|p| p.is_cartridge()) {
+                let what = format!("cartridges-{}", p.key());
+                // (Older servers have none.)
+                match link.bytes(&format!("cartridges/{}", p.key())).await {
+                    Ok(list) => {
+                        remote.games.extend(serde_json::from_slice::<Vec<RemoteGame>>(&list)?);
+                        remote.cartridges = true;
+                        self.keep_listed(&what, &list);
+                    }
+                    Err(e) if refused(&e) => {}
+                    Err(e) => return Err(e),
+                }
+            }
             self.keep_listed("games", &games);
             self.keep_listed("bios", &bioses);
             if let Ok(cards) = link.bytes("cards").await {
@@ -571,6 +640,7 @@ impl App {
                     s.error = None;
                 });
                 self.send_cards(&link).await;
+                self.send_saves(&link).await;
                 Some(remote)
             }
             Err(e) => {
@@ -660,8 +730,7 @@ impl App {
 
     /// The server's states of a game, their pictures here. Blocking.
     pub fn server_states(&self, id: &str) -> anyhow::Result<Vec<StateSlot>> {
-        let known = self.known();
-        let (Some(game), Some(link)) = (known.find(id).and_then(|e| e.server.clone()), self.link()) else {
+        let (Some(game), Some(link)) = (self.entry(id).and_then(|e| e.server), self.link()) else {
             return Ok(Vec::new());
         };
         self.runtime.block_on(async {
@@ -705,7 +774,12 @@ impl App {
     ) -> anyhow::Result<()> {
         let link = self.need_link()?;
         let path = format!("games/{game}/states/{}", slot - SLOTS_FROM);
-        link.put(&format!("{path}?bios={bios}"), saved.state).await?;
+        let played_with = if bios.is_empty() {
+            String::new()
+        } else {
+            format!("?bios={bios}")
+        };
+        link.put(&format!("{path}{played_with}"), saved.state).await?;
         if let Some(p) = saved.picture {
             link.put(&format!("{path}/screenshot"), p).await?;
         }
@@ -763,7 +837,7 @@ impl App {
         struct Last {
             last_cards: [Option<u64>; 2],
         }
-        let (Some(id), Some(link)) = (&e.server, self.link().filter(|_| self.server_answers())) else {
+        let (Some(id), Some(link)) = (&e.server, self.link().filter(|_| self.server_answers() && !e.cartridge)) else {
             return false;
         };
         let path = format!("games/{id}/last");

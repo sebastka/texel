@@ -48,18 +48,42 @@ export interface StartMessage {
   /** A disc from the player's computer (`gameId` null), with what else
    * comes from the browser rather than the server (see `LocalStart`). */
   local: LocalStart | null;
-  /** A Game Boy's cartridge (`gameId`'s only file). */
+  /** A cartridge (`gameId`'s only file, or one from the player's computer). */
   cartridge: CartridgeStart | null;
 }
 
 /** What an old game looks like: the first Game Boy's greens, or greys, or
- * the colours a Game Boy Color gives it (it then runs in one). */
-export type Shades = "greens" | "greys" | "color";
+ * the colours a Game Boy Color gives it (it then runs in one), or those of
+ * the Super Game Boy, with its frame around the picture (the same). */
+export type Shades = "greens" | "greys" | "color" | "super";
 
 export interface CartridgeStart {
   shades: Shades;
   /** The boot ROMs to start by (BIOS ids), by console. */
   boot: { gb: string | null; gbc: string | null } | null;
+  /** From the player's computer: its bytes, and what it saved when that is
+   * kept in the browser (no `gameId`: written back through the page,
+   * `cartridge-written`). */
+  rom: Uint8Array | null;
+  save: Uint8Array | null;
+  /** Its file's name, for one of those. */
+  name: string;
+}
+
+/** The cartridge of a second console, linked to the first. */
+export interface SecondCartridge {
+  shades: Shades;
+  /** Its bytes, or the library's game to fetch them of. */
+  rom: Uint8Array | null;
+  gameId: string | null;
+  size: number;
+  /** This player's (in a room: another member's may be linked). */
+  mine: boolean;
+  /** What it saved: on the server under this id, or kept by the page
+   * (`save`, then `cartridge-written`), or not kept. */
+  saveId: string | null;
+  save: Uint8Array | null;
+  kept: boolean;
 }
 
 /** What a game from the player's computer runs with: its files (read
@@ -212,8 +236,17 @@ export type ToWorker =
   | { type: "reset" }
   /** Goes back in the game while on. */
   | { type: "rewind"; on: boolean }
-  /** The first Game Boy's shades. */
-  | { type: "greys"; on: boolean }
+  /** The first Game Boy's shades, greens or greys. */
+  | { type: "look"; look: Shades }
+  /** A second console is linked (or no more). */
+  | { type: "second"; second: SecondCartridge | null }
+  /** What the cartridge's camera sees: 128 by 112, black to white. */
+  | { type: "seen"; view: Uint8Array }
+  | { type: "light"; light: number }
+  /** A light gun's aim, from the canvas's corner (0 to 1); null: not
+   * plugged in. */
+  | { type: "gun"; aim: { x: number; y: number; trigger: boolean } | null }
+  | { type: "printer"; on: boolean }
   | { type: "save-state"; slot: number }
   /** `data`: a local disc's state (gzipped), from the browser's store. */
   | { type: "load-state"; slot: number; data?: Uint8Array }
@@ -257,6 +290,18 @@ export type FromWorker =
   | { type: "saved"; slot: number }
   /** The cartridge's memory is on the server. */
   | { type: "cartridge-saved" }
+  /** What the game saved in a cartridge the page keeps; `second`: the
+   * linked console's. */
+  | { type: "cartridge-written"; data: Uint8Array; second: boolean }
+  /** What the cartridge and its console have (see `senses` in
+   * crates/web-cartridge). */
+  | { type: "senses"; senses: string[] }
+  /** The picture's size, as it changes (a cartridge's console). */
+  | { type: "size"; width: number; height: number }
+  /** A second console is linked now, or not; or could not be (`error`). */
+  | { type: "linked"; on: boolean; error?: string }
+  /** Paper came out of the printer: 160 dots a line, 0 (white) to 3. */
+  | { type: "print"; lines: Uint8Array }
   | { type: "swapped"; gameId: string }
   /** What is kept of the server's disc on this computer, as it changes. */
   | ({ type: "disc-kept" } & DiscKept)

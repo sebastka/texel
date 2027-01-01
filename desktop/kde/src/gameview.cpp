@@ -5,6 +5,7 @@
 #include <QLoggingCategory>
 #include <QPlatformSurfaceEvent>
 #include <qpa/qplatformwindow_p.h>
+#include <qpa/qwindowsysteminterface.h>
 
 #include <texel.h>
 
@@ -22,8 +23,11 @@ GameView::GameView(QWindow *parent)
     m_pointer.setSingleShot(true);
     m_pointer.setInterval(2500);
     connect(&m_pointer, &QTimer::timeout, this, [this] {
-        setCursor(Qt::BlankCursor);
+        if (!m_gun) {
+            setCursor(Qt::BlankCursor);
+        }
     });
+    connect(this, &GameView::gunChanged, this, &GameView::showPointer);
     qGuiApp->installEventFilter(this);
     connect(this, &GameView::mouseChanged, this, &GameView::captureMouse);
     connect(this, &GameView::playingChanged, this, &GameView::captureMouse);
@@ -34,8 +38,7 @@ GameView::GameView(QWindow *parent)
             m_pointer.stop();
             setCursor(Qt::BlankCursor);
         } else {
-            unsetCursor();
-            m_pointer.start();
+            showPointer();
             if (auto *backend = Backend::self()) {
                 texel_keys_up(backend->app());
             }
@@ -143,12 +146,34 @@ void GameView::mouseMoveEvent(QMouseEvent *e)
     }
     // (A mouse plugged in since.)
     captureMouse();
-    unsetCursor();
+    showPointer();
+    aim(e);
+}
+
+void GameView::showPointer()
+{
+    if (m_gun) {
+        setCursor(Qt::CrossCursor);
+    } else {
+        unsetCursor();
+    }
     m_pointer.start();
+}
+
+void GameView::aim(QMouseEvent *e)
+{
+    if (!m_gun || !m_playing || !Backend::self()) {
+        return;
+    }
+    // (The right button shoots away from the screen.)
+    const bool away = e->buttons() & Qt::RightButton;
+    const QPointF at = e->position();
+    texel_aim(Backend::self()->app(), away ? -1 : float(at.x() / width()), float(at.y() / height()), e->buttons() & (Qt::LeftButton | Qt::RightButton));
 }
 
 void GameView::mouseButton(QMouseEvent *e, bool pressed)
 {
+    aim(e);
     if (!m_capture.has() || !Backend::self()) {
         return;
     }
@@ -169,7 +194,7 @@ void GameView::mouseReleaseEvent(QMouseEvent *e)
 
 void GameView::mouseDoubleClickEvent(QMouseEvent *e)
 {
-    if (m_capture.has()) {
+    if (m_capture.has() || m_gun) {
         // The second press, to the game.
         mouseButton(e, true);
         return;
@@ -186,11 +211,23 @@ void GameView::setPlaying(bool on)
     if (!on && Backend::self()) {
         texel_keys_up(Backend::self()->app());
     }
+    if (!on && qGuiApp->focusWindow() == this && parent()) {
+        // A click on the picture gave it the keyboard, which is the menu's
+        // now. (For the system, both are one window.)
+        QWindowSystemInterface::handleFocusWindowChanged(parent());
+    }
     Q_EMIT playingChanged();
 }
 
 bool GameView::eventFilter(QObject *watched, QEvent *e)
 {
+    const bool isKey = e->type() == QEvent::ShortcutOverride || e->type() == QEvent::KeyPress || e->type() == QEvent::KeyRelease;
+    if (!m_playing && isKey && watched == this && parent()) {
+        // Wayland still gives this one the keys, after a click on it (see
+        // `setPlaying`).
+        QCoreApplication::sendEvent(parent(), e);
+        return true;
+    }
     if (!m_playing || !Backend::self()) {
         return false;
     }

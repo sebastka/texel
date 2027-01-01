@@ -2,6 +2,7 @@
 // texel.h) as JavaScript objects.
 #pragma once
 
+#include <QHash>
 #include <QJSValue>
 #include <QObject>
 #include <QThreadPool>
@@ -19,6 +20,8 @@ class Backend : public QObject
     QML_ELEMENT
     QML_SINGLETON
     Q_PROPERTY(GameModel *games READ games CONSTANT)
+    /// Those played: {id, name, cartridge, colours}.
+    Q_PROPERTY(QVariantList consoles READ consoles CONSTANT)
     /// The library's directories are being looked through.
     Q_PROPERTY(bool scanning READ scanning NOTIFY scanningChanged)
     /// Discs read for the first time meanwhile: {read, all}.
@@ -39,6 +42,7 @@ public:
     static Backend *self();
 
     GameModel *games() { return &m_games; }
+    QVariantList consoles() const { return m_consoles; }
     bool scanning() const { return m_scanning; }
     QVariantMap reading() const { return m_reading; }
     bool recorded() const { return m_recorded; }
@@ -86,11 +90,15 @@ private:
     texel_app *m_app = nullptr;
     QString m_failure;
     GameModel m_games;
+    QVariantList m_consoles;
     bool m_scanning = false;
     QVariantMap m_reading;
     bool m_recorded = false;
     QVariantMap m_room;
     QVariantMap m_checking;
+    /// Those waiting for an answer, by number.
+    QHash<quint64, QJSValue> m_done;
+    quint64 m_asked = 0;
     /// One at a time, in order.
     QThreadPool m_asking;
 };

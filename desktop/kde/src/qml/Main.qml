@@ -117,7 +117,7 @@ Kirigami.ApplicationWindow {
             },
             Place {
                 page: "CardsPage"
-                text: i18nc("@action:button", "Memory Cards")
+                text: i18nc("@action:button", "Saves")
                 icon.name: "media-flash-symbolic"
             },
             Place {

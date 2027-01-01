@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::apu::Apu;
 use crate::cart::Cart;
 use crate::ppu::Ppu;
+use crate::sgb::Sgb;
 use crate::timer::{Serial, Timer};
 
 pub mod button {
@@ -42,8 +43,8 @@ impl Joypad {
         self.lines() != 0xF
     }
 
-    fn read(&self) -> u8 {
-        0xC0 | self.select | self.lines()
+    fn read(&self, id: u8) -> u8 {
+        0xC0 | self.select | if self.select == 0x30 { id } else { self.lines() }
     }
 }
 
@@ -93,6 +94,14 @@ pub struct Bus {
     /// Registers without a use known: FF72 to FF75.
     spare: [u8; 4],
     infrared: u8,
+    /// The other console's light is seen.
+    #[serde(skip)]
+    pub lit: bool,
+    #[serde(skip)]
+    pub sgb: Option<Box<Sgb>>,
+    /// The buttons of a Super Game Boy's four controllers.
+    #[serde(skip)]
+    pub pads: [u8; 4],
     /// The console's own start, read before the cartridge until it leaves.
     #[serde(skip)]
     pub boot: Vec<u8>,
@@ -134,6 +143,9 @@ impl Bus {
             prepare: false,
             spare: [0; 4],
             infrared: 0,
+            lit: false,
+            sgb: None,
+            pads: [0; 4],
             boot: Vec::new(),
             booting: false,
             key0: 0,
@@ -158,6 +170,43 @@ impl Bus {
 
     pub fn acknowledge(&mut self, which: u8) {
         self.if_ &= !(1 << which);
+    }
+
+    /// Its infrared port, or the cartridge's, gives light.
+    pub fn light(&self) -> bool {
+        self.infrared & 1 != 0 || self.cart.light[0]
+    }
+
+    pub fn see_light(&mut self, on: bool) {
+        self.lit = on;
+        self.cart.light[1] = on;
+    }
+
+    /// A cheat's: written without any time going by.
+    pub fn poke(&mut self, bank: Option<u8>, at: u16, v: u8) {
+        match at {
+            0xA000..=0xBFFF => {
+                let bank = usize::from(bank.unwrap_or(0));
+                if let Some(to) = self.cart.ram.get_mut(bank << 13 | usize::from(at & 0x1FFF)) {
+                    *to = v;
+                }
+            }
+            0xC000..=0xDFFF => {
+                let i = match bank {
+                    Some(b) if at >= 0xD000 => usize::from((b & 7).max(1)) << 12 | usize::from(at & 0xFFF),
+                    _ => self.wram_at(at),
+                };
+                self.wram[i] = v;
+            }
+            0xFF80..=0xFFFE => self.hram[usize::from(at - 0xFF80)] = v,
+            _ => {}
+        }
+    }
+
+    pub fn press_pads(&mut self, pads: [u8; 4]) {
+        self.pads = pads;
+        let player = self.sgb.as_ref().map_or(0, |s| s.player);
+        self.press(pads[usize::from(player & 3)]);
     }
 
     pub fn press(&mut self, buttons: u8) {
@@ -375,7 +424,7 @@ impl Bus {
     fn read_io(&mut self, reg: u8) -> u8 {
         let colour = self.ppu.colour;
         match reg {
-            0x00 => self.joypad.read(),
+            0x00 => self.joypad.read(self.sgb.as_ref().map_or(15, |s| s.id())),
             0x01 | 0x02 => self.serial.read(reg.into(), colour),
             0x04..=0x07 => self.timer.read(reg.into()),
             0x0F => self.if_ | 0xE0,
@@ -385,7 +434,14 @@ impl Bus {
             0x4D if colour => 0x7E | u8::from(self.double) << 7 | u8::from(self.prepare),
             0x4F if self.cgb => self.ppu.read(reg),
             0x55 if colour => self.hdma.left & 0x7F | u8::from(!self.hdma.active) << 7,
-            0x56 if colour => self.infrared | 0x3E,
+            0x56 if colour => {
+                self.infrared
+                    | if self.lit && self.infrared & 0xC0 == 0xC0 {
+                        0x3C
+                    } else {
+                        0x3E
+                    }
+            }
             0x68 | 0x6A if self.cgb => self.ppu.read(reg),
             0x69 | 0x6B if colour => self.ppu.read(reg),
             0x6C if self.cgb => u8::from(self.ppu.by_place) | 0xFE,
@@ -403,6 +459,10 @@ impl Bus {
         match reg {
             0x00 => {
                 let before = self.joypad.lines();
+                if let Some(s) = &mut self.sgb {
+                    s.lines(self.joypad.select, v & 0x30);
+                    self.joypad.pressed = self.pads[usize::from(s.player & 3)];
+                }
                 self.joypad.select = v & 0x30;
                 if before & !self.joypad.lines() != 0 {
                     self.if_ |= 0x10;

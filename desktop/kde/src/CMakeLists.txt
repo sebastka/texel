@@ -11,6 +11,7 @@ ecm_add_qml_module(texel-desktop
     GENERATE_PLUGIN_SOURCE
     DEPENDENCIES QtQuick org.kde.kirigami
     QML_FILES
+        qml/AccessoriesList.qml
         qml/Main.qml
         qml/GamesPage.qml
         qml/GameCard.qml
@@ -26,6 +27,7 @@ ecm_add_qml_module(texel-desktop
         qml/PauseMenu.qml
         qml/CodesList.qml
         qml/Choice.qml
+        qml/ColoursChoice.qml
         qml/CardsPage.qml
         qml/BiosPage.qml
         qml/SettingsPage.qml

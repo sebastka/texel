@@ -39,6 +39,19 @@ Kirigami.AbstractApplicationWindow {
     /// The save state it starts from, or 0.
     property int first: 0
     property bool closed: false
+    /// The picture's own shape.
+    property real ratio: 4 / 3
+    readonly property bool cartridge: !!info.game?.cartridge || senses.length > 0
+    /// What its cartridge and console have: "tilt", "gyro", "light",
+    /// "zapper", "link".
+    property var senses: []
+    /// A second console is linked.
+    property bool linked: false
+    /// The light gun is plugged in; the sun on the cartridge's sensor.
+    property bool gun: false
+    property int sun: 0
+    /// The game that runs (a room's too, which may not be listed here).
+    property string playedId: gameId
     /// The slot of F5 and F9.
     property int slot: 1
 
@@ -85,6 +98,7 @@ Kirigami.AbstractApplicationWindow {
                 root.failure = error;
             } else {
                 root.running = true;
+                root.playedId = ok.id;
                 if (root.guest) {
                     // Its own settings (the picture's shape), when it is
                     // in the library here too.
@@ -137,6 +151,14 @@ Kirigami.AbstractApplicationWindow {
     function load(slot: int): void {
         // (The server's take a moment.)
         Backend.ask("loadState", {slot: slot}, null);
+    }
+
+    /// The light gun, as it will be the next time too.
+    function plugGun(on: bool): void {
+        gun = on;
+        Backend.call("gun", {on: on});
+        Backend.call("changeGame", {id: gameId, settings: Object.assign({}, info.settings, {gun: on})});
+        refresh();
     }
 
     function toggleFullScreen(): void {
@@ -200,6 +222,7 @@ Kirigami.AbstractApplicationWindow {
     }
 
     onClosing: {
+        note.visible = false;
         view.playing = false;
         running = false;
         container.visible = false;
@@ -221,6 +244,29 @@ Kirigami.AbstractApplicationWindow {
         target: Backend
         function onEvent(name: string, data: var): void {
             switch (name) {
+            case "started":
+                root.senses = data.senses;
+                if (data.senses.includes("tilt")) {
+                    root.say(i18n("Tilt it with the left stick, or W, A, S and D"));
+                } else if (data.senses.includes("gyro")) {
+                    root.say(i18n("Turn it with the left stick, or A and D"));
+                } else if (data.senses.includes("light")) {
+                    root.say(i18n("The sun shines from the menu (Esc), in Accessories"));
+                }
+                root.gun = !root.guest && data.senses.includes("zapper") && !!root.info.settings?.gun;
+                if (root.gun) {
+                    Backend.call("gun", {on: true});
+                }
+                break;
+            case "ratio":
+                root.ratio = data.ratio;
+                break;
+            case "linked":
+                root.linked = data.on;
+                if (data.error) {
+                    root.say(i18n("The second console could not be linked: %1", data.error));
+                }
+                break;
             case "speed":
                 root.speed = data;
                 break;
@@ -271,7 +317,8 @@ Kirigami.AbstractApplicationWindow {
         window: GameView {
             id: view
             playing: root.playing
-            mouse: !!root.settings.mouse
+            mouse: !!root.settings.mouse && !root.cartridge
+            gun: root.gun && !root.together
             mouseSpeed: root.settings.mouseSpeed ?? 1
             onMenuWanted: root.openMenu()
             onFullScreenWanted: root.toggleFullScreen()
@@ -293,40 +340,44 @@ Kirigami.AbstractApplicationWindow {
         }
     }
 
-    // What the game says while its picture covers this window: over it.
-    Controls.Popup {
+    // What the game says while its picture covers this window: over it. (Not
+    // a popup, which would take the keys and the clicks.)
+    Window {
         id: note
         property alias text: said.text
+        readonly property int padding: Kirigami.Units.largeSpacing
         function show(): void {
-            open();
+            visible = true;
             gone.restart();
         }
-        parent: root.contentItem
-        popupType: Controls.Popup.Window
-        closePolicy: Controls.Popup.NoAutoClose
-        focus: false
-        x: Kirigami.Units.gridUnit
-        y: Kirigami.Units.gridUnit
-        padding: Kirigami.Units.largeSpacing
-        contentItem: Controls.Label {
+        flags: Qt.ToolTip | Qt.FramelessWindowHint | Qt.WindowDoesNotAcceptFocus | Qt.WindowTransparentForInput
+        transientParent: root
+        x: root.x + Kirigami.Units.gridUnit
+        y: root.y + Kirigami.Units.gridUnit
+        width: said.implicitWidth + 2 * padding
+        height: said.implicitHeight + 2 * padding
+        color: Kirigami.Theme.backgroundColor
+        Controls.Label {
             id: said
+            anchors.centerIn: parent
             textFormat: Text.PlainText
         }
         Timer {
             id: gone
             interval: 2500
-            onTriggered: note.close()
+            onTriggered: note.visible = false
         }
     }
 
     Image {
         // In the game's shape: the pixels are not square.
         readonly property string shape: pauseMenu.own.shape ?? (pauseMenu.own.widescreen ? "16:9" : "4:3")
-        readonly property real ratio: shape === "fill" ? parent.width / parent.height : shape === "16:9" ? 16 / 9 : 4 / 3
+        readonly property real ratio: shape === "fill" ? parent.width / parent.height : shape === "16:9" ? 16 / 9 : root.ratio
         anchors.centerIn: parent
         width: Math.min(parent.width, parent.height * ratio)
         height: width / ratio
         visible: root.menu && !root.together
+        smooth: !!root.settings.smooth
         source: root.menu ? Backend.url(root.still) : ""
         cache: false
     }

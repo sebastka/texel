@@ -2,6 +2,7 @@
 // worker ask here, rather than for a console by name.
 
 import type { Console } from "./api";
+import { Button } from "./buttons";
 
 export interface Traits {
   /** Its sound's rate, in Hz. */
@@ -15,16 +16,42 @@ export interface Traits {
   sticks: "none" | "button" | "always";
   /** Drawn with WebGPU where the browser has it. */
   webgpu: boolean;
-  /** A handheld: a player, and a small picture of square pixels, 10:9,
-   * enlarged by a whole number while it is sharp. */
-  handheld: boolean;
+  /** A pixel's width, its height being 1, for a small picture, which is
+   * enlarged by a whole number while it is sharp; 0: the picture fills the
+   * screen, 4:3. */
+  pixel: number;
+  /** What the screen is before the first picture comes. */
+  ratio: number;
+  /** Its controller, as drawn. */
+  pad: "playstation" | "gb" | "gba" | "nes";
+  /** Two players, each with a controller of theirs, and not one console in
+   * the hands of both. */
+  twoPads: boolean;
+  /** Buttons its controller does not have, which go back in the game while
+   * held (0: it does not go back). */
+  rewind: number;
 }
 
-const HANDHELD: Traits = { soundRate: 44_100, rate: 59.73, palRate: 59.73, sticks: "none", webgpu: false, handheld: true };
+const PLAYSTATION = { webgpu: true, pixel: 0, ratio: 4 / 3, pad: "playstation", twoPads: true, rewind: 0 } as const;
+const GAME_BOY: Traits = {
+  soundRate: 44_100,
+  rate: 59.73,
+  palRate: 59.73,
+  sticks: "none",
+  webgpu: false,
+  pixel: 1,
+  ratio: 10 / 9,
+  pad: "gb",
+  twoPads: false,
+  rewind: Button.L1 | Button.L2,
+};
 
 export const TRAITS: Record<Console, Traits> = {
-  ps1: { soundRate: 44_100, rate: 59.83, palRate: 49.76, sticks: "button", webgpu: true, handheld: false },
-  ps2: { soundRate: 48_000, rate: 59.83, palRate: 49.76, sticks: "always", webgpu: true, handheld: false },
-  gb: HANDHELD,
-  gbc: HANDHELD,
+  ps1: { soundRate: 44_100, rate: 59.83, palRate: 49.76, sticks: "button", ...PLAYSTATION },
+  ps2: { soundRate: 48_000, rate: 59.83, palRate: 49.76, sticks: "always", ...PLAYSTATION },
+  gb: GAME_BOY,
+  gbc: GAME_BOY,
+  // (Its L and R are the controller's.)
+  gba: { ...GAME_BOY, ratio: 3 / 2, pad: "gba", rewind: Button.L2 },
+  nes: { ...GAME_BOY, rate: 60.1, palRate: 50.01, pixel: 8 / 7, ratio: (256 * 8) / 7 / 224, pad: "nes", twoPads: true },
 };

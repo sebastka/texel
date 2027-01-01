@@ -46,6 +46,9 @@ bool texel_key(texel_app *app, uint32_t code, bool pressed);
 void texel_keys_up(texel_app *app);
 /* The mouse moved, in pixels, while the game has it: the right stick. */
 void texel_mouse(texel_app *app, float dx, float dy);
+/* The light gun points there in the window, from its corner (0 to 1), or
+ * away from it (negative), its trigger held or not. */
+void texel_aim(texel_app *app, float x, float y, bool trigger);
 
 #ifdef __cplusplus
 }

@@ -172,7 +172,7 @@ ColumnLayout {
             onActivated: i => Backend.call("view", {view: halves[i]})
         }
         Controls.CheckBox {
-            text: i18nc("@option:check", "Rollback (PlayStation)")
+            text: i18nc("@option:check", "Rollback (not on PlayStation 2)")
             enabled: panel.host
             checked: !!panel.room.rollback
             onToggled: Backend.call("roomSettings", {rollback: checked})

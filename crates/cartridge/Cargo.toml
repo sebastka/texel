@@ -1,0 +1,16 @@
+[package]
+name = "texel-cartridge"
+description = "Consoles played from cartridges, as one: saves, clocks, rewind, links"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+texel-gb.workspace = true
+texel-gba.workspace = true
+texel-nes.workspace = true
+
+[lints]
+workspace = true

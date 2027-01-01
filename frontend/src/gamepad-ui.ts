@@ -38,7 +38,7 @@ function device(name: string, note: string, ...actions: HTMLButtonElement[]): HT
  * showing (PlayStation). `one`: the console has one player, with all there
  * is here.
  */
-export function playersPanel(playing: () => PlayersOf | null, analog: boolean, one = false) {
+export function playersPanel(playing: () => PlayersOf | null, analog: boolean, alone: () => boolean = () => false) {
   const panel = node("div", "players-panel");
   panel.hidden = true;
   const button = node("button", "ghost pad-chip");
@@ -71,6 +71,7 @@ export function playersPanel(playing: () => PlayersOf | null, analog: boolean, o
       const { known, custom } = mappingFor(pad);
       return known ? (custom ? "your own layout" : "") : "unknown to the browser: its buttons may be wrong";
     };
+    const one = alone() && !input.together;
     const mouse = hasMouse() ? "Keyboard and mouse" : "Keyboard";
 
     if (one || input.together) {
@@ -141,6 +142,7 @@ export function playersPanel(playing: () => PlayersOf | null, analog: boolean, o
   const refresh = () => {
     const p = playing();
     const pads = p?.input.gamepads() ?? [];
+    const one = alone();
     const unknown = pads.some((pad) => !mappingFor(pad).known);
     button.classList.toggle("warn", unknown);
     button.textContent = unknown ? "Set up gamepad" : one ? "Controllers" : "Players";
@@ -152,6 +154,7 @@ export function playersPanel(playing: () => PlayersOf | null, analog: boolean, o
     button.setAttribute("aria-expanded", String(!panel.hidden));
     if (panel.hidden || !p) return;
     const now = JSON.stringify([
+      one,
       p.input.together,
       p.input.seats.keyboard,
       p.analogModes,

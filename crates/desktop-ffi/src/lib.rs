@@ -65,6 +65,8 @@ enum Request {
         settings: serde_json::Map<String, Value>,
     },
     Rescan,
+    /// The consoles played.
+    Consoles,
     Games,
     Game {
         id: String,
@@ -146,6 +148,27 @@ enum Request {
 
     /// The server's states of a game.
     ServerStates {
+        id: String,
+    },
+    /// Another version of a cartridge, to open its page.
+    Version {
+        id: String,
+    },
+    /// Everything saved in cartridges.
+    CartridgeSaves,
+    /// When a game last saved in its cartridge.
+    Saved {
+        id: String,
+    },
+    ImportCartridge {
+        id: String,
+        file: PathBuf,
+    },
+    ExportCartridge {
+        id: String,
+        file: PathBuf,
+    },
+    DeleteCartridge {
         id: String,
     },
     /// The cards a console's games can be played with.
@@ -268,6 +291,26 @@ enum Request {
     LoadState {
         slot: u8,
     },
+    /// The cartridges a second console can have, for a game, whose titles
+    /// have these words.
+    Linkable {
+        id: String,
+        #[serde(default)]
+        search: String,
+    },
+    /// A second console with this cartridge, linked to the one that runs;
+    /// none: no more ("linked" tells; the room, when in one).
+    Link {
+        id: Option<String>,
+    },
+    /// The sun on the cartridge's sensor, 0 to 255.
+    Light {
+        level: u8,
+    },
+    /// The light gun is plugged in, which `texel_aim` aims; or not.
+    Gun {
+        on: bool,
+    },
     Disc {
         id: String,
     },
@@ -319,6 +362,7 @@ impl Texel {
                 app.rescan();
                 Ok(Value::Null)
             }
+            Request::Consoles => serde_json::to_value(texel_desktop::consoles()).map_err(|e| e.to_string()),
             Request::Games => serde_json::to_value(app.games()).map_err(|e| e.to_string()),
             Request::Game { id } => {
                 let e = app.game(&id).ok_or("the game is no longer in the library")?;
@@ -406,6 +450,18 @@ impl Texel {
                 .server_states(&id)
                 .map_err(|e| format!("{e:#}"))
                 .and_then(|s| serde_json::to_value(s).map_err(|e| e.to_string())),
+            Request::Version { id } => done(app.version(&id)),
+            Request::CartridgeSaves => app
+                .cartridge_saves()
+                .map_err(|e| format!("{e:#}"))
+                .and_then(|s| serde_json::to_value(s).map_err(|e| e.to_string())),
+            Request::Saved { id } => app
+                .saved(&id)
+                .map_err(|e| format!("{e:#}"))
+                .and_then(|s| serde_json::to_value(s).map_err(|e| e.to_string())),
+            Request::ImportCartridge { id, file } => done(app.import_save(&id, &file)),
+            Request::ExportCartridge { id, file } => done(app.export_save(&id, &file)),
+            Request::DeleteCartridge { id } => done(app.delete_cartridge_save(&id)),
             Request::CardChoices { console } => Ok(app
                 .card_choices(console)
                 .into_iter()
@@ -531,6 +587,15 @@ impl Texel {
                     });
                 })
             }
+            Request::Linkable { id, search } => {
+                serde_json::to_value(app.linkable(&id, &search)).map_err(|e| e.to_string())
+            }
+            Request::Link { id } => match &*lock(&self.playing) {
+                Some(p) => done(p.link(id.as_deref())),
+                None => Err("no game is running".into()),
+            },
+            Request::Light { level } => self.with(|p| p.player.light(level)),
+            Request::Gun { on } => self.with(|p| p.player.aim(on.then(player::Aim::default))),
             Request::Disc { id } => {
                 let tell = self.tell.clone();
                 self.with(|p| {
@@ -592,14 +657,18 @@ impl Texel {
         let tell = self.tell.clone();
         let events: Events = Box::new(move |e| {
             tell.tell(&match e {
-                player::Event::Started { renderer } => json!({"event": "started", "renderer": renderer}),
+                player::Event::Started { renderer, senses } => {
+                    json!({"event": "started", "renderer": renderer, "senses": senses_of(senses)})
+                }
+                player::Event::Ratio(ratio) => json!({"event": "ratio", "ratio": ratio}),
+                player::Event::Linked { on, error } => json!({"event": "linked", "on": on, "error": error}),
                 player::Event::Speed { fps, full, size } => {
                     json!({"event": "speed", "fps": fps, "full": full, "width": size.0, "height": size.1})
                 }
                 player::Event::CodesRefused(list) => json!({"event": "codesRefused", "codes": list}),
                 player::Event::Failed(why) => json!({"event": "failed", "error": why}),
                 // (The application's.)
-                player::Event::Card { .. } | player::Event::Room(_) => return,
+                player::Event::Card { .. } | player::Event::Cartridge { .. } | player::Event::Room(_) => return,
             });
         });
         let p = start(&self.app, events).map_err(|e| format!("{e:#}"))?;
@@ -612,6 +681,18 @@ impl Texel {
         *playing = Some(p);
         Ok(answer)
     }
+}
+
+/// What a cartridge and its console have, by the names the web app uses.
+fn senses_of(s: player::Senses) -> Vec<&'static str> {
+    let all = [
+        (s.tilt, "tilt"),
+        (s.gyro, "gyro"),
+        (s.light, "light"),
+        (s.zapper, "zapper"),
+        (s.link, "link"),
+    ];
+    all.into_iter().filter_map(|(has, name)| has.then_some(name)).collect()
 }
 
 /// A string of the caller's; empty when it is none.
@@ -887,5 +968,27 @@ pub unsafe extern "C" fn texel_mouse(texel: *const Texel, dx: f32, dy: f32) {
     };
     if let Some(p) = &*lock(&texel.playing) {
         p.player.mouse_moved(dx, dy);
+    }
+}
+
+/// See `texel.h`.
+///
+/// # Safety
+///
+/// `texel` is `texel_open`'s.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn texel_aim(texel: *const Texel, x: f32, y: f32, trigger: bool) {
+    // SAFETY: the caller's.
+    let Some(texel) = (unsafe { texel.as_ref() }) else {
+        return;
+    };
+    let window = lock(&texel.window).as_ref().map_or((0, 0), |w| w.1);
+    if let Some(p) = &*lock(&texel.playing) {
+        p.player.aim(Some(player::Aim {
+            at: (x >= 0.0 && y >= 0.0).then_some((x, y)),
+            trigger,
+            window,
+        }));
     }
 }

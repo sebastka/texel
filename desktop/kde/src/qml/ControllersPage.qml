@@ -133,7 +133,8 @@ FormCard.FormCardPage {
                 [i18n("Menu (pauses the game)"), "Esc"],
                 [i18n("Full screen"), "F11"],
                 [i18n("Save state, load it"), "F5, F9"],
-                [i18n("Faster, while held"), "Tab"]
+                [i18n("Faster, while held"), "Tab"],
+                [i18n("Back in time, while held (cartridges)"), i18n("1, or L2 on a controller")]
             ]
             delegate: FormCard.FormTextDelegate {
                 required property var modelData

@@ -155,6 +155,7 @@ pub fn router(state: Arc<AppState>) -> Router {
                 .put(put_screenshot)
                 .layer(DefaultBodyLimit::max(MAX_SCREENSHOT)),
         )
+        .route("/cartridge-saves", get(list_cartridge_saves))
         .route(
             "/games/{id}/save",
             get(get_cartridge_save)
@@ -359,6 +360,17 @@ struct CatalogJson {
     tags: Vec<String>,
 }
 
+/// A cartridge's checksum and size, as `save_key` writes them:
+/// `rom-<crc>-<size>`.
+pub fn rom_key(key: &str) -> Option<(u32, u64)> {
+    let (crc, size) = key.strip_prefix("rom-")?.split_once('-')?;
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    if crc.len() != 8 || !digits(crc) || !digits(size) || size.len() > 8 || size.starts_with('0') {
+        return None;
+    }
+    Some((u32::from_str_radix(crc, 16).ok()?, u64::from_str_radix(size, 16).ok()?))
+}
+
 /// The console and Redump name of a serial (e.g. SLUS-01234), for the
 /// catalog's routes, which describe a disc a player chose on their
 /// computer: users, and visitors when they are allowed (names, covers,
@@ -369,23 +381,29 @@ async fn catalog_name(
     client: Option<std::net::IpAddr>,
     console: &str,
     serial: &str,
-) -> Result<(Console, String), Response> {
+) -> Result<(Platform, String), Response> {
     if viewer.user.is_none() && !state.settings.read().await.visitors {
         return Err(StatusCode::UNAUTHORIZED.into_response());
     }
     if let Some(limited) = visitor_limited(state, viewer, client) {
         return Err(limited);
     }
-    let console = match console {
-        "ps1" => Console::Ps1,
-        "ps2" => Console::Ps2,
-        _ => return Err(StatusCode::NOT_FOUND.into_response()),
-    };
-    if serial.len() > 16 {
+    let console = Platform::ALL
+        .into_iter()
+        .find(|p| p.key() == console && (p.is_cartridge() || p.console().is_some()));
+    let Some(console) = console.filter(|_| serial.len() <= 20) else {
         return Err(StatusCode::NOT_FOUND.into_response());
-    }
+    };
     let dats = state.dats.read().await.clone();
-    match dats.get(console).identify(Some(serial), &[], "") {
+    let dats = dats.get(console);
+    let name = if console.is_cartridge() {
+        rom_key(serial)
+            .and_then(|(crc, size)| dats.by_crc(crc, size))
+            .map(|(_, rom)| texel_library::cartridge::stem(&rom.name).to_owned())
+    } else {
+        dats.identify(Some(serial), &[], "")
+    };
+    match name {
         Some(name) => Ok((console, name)),
         None => Err(StatusCode::NOT_FOUND.into_response()),
     }
@@ -421,6 +439,15 @@ async fn catalog_details(
     };
     let (title, tags) = crate::state::split_name(&name);
     let details = details::details(&state.catalog(), state.igdb.as_ref(), console, &title, &tags, None).await;
+    // A cartridge's lists, for what was not found.
+    let facts = match rom_key(&serial) {
+        Some((crc, _)) => state.dats.read().await.get(console).facts(crc),
+        None => None,
+    };
+    let details = match (details, facts) {
+        (Some(d), Some(f)) => Some(d.or(f)),
+        (d, f) => d.or(f),
+    };
     Json(serde_json::json!({ "name": name, "title": title, "tags": tags, "details": details })).into_response()
 }
 
@@ -1222,10 +1249,14 @@ fn save_key(g: &Game) -> String {
 
 /// A disc from the player's computer, as save states and cards know it:
 /// `serial-<serial>` (shared with the library's copies of that serial), or
-/// `disc-<hash>` for one without a serial (40 hex digits of its hash).
+/// `disc-<hash>` for one without a serial (40 hex digits of its hash); or a
+/// cartridge (`rom_key`), shared with the library's copies of it.
 fn local_save_key(id: &str) -> Option<String> {
     if let Some(serial) = id.strip_prefix("serial-") {
         return crate::db::valid_key(serial).then(|| serial.to_owned());
+    }
+    if rom_key(id).is_some() {
+        return Some(id.to_owned());
     }
     let hash = id.strip_prefix("disc-")?;
     (hash.len() == 40 && hash.bytes().all(|b| b.is_ascii_hexdigit())).then(|| id.to_ascii_lowercase())
@@ -1420,6 +1451,9 @@ async fn delete_state(
 
 /// The key of a cartridge's save; none for a disc.
 async fn cartridge_key(state: &AppState, id: &str) -> Option<String> {
+    if rom_key(id).is_some() {
+        return Some(id.to_owned());
+    }
     let lib = state.library.read().await.clone();
     lib.game(id).filter(|g| g.console.is_cartridge()).map(save_key)
 }
@@ -1428,11 +1462,16 @@ async fn get_cartridge_save(
     State(state): AppStateRef,
     CurrentUser(user, _): CurrentUser,
     Path(id): Path<String>,
+    Query(q): Query<OwnerQuery>,
 ) -> Response {
+    let owner = match card_owner(&user, q.user) {
+        Ok(o) => o,
+        Err(r) => return *r,
+    };
     let Some(key) = cartridge_key(&state, &id).await else {
         return not_found("cartridge");
     };
-    match state.db.cartridge_save(user.id, &key).await {
+    match state.db.cartridge_save(owner, &key).await {
         Ok(Some(data)) => blob(data, "application/octet-stream"),
         // (Not an error: a game that never saved.)
         Ok(None) => StatusCode::NO_CONTENT.into_response(),
@@ -1442,31 +1481,117 @@ async fn get_cartridge_save(
 
 /// A cartridge's save changed by the user, not by the game: in the activity
 /// log.
-async fn cartridge_changed(state: &AppState, user: u64, id: &str, kind: crate::activity::Kind) {
-    let lib = state.library.read().await.clone();
-    let title = match lib.game(id) {
-        Some(g) => Some(state.identify(g).await.title),
-        None => None,
-    };
+async fn cartridge_changed(state: &AppState, user: u64, owner: u64, key: &str, kind: crate::activity::Kind) {
+    let told = cartridge_of(state, key).await;
     let entry = crate::activity::Entry {
-        game_id: Some(id),
-        subject: title.as_deref(),
+        game_id: told.as_ref().and_then(|t| t.game.as_deref()).or(Some(key)),
+        subject: told.as_ref().map(|t| t.title.as_str()),
+        owner: Some(owner),
         ..Default::default()
     };
     crate::activity::record(&state.db, user, kind, entry).await;
+}
+
+/// What a save's key says of its cartridge.
+struct CartridgeOf {
+    console: Platform,
+    title: String,
+    tags: Vec<String>,
+    /// In the library.
+    game: Option<String>,
+}
+
+/// The cartridge of a save: in the library, else in No-Intro's lists.
+async fn cartridge_of(state: &AppState, key: &str) -> Option<CartridgeOf> {
+    let (crc, size) = rom_key(key)?;
+    let lib = state.library.read().await.clone();
+    let there = |g: &&Game| g.console.is_cartridge() && g.rom() == Some((crc, size));
+    if let Some(g) = lib.games.iter().find(there) {
+        let i = state.identify(g).await;
+        return Some(CartridgeOf {
+            console: g.console,
+            title: i.title,
+            tags: i.tags,
+            game: Some(g.id.clone()),
+        });
+    }
+    let dats = state.dats.read().await.clone();
+    Platform::ALL
+        .into_iter()
+        .filter(|p| p.is_cartridge())
+        .find_map(|console| {
+            let (_, rom) = dats.get(console).by_crc(crc, size)?;
+            let (title, tags) = crate::state::split_name(texel_library::cartridge::stem(&rom.name));
+            Some(CartridgeOf {
+                console,
+                title,
+                tags,
+                game: None,
+            })
+        })
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CartridgeSaveJson {
+    /// `rom_key`: what its routes take as a game's id.
+    key: String,
+    /// None: a cartridge nobody lists.
+    console: Option<Platform>,
+    title: Option<String>,
+    tags: Vec<String>,
+    /// The library's game, if it is there.
+    game: Option<String>,
+    size: u64,
+    saved_at: u64,
+}
+
+/// What the user's games saved in their cartridges, the latest first.
+async fn list_cartridge_saves(
+    State(state): AppStateRef,
+    CurrentUser(user, _): CurrentUser,
+    Query(q): Query<OwnerQuery>,
+) -> Response {
+    let owner = match card_owner(&user, q.user) {
+        Ok(o) => o,
+        Err(r) => return *r,
+    };
+    let saves = match state.db.cartridge_saves(owner).await {
+        Ok(s) => s,
+        Err(e) => return db_error("listing cartridges' saves", &e),
+    };
+    let mut out = Vec::with_capacity(saves.len());
+    for (key, size, saved_at) in saves {
+        let told = cartridge_of(&state, &key).await;
+        out.push(CartridgeSaveJson {
+            key,
+            size,
+            saved_at,
+            console: told.as_ref().map(|t| t.console),
+            game: told.as_ref().and_then(|t| t.game.clone()),
+            tags: told.as_ref().map(|t| t.tags.clone()).unwrap_or_default(),
+            title: told.map(|t| t.title),
+        });
+    }
+    no_store(Json(out).into_response())
 }
 
 async fn delete_cartridge_save(
     State(state): AppStateRef,
     CurrentUser(user, _): CurrentUser,
     Path(id): Path<String>,
+    Query(q): Query<OwnerQuery>,
 ) -> Response {
+    let owner = match card_owner(&user, q.user) {
+        Ok(o) => o,
+        Err(r) => return *r,
+    };
     let Some(key) = cartridge_key(&state, &id).await else {
         return not_found("cartridge");
     };
-    match state.db.delete_cartridge_save(user.id, &key).await {
+    match state.db.delete_cartridge_save(owner, &key).await {
         Ok(true) => {
-            cartridge_changed(&state, user.id, &id, crate::activity::Kind::CartridgeDeleted).await;
+            cartridge_changed(&state, user.id, owner, &key, crate::activity::Kind::CartridgeDeleted).await;
             StatusCode::NO_CONTENT.into_response()
         }
         Ok(false) => not_found("save"),
@@ -1474,30 +1599,27 @@ async fn delete_cartridge_save(
     }
 }
 
-#[derive(serde::Deserialize)]
-struct SaveQuery {
-    /// A file the user chose (logged), not the emulator's.
-    #[serde(default)]
-    upload: bool,
-}
-
 async fn put_cartridge_save(
     State(state): AppStateRef,
     CurrentUser(user, _): CurrentUser,
     Path(id): Path<String>,
-    Query(q): Query<SaveQuery>,
+    Query(q): Query<OwnerQuery>,
     body: Bytes,
 ) -> Response {
+    let owner = match card_owner(&user, q.user) {
+        Ok(o) => o,
+        Err(r) => return *r,
+    };
     let Some(key) = cartridge_key(&state, &id).await else {
         return not_found("cartridge");
     };
     if body.is_empty() {
         return (StatusCode::BAD_REQUEST, "an empty save").into_response();
     }
-    match state.db.put_cartridge_save(user.id, &key, &body).await {
+    match state.db.put_cartridge_save(owner, &key, &body).await {
         Ok(()) => {
             if q.upload {
-                cartridge_changed(&state, user.id, &id, crate::activity::Kind::CartridgeReplaced).await;
+                cartridge_changed(&state, user.id, owner, &key, crate::activity::Kind::CartridgeReplaced).await;
             }
             StatusCode::NO_CONTENT.into_response()
         }
@@ -1540,6 +1662,8 @@ async fn put_bios(
 struct LastUsedJson {
     last_bios: Option<String>,
     last_cards: [Option<u64>; 2],
+    /// When it last saved in its cartridge.
+    saved_at: Option<u64>,
 }
 
 /// The BIOS and memory cards a game (or a disc from the user's computer,
@@ -1557,7 +1681,16 @@ async fn last_used(State(state): AppStateRef, CurrentUser(user, _): CurrentUser,
         Ok(c) => c,
         Err(e) => return db_error("reading the cards of a game", &e),
     };
-    Json(LastUsedJson { last_bios, last_cards }).into_response()
+    let saved_at = match state.db.cartridge_saved_at(user.id, &keys.states).await {
+        Ok(at) => at,
+        Err(e) => return db_error("reading when a game saved", &e),
+    };
+    Json(LastUsedJson {
+        last_bios,
+        last_cards,
+        saved_at,
+    })
+    .into_response()
 }
 
 /// Rescans the library and answers once it is done (on network storage, a
@@ -1666,14 +1799,14 @@ struct OwnerQuery {
     upload: bool,
 }
 
-/// The user whose cards a request is about: the user's own, or, for an
+/// The user whose cards, or cartridges' saves, a request is about: the user's own, or, for an
 /// administrator, anyone's.
 fn card_owner(user: &auth::User, asked: Option<u64>) -> Result<u64, Box<Response>> {
     match asked {
         None => Ok(user.id),
         Some(id) if id == user.id || user.role == auth::Role::Admin => Ok(id),
         Some(_) => Err(Box::new(
-            (StatusCode::FORBIDDEN, "another user's memory cards: for administrators").into_response(),
+            (StatusCode::FORBIDDEN, "another user's saves: for administrators").into_response(),
         )),
     }
 }
@@ -2181,6 +2314,19 @@ mod tests {
         );
         assert_eq!(local_save_key("disc-0123"), None, "too short");
         assert_eq!(local_save_key("abc123"), None, "a library game's id");
+        assert_eq!(
+            local_save_key("rom-0a1b2c3d-8000").as_deref(),
+            Some("rom-0a1b2c3d-8000")
+        );
+        for wrong in [
+            "rom-0A1B2C3D-8000",
+            "rom-0a1b2c3d-08000",
+            "rom-0a1b2c3d",
+            "rom-0a1b2c3-8000",
+            "rom-0a1b2c3d-",
+        ] {
+            assert_eq!(local_save_key(wrong), None, "{wrong}");
+        }
         let own = format!("local:{}", "ab".repeat(32));
         let kept = local_bios(&own).unwrap();
         assert_eq!((kept.len(), kept.starts_with("local:abab")), (62, true));

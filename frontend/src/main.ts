@@ -5,14 +5,15 @@ import { applyTheme, cachedTheme, modeToggle, themeOf } from "./theme";
 import { renderAccount, renderLink, renderRegister, renderSignIn } from "./account";
 import { accountMenu } from "./account-menu";
 import { parseAdminTab, renderAdmin } from "./admin";
-import { api, gameRegion, image, type Bios, type CartridgeCounts, type CartridgeKind, type Cartridges, type CartridgeTitle, type Console, type DiscConsole, type Firmware, type Game, type GameDetail, type GameListItem, type Platform, type SaveState, type User } from "./api";
+import { api, gameRegion, image, type Bios, type CartridgeCounts, type CartridgeConsole, type CartridgeKind, type Cartridges, type CartridgeTitle, type Console, type DiscConsole, type Firmware, type Game, type GameDetail, type GameListItem, type Platform, type SaveState, type User } from "./api";
 import { BIOS_PAGES } from "./bios-pages";
-import { renderCards } from "./cards";
-import { cartridgeSave } from "./cartridge-save";
+import { renderSaves } from "./cards";
+import { gameSave, localRomSave } from "./cartridge-save";
 import { TRAITS } from "./consoles";
-import { PLATFORMS, brandMenu, brandOf, isCartridges, isDiscConsole, isPlatform, platformName, type Brand } from "./platforms";
+import { PLATFORMS, brandMenu, brandOf, isCartridgeConsole, isCartridges, isDiscConsole, isPlatform, isPlayed, platformName, type Brand } from "./platforms";
+import { accessories, type Choice } from "./accessories";
 import { codesPanel } from "./codes";
-import type { CodeSet, Shades } from "./protocol";
+import type { CodeSet, SecondCartridge, Shades } from "./protocol";
 import {
   NO_INTRO_EXPLAINED,
   REDUMP_EXPLAINED,
@@ -77,7 +78,8 @@ import {
 } from "./local-page";
 import { chooseFor, describe, reopen, sizeText, type DiscFiles } from "./local-disc";
 import * as local from "./local-store";
-import type { LocalDisc } from "./local-store";
+import type { LocalDisc, LocalRom } from "./local-store";
+import { addRoms, forgetRom, localRoms, romBytes } from "./local-rom";
 
 const app = document.querySelector<HTMLDivElement>("#app")!;
 // The theme last shown here, until the account says which.
@@ -118,6 +120,8 @@ let roomNet: NetStatus | null = null;
 let playerEpoch: number | null = null;
 /** Titles of the rooms' games, for guests without the library. */
 const titles = new Map<string, string>();
+/** The player's cartridge page, told of the room's second console. */
+let onRoomLink: (() => void) | null = null;
 /** The player page's locks, to update with the room. */
 let onRoomChange: (() => void) | null = null;
 
@@ -179,6 +183,7 @@ function stopPlayer() {
   playerEpoch = null;
   roomNet = null;
   onRoomChange = null;
+  onRoomLink = null;
   bar.dock(null);
   if (room) renderBar();
 }
@@ -219,6 +224,9 @@ function enterRoom(url: string) {
         }
       } else if (g) go("#/room");
       else if (location.hash === "#/room") route();
+    },
+    link: () => {
+      if (playerEpoch !== null) onRoomLink?.();
     },
     settings: (previous, restarted) => {
       // Rollback changed in the game: its session starts again on this
@@ -277,9 +285,27 @@ function renderRoom() {
   if (room?.game && room.state === "open") {
     const { game, bios } = room.game;
     // A disc each member supplies: this one's copy.
+    if (room.game.local && isCartridgeConsole(room.game.local.console)) {
+      if (room.isHost) location.hash = `#/play/local-${game}/${room.game.local.console}`;
+      else void renderRoomRom(room.game.local);
+      return;
+    }
     if (room.game.local) {
       if (room.isHost) location.hash = `#/games/${room.game.local.console}`;
       else renderRoomLocal({ ...room.game, local: room.game.local });
+      return;
+    }
+    // A cartridge: its console from its details.
+    if (!bios) {
+      stopPlayer();
+      void api.game(game).then(
+        (d) => {
+          if (location.hash !== "#/room" || room?.game?.game !== game || !isCartridgeConsole(d.console)) return;
+          if (room.isHost) location.hash = `#/play/${game}/${d.console}`;
+          else renderCartridge(game, d.console, true);
+        },
+        () => undefined,
+      );
       return;
     }
     // The host's own game is at its own address.
@@ -327,8 +353,8 @@ function external(href: string, text: string) {
   return h("a.external", { href, target: "_blank", rel: "noopener noreferrer" }, text);
 }
 
-/** The console last shown among those emulated, for the memory cards. */
-let shownConsole: DiscConsole = "ps1";
+/** The console last shown among those emulated, for their saves. */
+let shownConsole: Console = "ps1";
 /** The console tab last shown, for the header's links; and in each brand. */
 let shownPlatform: Platform = "ps1";
 const lastOf: Record<Brand, Platform> = { sony: "ps1", nintendo: "nes", sega: "megadrive" };
@@ -337,7 +363,7 @@ const PLATFORM_KEY = "texel.platform";
 function show(p: Platform) {
   shownPlatform = p;
   lastOf[brandOf(p)] = p;
-  if (isDiscConsole(p)) shownConsole = p;
+  if (isPlayed(p)) shownConsole = p;
   try {
     localStorage.setItem(PLATFORM_KEY, p);
   } catch {
@@ -367,14 +393,14 @@ const KINDS: { kind: CartridgeKind; name: string; title: string }[] = [
 const kindHash = (p: Platform, k: CartridgeKind) => `#/games/${p}${k === "release" ? "" : `/${k}`}`;
 const gamesHash = () => (yarozeShown ? "#/games/yaroze" : isCartridges(shownPlatform) ? kindHash(shownPlatform, kindShown) : `#/games/${shownPlatform}`);
 
-const parseConsole = (s: string | undefined): DiscConsole => (isPlatform(s) && isDiscConsole(s) ? s : shownConsole);
-/** Visitors have their own discs only. */
+const parseConsole = (s: string | undefined): Console => (isPlatform(s) && isPlayed(s) ? s : shownConsole);
+/** Visitors have their own games only. */
 const parsePlatform = (s: string | undefined): Platform => {
   const p = isPlatform(s) ? s : shownPlatform;
-  return me ? p : isDiscConsole(p) ? p : shownConsole;
+  return me ? p : isPlayed(p) ? p : shownConsole;
 };
 
-export type Page = "games" | "bios" | "cards" | "join" | "admin" | "account";
+export type Page = "games" | "bios" | "saves" | "join" | "admin" | "account";
 
 /** The header, and the room's bar under it. */
 function header(active: Page | null, ...right: Node[]): DocumentFragment {
@@ -383,10 +409,14 @@ function header(active: Page | null, ...right: Node[]): DocumentFragment {
   const bios = tab("bios", `#/bios/${shownPlatform}`, "BIOS");
   // The library's brands, on every page of the library's users.
   const brands =
-    me && active
-      ? brandMenu(brandOf(shownPlatform), (b) => {
+    (me || visitorsAllowed) && active
+      ? brandMenu(brandOf(shownPlatform), (p) => !!me || isPlayed(p), (b) => {
           if (b !== brandOf(shownPlatform)) yarozeShown = false;
-          const to = `#/${active === "bios" ? "bios" : "games"}/${yarozeShown ? "yaroze" : lastOf[b]}`;
+          const last = me || isPlayed(lastOf[b]) ? lastOf[b] : PLATFORMS.find((p) => p.brand === b && isPlayed(p.id))!.id;
+          const to =
+            active === "saves"
+              ? `#/saves/${isPlayed(last) ? last : (PLATFORMS.find((p) => p.brand === b && isPlayed(p.id))?.id ?? shownConsole)}`
+              : `#/${active === "bios" ? "bios" : "games"}/${yarozeShown ? "yaroze" : last}`;
           location.hash = to;
         })
       : null;
@@ -396,7 +426,7 @@ function header(active: Page | null, ...right: Node[]): DocumentFragment {
   const tabs = me
     ? [games, bios, join]
     : visitorsAllowed
-      ? [games, bios, tab("cards", `#/cards/${shownConsole}`, "Memory cards"), join]
+      ? [games, bios, tab("saves", `#/saves/${parseConsole(undefined)}`, "Saves"), join]
       : [join];
   const account = me
     ? accountMenu(me, () => void signOut())
@@ -461,7 +491,7 @@ export interface Shell {
   stopPlayer: () => void;
   /** One tab per console, under a page's title. */
   /** `suffix`: after the console in the tabs' links (another user's cards: `/<id>`). */
-  consoleTabs: (page: "cards", active: DiscConsole, count: (c: DiscConsole) => number, suffix?: string) => HTMLElement;
+  consoleTabs: (page: "saves", active: Console, count: (c: Console) => number, suffix?: string) => HTMLElement;
 }
 
 const shell: Shell = {
@@ -483,17 +513,21 @@ const shell: Shell = {
   },
   games: () => games,
   stopPlayer,
-  consoleTabs: (page, active, count, suffix) => consoleTabs(page, active, (p) => (isDiscConsole(p) ? count(p) : null), suffix),
+  consoleTabs: (page, active, count, suffix) => consoleTabs(page, active, (p) => (isPlayed(p) ? count(p) : null), suffix),
 };
 
 /** One tab per console of the same brand, under a page's title:
  * `#/games/ps2`, `#/bios/ps1`... Where only consoles that play have
- * something (memory cards, a visitor's own discs): those. */
-function consoleTabs(page: "games" | "bios" | "cards", active: Platform, count: ((p: Platform) => number | null) | null, suffix = "") {
-  const shown = PLATFORMS.filter((p) => p.brand === brandOf(active) && ((me && page !== "cards") || isDiscConsole(p.id)));
-  return h(
+ * something (saves, a visitor's own games): those. */
+function consoleTabs(page: "games" | "bios" | "saves", active: Platform, count: ((p: Platform) => number | null) | null, suffix = "") {
+  const shown = PLATFORMS.filter((p) => p.brand === brandOf(active) && (me && page !== "saves" ? true : page === "bios" ? isDiscConsole(p.id) : isPlayed(p.id)));
+  const counts = shown.map((p) => count?.(p.id));
+  // So wide are they, in their letters' size: a small window makes these
+  // smaller, for one line (`.subtabs`).
+  const ems = shown.reduce((sum, p, i) => sum + p.name.length * 0.52 + 2.05 + (typeof counts[i] === "number" ? 1.9 + String(counts[i]).length * 0.5 : 0), 0);
+  const nav = h(
     "nav.subtabs",
-    { "aria-label": "Console" },
+    { "aria-label": "Console", style: `--ems: ${ems.toFixed(1)}; --tabs: ${shown.length}` },
     ...shown.map(({ id, name }) =>
       h(
         `a.subtab${id === active ? ".active" : ""}`,
@@ -503,6 +537,7 @@ function consoleTabs(page: "games" | "bios" | "cards", active: Platform, count: 
       ),
     ),
   );
+  return h("div.subtabs-box", {}, nav);
 }
 
 /** A multi-disc game's discs, in the list: how many, or which are here
@@ -682,8 +717,8 @@ function firmwareTable(list: Firmware[]) {
 function cover(g: Game, kind: "boxart" | "title" | "snap" = "boxart", cls = "cover") {
   const fallback = h("div.cover-fallback", {}, kind === "boxart" ? shownTitle(g.title) : "");
   // A disc from this computer: its serial's, from the catalog.
-  if (isLocal(g) && !g.serial) return fallback;
-  const src = isLocal(g) ? api.catalogImage(g.console, g.serial!, kind) : image(g.id, kind);
+  if (isLocal(g) && !g.known) return fallback;
+  const src = isLocal(g) ? api.catalogImage(g.console, g.known!, kind) : image(g.id, kind);
   const img = h(`img.${cls}`, { src, alt: "", loading: "lazy", decoding: "async" });
   // No picture: the server answers 204 (not 404), an error for an <img> too.
   img.addEventListener("error", () => img.replaceWith(fallback));
@@ -725,17 +760,19 @@ function defaultBios(game?: Game): Bios | undefined {
 
 // --- Games list ---------------------------------------------------------------------
 
-/** A disc from this computer, listed with the library's games. */
+/** A game from this computer, listed with the library's. */
 interface LocalItem extends GameListItem {
-  console: DiscConsole;
-  local: LocalDisc;
+  console: Console;
+  local: LocalDisc | LocalRom;
+  /** What the catalog finds its pictures by. */
+  known: string | null;
 }
 const isLocal = (g: Game): g is LocalItem => "local" in g;
 
 type CatalogDetails = Awaited<ReturnType<typeof api.catalogDetails>>;
 /** What the catalog says of a serial (name, tags, details), once a page load. */
 const catalogCache = new Map<string, Promise<CatalogDetails | null>>();
-function catalogOf(c: DiscConsole, serial: string): Promise<CatalogDetails | null> {
+function catalogOf(c: Console, serial: string): Promise<CatalogDetails | null> {
   const key = `${c}/${serial}`;
   let found = catalogCache.get(key);
   if (!found) {
@@ -765,6 +802,31 @@ function localItem(d: LocalDisc, entry: CatalogDetails | null): LocalItem {
     details: entry?.details ?? null,
     size: d.size,
     local: d,
+    known: d.serial,
+  };
+}
+
+function localRomItem(r: LocalRom, entry: CatalogDetails | null): LocalItem {
+  return {
+    id: `local-${r.hash}`,
+    console: r.console,
+    path: r.file,
+    serial: null,
+    name: entry?.name ?? null,
+    title: r.title,
+    tags: entry?.tags ?? [],
+    verified: null,
+    error: null,
+    disc: null,
+    discs: [],
+    missingDiscs: [],
+    netYaroze: false,
+    author: null,
+    converted: false,
+    details: entry?.details ?? null,
+    size: r.size,
+    local: r,
+    known: r.known ? r.hash : null,
   };
 }
 
@@ -780,7 +842,16 @@ function serverBios(choice: BiosChoice): string {
   return choice.startsWith("server:") ? choice.slice(7) : `local:${choice.slice(6, 62)}`;
 }
 
-const LOCAL_BADGE_TITLE = "A disc image on this computer: the browser reads it as the game runs, it is never sent to the server.";
+const localBadge = (c: Platform) =>
+  h(
+    "span.badge.accent",
+    {
+      title: isCartridgeConsole(c)
+        ? "A game from this computer, kept in this browser: it is never sent to the server."
+        : "A disc image on this computer: the browser reads it as the game runs, it is never sent to the server.",
+    },
+    "On this computer",
+  );
 
 type SortKey = "title" | "year" | "genre" | "developer" | "region" | "verified";
 let sortKey: SortKey = "title";
@@ -865,7 +936,7 @@ function renderGames(platform: Platform = parsePlatform(undefined), kind: Cartri
   show(platform);
   yarozeShown = false;
   kindShown = kind;
-  if (isCartridges(platform)) {
+  if (me && isCartridges(platform)) {
     const version = cartridgeCounts.find((c) => c.console === platform)?.version ?? "";
     if (cartridgeLists.get(platform)?.version !== version) {
       const here = location.hash;
@@ -881,7 +952,7 @@ function renderGames(platform: Platform = parsePlatform(undefined), kind: Cartri
       return;
     }
   }
-  const listed = isCartridges(platform) ? cartridgeLists.get(platform)!.titles.filter((t) => t.kind === kind) : gamesOf(platform);
+  const listed = isCartridges(platform) ? (cartridgeLists.get(platform)?.titles ?? []).filter((t) => t.kind === kind) : gamesOf(platform);
   const tbody = h("tbody");
   const count = h("span.count");
   const active = filters[platform];
@@ -890,13 +961,38 @@ function renderGames(platform: Platform = parsePlatform(undefined), kind: Cartri
   let locals: LocalItem[] = [];
   const all = () => [...locals, ...listed];
   const addError = h("p.error", { hidden: true, role: "alert" });
-  const add =
-    isDiscConsole(platform) && (me || visitorsAllowed)
-      ? addDiscButton({ play: (disc, files) => playLocal(disc, files) }, (e) => {
-          addError.textContent = e instanceof Error ? e.message : String(e);
-          addError.hidden = false;
-        })
-      : null;
+  const addFailed = (e: unknown) => {
+    addError.textContent = e instanceof Error ? e.message : String(e);
+    addError.hidden = false;
+  };
+  const add = !(me || visitorsAllowed)
+    ? null
+    : isDiscConsole(platform)
+      ? addDiscButton({ play: (disc, files) => playLocal(disc, files) }, addFailed)
+      : isCartridgeConsole(platform)
+        ? h(
+            "span.local-choose",
+            {},
+            h(
+              "button.ghost",
+              {
+                title: "The games' files, or zips of them. They stay on your computer, kept in this browser.",
+                onclick: () => {
+                  addError.hidden = true;
+                  void addRoms().then((roms) => {
+                    const last = roms.at(-1);
+                    if (!last) return;
+                    // One game: its page; several: the list they are in.
+                    const to = roms.length === 1 ? `#/game/local-${last.hash}` : `#/games/${last.console}`;
+                    if (location.hash === to) renderGames(platform, kind);
+                    else location.hash = to;
+                  }, addFailed);
+                },
+              },
+              "Add games from this computer…",
+            ),
+          )
+        : null;
   // The filters' choices: the values of the games the search and the other
   // filters let through, with how many games have each.
   const fillFilters = (searched: GameListItem[]) => {
@@ -963,11 +1059,13 @@ function renderGames(platform: Platform = parsePlatform(undefined), kind: Cartri
     const total = all().length;
     count.textContent = `${shown.length} of ${total} game${total === 1 ? "" : "s"}`;
     if (!shown.length) {
-      const none = !isDiscConsole(platform)
+      const none = !isPlayed(platform)
         ? `No games in the library's ${platform}/games/ directory.`
         : me
         ? `No games in the library's ${platform}/games/ directory, nor from this computer.`
-        : "No disc from this computer yet: add one. It stays on your computer; the browser reads it as the game runs.";
+        : isCartridgeConsole(platform)
+          ? "No game from this computer yet: add some. They stay on your computer, kept in this browser."
+          : "No disc from this computer yet: add one. It stays on your computer; the browser reads it as the game runs.";
       tbody.replaceChildren(h("tr", {}, h("td.empty", { colSpan: 7 }, total ? "No game matches the search and filters." : none)));
       return;
     }
@@ -1071,6 +1169,15 @@ function renderGames(platform: Platform = parsePlatform(undefined), kind: Cartri
     locals = discs.map((d, i) => localItem(d, entries[i] ?? null));
     if (document.body.contains(tbody)) fill();
   });
+  // (Among the releases: what they are is not sorted further.)
+  if (isCartridgeConsole(platform) && kind === "release") void localRoms(platform).then(async (roms) => {
+    if (!roms.length) return;
+    locals = roms.map((r) => localRomItem(r, null));
+    fill();
+    const entries = await Promise.all(roms.map((r) => (r.known ? catalogOf(platform, r.hash) : Promise.resolve(null))));
+    locals = roms.map((r, i) => localRomItem(r, entries[i] ?? null));
+    if (document.body.contains(tbody)) fill();
+  });
   app.replaceChildren(
     header("games", search, ...(me?.role === "admin" ? [rescan] : [])),
     h(
@@ -1086,7 +1193,7 @@ function renderGames(platform: Platform = parsePlatform(undefined), kind: Cartri
       filterBar,
       platform === "ps2"
         ? h("p.muted.small.console-note", {}, "The PlayStation 2 emulator is in progress: many games do not get far yet.")
-        : !isDiscConsole(platform) && !isGameBoy(platform)
+        : !isPlayed(platform)
           ? h("p.muted.small.console-note", {}, `Listed only: Texel does not emulate the ${platformName(platform)} yet.`)
           : null,
       table,
@@ -1226,7 +1333,7 @@ function gameRow(g: GameListItem) {
       h("div", { title: regions.join(", ") }, regions.length > 4 ? `${regions.slice(0, 3).join(", ")} +${regions.length - 3}` : regions.join(", ") || "—"),
       tags.languages.length ? h("div.muted.small", { title: tags.languages.join(", ") }, `${tags.languages.length} language${tags.languages.length > 1 ? "s" : ""}`) : null,
     ),
-    h("td.col-verified", {}, isLocal(g) ? h("span.badge.accent", { title: LOCAL_BADGE_TITLE }, "On this computer") : verifyBadge(g)),
+    h("td.col-verified", {}, isLocal(g) ? localBadge(g.console) : verifyBadge(g)),
   );
 }
 
@@ -1350,8 +1457,8 @@ async function renderGame(id: string) {
         ),
         isPlayable(g)
           ? playSection(g)
-          : isGameBoy(g.console)
-            ? cartridgePlaySection(g, g.console)
+          : isCartridgeConsole(g.console) && g.files.length && !g.error
+            ? cartridgePlaySection(g.id, g.console, gameSave(g))
             : h("section.panel", {}, h("h2", {}, "Play"), h("p.muted", {}, `Texel does not emulate the ${platformName(g.console)} yet: this game is listed only.`)),
         byHobbyist && !g.error ? null : verificationSection(g),
       ),
@@ -1392,6 +1499,7 @@ function versionsList(g: GameDetail) {
 async function renderLocalGame(hash: string) {
   stopPlayer();
   app.replaceChildren(header("games"), h("main.page", {}, h("p.empty", {}, "Loading…")));
+  if (hash.startsWith("rom-")) return renderLocalRom(hash);
   const d = await local.get("discs", hash).catch(() => undefined);
   if (!d) {
     location.hash = gamesHash();
@@ -1484,7 +1592,7 @@ async function renderLocalGame(hash: string) {
           {},
           ...tags.regions.map((r) => h("span.tag.region", {}, r)),
           ...tags.other.map((t) => h("span.tag", { title: t.note ?? "" }, t.tag)),
-          h("span.badge.accent", { title: LOCAL_BADGE_TITLE }, "On this computer"),
+          localBadge(g.console),
         ),
         description,
         h(
@@ -1563,6 +1671,10 @@ async function browserStates(d: LocalDisc, saveId: string, fail: (e: unknown) =>
 }
 
 const SHADES_KEY = "texel.gb.shades";
+const SHADES: readonly Shades[] = ["greens", "greys", "color", "super"];
+/** Games for both of them, on a Super Game Boy rather than a Game Boy
+ * Color. */
+const SUPER_KEY = "texel.gbc.super";
 const BOOT_KEY = "texel.gb.boot";
 
 /** How Game Boy games start, in this browser: the colours of the old ones,
@@ -1574,7 +1686,7 @@ function gameBoyChoices(): { shades: Shades; boot: boolean } {
   } catch {
     // No storage: the first Game Boy's.
   }
-  return { shades: kept === "greys" || kept === "color" ? kept : "greens", boot: loadFlag(BOOT_KEY, false) };
+  return { shades: SHADES.find((x) => x === kept) ?? "greens", boot: loadFlag(BOOT_KEY, false) };
 }
 
 function saveShades(shades: Shades) {
@@ -1595,16 +1707,103 @@ function bootRoms(): { gb: string | null; gbc: string | null } {
   };
 }
 
-const isGameBoy = (p: Platform): p is "gb" | "gbc" => p === "gb" || p === "gbc";
+/** A cartridge from this computer's page. */
+async function renderLocalRom(hash: string) {
+  const r = await local.get("roms", hash).catch(() => undefined);
+  if (!r) {
+    location.hash = gamesHash();
+    return;
+  }
+  show(r.console);
+  yarozeShown = false;
+  const g = localRomItem(r, r.known ? await catalogOf(r.console, r.hash) : null);
+  const saved = me ? { savedAt: (await api.lastUsed(r.hash).catch(() => null))?.savedAt ?? null } : null;
+  const det = g.details;
+  const tags = parseTags(g.tags);
+  const sources = [det?.wikipediaUrl ? external(det.wikipediaUrl, "Wikipedia") : null, det?.igdbUrl ? external(det.igdbUrl, "IGDB") : null].filter(
+    (x): x is HTMLAnchorElement => x !== null,
+  );
+  const forget = h(
+    "button.ghost.small-button",
+    {
+      title: me
+        ? "Removes this game from this browser: its file stays on your computer, its saves on your account."
+        : "Removes this game from this browser, with its saves and save states: its file stays on your computer.",
+      onclick: () => {
+        if (!confirm(`Forget "${r.title}" in this browser${me ? "" : ", with its saves"}?`)) return;
+        void forgetRom(r.hash).then(() => (location.hash = `#/games/${r.console}`));
+      },
+    },
+    "Forget",
+  );
+  app.replaceChildren(
+    header("games"),
+    h(
+      "main.page.game",
+      {},
+      h(
+        "aside.game-side",
+        {},
+        h("div.detail-cover", {}, cover(g)),
+        r.known ? h("div.shots", {}, cover(g, "title", "shot"), cover(g, "snap", "shot")) : null,
+      ),
+      h(
+        "div.game-main",
+        {},
+        h("h1", {}, shownTitle(g.title)),
+        det?.tagline ? h("p.tagline", {}, `${det.tagline[0]?.toUpperCase()}${det.tagline.slice(1)}`) : null,
+        h(
+          "div.tags",
+          {},
+          ...tags.regions.map((x) => h("span.tag.region", {}, x)),
+          ...tags.other.map((t) => h("span.tag", { title: t.note ?? "" }, t.tag)),
+          localBadge(r.console),
+        ),
+        det?.summary
+          ? h(
+              "div.description",
+              {},
+              ...det.summary.split(/\n+/).map((p) => h("p", {}, p)),
+              h("p.source", {}, "From ", det.wikipediaUrl && det.summarySource === "Wikipedia" ? external(det.wikipediaUrl, "Wikipedia") : (det.summarySource ?? "?"), det.summarySource === "Wikipedia" ? " (CC BY-SA)" : ""),
+            )
+          : h("p.muted", {}, r.known ? "No description found for this game." : "No-Intro's catalogue does not know this file: homebrew, a changed copy, or a bad one."),
+        h(
+          "dl.facts",
+          {},
+          fact("Released", formatDate(det?.releaseDate)),
+          fact("Genre", det?.genres),
+          fact("Modes", det?.modes),
+          fact("Developer", det?.developers),
+          fact("Publisher", det?.publishers),
+          fact("Rating", det?.rating ? `${det.rating.toFixed(0)}/100 (IGDB)` : null),
+          fact("Languages", tags.languages),
+          fact("Region", gameRegion(g) ? regionName(gameRegion(g)!) : null),
+          fact("No-Intro name", g.name),
+          fact("File", `${r.file}, ${formatSize(r.size)} · on this computer`),
+          fact("Sources", sources.length ? h("span.links", {}, ...sources.flatMap((a, i) => (i ? [" · ", a] : [a]))) : null),
+        ),
+        cartridgePlaySection(
+          g.id,
+          r.console,
+          localRomSave(r, saved),
+          h("p.muted.small", {}, me ? "Its saves and save states are kept in your account." : "Its saves and save states stay in this browser."),
+          h("div.local-actions", {}, forget),
+        ),
+      ),
+    ),
+  );
+}
 
-/** The Play section of a Game Boy's cartridge. */
-function cartridgePlaySection(g: GameDetail, platform: "gb" | "gbc") {
+/** The Play section of a cartridge's page. */
+function cartridgePlaySection(id: string, platform: CartridgeConsole, ...below: (Node | null)[]) {
   const { shades, boot } = gameBoyChoices();
   const options: [Shades, string][] = [
     ["greens", "The first Game Boy's greens"],
     ["greys", "Greys"],
     ["color", "As on a Game Boy Color"],
+    ["super", "As on a Super Game Boy, with the game's frame if it has one"],
   ];
+  const onSuper = h("input", { type: "checkbox", checked: loadFlag(SUPER_KEY, false), onchange: () => saveFlag(SUPER_KEY, onSuper.checked) }) as HTMLInputElement;
   const select = h(
     "select.card-slot",
     { onchange: () => saveShades(select.value as Shades) },
@@ -1618,13 +1817,21 @@ function cartridgePlaySection(g: GameDetail, platform: "gb" | "gbc") {
       "div.panel-head",
       {},
       h("h2", {}, "Play"),
-      h("button.primary", { disabled: !!g.error || !g.files.length, onclick: () => (location.hash = `#/play/${g.id}/${platform}`) }, "Play"),
+      h("button.primary", { onclick: () => (location.hash = `#/play/${id}/${platform}`) }, "Play"),
     ),
     h(
       "div.card-slots",
       {},
       platform === "gb" ? h("label", {}, "Colours", select) : null,
-      bootRoms()[platform]
+      platform === "gbc"
+        ? h(
+            "label.check",
+            { title: "For the games that also run on the first Game Boy: fewer colours, and a frame around the picture where the game has one." },
+            onSuper,
+            "On a Super Game Boy, if the game allows",
+          )
+        : null,
+      (platform === "gb" || platform === "gbc") && bootRoms()[platform]
         ? h(
             "label.check",
             { title: "The logo and its chime, from your console's boot ROM. Cartridges with a wrong logo stop there, as on the console." },
@@ -1633,7 +1840,7 @@ function cartridgePlaySection(g: GameDetail, platform: "gb" | "gbc") {
           )
         : null,
     ),
-    g.files.length ? cartridgeSave(g) : null,
+    ...below,
   );
 }
 
@@ -2179,8 +2386,8 @@ function rewindButton() {
  * console whose controller has sticks, the Analog button and the mouse's
  * toggle (with how fast it goes). */
 function playerControls(platform: Console) {
-  const { sticks, handheld } = TRAITS[platform];
-  const { view, show } = controlsView(sticks === "always", handheld);
+  const { sticks, pad } = TRAITS[platform];
+  const { view, show } = controlsView(sticks === "always", pad);
   const analog = h(
     "button.ghost.toggle",
     {
@@ -2390,6 +2597,8 @@ interface PageParts {
   notes: (Node | string)[];
   /** Sections under the controls. */
   below?: Node[];
+  /** All the devices here play one controller (now). */
+  alone?: () => boolean;
   on?: Partial<Callbacks>;
 }
 
@@ -2400,14 +2609,14 @@ function playerPage(parts: PageParts) {
   const { platform, guest } = parts;
   const traits = TRAITS[platform];
   const status = h("span.status", {}, "Starting…");
-  const screen = h(traits.handheld ? "div.screen.handheld" : "div.screen");
+  const screen = traits.pixel ? h("div.screen.handheld", { style: `--ratio: ${traits.ratio}` }) : h("div.screen");
   const pause = h("button.ghost", { onclick: () => player?.togglePause() }, "Pause");
   const full = h("button.ghost", { onclick: () => void screen.requestFullscreen() }, "Fullscreen");
   const fast = fastToggle();
   fast.hidden = guest;
   const webgpu = traits.webgpu ? webgpuToggle(platform) : null;
   const controls = playerControls(platform);
-  const players = playersPanel(() => player, traits.sticks === "button", traits.handheld);
+  const players = playersPanel(() => player, traits.sticks === "button", parts.alone);
   // In a room: its chat beside the screen, and what would break the
   // members' sync locked.
   const side = h("aside.room-side", { hidden: true, "aria-label": "Room chat" }, h("h2", {}, "Chat"));
@@ -2727,21 +2936,42 @@ function renderPlayer(id: string, biosId: string, roomGame = false, cards: Slots
   );
 }
 
-/** A Game Boy's cartridge in the player. */
-function renderCartridge(id: string, platform: "gb" | "gbc") {
+/** The cartridges that fit the other end of a console's cable: the
+ * library's, and those of this computer. */
+async function linkable(platform: CartridgeConsole, first: Choice | null): Promise<Choice[]> {
+  const family: CartridgeConsole[] = platform === "gb" || platform === "gbc" ? ["gb", "gbc"] : [platform];
+  const own = (await Promise.all(family.map(localRoms))).flat().map((r) => ({ id: `local-${r.hash}`, title: `${shownTitle(r.title)} (this computer)` }));
+  const listed = me ? (await Promise.all(family.map((c) => api.cartridges(c)))).flat().map((t) => ({ id: t.id, title: shownTitle(t.title) })) : [];
+  return [...(first ? [first] : []), ...own, ...listed];
+}
+
+const cartridgeIdentity = (r: LocalRom): LocalIdentity => ({ console: r.console, title: r.title, serial: null, size: r.size, hash: r.hash, biosName: null });
+
+/** The cheat codes each console takes. */
+const CODES: Record<CartridgeConsole, { kinds: string; example: string }> = {
+  gb: { kinds: "Game Genie and GameShark", example: "01099FC1 or 00A-17B-C49" },
+  gbc: { kinds: "Game Genie and GameShark", example: "01099FC1 or 00A-17B-C49" },
+  gba: { kinds: "CodeBreaker", example: "32001234 0063" },
+  nes: { kinds: "Game Genie and Pro Action Replay", example: "SXIOPO or 00075A09" },
+};
+
+/** A cartridge in the player: a library's, or (`local-…`) one from this
+ * computer; `roomGame`: the room's, for a guest. */
+function renderCartridge(id: string, platform: CartridgeConsole, roomGame = false) {
   stopPlayer();
   show(platform);
-  // Not a room's.
-  playing = null;
-  const { shades, boot } = gameBoyChoices();
+  const guest = roomGame && !!room && !room.isHost;
+  const choices = gameBoyChoices();
+  const { boot } = choices;
+  const shades: Shades = platform === "gbc" ? (loadFlag(SUPER_KEY, false) ? "super" : "greens") : choices.shades;
   let now: Shades = shades;
-  const reset = h("button.ghost", { onclick: () => player?.reset() }, "Reset");
+  const reset = h("button.ghost", { hidden: guest, onclick: () => player?.reset() }, "Reset") as HTMLButtonElement;
   const colours = h("button.ghost", {
-    title: "The first Game Boy's four shades: its own green screen, or greys. The Game Boy Color's colours are chosen before the game starts.",
+    title: "The first Game Boy's four shades: its own green screen, or greys. The Game Boy Color's colours and the Super Game Boy's are chosen before the game starts.",
     onclick: () => {
       now = now === "greys" ? "greens" : "greys";
       saveShades(now);
-      player?.setGreys(now === "greys");
+      player?.setLook(now);
       showColours();
     },
   });
@@ -2749,32 +2979,211 @@ function renderCartridge(id: string, platform: "gb" | "gbc") {
   showColours();
   const name = h("span.now");
   // (Not tied to a BIOS: a state of either Game Boy loads on the other.)
-  const states = stateControls(() => id, () => "", [], false, "cartridge");
+  const own = id.startsWith("local-") ? id.slice(6) : null;
+  const states = own && !me ? localStateControls(own, () => "", guest, "cartridge") : stateControls(() => own ?? id, () => "", [], guest, "cartridge");
+  states.panel.style.setProperty("--ratio", String(TRAITS[platform].ratio));
+  const rewind = rewindButton();
+  const inRoom = () => !!room && room.state === "open" && playerEpoch !== null;
+  /** The second console's cartridge, when this player brought it from this
+   * computer as a visitor. */
+  let secondKept: string | null = null;
+  let linked = false;
+  let twoPads = shades === "super" || TRAITS[platform].twoPads;
+  const lock = () => {
+    const busy = linked || inRoom();
+    // (States of two consoles are not kept.)
+    states.button.disabled = busy;
+    if (busy) states.panel.hidden = true;
+    rewind.disabled = inRoom();
+    reset.disabled = inRoom() && room!.members.size > 1;
+    extras.printer.lock(linked || inRoom());
+    extras.codes.lock(inRoom());
+    extras.gun.lock(inRoom());
+    extras.sun.lock(inRoom());
+  };
+  const showLink = () => {
+    const there = room?.game?.link ?? null;
+    if (inRoom() && there) {
+      const mine = there.by === room!.me;
+      const who = mine ? "Your console" : `${room!.members.get(there.by)?.name ?? "A player"}'s console`;
+      const what = there.local?.title ?? titles.get(there.game) ?? games.find((g) => g.id === there.game)?.title ?? null;
+      extras.link.show({
+        state: "linked",
+        text: `${who} is linked${what ? `, with ${shownTitle(what)}` : ""}.`,
+        may: mine || room!.isHost,
+      });
+    } else if (linked) extras.link.show({ state: "linked", text: "Two consoles side by side: this one is played by player 1, the other by player 2 (see Players).", may: true });
+    else if (inRoom())
+      extras.link.show({
+        state: "none",
+        where: room!.isHost
+          ? "A player of the room can link their console to yours, from their own page."
+          : "Link your own console to the host's, with a cartridge of yours and what you saved in it: you then play on it, with controller 2.",
+        may: !room!.isHost,
+      });
+    else
+      extras.link.show({
+        state: "none",
+        where: "A second console beside this one, for two players here, or to trade with yourself. To play with someone elsewhere, open a room.",
+        may: true,
+      });
+    lock();
+  };
+  const secondOf = async (wanted: string, mine: boolean): Promise<SecondCartridge> => {
+    const hash = wanted.startsWith("local-") ? wanted.slice(6) : null;
+    // The host's own game again: a guest with an account of their own has
+    // another save of it. (Else the same save twice: kept once.)
+    const another = () => inRoom() && !room!.isHost && !!me && ![...room!.members.values()].some((m) => m.id !== room!.me && m.registered && m.name === me!.name);
+    const kept = mine && (wanted !== id || another());
+    if (!hash) {
+      const size = (await api.game(wanted)).files[0]?.size;
+      if (!size) throw new Error("This cartridge's file was not found.");
+      return { shades, rom: null, gameId: wanted, size, mine, saveId: kept ? wanted : null, save: null, kept };
+    }
+    const r = await local.get("roms", hash);
+    if (!r) throw new Error("This cartridge is not on this computer: add its file on the Games page.");
+    secondKept = kept && !me ? hash : null;
+    return { shades, rom: await romBytes(hash), gameId: null, size: r.size, mine, saveId: kept && me ? hash : null, save: mine && !me ? r.save : null, kept };
+  };
+  const extras = accessories({
+    game: own ?? id,
+    cartridges: async () => {
+      const g = name.textContent ? { id, title: `${name.textContent} (the same game)` } : null;
+      return linkable(platform, g);
+    },
+    link: (wanted) => {
+      if (!inRoom()) {
+        void secondOf(wanted, true).then((s) => player?.setSecond(s), (e: unknown) => extras.link.say(e instanceof Error ? e.message : String(e)));
+        return;
+      }
+      if (!wanted.startsWith("local-")) room!.link({ game: wanted, local: null });
+      else void local.get("roms", wanted.slice(6)).then((r) => r && room?.link({ game: r.hash, local: cartridgeIdentity(r) }));
+    },
+    unlink: () => (inRoom() ? room!.link(null) : player?.setSecond(null)),
+    codes: CODES[platform],
+    setLight: (light) => player?.setLight(light),
+    plugGun: (on) => player?.plugGun(on),
+    plugPrinter: (on) => player?.plugPrinter(on),
+    seen: (view) => player?.setSeen(view),
+    setCodes: (codes) => player?.setCodes({ codes, overclock: 100, ramMiB: 2, wide: false, noGteWidescreen: false }),
+  });
+  /** The room's second console, on this member's machine. */
+  const takeLink = () => {
+    const there = room?.game?.link ?? null;
+    if (there && !there.local && !titles.has(there.game))
+      void api.game(there.game).then((d) => (titles.set(there.game, d.title), showLink()), () => undefined);
+    showLink();
+    if (!there) {
+      player?.setSecond(null);
+      return;
+    }
+    void secondOf(there.local ? `local-${there.game}` : there.game, there.by === room?.me).then(
+      (s) => player?.setSecond(s),
+      (e: unknown) => extras.link.say(e instanceof Error ? e.message : String(e)),
+    );
+  };
+  const tilts = h("span", { hidden: true }, "The cartridge feels how the console is held: tilt it with a gamepad's left stick, or with W, A, S and D. ");
   const page = playerPage({
     platform,
     tab: null,
     now: name,
-    guest: false,
-    quit: h("a.button.ghost", { href: `#/game/${id}` }, "Quit"),
-    actions: [rewindButton(), reset, states.button],
-    picture: [...(platform === "gb" && shades !== "color" ? [colours] : []), smoothToggle()],
-    panels: [states.panel],
+    guest,
+    quit: guest && !me ? null : h("a.button.ghost", { href: guest ? gamesHash() : `#/game/${id}` }, "Quit"),
+    actions: [...(guest ? [] : [rewind]), reset, states.button, extras.button],
+    picture: [...(platform === "gb" && (shades === "greens" || shades === "greys") ? [colours] : []), smoothToggle()],
+    panels: [states.panel, extras.panel],
+    alone: () => !linked && !twoPads,
     on: {
       onStateSaved: () => {
         if (!states.panel.hidden) void states.render();
       },
+      onSenses: (senses) => {
+        extras.has(senses);
+        tilts.hidden = !senses.includes("tilt") && !senses.includes("gyro");
+      },
+      onLinked: (on, error) => {
+        linked = on;
+        showLink();
+        extras.link.say(error);
+      },
+      onPrint: (lines) => {
+        extras.printer.print(lines);
+        extras.panel.hidden = false;
+      },
+      onCodesRefused: (refused) => extras.codes.refused(refused),
+      onLocalState: (slot, state, shot) =>
+        local.put("states", { key: `${own}/${slot}`, disc: own!, slot, state, shot, bios: "", savedAt: Date.now() }),
+      onCartridgeWritten: (data, second) => {
+        const to = second ? secondKept : own;
+        if (to) void local.update("roms", to, (r) => ((r.save = data), (r.savedAt = Date.now())));
+      },
     },
-    notes: ["What the game saves is kept in your account. F5 saves a state to slot 1, F9 loads it; hold Q to go back. Gamepads work too: A is the right button, B the one below."],
+    notes: [
+      tilts,
+      guest
+        ? "You play in the room's game: what it saves is the host's, unless you link a console of your own (Accessories)."
+        : `What the game saves is kept in ${me ? "your account" : "this browser"}. F5 saves a state to slot 1, F9 loads it; hold ${platform === "gba" ? "L2 on a gamepad, or Rewind," : "Q"} to go back. Gamepads work too: A is the right button, B the one below.`,
+    ],
   });
+  page.onLock(showLink);
+  onRoomLink = takeLink;
   const p = page.player;
-  void api.game(id).then(
-    (g) => {
-      if (player !== p) return;
-      name.textContent = shownTitle(g.title);
-      document.title = `${shownTitle(g.title)} · Texel`;
-      return p.startCartridge(platform, g, { shades, boot: boot ? bootRoms() : null });
-    },
-    (e: unknown) => page.fail(`Cannot load the game: ${String(e)}`),
+  p.single = !twoPads;
+  const begin = async () => {
+    const r = own ? await local.get("roms", own) : null;
+    if (own && !r) throw new Error("this game is no longer in this browser: add it again");
+    const g = r ? { id: me ? r.hash : null, title: r.title, files: [] } : await api.game(id);
+    const rom = r ? await romBytes(r.hash) : null;
+    if (player !== p) return;
+    name.textContent = shownTitle(g.title);
+    document.title = `${shownTitle(g.title)} · Texel`;
+    if (r) void local.update("roms", r.hash, (x) => (x.playedAt = Date.now()));
+    playing = { game: own ?? id, bios: "", codes: null, local: r ? cartridgeIdentity(r) : null };
+    const start = { shades, boot: boot && !room ? bootRoms() : null, rom, save: me ? null : (r?.save ?? null), name: r?.file ?? "" };
+    if (guest && room) {
+      attach(room);
+      await p.startCartridge(platform, g, start, room.snapshot());
+      if (room?.game?.link) takeLink();
+      return;
+    }
+    await p.startCartridge(platform, g, start);
+    // A host's game is the room's.
+    if (room?.isHost && room.state === "open") room.load(playing);
+  };
+  void begin().catch((e: unknown) => page.fail(`Cannot load the game: ${e instanceof Error ? e.message : String(e)}`));
+}
+
+/** The room plays a cartridge each member supplies: this one's copy, in
+ * this browser or added now. */
+async function renderRoomRom(identity: LocalIdentity) {
+  stopPlayer();
+  const platform = identity.console;
+  if (!isCartridgeConsole(platform)) return;
+  if (await local.get("roms", identity.hash).catch(() => undefined)) {
+    if (location.hash === "#/room") renderCartridge(`local-${identity.hash}`, platform, true);
+    return;
+  }
+  const error = h("p.error", { hidden: true, role: "alert" });
+  const add = () =>
+    void addRoms().then(
+      (roms) => {
+        if (roms.some((r) => r.hash === identity.hash)) route();
+        else if (roms.length) throw new Error("This is not the room's game, or another version of it: everyone needs the same file.");
+      },
+    ).catch((e: unknown) => {
+      error.textContent = e instanceof Error ? e.message : String(e);
+      error.hidden = false;
+    });
+  app.replaceChildren(
+    header("join"),
+    h(
+      "main.join",
+      {},
+      h("h1", {}, identity.title ? shownTitle(identity.title) : "The room's game"),
+      h("p.muted", {}, `The room plays a ${platformName(platform)} game from the players' own computers: add the same file to play along.`),
+      h("button.primary", { onclick: add }, "Add the game's file…"),
+      error,
+    ),
   );
 }
 
@@ -2970,8 +3379,8 @@ const roomBiosChoice = (bios: string): BiosChoice => (bios.startsWith("local:") 
 
 /** Save states of a local disc, kept in this browser: four slots, as the
  * library's games have. */
-function localStateControls(hash: string, biosOf: () => BiosChoice, hidden = false) {
-  const panel = h("div.states-panel", { hidden: true });
+function localStateControls(hash: string, biosOf: () => BiosChoice, hidden = false, per = "disc") {
+  const panel = h(per === "cartridge" ? "div.states-panel.handheld" : "div.states-panel", { hidden: true });
   const urls: string[] = [];
   const render = async () => {
     urls.splice(0).forEach((u) => URL.revokeObjectURL(u));
@@ -3166,6 +3575,8 @@ const libraryBiosOf = (c: DiscConsole): Bios[] => (c === "ps1" ? biosList : ps2B
 function renderRoomLocal(game: RoomGame & { local: LocalIdentity }) {
   stopPlayer();
   const id = game.local;
+  const { console: platform } = id;
+  if (!isDiscConsole(platform)) return;
   const error = h("p.error", { hidden: true, role: "alert" });
   const fail = (e: unknown) => {
     error.textContent = e instanceof Error ? e.message : String(e);
@@ -3186,7 +3597,7 @@ function renderRoomLocal(game: RoomGame & { local: LocalIdentity }) {
   const ready = async () => {
     // The BIOS first: the room's server one, or the members' own file.
     if (choice.startsWith("local:") && !(await local.get("bioses", choice.slice(6)).catch(() => undefined))) {
-      const own = await addBios(id.console);
+      const own = await addBios(platform);
       if (!own) return false;
       if (`local:${own.hash}` !== choice) {
         throw new Error(`This BIOS is not the room's${id.biosName ? ` (${id.biosName})` : ""}: everyone needs the same file.`);
@@ -3227,7 +3638,7 @@ function renderRoomLocal(game: RoomGame & { local: LocalIdentity }) {
       "main.join",
       {},
       h("h1", {}, id.title ? shownTitle(id.title) : "The room's disc"),
-      id.serial ? coverImage(id.console, id.serial) : null,
+      id.serial ? coverImage(platform, id.serial) : null,
       h(
         "p.muted",
         {},
@@ -3284,7 +3695,7 @@ async function load() {
 const PUBLIC = new Set(["signin", "join", "room"]);
 /** Pages open to visitors when they are allowed: the games, BIOS and
  * memory cards pages (their own discs, files and cards), and the player. */
-const VISITORS = new Set(["games", "game", "bios", "cards", "local", "local-play"]);
+const VISITORS = new Set(["games", "game", "bios", "saves", "cards", "local", "local-play"]);
 
 function route() {
   const [, view, id, extra, more] = location.hash.split("/");
@@ -3296,7 +3707,7 @@ function route() {
     renderRegister(shell, new URLSearchParams(location.search).get("token") ?? "");
     return;
   }
-  if (!me && !PUBLIC.has(view ?? "") && !(visitorsAllowed && VISITORS.has(view ?? ""))) {
+  if (!me && !PUBLIC.has(view ?? "") && !(visitorsAllowed && (VISITORS.has(view ?? "") || (view === "play" && id?.startsWith("local-"))))) {
     stopPlayer();
     renderSignIn(shell);
     return;
@@ -3312,12 +3723,17 @@ function route() {
     renderLink(shell, location.hash.split("/").slice(2));
     return;
   }
+  // "Memory cards", before cartridges' saves joined them.
   if (view === "cards") {
+    location.replace(`#/${["saves", ...location.hash.split("/").slice(2)].join("/")}`);
+    return;
+  }
+  if (view === "saves") {
     stopPlayer();
     show(parseConsole(id));
-    // Another user's (administrators): #/cards/<console>/<user id>.
+    // Another user's (administrators): #/saves/<console>/<user id>.
     const owner = extra && /^\d+$/.test(extra) ? Number(extra) : undefined;
-    void renderCards(shell, shownConsole, owner);
+    renderSaves(shell, shownConsole, owner);
   } else if (view === "admin") {
     stopPlayer();
     void renderAdmin(shell, parseAdminTab(id));
@@ -3325,7 +3741,7 @@ function route() {
     stopPlayer();
     renderAccount(shell);
   } else if (view === "game" && id) void renderGame(id);
-  else if (view === "play" && id && (extra === "gb" || extra === "gbc")) renderCartridge(id, extra);
+  else if (view === "play" && id && isPlatform(extra) && isCartridgeConsole(extra)) renderCartridge(id, extra);
   // (Of a console without an emulator: nothing to play.)
   else if (view === "play" && id && games.some((g) => g.id === id && !isDiscConsole(g.console))) void renderGame(id);
   else if (view === "play" && id) renderPlayer(id, extra ?? defaultBios()?.id ?? "", false, parseSlots(more));

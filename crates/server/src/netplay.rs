@@ -44,7 +44,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use crate::auth::Viewer;
-use crate::library::Console;
+use crate::library::Platform;
 use crate::state::AppState;
 
 /// Unambiguous characters: no 0/O, 1/I/L.
@@ -89,6 +89,24 @@ struct Playing {
     /// A disc each member supplies (not the library's `game`): its
     /// identity (console, title, serial, size, hash), as the host sent it.
     local: Option<Value>,
+    /// The cartridge of a second console, linked to the host's.
+    link: Option<Linked>,
+}
+
+/// A member's cartridge, on a room's second console.
+struct Linked {
+    /// Who brought it: it leaves with them.
+    by: u8,
+    /// As `Playing::game` and `Playing::local`.
+    game: String,
+    local: Option<Value>,
+}
+
+impl Linked {
+    /// As every member is told.
+    fn told(&self) -> Value {
+        json!({ "by": self.by, "game": self.game, "local": self.local })
+    }
 }
 
 impl Playing {
@@ -96,6 +114,13 @@ impl Playing {
     /// a library game's both; a local disc's BIOS only when the host who
     /// loaded it has an account (`bios_granted`).
     fn grants(&self, game: Option<&str>, bios: Option<&str>, bios_granted: bool) -> bool {
+        // The second cartridge, of the library: as the first.
+        if let (Some(g), None, Some(l)) = (game, bios, &self.link)
+            && l.local.is_none()
+            && l.game == g
+        {
+            return true;
+        }
         match &self.local {
             None => game.is_none_or(|g| self.game == g) && bios.is_none_or(|b| self.bios == b),
             Some(_) => game.is_none() && bios_granted && bios.is_some_and(|b| self.bios == b),
@@ -385,29 +410,43 @@ fn now_ms() -> u64 {
 }
 
 /// Whether rooms can play this game with this BIOS: a game of the
-/// library with a BIOS of its console (the PlayStation's or the PS2's).
+/// library with a BIOS of its console (the PlayStation's or the PS2's), or a
+/// cartridge, which needs none.
 fn playable(lib: &crate::library::Library, game: &str, bios: &str) -> bool {
+    if bios.is_empty() {
+        return lib.game(game).is_some_and(|g| on_cartridge(g.console));
+    }
     lib.game(game)
         .zip(lib.bios(bios))
         .is_some_and(|(g, b)| g.console == b.console)
 }
 
-/// A local disc's identity as the host sent it, checked and rebuilt from
+/// The consoles whose cartridges rooms play.
+fn on_cartridge(p: Platform) -> bool {
+    matches!(p, Platform::Gb | Platform::Gbc | Platform::Gba | Platform::Nes)
+}
+
+/// A local disc's (or cartridge's) identity as the host sent it, checked and rebuilt from
 /// its known fields only (nothing else is relayed): its console, and the
 /// identity. `game` must be its hash.
-fn local_identity(v: &Value, game: &str) -> Option<(Console, Value)> {
+fn local_identity(v: &Value, game: &str) -> Option<(Platform, Value)> {
     let o = v.as_object().filter(|_| v.to_string().len() <= MAX_LOCAL)?;
-    let console = match o.get("console")?.as_str()? {
-        "ps1" => Console::Ps1,
-        "ps2" => Console::Ps2,
-        _ => return None,
-    };
+    let console = Platform::ALL
+        .into_iter()
+        .find(|p| o.get("console").and_then(Value::as_str) == Some(p.key()))
+        .filter(|p| on_cartridge(*p) || p.console().is_some())?;
     let text = |k: &str, max: usize| match o.get(k) {
         None | Some(Value::Null) => Some(Value::Null),
         Some(Value::String(s)) if s.len() <= max && !s.chars().any(char::is_control) => Some(Value::from(s.as_str())),
         _ => None,
     };
-    let hash = o.get("hash")?.as_str().filter(|h| is_hex(h))?;
+    let hash = o.get("hash")?.as_str().filter(|h| {
+        if on_cartridge(console) {
+            crate::api::rom_key(h).is_some()
+        } else {
+            is_hex(h)
+        }
+    })?;
     if hash != game {
         return None;
     }
@@ -450,6 +489,17 @@ fn loadable(lib: &crate::library::Library, p: &LoadRequest) -> Result<Loadable, 
         };
     };
     let (console, identity) = local_identity(local, &p.game).ok_or("This disc's description is not valid.")?;
+    if on_cartridge(console) {
+        return if p.bios.is_empty() {
+            Ok(Loadable::Local {
+                identity,
+                open_bios: false,
+                library_bios: false,
+            })
+        } else {
+            Err("Cartridges play without a BIOS.")
+        };
+    }
     if let Some(hash) = p.bios.strip_prefix("local:") {
         return if is_hex(hash) {
             Ok(Loadable::Local {
@@ -651,6 +701,7 @@ fn welcome(code: &str, you: u8, room: &Room, datagrams: Option<u16>, ice: Value,
         "bios": room.playing.as_ref().map(|p| &p.bios),
         "codes": room.playing.as_ref().map(|p| &p.codes),
         "local": room.playing.as_ref().and_then(|p| p.local.as_ref()),
+        "link": room.playing.as_ref().and_then(|p| p.link.as_ref()).map(Linked::told),
         "epoch": room.epoch,
         "members": room.roster(),
         "chat": room.chat,
@@ -810,6 +861,12 @@ fn leave(state: &AppState, code: &str, id: u8, why: &str) {
     let mut rooms = state.rooms.lock();
     let Some(room) = rooms.get_mut(code) else { return };
     let Some(gone) = room.members.remove(&id) else { return };
+    // Their console goes with them.
+    if let Some(p) = &mut room.playing
+        && p.link.take_if(|l| l.by == id).is_some()
+    {
+        room.broadcast(None, &text(&json!({ "type": "link", "link": null })));
+    }
     let record = |kind: &str, member: (u8, &str), data: Value| {
         state
             .diagnostics
@@ -896,6 +953,7 @@ async fn load(state: &AppState, code: &str, from: u8, msg: &serde_json::Map<Stri
             Ok(Loadable::Local { identity, .. }) => Some(identity),
             _ => None,
         },
+        link: None,
     });
     // A local disc's library BIOS is granted when its host has an account.
     room.bios_granted = registered;
@@ -916,6 +974,59 @@ async fn load(state: &AppState, code: &str, from: u8, msg: &serde_json::Map<Stri
     let change =
         json!({ "type": "game", "game": game, "bios": bios, "codes": codes, "local": local, "epoch": room.epoch });
     room.broadcast(None, &text(&change))
+}
+
+/// A member puts its cartridge in a second console, linked to the host's
+/// (`game`, as in `load`), or the host or that member takes it away (`game`
+/// null): everyone hears of it.
+async fn link(state: &AppState, code: &str, from: u8, msg: &serde_json::Map<String, Value>) -> Vec<u8> {
+    let request = msg.get("game").and_then(Value::as_str).map(|game| LoadRequest {
+        game: game.to_owned(),
+        bios: String::new(),
+        local: msg.get("local").filter(|v| !v.is_null()).cloned(),
+    });
+    let checked = match &request {
+        Some(r) => Some(loadable(&state.library.read().await.clone(), r)),
+        None => None,
+    };
+    let mut rooms = state.rooms.lock();
+    let Some(room) = rooms.get_mut(code) else {
+        return Vec::new();
+    };
+    let registered = room.members.get(&from).is_some_and(|m| m.registered);
+    let host = room.host;
+    let refusal = match (&room.playing, &checked) {
+        (None, _) => Some("No game is running to link a console to."),
+        (Some(p), _) if !p.bios.is_empty() => Some("This console has no link cable here."),
+        (Some(p), _) if p.link.as_ref().is_some_and(|l| l.by != from) && from != host => {
+            Some("Another player's console is linked already.")
+        }
+        (_, Some(Err(why))) => Some(*why),
+        // (The host's own game they may read already.)
+        (Some(p), Some(Ok(Loadable::Library)))
+            if !registered && (p.local.is_some() || request.as_ref().is_none_or(|r| r.game != p.game)) =>
+        {
+            Some("Without an account, rooms play games from your computer.")
+        }
+        _ => None,
+    };
+    if let Some(why) = refusal {
+        let msg = text(&json!({ "type": "error", "text": why }));
+        return room.send(from, msg).err().map(|()| vec![from]).unwrap_or_default();
+    }
+    let Some(playing) = &mut room.playing else {
+        return Vec::new();
+    };
+    playing.link = request.zip(checked).map(|(r, c)| Linked {
+        by: from,
+        game: r.game,
+        local: match c {
+            Ok(Loadable::Local { identity, .. }) => Some(identity),
+            _ => None,
+        },
+    });
+    let told = playing.link.as_ref().map(Linked::told);
+    room.broadcast(None, &text(&json!({ "type": "link", "link": told })))
 }
 
 /// Routes one message from member `from`. Returns members to drop (their
@@ -1047,11 +1158,16 @@ fn settings(room: &mut Room, from: u8, msg: &serde_json::Map<String, Value>, por
     slow
 }
 
-/// A `load` message, which `load` handles (it reads the library).
-fn load_request(msg: &Message) -> Option<serde_json::Map<String, Value>> {
+/// A `load` or `link` message, which the functions of these names handle
+/// (they read the library): whether it is the second.
+fn library_request(msg: &Message) -> Option<(bool, serde_json::Map<String, Value>)> {
     let Message::Text(raw) = msg else { return None };
-    match serde_json::from_str::<Value>(raw) {
-        Ok(Value::Object(obj)) if obj.get("type").and_then(Value::as_str) == Some("load") => Some(obj),
+    let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(raw) else {
+        return None;
+    };
+    match obj.get("type").and_then(Value::as_str) {
+        Some("load") => Some((false, obj)),
+        Some("link") => Some((true, obj)),
         _ => None,
     }
 }
@@ -1073,8 +1189,9 @@ async fn relay(
             incoming = socket.recv() => match incoming {
                 Some(Ok(msg @ (Message::Text(_) | Message::Binary(_)))) => {
                     heard = Instant::now();
-                    let slow = match load_request(&msg) {
-                        Some(obj) => load(state, code, id, &obj).await,
+                    let slow = match library_request(&msg) {
+                        Some((false, obj)) => load(state, code, id, &obj).await,
+                        Some((true, obj)) => link(state, code, id, &obj).await,
                         None => route(state, code, id, msg),
                     };
                     for slow in slow {
@@ -1114,6 +1231,7 @@ async fn relay(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::library::Console;
 
     #[test]
     fn codes() {
@@ -1276,6 +1394,7 @@ mod tests {
             bios: "bios".to_owned(),
             codes: Value::Null,
             local: local.then(|| json!({ "hash": HASH })),
+            link: None,
         }
     }
 
@@ -1322,6 +1441,21 @@ mod tests {
         assert!(!local.grants(None, Some("bios"), false));
         assert!(local.grants(None, Some("bios"), true));
         assert!(!local.grants(None, Some("other"), true));
+        // A second console's cartridge, next to the first.
+        let mut two = playing(false);
+        two.link = Some(Linked {
+            by: 1,
+            game: "blue".to_owned(),
+            local: None,
+        });
+        assert!(two.grants(Some("game"), None, false));
+        assert!(two.grants(Some("blue"), None, false));
+        two.link = Some(Linked {
+            by: 1,
+            game: "rom-0123abcd-8000".to_owned(),
+            local: Some(Value::Null),
+        });
+        assert!(!two.grants(Some("rom-0123abcd-8000"), None, false));
     }
 
     #[test]
@@ -1404,6 +1538,18 @@ mod tests {
             local: None,
         };
         assert!(loadable(&lib, &library).is_err());
+        // A cartridge, by its checksum and size, without a BIOS.
+        let cartridge = |hash: &str, bios: &str| {
+            let request = LoadRequest {
+                game: hash.to_owned(),
+                bios: bios.to_owned(),
+                local: Some(json!({ "console": "gbc", "size": 32768, "hash": hash })),
+            };
+            loadable(&lib, &request).is_ok()
+        };
+        assert!(cartridge("rom-0123abcd-8000", ""));
+        assert!(!cartridge("rom-0123abcd-8000", "scph"));
+        assert!(!cartridge(HASH, ""));
     }
 
     #[test]

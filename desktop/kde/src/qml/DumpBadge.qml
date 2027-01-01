@@ -6,13 +6,15 @@ Badge {
 
     property string dump
     property string gameId
+    /// Of a cartridge: No-Intro lists those.
+    property bool cartridge: false
     readonly property bool checking: Backend.checking.id === gameId && gameId !== ""
 
     function name(dump: string): string {
         return ({
                 "verified": i18nc("@info a copy of a disc", "Verified"),
                 "mismatch": i18nc("@info a copy of a disc", "Modified or bad dump"),
-                "unidentified": i18nc("@info a copy of a disc", "Unknown to Redump"),
+                "unidentified": cartridge ? i18nc("@info a copy of a cartridge", "Unknown to No-Intro") : i18nc("@info a copy of a disc", "Unknown to Redump"),
                 "unchecked": i18nc("@info a copy of a disc", "Not checked"),
                 "pending": i18nc("@info a copy of a disc", "Checking…"),
                 "unreadable": i18nc("@info a copy of a disc", "Unreadable"),
@@ -26,7 +28,10 @@ Badge {
             "unidentified": "warn",
             "unreadable": "bad",
         })[dump] ?? ""
-    more: checking ? "" : ({
+    more: checking ? "" : cartridge ? ({
+            "verified": i18n("Identical to the copy No-Intro lists: complete and unmodified."),
+            "unidentified": i18n("No-Intro lists no cartridge with this checksum."),
+        })[dump] ?? "" : ({
             "verified": i18n("Bit-for-bit identical to the Redump dump: a complete, unmodified image of the original disc."),
             "mismatch": i18n("Checksums differ from Redump: damaged, modified, or another dump layout."),
             "unidentified": i18n("No Redump entry matches this disc."),

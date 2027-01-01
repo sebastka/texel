@@ -9,7 +9,8 @@
 # - Mealybug's and AGE's m3_*: registers changed while a line is drawn, some of
 #   them a few dots off on a Game Boy Color.
 # - SameSuite's apu: single cycles in what PCM12 and PCM34 read, and the ways of
-#   the first Game Boy Colors. Its sgb: the Super Game Boy.
+#   the first Game Boy Colors. Its sgb, and Mooneye's -S: details of the
+#   Super Game Boy's start.
 # - AGE's others: single cycles after HALT and changes of speed.
 age-test-roms/halt/halt-m0-interrupt-dmgC-cgbBCE Cgb
 age-test-roms/halt/halt-m0-interrupt-dmgC-cgbBCE Dmg
@@ -100,6 +101,8 @@ mealybug-tearoom-tests/ppu/m3_wx_4_change_sprites Cgb
 mealybug-tearoom-tests/ppu/m3_wx_4_change_sprites Dmg
 mealybug-tearoom-tests/ppu/m3_wx_5_change Dmg
 mealybug-tearoom-tests/ppu/m3_wx_6_change Dmg
+mooneye-test-suite/acceptance/boot_div2-S Sgb
+mooneye-test-suite/acceptance/boot_hwio-S Sgb
 mooneye-test-suite/acceptance/serial/boot_sclk_align-dmgABCmgb Dmg
 same-suite/apu/channel_1/channel_1_align Cgb
 same-suite/apu/channel_1/channel_1_align_cpu Cgb
@@ -136,5 +139,4 @@ same-suite/apu/channel_4/channel_4_lfsr_restart_fast Cgb
 same-suite/apu/div_trigger_volume_10 Cgb
 same-suite/apu/div_write_trigger_10 Cgb
 same-suite/apu/div_write_trigger_volume_10 Cgb
-same-suite/sgb/command_mlt_req Cgb
-same-suite/sgb/command_mlt_req_1_incrementing Cgb
+same-suite/sgb/command_mlt_req Sgb

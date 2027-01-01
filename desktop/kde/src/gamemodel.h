@@ -65,7 +65,8 @@ class GameModel : public QSortFilterProxyModel
     QML_ELEMENT
     QML_UNCREATABLE("Backend.games")
     Q_PROPERTY(QString text MEMBER m_text WRITE setText NOTIFY filterChanged)
-    /// The console shown, on every page with its tab: "ps1", "ps2".
+    /// The console shown, on every page with its tab: "ps1", "ps2",
+    /// "gb"... (`Backend::consoles`).
     Q_PROPERTY(QString console MEMBER m_console WRITE setConsole NOTIFY consoleChanged)
     /// What the console's games must have: "year", "genre", "developer",
     /// "publisher", "region", "dump" → a value (empty: unknown).
@@ -103,6 +104,8 @@ public:
     /// A game's cover; empty, and `coverWanted`, when it is not here yet.
     Q_INVOKABLE QUrl coverOf(const QString &id) const { return m_list.cover(id); }
 
+    /// Their ids, in the order of the tabs.
+    void setConsoles(const QStringList &consoles) { m_consoles = consoles; }
     void set(const QVariantList &games);
     void setGame(const QVariantMap &game);
     void setCover(const QString &id, const QString &path) { m_list.setCover(id, path); }
@@ -129,6 +132,7 @@ private:
     GameList m_list;
     QString m_text;
     QString m_console;
+    QStringList m_consoles;
     bool m_netYaroze = false;
     QString tab() const { return m_netYaroze ? QStringLiteral("yaroze") : m_console; }
     /// By tab.

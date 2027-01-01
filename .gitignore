@@ -26,4 +26,11 @@ node_modules/
 *.mcd
 *.mcr
 *.srm
+*.gb
+*.gbc
+*.gba
+*.nes
+*.sav
+# Texel's own start-up program for the Game Boy Advance, made from bios.s.
+!/crates/gba/src/bios/bios.bin
 /data/

@@ -108,7 +108,7 @@ FormCard.FormCardPage {
     Folders {
         list: "games"
         heading: i18nc("@title:group", "Game Folders")
-        explanation: i18n("Discs of both consoles: CUE/BIN, ISO, CHD, PBP or zip files, or PlayStation programs (EXE), in any subfolders")
+        explanation: i18nc("%1: kinds of files", "Discs: CUE/BIN, ISO, CHD, PBP or zip files, or PlayStation programs (EXE). Cartridges: %1 files, zipped or not. In any subfolders", Backend.consoles.filter(c => c.cartridge).map(c => c.id.toUpperCase()).join(", "))
     }
     Folders {
         list: "bioses"

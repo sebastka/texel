@@ -10,7 +10,7 @@ Kirigami.ScrollablePage {
 
     property var bioses: []
     property var firmware: []
-    readonly property string system: Backend.games.console
+    readonly property string system: tabs.current
     readonly property var shown: bioses.filter(b => b.console === system)
     readonly property var kinds: [
         {id: "Console", title: i18nc("@title:group", "Console BIOSes, dumped from Sony hardware")},
@@ -53,8 +53,10 @@ Kirigami.ScrollablePage {
     header: ColumnLayout {
         spacing: 0
         ConsoleTabs {
+            id: tabs
             Layout.fillWidth: true
-            counts: ["ps1", "ps2"].map(c => page.bioses.filter(b => b.console === c).length)
+            consoles: Backend.consoles.filter(c => !c.cartridge)
+            counts: consoles.reduce((all, c) => Object.assign(all, {[c.id]: page.bioses.filter(b => b.console === c.id).length}), {})
         }
         Kirigami.Separator {
             Layout.fillWidth: true

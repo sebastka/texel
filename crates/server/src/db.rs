@@ -380,6 +380,23 @@ impl Db {
         )
     }
 
+    /// A user's, without their bytes: key, size, when (Unix seconds).
+    pub async fn cartridge_saves(&self, user: u64) -> anyhow::Result<Vec<(String, u64, u64)>> {
+        let rows = sqlx::query(
+            "SELECT save_key, LENGTH(data) AS size, CAST(UNIX_TIMESTAMP(saved_at) AS UNSIGNED) AS at \
+             FROM cartridge_saves WHERE user_id = ? ORDER BY saved_at DESC",
+        )
+        .bind(user)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|r| {
+                let size: i64 = r.try_get("size")?;
+                Ok((r.try_get("save_key")?, size.unsigned_abs(), r.try_get("at")?))
+            })
+            .collect()
+    }
+
     /// When the game last saved (Unix seconds).
     pub async fn cartridge_saved_at(&self, user: u64, key: &str) -> anyhow::Result<Option<u64>> {
         Ok(sqlx::query_scalar(

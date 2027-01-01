@@ -2,12 +2,13 @@
 //! does what the application asks between frames.
 
 use std::io::{Read, Write};
-use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use texel_cartridge::{self as cartridge, Shown};
 use texel_disc::FileReader;
-use texel_library::scan::Console;
+use texel_library::platform::Platform;
 use texel_ps1::{Rewind, System};
 use texel_ps2::Ps2;
 use texel_ps2::gs::Rendering;
@@ -17,16 +18,184 @@ use crate::netplay::{self, Half, Session, Step};
 use crate::pads::{self, Pad};
 use crate::sound::Sound;
 use crate::video::{Draw, GsState, Handle, Look};
-use crate::{Codes, Disc, Do, Event, Game, Saved, Settings, lock};
+use crate::{Aim, Codes, Disc, Do, Event, Game, Saved, Second, Settings, Shape, lock};
 
-/// Memory cards are saved so often, when written.
+/// Memory cards (and cartridges) are saved so often, when written.
 const CARDS_EVERY: Duration = Duration::from_secs(1);
 /// Going fast, pictures shown so often.
 const FAST_SHOWS_EVERY: Duration = Duration::from_millis(15);
+/// Going fast, a cartridge's console runs so many times its speed, where a
+/// computer could do fifty: nobody could stop in time.
+const FAST_CARTRIDGE: f64 = 8.0;
+/// Going back, the pause between two steps, of a tenth of a second each.
+const BACK_EVERY: Duration = Duration::from_millis(33);
 
 enum Machine {
     Ps1(Box<System>),
     Ps2(Box<Ps2>),
+    Cartridge(Box<Cartridge>),
+}
+
+/// A console of cartridges.
+struct Cartridge {
+    machine: cartridge::Machine,
+    kind: cartridge::Kind,
+    senses: cartridge::Senses,
+    /// What the consoles' saves are kept under (`Cartridge::key`).
+    keys: [String; 2],
+    /// In a room: a member's cartridge is at hand, to be linked by the host.
+    at_hand: bool,
+    /// What its saves will be kept under, once it is the one linked; whether
+    /// the one before was seen gone.
+    next: Option<(String, bool)>,
+    /// The light gun is plugged in.
+    gun: bool,
+}
+
+/// What a player's hands do besides a controller, as the application hears
+/// of it.
+pub struct Hands {
+    pub keys: Arc<Mutex<Pad>>,
+    pub mouse: Arc<Mutex<Mouse>>,
+    pub aim: Arc<Mutex<Option<Aim>>>,
+}
+
+impl Cartridge {
+    fn new(kind: cartridge::Kind, game: &mut Game) -> Result<Self, String> {
+        let given = game.cartridge.take().ok_or("no cartridge")?;
+        let start = cartridge::Start {
+            look: game.settings.colours,
+            name: given.name,
+            zone: crate::clock::zone(),
+            ..Default::default()
+        };
+        let mut machine = cartridge::Machine::new(kind, &given.rom, &start, now())?;
+        if let Some(save) = given.save {
+            machine
+                .load_save(0, &save)
+                .map_err(|e| format!("what was saved in the cartridge cannot be read: {e}"))?;
+        }
+        Ok(Self {
+            senses: machine.core().senses(),
+            machine,
+            kind,
+            keys: [given.key, String::new()],
+            at_hand: false,
+            next: None,
+            gun: false,
+        })
+    }
+
+    /// The left stick tilts it, or turns it.
+    fn tilts(&self, port: usize) -> bool {
+        (self.senses.tilt || self.senses.gyro) && (port == 0 || self.machine.is_linked())
+    }
+
+    /// A room's second console comes with the host's states: its saves are
+    /// kept from then on, and never another's in their place.
+    fn arrived(&mut self) {
+        let linked = self.machine.is_linked();
+        if let Some((key, alone)) = &mut self.next {
+            if !linked {
+                *alone = true;
+            } else if *alone {
+                self.keys[1] = std::mem::take(key);
+                self.next = None;
+            }
+        }
+    }
+
+    /// What the games wrote to their cartridges, once they are done writing,
+    /// or `now`.
+    fn saves(&mut self, events: &(dyn Fn(Event) + Send + Sync), now: bool) {
+        for (k, key) in self.keys.iter().enumerate().filter(|(_, key)| !key.is_empty()) {
+            if let Some(save) = self.machine.take_save(k, now) {
+                events(Event::Cartridge { key: key.clone(), save });
+            }
+        }
+    }
+
+    /// Without the second console, its save kept.
+    fn unlink(&mut self, events: &(dyn Fn(Event) + Send + Sync)) {
+        self.saves(events, true);
+        self.keys[1].clear();
+        (self.at_hand, self.next) = (false, None);
+        if self.machine.is_linked() {
+            self.machine.unplug();
+            events(Event::Linked { on: false, error: None });
+        }
+    }
+
+    /// A second console beside this one, or none.
+    fn link(&mut self, second: Option<Box<Second>>, events: &(dyn Fn(Event) + Send + Sync)) {
+        self.unlink(events);
+        let Some(s) = second else { return };
+        self.machine.prepare(s.cartridge.rom, s.colours);
+        let plugged = self.machine.plug(&s.cartridge.save.unwrap_or_default());
+        if plugged.is_ok() {
+            self.keys[1] = s.cartridge.key;
+            self.machine.show(Shown::Both);
+        }
+        events(Event::Linked {
+            on: plugged.is_ok(),
+            error: plugged.err(),
+        });
+    }
+
+    /// The light gun where it is aimed, on the picture shaped `shape`.
+    fn aim(&mut self, aim: Option<Aim>, shape: Shape) {
+        if !self.senses.zapper || (aim.is_none() && !self.gun) {
+            return;
+        }
+        self.gun = aim.is_some();
+        let (size, ratio) = (self.machine.size(), crate::video::ratio(shape, self.ratio()));
+        let gun = aim.map(|a| a.on(size, ratio));
+        self.machine.core_mut().set_gun(gun);
+    }
+
+    /// The buttons that go back in time: those its controller does not have.
+    /// (Not with two consoles.)
+    fn back(&self) -> u16 {
+        const L1_L2: u16 = 1 << 10 | 1 << 8;
+        const L2: u16 = 1 << 8;
+        match self.kind {
+            _ if self.machine.is_linked() => 0,
+            cartridge::Kind::Gb => L1_L2,
+            _ => L2,
+        }
+    }
+
+    fn ratio(&self) -> f32 {
+        let (w, h) = self.machine.size();
+        w as f32 * self.machine.core().pixel() as f32 / h as f32
+    }
+
+    fn show(&self, video: &Handle) {
+        let (w, h) = self.machine.size();
+        let pixel = self.machine.core().pixel() as f32;
+        video.frame(Draw::Pixels(w as u32, h as u32, pixel, self.machine.frame()));
+    }
+
+    /// The codes refused, and why.
+    fn set_codes(&mut self, codes: &Codes) -> Vec<(String, String)> {
+        let blocks: Vec<String> = codes
+            .codes
+            .iter()
+            .map(|(name, code, _)| {
+                // (An empty line would end it.)
+                let lines: Vec<&str> = code.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+                format!("{}\n{}", name.replace('\n', " "), lines.join("\n"))
+            })
+            .collect();
+        self.machine.set_codes(&blocks.join("\n\n"))
+    }
+}
+
+/// The world's time (Unix, ms).
+fn now() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_secs_f64() * 1000.0)
 }
 
 fn medium(disc: Disc) -> texel_disc::Disc<Box<dyn FileReader>> {
@@ -92,10 +261,13 @@ fn compile_ps2(ps2: &mut Ps2, video: &Handle) -> Result<(), String> {
 
 impl Machine {
     fn new(game: &mut Game, video: &Handle) -> Result<Self, String> {
+        if let Some(kind) = crate::cartridges(game.console) {
+            return Ok(Self::Cartridge(Box::new(Cartridge::new(kind, game)?)));
+        }
         let cards = std::mem::take(&mut game.cards);
         let disc = game.disc.take().map(medium);
         match game.console {
-            Console::Ps1 => {
+            Platform::Ps1 => {
                 let mut system = Box::new(System::new(&game.bios).map_err(|e| e.to_string())?);
                 texel_native_jit::attach_ps1(&mut system)?;
                 system.set_gpu_recording(true);
@@ -109,7 +281,7 @@ impl Machine {
                 }
                 Ok(Self::Ps1(system))
             }
-            Console::Ps2 => {
+            Platform::Ps2 => {
                 if texel_ps2::bios::identify(&game.bios).is_none() {
                     return Err("not a PlayStation 2 BIOS".into());
                 }
@@ -130,12 +302,13 @@ impl Machine {
                 }
                 Ok(Self::Ps2(ps2))
             }
+            other => Err(format!("no emulator for the {} yet", other.name())),
         }
     }
 
     fn rate(&self) -> u32 {
         match self {
-            Self::Ps1(_) => 44_100,
+            Self::Ps1(_) | Self::Cartridge(_) => 44_100,
             Self::Ps2(_) => 48_000,
         }
     }
@@ -144,12 +317,25 @@ impl Machine {
         match self {
             Self::Ps1(s) => s.is_pal(),
             Self::Ps2(p) => p.bus.pal(),
+            Self::Cartridge(c) => c.machine.core().rate() < 55.0,
         }
     }
 
     /// Frames a second.
     fn pace(&self) -> f64 {
-        if self.pal() { 49.76 } else { 59.83 }
+        match self {
+            Self::Cartridge(c) => c.machine.core().rate(),
+            _ if self.pal() => 49.76,
+            _ => 59.83,
+        }
+    }
+
+    /// The buttons that go back in time, if any.
+    fn back(&self) -> u16 {
+        match self {
+            Self::Cartridge(c) => c.back(),
+            _ => 0,
+        }
     }
 
     fn hold(&mut self, port: usize, pad: Pad) {
@@ -159,6 +345,15 @@ impl Machine {
                 s.set_axes(port, pad.axes);
             }
             Self::Ps2(p) => p.set_pad(port, pad.buttons, pad.axes),
+            Self::Cartridge(c) => {
+                if port == 0 || c.machine.is_linked() {
+                    // (Whether it feels it or not, and computed as the
+                    // website does: a room's members agree.)
+                    let [left, up, ..] = pad.axes.map(|a| -(f32::from(a) - 128.0) / 128.0);
+                    c.machine.core_mut().set_tilt(port, left, up);
+                }
+                c.machine.press(port, pad.buttons);
+            }
         }
     }
 
@@ -166,6 +361,7 @@ impl Machine {
         match self {
             Self::Ps1(s) => s.rumble(port),
             Self::Ps2(p) => p.bus.iop.sio2.pads.get(port).map_or((0, 0), |p| p.rumble),
+            Self::Cartridge(c) => (0, if c.machine.core().rumble(port) { 0xC0 } else { 0 }),
         }
     }
 
@@ -173,7 +369,14 @@ impl Machine {
         match self {
             Self::Ps1(s) => s.is_analog(port),
             Self::Ps2(p) => p.bus.iop.sio2.pads.get(port).is_some_and(|p| p.analog),
+            // (Else its left stick plays as the directions.)
+            Self::Cartridge(c) => c.tilts(port),
         }
+    }
+
+    /// Two consoles of cartridges.
+    fn is_linked(&self) -> bool {
+        matches!(self, Self::Cartridge(c) if c.machine.is_linked())
     }
 
     fn press_analog(&mut self, port: usize) {
@@ -186,6 +389,7 @@ impl Machine {
                     p.press_analog_button();
                 }
             }
+            Self::Cartridge(_) => {}
         }
     }
 
@@ -215,6 +419,13 @@ impl Machine {
                 p.bus.gif.forward_to(&mut stream);
                 give(video, show, Draw::Ps2(p.bus.gs.privileged.clone(), stream, show));
             }
+            Self::Cartridge(c) => {
+                c.machine.run_frame(now());
+                sound.extend(c.machine.take_audio());
+                if show {
+                    c.show(video);
+                }
+            }
         }
     }
 
@@ -234,6 +445,7 @@ impl Machine {
                 let core = Ps2::with_gs_state(&core, &there.state)?;
                 Ok(Ps2::pack_state(&core, &there.memory, &there.clut))
             }
+            Self::Cartridge(c) => Ok(c.machine.save_state()),
         }
     }
 
@@ -250,10 +462,12 @@ impl Machine {
                 draw_elsewhere(p, video);
                 compile_ps2(p, video)
             }
+            Self::Cartridge(c) => c.machine.load_state(state),
         }?;
         let disc = match self {
             Self::Ps1(s) => s.disc_mut(),
             Self::Ps2(p) => p.bus.iop.cdvd.disc.as_mut().map(|d| &mut d.medium),
+            Self::Cartridge(_) => None,
         };
         if let Some(d) = disc {
             d.jumped(false);
@@ -283,6 +497,7 @@ impl Machine {
                     p.insert_disc(d.medium, true)?;
                 }
             }
+            Self::Cartridge(c) => c.machine.core_mut().reset(),
         }
         Ok(())
     }
@@ -295,15 +510,24 @@ impl Machine {
                 Ok(())
             }
             Self::Ps2(p) => p.insert_disc(medium(disc), false).map(|_| ()),
+            Self::Cartridge(_) => Err("this console has no discs".into()),
         }
     }
 
     /// What of `new` the console itself is told: the codes refused.
     fn set(&mut self, old: Option<&Settings>, new: &Settings) -> Vec<(String, String)> {
+        let changed = |same: fn(&Settings, &Settings) -> bool| old.is_none_or(|o| !same(o, new));
+        if let Self::Cartridge(c) = self {
+            if changed(|a, b| a.colours == b.colours) {
+                c.machine.core_mut().set_look(new.colours);
+            }
+            if changed(|a, b| a.codes == b.codes) {
+                return c.set_codes(&new.codes);
+            }
+        }
         let Self::Ps1(s) = self else {
             return Vec::new();
         };
-        let changed = |same: fn(&Settings, &Settings) -> bool| old.is_none_or(|o| !same(o, new));
         if changed(|a, b| a.scale == b.scale) {
             s.set_resolution_scale(usize::from(new.scale.clamp(1, 4)));
         }
@@ -329,6 +553,7 @@ impl Machine {
                 p.bus.iop.sio2.cards[slot] = Some(Box::new(texel_ps2::memcard::MemoryCard::new(image)));
                 Ok(())
             }
+            Self::Cartridge(_) => Err("this console has no memory cards".into()),
         }
     }
 
@@ -336,11 +561,19 @@ impl Machine {
         match self {
             Self::Ps1(s) => s.memory_card(slot),
             Self::Ps2(p) => p.bus.iop.sio2.cards[slot].as_ref().map(|c| &c.data[..]),
+            Self::Cartridge(_) => None,
         }
     }
 
     /// In a room, or alone (again).
-    fn in_room(&mut self, on: bool, video: &Handle) -> Result<(), String> {
+    fn in_room(&mut self, on: bool, video: &Handle, events: &(dyn Fn(Event) + Send + Sync)) -> Result<(), String> {
+        if let Self::Cartridge(c) = self {
+            // (The room's second console comes and goes with the room.)
+            c.unlink(events);
+            c.aim(None, Shape::Own);
+            c.machine.set_together(on);
+            return Ok(());
+        }
         if on {
             // Every member has a card in each slot: a blank one, not kept.
             for slot in 0..2 {
@@ -360,14 +593,19 @@ impl Machine {
         Ok(())
     }
 
-    /// The memory cards written since the last call.
-    fn cards(&mut self, events: &(dyn Fn(Event) + Send + Sync)) {
+    /// The memory cards written since the last call; a cartridge's memory
+    /// once the game is done writing, or `now`.
+    fn cards(&mut self, events: &(dyn Fn(Event) + Send + Sync), now: bool) {
+        if let Self::Cartridge(c) = self {
+            return c.saves(events, now);
+        }
         for slot in 0..2 {
             let image = match self {
                 Self::Ps1(s) => s.memory_card_if_written(slot).map(<[u8]>::to_vec),
                 Self::Ps2(p) => p.bus.iop.sio2.cards[slot]
                     .as_mut()
                     .and_then(|c| c.take_written().map(<[u8]>::to_vec)),
+                Self::Cartridge(_) => None,
             };
             if let Some(image) = image {
                 events(Event::Card { slot, image });
@@ -417,7 +655,7 @@ impl netplay::Machine for Seat<'_> {
                 s.run_frame();
                 s.take_audio(&mut Vec::new());
             }
-            Machine::Ps2(_) => self.machine.frame(self.video, &mut Vec::new(), false),
+            _ => self.machine.frame(self.video, &mut Vec::new(), false),
         }
     }
     fn checksum(&mut self) -> u32 {
@@ -427,6 +665,7 @@ impl netplay::Machine for Seat<'_> {
                 fold(s.state_checksum())
             }
             Machine::Ps2(p) => p.checksum(),
+            Machine::Cartridge(c) => c.machine.checksum(),
         }
     }
     fn save(&mut self) -> Result<Vec<u8>, String> {
@@ -442,21 +681,29 @@ impl netplay::Machine for Seat<'_> {
         self.machine.set_card(slot, image)
     }
     fn keep(&mut self, slot: usize) {
-        if let Machine::Ps1(s) = self.machine {
-            if self.rewinds.len() <= slot {
-                self.rewinds.resize_with(slot + 1, Rewind::default);
+        match self.machine {
+            Machine::Ps1(s) => {
+                if self.rewinds.len() <= slot {
+                    self.rewinds.resize_with(slot + 1, Rewind::default);
+                }
+                s.sync_vram();
+                s.save_rewind(&mut self.rewinds[slot]);
             }
-            s.sync_vram();
-            s.save_rewind(&mut self.rewinds[slot]);
+            Machine::Cartridge(c) => c.machine.keep(slot),
+            Machine::Ps2(_) => {}
         }
     }
     fn back(&mut self, slot: usize) -> Result<(), String> {
         match (&mut *self.machine, self.rewinds.get(slot)) {
             (Machine::Ps1(s), Some(r)) => s.load_rewind(r).map_err(|e| e.to_string()),
+            (Machine::Cartridge(c), _) => c.machine.back_to(slot),
             _ => Err("no state kept there".into()),
         }
     }
     fn kept_checksum(&self, slot: usize) -> Option<u32> {
+        if let Machine::Cartridge(c) = &*self.machine {
+            return c.machine.kept_checksum(slot);
+        }
         let r = self.rewinds.get(slot).filter(|r| r.is_set())?;
         Some(fold(r.checksum()))
     }
@@ -469,6 +716,39 @@ impl netplay::Machine for Seat<'_> {
         if let Machine::Ps1(s) = self.machine {
             s.set_gpu_held(false);
         }
+    }
+    fn may_lack(&self) -> bool {
+        matches!(self.machine, Machine::Cartridge(_))
+    }
+}
+
+impl Seat<'_> {
+    /// Host: a member's console linked, with what its cartridge has saved
+    /// (None: taken away).
+    fn second(&mut self, save: Option<&[u8]>, events: &(dyn Fn(Event) + Send + Sync)) {
+        let Machine::Cartridge(c) = &mut *self.machine else {
+            return;
+        };
+        let done = save.map(|s| c.machine.plug(s));
+        if done.is_none() {
+            c.machine.unplug();
+        }
+        c.arrived();
+        let on = c.machine.is_linked();
+        events(Event::Linked {
+            on,
+            error: done.and_then(Result::err),
+        });
+    }
+}
+
+const LINKED: &str = "not while two consoles are linked";
+
+/// A room plays a cartridge without codes: each member would need them.
+fn without_codes(s: &Settings) -> Settings {
+    Settings {
+        codes: Codes::default(),
+        ..s.clone()
     }
 }
 
@@ -503,8 +783,7 @@ pub fn run(
     mut game: Game,
     from: &Receiver<Do>,
     video: &Handle,
-    keys: &Mutex<Pad>,
-    mouse: &Mutex<Mouse>,
+    hands: &Hands,
     events: &(dyn Fn(Event) + Send + Sync),
 ) -> Result<(), String> {
     let renderer = video.ready()?;
@@ -513,7 +792,7 @@ pub fn run(
     let look = |s: &Settings, hidden: Option<Half>| {
         video.send(Draw::Look(Look {
             smooth: s.smooth,
-            ratio: s.ratio,
+            shape: s.shape,
             hidden: hidden.map_or(0, |h| h as u32 + 1),
         }));
     };
@@ -527,7 +806,12 @@ pub fn run(
     if let Some(state) = game.state.take() {
         machine.load(&expand(state)?, video)?;
     }
-    events(Event::Started { renderer });
+    let senses = match &machine {
+        Machine::Cartridge(c) => c.senses,
+        _ => cartridge::Senses::default(),
+    };
+    events(Event::Started { renderer, senses });
+    let mut ratio = crate::video::TELEVISION;
 
     let playing = pads::Playing::new();
     let mut sound = Sound::open(machine.rate(), settings.volume);
@@ -550,7 +834,7 @@ pub fn run(
                 match from.recv_timeout(CARDS_EVERY) {
                     Ok(d) => d,
                     Err(RecvTimeoutError::Timeout) => {
-                        machine.cards(events);
+                        machine.cards(events, true);
                         continue;
                     }
                     Err(RecvTimeoutError::Disconnected) => Do::Stop,
@@ -576,7 +860,10 @@ pub fn run(
                 Do::Pause(_) | Do::Reset | Do::Load(..) | Do::Disc(..) if in_step => {}
                 Do::Room(room, out) => {
                     if session.is_none() {
-                        machine.in_room(true, video)?;
+                        machine.in_room(true, video, events)?;
+                        if let Machine::Cartridge(_) = machine {
+                            machine.set(None, &without_codes(&settings));
+                        }
                     }
                     pads::together(true);
                     session = Some(Session::new(room, matches!(machine, Machine::Ps2(_)), out));
@@ -599,6 +886,9 @@ pub fn run(
                             },
                         )?;
                     }
+                    if let Machine::Cartridge(c) = &mut machine {
+                        c.arrived();
+                    }
                 }
                 Do::Pause(on) => {
                     paused = on;
@@ -609,7 +899,7 @@ pub fn run(
                         pads::rumble(port, 0, 0);
                     }
                     if on {
-                        machine.cards(events);
+                        machine.cards(events, true);
                     }
                     next = Instant::now();
                     (second, frames) = (next, 0);
@@ -618,9 +908,59 @@ pub fn run(
                     fast = on && !in_step;
                     next = Instant::now();
                 }
+                Do::Light(light) if session.is_none() => {
+                    if let Machine::Cartridge(c) = &mut machine {
+                        c.machine.core_mut().set_light(light);
+                    }
+                }
+                // (The others would not know.)
+                Do::Light(_) => {}
+                Do::Link(second) => {
+                    let Machine::Cartridge(c) = &mut machine else {
+                        continue;
+                    };
+                    let Some(s) = &mut session else {
+                        c.link(second, events);
+                        continue;
+                    };
+                    c.saves(events, true);
+                    c.keys[1].clear();
+                    (c.at_hand, c.next) = (false, None);
+                    if let Some(second) = second {
+                        c.machine.prepare(second.cartridge.rom, second.colours);
+                        c.next = Some((second.cartridge.key, false));
+                        c.arrived();
+                        c.at_hand = true;
+                        if second.mine {
+                            s.bring(second.cartridge.save.unwrap_or_default());
+                        }
+                        s.no_longer_lacks();
+                    } else {
+                        let _ = s.brought();
+                        s.change(
+                            &mut Seat {
+                                machine: &mut machine,
+                                video,
+                                sound: &mut samples,
+                                show: false,
+                                rewinds: &mut rewinds,
+                            },
+                            |m| m.second(None, events),
+                        );
+                    }
+                }
+                Do::Set(new) if session.is_some() && matches!(machine, Machine::Cartridge(_)) => {
+                    // (Its codes wait for the room's end.)
+                    machine.set(Some(&without_codes(&settings)), &without_codes(&new));
+                    look(&new, hidden);
+                    if let Some(s) = &mut sound {
+                        s.set_volume(new.volume);
+                    }
+                    settings = new;
+                }
                 Do::Set(new) => {
                     refused(machine.set(Some(&settings), &new));
-                    if (new.smooth, new.ratio) != (settings.smooth, settings.ratio) {
+                    if (new.smooth, new.shape) != (settings.smooth, settings.shape) {
                         look(&new, hidden);
                     }
                     if let Some(s) = &mut sound {
@@ -628,6 +968,8 @@ pub fn run(
                     }
                     settings = new;
                 }
+                Do::Save(done) if machine.is_linked() => done(Err(LINKED.into())),
+                Do::Load(_, done) if machine.is_linked() => done(Err(LINKED.into())),
                 Do::Save(done) => {
                     let state = machine.save(video);
                     let picture = video.ask(Draw::Picture).and_then(Result::ok);
@@ -667,7 +1009,7 @@ pub fn run(
                     _ => machine.press_analog(port),
                 },
                 Do::Stop => {
-                    machine.cards(events);
+                    machine.cards(events, true);
                     drop(playing);
                     return Ok(());
                 }
@@ -680,6 +1022,29 @@ pub fn run(
             if status.as_ref() != Some(&now) {
                 events(Event::Room(now.clone()));
                 status = Some(now);
+            }
+            if let Machine::Cartridge(c) = &mut machine {
+                // Who plays on one console sees and hears that one.
+                c.machine.show(match s.mine() {
+                    [true, false] => Shown::One(0),
+                    [false, true] => Shown::One(1),
+                    _ => Shown::Both,
+                });
+                if c.at_hand
+                    && s.started()
+                    && let Some(save) = s.brought()
+                {
+                    s.change(
+                        &mut Seat {
+                            machine: &mut machine,
+                            video,
+                            sound: &mut samples,
+                            show: false,
+                            rewinds: &mut rewinds,
+                        },
+                        |m| m.second(Some(&save), events),
+                    );
+                }
             }
             if s.hidden() != hidden {
                 hidden = s.hidden();
@@ -696,14 +1061,28 @@ pub fn run(
                 pads::together(false);
                 rewinds.clear();
                 status = None;
-                machine.in_room(false, video)?;
+                machine.in_room(false, video, events)?;
+                if let Machine::Cartridge(_) = machine {
+                    refused(machine.set(None, &settings));
+                }
+            }
+        }
+        if let Machine::Cartridge(c) = &mut machine {
+            if session.is_none() {
+                c.aim(*lock(&hands.aim), settings.shape);
+            }
+            if c.ratio() != ratio {
+                ratio = c.ratio();
+                events(Event::Ratio(ratio));
             }
         }
 
         // On time: slept until shortly before, then waited for closely.
         let now = Instant::now();
         let hurry = fast || session.as_ref().is_some_and(|s| s.behind() > 0);
-        if !hurry && now < next {
+        // (`fast` is off in a room.)
+        let paced = fast && matches!(machine, Machine::Cartridge(_));
+        if (!hurry || paced) && now < next {
             let left = next - now;
             if left > Duration::from_micros(300) {
                 std::thread::sleep(left - Duration::from_micros(200));
@@ -717,8 +1096,8 @@ pub fn run(
         let held = |port: usize, machine: &Machine, plays: usize| {
             let mut pad = pads::held(port);
             if port == pads::keyboard() {
-                pad = pad.with(*lock(keys));
-                let [x, y] = lock(mouse).take(Instant::now());
+                pad = pad.with(*lock(&hands.keys));
+                let [x, y] = lock(&hands.mouse).take(Instant::now());
                 pad = pad.with(Pad {
                     axes: [128, 128, x, y],
                     ..Pad::default()
@@ -733,6 +1112,18 @@ pub fn run(
             }
             pad
         };
+        // (The others would not go back.)
+        let back = if session.is_some() { 0 } else { machine.back() };
+        if (0..2).any(|p| held(p, &machine, p).buttons & back != 0) {
+            if let Machine::Cartridge(c) = &mut machine
+                && c.machine.rewind()
+            {
+                c.show(video);
+            }
+            next = Instant::now() + BACK_EVERY;
+            (second, frames) = (next, 0);
+            continue;
+        }
         let step = if let Some(s) = &mut session {
             // One player a computer: the first controller here, whichever it
             // is there.
@@ -777,7 +1168,8 @@ pub fn run(
         {
             s.play(&samples);
         }
-        next += Duration::from_secs_f64(1.0 / machine.pace());
+        let times = if paced { FAST_CARTRIDGE } else { 1.0 };
+        next += Duration::from_secs_f64(1.0 / machine.pace() / times);
         let now = Instant::now();
         // Too late to catch up: from here.
         if now > next + Duration::from_millis(60) {
@@ -785,7 +1177,7 @@ pub fn run(
         }
         if cards.elapsed() >= CARDS_EVERY {
             cards = now;
-            machine.cards(events);
+            machine.cards(events, false);
         }
         frames += u32::from(step == Step::Ran);
         let since = second.elapsed();
@@ -830,9 +1222,15 @@ mod tests {
         let state = expand(std::fs::read(state).unwrap()).unwrap();
         let run = |direct: bool| {
             let index = std::env::temp_dir().join("texel-play-index");
-            let found = texel_library::scan::open_file(Console::Ps2, disc.as_ref(), &index, &Default::default());
+            let found = texel_library::scan::open_file(
+                texel_library::scan::Console::Ps2,
+                disc.as_ref(),
+                &index,
+                &Default::default(),
+            );
             let mut game = Game {
-                console: Console::Ps2,
+                console: Platform::Ps2,
+                cartridge: None,
                 bios: std::fs::read(bios).unwrap(),
                 disc: Some(crate::disc::from_library(&found[0], None).unwrap()),
                 cards: [None, None],
@@ -840,7 +1238,7 @@ mod tests {
                 microphones: false,
                 settings: Settings::default(),
             };
-            let video = Handle::spawn(Console::Ps2);
+            let video = Handle::spawn(Platform::Ps2);
             video.ready().unwrap();
             let mut machine = Machine::new(&mut game, &video).unwrap();
             let mut seen = Vec::new();

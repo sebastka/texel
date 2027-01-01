@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Controls as Controls
+import QtQuick.Dialogs
 import QtQuick.Layouts
 import org.kde.kirigami as Kirigami
 import org.kde.kirigamiaddons.formcard as FormCard
@@ -10,6 +11,10 @@ FormCard.FormCardPage {
     id: gamePage
 
     required property string gameId
+    readonly property var system: Backend.consoles.find(c => c.id === game.console) ?? {}
+    readonly property bool cartridge: !!game.cartridge
+    /// When it last saved in its cartridge (Unix seconds); null: never.
+    property var saved: null
     property var info: ({})
     // What the lists offer: changed only when it is (a list given another
     // model, even the same, forgets what is chosen).
@@ -40,9 +45,18 @@ FormCard.FormCardPage {
         if (!now.game) {
             return;
         }
-        Backend.ask("cardChoices", {console: now.game.console}, (ok, error) => {
-            gamePage.set("choices", [gamePage.choices[0], ...(ok ?? [])]);
-        });
+        if (now.game.cartridge) {
+            const id = gameId;
+            Backend.ask("saved", {id: id}, (ok, error) => {
+                if (id === gamePage.gameId) {
+                    gamePage.saved = ok?.saved ?? null;
+                }
+            });
+        } else {
+            Backend.ask("cardChoices", {console: now.game.console}, (ok, error) => {
+                gamePage.set("choices", [gamePage.choices[0], ...(ok ?? [])]);
+            });
+        }
         if (now.game.server) {
             Backend.ask("serverStates", {id: gameId}, (ok, error) => {
                 gamePage.set("states", here.concat(ok ?? []));
@@ -68,12 +82,37 @@ FormCard.FormCardPage {
         refresh();
     }
 
+    function takeSave(): void {
+        Backend.call("importCartridge", {id: gameId, file: Backend.path(importSave.selectedFile)});
+        refresh();
+    }
+
     function removeDownload(): void {
         // (Its last blocks may be coming.)
         Backend.ask("removeDownload", {id: gameId}, (ok, error) => {
             if (error) {
                 applicationWindow().showPassiveNotification(error, "long");
             }
+        });
+    }
+
+    /// Another version of the game takes this one's place.
+    function turnTo(id: string): void {
+        if (id === gameId) {
+            return;
+        }
+        Backend.ask("version", {id: id}, (ok, error) => {
+            if (error) {
+                applicationWindow().showPassiveNotification(error, "long");
+                return;
+            }
+            saved = null;
+            states = [];
+            shots = {};
+            about = null;
+            gameId = id;
+            refresh();
+            Backend.call("shots", {id: id});
         });
     }
 
@@ -129,7 +168,7 @@ FormCard.FormCardPage {
                 Layout.fillWidth: true
                 wrapMode: Text.Wrap
                 opacity: 0.7
-                text: [gamePage.game.console === "ps2" ? "PlayStation 2" : "PlayStation", gamePage.game.serial].filter(Boolean).join(" · ")
+                text: [gamePage.system.name, gamePage.game.serial].filter(Boolean).join(" · ")
             }
             Controls.Label {
                 Layout.fillWidth: true
@@ -154,6 +193,7 @@ FormCard.FormCardPage {
                     visible: !!gamePage.game.dump && !gamePage.byHobbyist
                     gameId: gamePage.gameId
                     dump: gamePage.game.dump ?? ""
+                    cartridge: gamePage.cartridge
                 }
             }
             Controls.Label {
@@ -166,7 +206,7 @@ FormCard.FormCardPage {
                 text: i18nc("@action:button Start the game", "Play")
                 icon.name: "media-playback-start-symbolic"
                 highlighted: true
-                enabled: !gamePage.game.error && !!gamePage.info.bios
+                enabled: !gamePage.game.error && (gamePage.cartridge || !!gamePage.info.bios)
                 focus: true
                 onClicked: gamePage.play(0)
             }
@@ -179,7 +219,7 @@ FormCard.FormCardPage {
         Layout.alignment: Qt.AlignHCenter
         visible: text.length > 0
         type: Kirigami.MessageType.Warning
-        text: gamePage.game.error ? gamePage.game.error : gamePage.info.game && !gamePage.info.bios ? i18n("This game needs a BIOS, and there is none for its console: choose a folder with one in the settings.") : ""
+        text: gamePage.game.error ? gamePage.game.error : gamePage.info.game && !gamePage.cartridge && !gamePage.info.bios ? i18n("This game needs a BIOS, and there is none for its console: choose a folder with one in the settings.") : ""
     }
 
     ColumnLayout {
@@ -253,6 +293,8 @@ FormCard.FormCardPage {
                         Image {
                             Layout.fillWidth: true
                             Layout.preferredHeight: width * 3 / 4
+                            fillMode: gamePage.cartridge ? Image.PreserveAspectFit : Image.Stretch
+                            smooth: !gamePage.cartridge
                             asynchronous: true
                             cache: false
                             source: state.modelData.picture ? Backend.url(state.modelData.picture) + "?" + state.modelData.saved : ""
@@ -309,7 +351,7 @@ FormCard.FormCardPage {
     }
     FormCard.FormCard {
         id: offline
-        visible: gamePage.game.here === false && !gamePage.game.error
+        visible: gamePage.game.here === false && !gamePage.game.error && !gamePage.cartridge
         DownloadCard {
             download: gamePage.download
             onWanted: Backend.call("download", {id: gamePage.gameId})
@@ -319,9 +361,90 @@ FormCard.FormCardPage {
     }
 
     FormCard.FormHeader {
+        visible: gamePage.cartridge
+        title: i18nc("@title:group", "Saved in the Cartridge")
+    }
+    FormCard.FormCard {
+        visible: gamePage.cartridge
+        FormCard.FormTextDelegate {
+            text: gamePage.saved ? i18nc("%1: when", "Saved: %1", Backend.date(gamePage.saved)) : i18n("Nothing saved yet")
+            description: gamePage.game.server ? i18n("Kept on this computer and in your account: the website plays with the same one.") : i18n("Kept on this computer.")
+        }
+        FormCard.FormButtonDelegate {
+            text: i18nc("@action:button", "Import a Save…")
+            description: i18n("From another emulator: a .sav or .srm file")
+            icon.name: "document-import-symbolic"
+            onClicked: importSave.open()
+        }
+        FormCard.FormButtonDelegate {
+            visible: !!gamePage.saved
+            text: i18nc("@action:button", "Export the Save…")
+            icon.name: "document-export-symbolic"
+            onClicked: exportSave.open()
+        }
+        FormCard.FormButtonDelegate {
+            visible: !!gamePage.saved
+            text: i18nc("@action:button", "Delete the Save…")
+            icon.name: "edit-delete-symbolic"
+            onClicked: deleteSave.open()
+        }
+    }
+
+    FileDialog {
+        id: importSave
+        title: i18nc("@title:window", "Import a Save")
+        nameFilters: [i18n("Saves (*.sav *.srm)"), i18n("All files (*)")]
+        onAccepted: {
+            if (gamePage.saved) {
+                replaceSave.open();
+            } else {
+                gamePage.takeSave();
+            }
+        }
+    }
+    FileDialog {
+        id: exportSave
+        title: i18nc("@title:window", "Export the Save")
+        fileMode: FileDialog.SaveFile
+        defaultSuffix: "sav"
+        onAccepted: Backend.call("exportCartridge", {id: gamePage.gameId, file: Backend.path(selectedFile)})
+    }
+    Kirigami.PromptDialog {
+        id: replaceSave
+        title: i18nc("@title:window", "Replace the Save")
+        subtitle: i18n("What the game saved will be replaced by the file chosen.")
+        standardButtons: Kirigami.Dialog.Cancel
+        customFooterActions: Kirigami.Action {
+            text: i18nc("@action:button", "Replace")
+            icon.name: "document-import-symbolic"
+            onTriggered: {
+                replaceSave.close();
+                gamePage.takeSave();
+            }
+        }
+    }
+    Kirigami.PromptDialog {
+        id: deleteSave
+        title: i18nc("@title:window", "Delete the Save")
+        subtitle: gamePage.game.server ? i18n("What the game saved will be lost, on this computer and in your account.") : i18n("What the game saved will be lost.")
+        standardButtons: Kirigami.Dialog.Cancel
+        customFooterActions: Kirigami.Action {
+            text: i18nc("@action:button", "Delete")
+            icon.name: "edit-delete-symbolic"
+            onTriggered: {
+                deleteSave.close();
+                Backend.call("deleteCartridge", {id: gamePage.gameId});
+                gamePage.refresh();
+            }
+        }
+    }
+
+    FormCard.FormHeader {
+        visible: !gamePage.cartridge
         title: i18nc("@title:group", "Memory Cards")
     }
     FormCard.FormCard {
+        visible: !gamePage.cartridge
         Repeater {
             model: gamePage.info.cards ? 2 : 0
             delegate: Choice {
@@ -348,9 +471,21 @@ FormCard.FormCardPage {
     }
     FormCard.FormCard {
         Choice {
+            id: versions
+            readonly property var list: gamePage.about?.versions ?? []
+            visible: list.length > 1
+            text: i18nc("@label:listbox Another region's, a revision…", "Version")
+            model: list.map(v => v.name)
+            chosen: Math.max(0, list.findIndex(v => v.id === gamePage.gameId))
+            onActivated: i => gamePage.turnTo(list[i].id)
+        }
+        ColoursChoice {
+            system: gamePage.system
+        }
+        Choice {
             text: i18n("Picture")
             readonly property var shapes: ["4:3", "16:9", "fill"]
-            model: [i18nc("@item:inlistbox A picture's shape", "4:3, as on the console"), i18nc("@item:inlistbox A picture's shape", "16:9"), i18nc("@item:inlistbox A picture's shape", "The whole window")]
+            model: [gamePage.cartridge ? i18nc("@item:inlistbox A picture's shape", "As on the console") : i18nc("@item:inlistbox A picture's shape", "4:3, as on the console"), i18nc("@item:inlistbox A picture's shape", "16:9"), i18nc("@item:inlistbox A picture's shape", "The whole window")]
             chosen: Math.max(0, shapes.indexOf(gamePage.own.shape ?? (gamePage.own.widescreen ? "16:9" : "4:3")))
             onActivated: i => gamePage.change({shape: shapes[i]})
         }
@@ -363,6 +498,7 @@ FormCard.FormCardPage {
         }
         Choice {
             id: bios
+            visible: !gamePage.cartridge
             text: i18nc("@label:listbox", "BIOS")
             description: gamePage.info.bios ? i18nc("%1: a BIOS's name", "Now: %1", gamePage.info.bios.name) : ""
             readonly property var ids: [null].concat(gamePage.bioses.map(b => b.id))
@@ -394,7 +530,7 @@ FormCard.FormCardPage {
                     [i18n("Languages"), list(g.languages)],
                     [i18n("Discs"), numbers.length > 1 ? numbers.map(n => n[1]).join(" · ") : ""],
                     [i18nc("A disc's label", "Volume"), gamePage.about?.volumeId ?? ""],
-                    [i18n("Redump name"), g.name ?? ""]
+                    [gamePage.cartridge ? i18n("No-Intro name") : i18n("Redump name"), g.name ?? ""]
                 ].filter(f => f[1]);
             }
             delegate: FormCard.FormTextDelegate {
@@ -416,7 +552,7 @@ FormCard.FormCardPage {
 
     FormCard.FormHeader {
         visible: !gamePage.byHobbyist
-        title: i18nc("@title:group A copy of a disc", "Dump Verification")
+        title: gamePage.cartridge ? i18nc("@title:group A copy of a cartridge", "ROM Verification") : i18nc("@title:group A copy of a disc", "Dump Verification")
     }
     FormCard.FormCard {
         visible: !gamePage.byHobbyist
@@ -425,6 +561,7 @@ FormCard.FormCardPage {
             contentItem: ColumnLayout {
                 spacing: Kirigami.Units.smallSpacing
                 DumpBadge {
+                    cartridge: gamePage.cartridge
                     gameId: gamePage.gameId
                     dump: gamePage.game.dump ?? ""
                 }
@@ -443,7 +580,7 @@ FormCard.FormCardPage {
         }
         FormCard.FormButtonDelegate {
             readonly property bool checking: Backend.checking.id === gamePage.gameId
-            visible: checking || (gamePage.game.here !== false && gamePage.game.dump !== "unreadable" && (gamePage.about?.files ?? []).some(f => !f.sha1))
+            visible: checking || (!gamePage.cartridge && gamePage.game.here !== false && gamePage.game.dump !== "unreadable" && (gamePage.about?.files ?? []).some(f => !f.sha1))
             text: checking ? i18nc("@action:button", "Stop") : i18nc("@action:button", "Check Now")
             description: checking ? i18nc("%1, %2: sizes", "%1 of %2 read", Backend.size(Backend.checking.done), Backend.size(Backend.checking.total)) : i18n("Reads the whole disc once, and compares it with Redump's checksums")
             trailingLogo.visible: false
@@ -465,7 +602,7 @@ FormCard.FormCardPage {
                 id: track
                 required property var modelData
                 text: modelData.name
-                description: [Backend.size(modelData.size), modelData.sha1 ? "SHA-1 " + modelData.sha1 : "", modelData.redumpName && modelData.redumpName !== modelData.name ? i18nc("%1: a track's name", "Redump: %1", modelData.redumpName) : "", modelData.matches === false && modelData.redumpSha1 ? i18nc("%1: a checksum", "Redump's SHA-1: %1", modelData.redumpSha1) : ""].filter(Boolean).join("\n")
+                description: [Backend.size(modelData.size), modelData.sha1 ? "SHA-1 " + modelData.sha1 : modelData.crc ? "CRC-32 " + modelData.crc : "", modelData.redumpName && modelData.redumpName !== modelData.name ? gamePage.cartridge ? i18nc("%1: a file's name", "No-Intro: %1", modelData.redumpName) : i18nc("%1: a track's name", "Redump: %1", modelData.redumpName) : "", modelData.matches === false && modelData.redumpSha1 ? i18nc("%1: a checksum", "Redump's SHA-1: %1", modelData.redumpSha1) : ""].filter(Boolean).join("\n")
                 trailing: Kirigami.Icon {
                     visible: typeof track.modelData.matches === "boolean"
                     source: track.modelData.matches ? "emblem-ok-symbolic" : "emblem-error"
@@ -482,8 +619,8 @@ FormCard.FormCardPage {
     }
     FormCard.FormCard {
         FormCard.FormTextDelegate {
-            text: i18np("One disc", "%1 discs", (gamePage.game.discs ?? []).length)
-            description: [gamePage.about ? Backend.size(gamePage.about.files.reduce((n, f) => n + f.size, 0)) : "", gamePage.about?.path ?? "", gamePage.game.here === false ? gamePage.download?.stage === "whole" ? i18n("On the server, and downloaded") : i18n("On the server: read as it is played, and kept here for a while") : ""].filter(Boolean).join(" · ")
+            text: gamePage.cartridge ? i18n("One cartridge") : i18np("One disc", "%1 discs", (gamePage.game.discs ?? []).length)
+            description: [gamePage.about ? Backend.size(gamePage.about.files.reduce((n, f) => n + f.size, 0)) : "", gamePage.about?.path ?? "", gamePage.game.here === false && gamePage.cartridge ? i18n("On the server: kept here once played") : gamePage.game.here === false ? gamePage.download?.stage === "whole" ? i18n("On the server, and downloaded") : i18n("On the server: read as it is played, and kept here for a while") : ""].filter(Boolean).join(" · ")
         }
         FormCard.FormButtonDelegate {
             visible: gamePage.game.here !== false

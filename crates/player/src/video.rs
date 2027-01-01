@@ -2,7 +2,8 @@
 //! thread recorded, on the graphics card, and shows it in the application's
 //! window. The PlayStation 2's GS lives here whole (the console's side only
 //! forwards what it is sent); the PlayStation's GPU too, its drawing
-//! deferred.
+//! deferred. A console of cartridges draws by itself: its pictures are only
+//! shown.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -11,14 +12,18 @@ use std::sync::{Arc, Condvar, Mutex};
 use raw_window_handle::{
     DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle, WindowHandle,
 };
-use texel_library::scan::Console;
+use texel_library::platform::Platform;
 use texel_ps1::gpu_record::{Command, Display, Replay};
 use texel_ps2::Ps2;
 use texel_ps2::gif::Gif;
 use texel_ps2::gs::{Gs, Privileged, Rendering};
 use texel_ps2::vu1q::{FromVu1, ToGs};
 
-use crate::lock;
+use crate::{Shape, lock};
+
+/// The PlayStation's video memory, in 16-bit words.
+const VRAM_WIDTH: u32 = 1024;
+const VRAM_HEIGHT: u32 = 512;
 
 /// A window of the application's (or a part of one) to show pictures in.
 #[derive(Clone, Copy, Debug)]
@@ -73,7 +78,7 @@ pub struct GsState {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Look {
     pub smooth: bool,
-    pub ratio: Option<f32>,
+    pub shape: Shape,
     /// The half of the screen not shown, in a room (0: none; 1 to 4: top,
     /// bottom, left, right).
     pub hidden: u32,
@@ -86,6 +91,9 @@ pub enum Draw {
     /// The PlayStation's drawing, and the picture's place when it is to be
     /// shown.
     Ps1(Vec<Command>, Option<Display>),
+    /// A picture to show: its width, its height, how wide a pixel is (its
+    /// height being 1), and the pixels (RGBA).
+    Pixels(u32, u32, f32, Vec<u8>),
     /// Words of the GS's memory, from one on.
     Memory(u32, u32, Sender<Vec<u32>>),
     /// The PlayStation's VRAM.
@@ -121,7 +129,7 @@ pub struct Handle {
 }
 
 impl Handle {
-    pub fn spawn(console: Console) -> Self {
+    pub fn spawn(console: Platform) -> Self {
         let (to, from) = channel();
         let (vu1, vu1_data) = ToGs::new();
         let handle = Self {
@@ -134,7 +142,7 @@ impl Handle {
         let h = handle.clone();
         let started = std::thread::Builder::new().name("drawing".into()).spawn(move || {
             let result = match console {
-                Console::Ps1 => texel_ps1_gpu::GpuRenderer::new_blocking().map(|gpu| {
+                Platform::Ps1 => texel_ps1_gpu::GpuRenderer::new_blocking().map(|gpu| {
                     (
                         gpu.adapter.clone(),
                         Renderer::Ps1 {
@@ -144,7 +152,7 @@ impl Handle {
                         },
                     )
                 }),
-                Console::Ps2 => texel_ps2_gpu::GpuGs::new_blocking().map(|gpu| {
+                Platform::Ps2 => texel_ps2_gpu::GpuGs::new_blocking().map(|gpu| {
                     (
                         gpu.adapter.clone(),
                         Renderer::Ps2 {
@@ -153,6 +161,17 @@ impl Handle {
                             gs: recording(),
                             privileged: Privileged::default(),
                             vu1: vu1_data,
+                        },
+                    )
+                }),
+                _ => texel_ps1_gpu::GpuRenderer::new_blocking().map(|gpu| {
+                    (
+                        gpu.adapter.clone(),
+                        Renderer::Pixels {
+                            gpu: Box::new(gpu),
+                            vram: vec![0; (VRAM_WIDTH * VRAM_HEIGHT) as usize],
+                            size: (0, 0),
+                            pixel: 1.0,
                         },
                     )
                 }),
@@ -265,7 +284,39 @@ enum Renderer {
         privileged: Privileged,
         vu1: FromVu1,
     },
+    /// Pictures made elsewhere: shown as the PlayStation's 24-bit ones, from
+    /// its memory.
+    Pixels {
+        gpu: Box<texel_ps1_gpu::GpuRenderer>,
+        vram: Vec<u16>,
+        size: (u32, u32),
+        pixel: f32,
+    },
 }
+
+/// The picture in the PlayStation's memory (`Renderer::Pixels`).
+fn whole((w, h): (u32, u32)) -> Option<Display> {
+    (w > 0 && h > 0).then_some(Display {
+        x: 0,
+        y: 0,
+        w,
+        h,
+        depth24: true,
+        off: false,
+    })
+}
+
+/// The shape pictures are shown in (None: the window's).
+pub fn ratio(shape: Shape, own: f32) -> Option<f32> {
+    match shape {
+        Shape::Own => Some(own),
+        Shape::Ratio(r) => Some(r),
+        Shape::Fill => None,
+    }
+}
+
+/// A television's.
+pub const TELEVISION: f32 = 4.0 / 3.0;
 
 fn recording() -> Box<Gs> {
     let mut gs = Box::<Gs>::default();
@@ -321,17 +372,48 @@ impl Renderer {
         gs.clear_commands();
     }
 
+    /// A picture made elsewhere.
+    fn pixels(&mut self, w: u32, h: u32, wide: f32, rgba: &[u8]) {
+        let Self::Pixels { vram, size, pixel, .. } = self else {
+            return;
+        };
+        // (None is larger: 682 by 512.)
+        if w == 0 || w * 3 > VRAM_WIDTH * 2 || h > VRAM_HEIGHT {
+            tracing::error!(w, h, "a picture too large");
+            return;
+        }
+        (*size, *pixel) = ((w, h), wide);
+        let lines = vram.as_chunks_mut::<{ VRAM_WIDTH as usize }>().0.iter_mut();
+        for (line, from) in lines.zip(rgba.chunks_exact(4 * w as usize)) {
+            let mut bytes = from.as_chunks::<4>().0.iter().flat_map(|[r, g, b, _]| [*r, *g, *b]);
+            for word in line.iter_mut().take((3 * w as usize).div_ceil(2)) {
+                *word = u16::from_le_bytes([bytes.next().unwrap_or(0), bytes.next().unwrap_or(0)]);
+            }
+        }
+    }
+
     fn present(&mut self, size: (u32, u32), look: Look) {
         match self {
             Self::Ps1 { gpu, replay, display } => {
                 if let Some(d) = *display {
-                    gpu.ratio = look.ratio;
+                    gpu.ratio = ratio(look.shape, TELEVISION);
                     gpu.present(d, replay.native(), size.0, size.1, look.smooth, look.hidden);
                 }
             }
             Self::Ps2 { gpu, privileged, .. } => {
-                gpu.ratio = look.ratio;
+                gpu.ratio = ratio(look.shape, TELEVISION);
                 gpu.present(privileged, size.0, size.1, look.smooth, look.hidden);
+            }
+            Self::Pixels {
+                gpu,
+                vram,
+                size: own,
+                pixel,
+            } => {
+                if let Some(d) = whole(*own) {
+                    gpu.ratio = ratio(look.shape, own.0 as f32 * *pixel / own.1 as f32);
+                    gpu.present(d, vram, size.0, size.1, look.smooth, look.hidden);
+                }
             }
         }
     }
@@ -340,6 +422,7 @@ impl Renderer {
         match self {
             Self::Ps1 { gpu, display, .. } => display.map_or((0, 0), |d| gpu.display_size(d)),
             Self::Ps2 { privileged, .. } => texel_ps2_gpu::GpuGs::display_size(privileged),
+            Self::Pixels { size, .. } => *size,
         }
     }
 
@@ -347,6 +430,7 @@ impl Renderer {
         let picture = match self {
             Self::Ps1 { gpu, replay, display } => display.and_then(|d| gpu.display(d, replay.native())),
             Self::Ps2 { gpu, privileged, .. } => gpu.display(privileged),
+            Self::Pixels { gpu, vram, size, .. } => whole(*size).and_then(|d| gpu.display(d, vram)),
         };
         let (w, h, mut pixels) = picture.ok_or("the display is off")?;
         // (The PlayStation 2's alpha is not one.)
@@ -364,9 +448,9 @@ impl Renderer {
 
     fn attach(&mut self, window: Option<Window>) -> Result<(), String> {
         match (self, window) {
-            (Self::Ps1 { gpu, .. }, Some(w)) => gpu.attach(w),
+            (Self::Ps1 { gpu, .. } | Self::Pixels { gpu, .. }, Some(w)) => gpu.attach(w),
             (Self::Ps2 { gpu, .. }, Some(w)) => gpu.attach(w),
-            (Self::Ps1 { gpu, .. }, None) => {
+            (Self::Ps1 { gpu, .. } | Self::Pixels { gpu, .. }, None) => {
                 gpu.detach();
                 Ok(())
             }
@@ -381,7 +465,7 @@ impl Renderer {
 fn run(mut renderer: Renderer, from: &Receiver<Draw>, handle: &Handle) {
     let mut look = Look {
         smooth: true,
-        ratio: Some(4.0 / 3.0),
+        shape: Shape::Own,
         hidden: 0,
     };
     let mut size = (0, 0);
@@ -405,6 +489,11 @@ fn run(mut renderer: Renderer, from: &Receiver<Draw>, handle: &Handle) {
                     renderer.present(size, look);
                     handle.drawn();
                 }
+            }
+            Draw::Pixels(w, h, pixel, rgba) => {
+                renderer.pixels(w, h, pixel, &rgba);
+                renderer.present(size, look);
+                handle.drawn();
             }
             Draw::Memory(first, words, reply) => {
                 if let Renderer::Ps2 { gpu, .. } = &renderer {

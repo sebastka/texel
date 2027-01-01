@@ -34,6 +34,8 @@ const SNAPSHOT: u8 = 2;
 const CHECK: u8 = 3;
 /// A member's last inputs, and its frame (datagrams).
 const INPUTS: u8 = 4;
+/// What a member's cartridge has saved, for the host to link its console.
+const CARTRIDGE: u8 = 5;
 
 /// Inputs in a datagram: one lost is in the next.
 const BUNDLE: usize = 8;
@@ -189,6 +191,11 @@ pub trait Machine {
     fn redraw(&mut self);
     /// The hold ends.
     fn release(&mut self);
+    /// A state may not load yet: it has a member's cartridge, which is still
+    /// being fetched here.
+    fn may_lack(&self) -> bool {
+        false
+    }
 }
 
 /// A frame's input from a member.
@@ -378,6 +385,10 @@ pub struct Session {
     sent: VecDeque<(u32, Packet)>,
     adapted: Instant,
     hello_at: Instant,
+    /// Host: what a member's cartridge has saved, until it is linked.
+    cartridge: Option<Vec<u8>>,
+    /// A state did not load, for want of a cartridge.
+    lacking: bool,
     /// What this member holds now.
     pub input: Pad,
 }
@@ -440,6 +451,8 @@ impl Session {
             sent: VecDeque::new(),
             adapted: now,
             hello_at: now,
+            cartridge: None,
+            lacking: false,
             input: Pad::default(),
         };
         if s.is_host() {
@@ -594,6 +607,7 @@ impl Session {
         self.resync_asked = None;
         self.askers.clear();
         self.sent_at.clear();
+        self.cartridge = None;
         for (id, m) in &mut self.members {
             m.playing = *id == self.host;
         }
@@ -883,6 +897,13 @@ impl Session {
                 }
             }
             SNAPSHOT => return self.load(r, machine),
+            CARTRIDGE if self.is_host() => {
+                // (Empty: it saved nothing.)
+                match gunzip(r.0) {
+                    Ok(save) => self.cartridge = Some(save),
+                    Err(e) => tracing::warn!(error = %e, "a member's cartridge came damaged"),
+                }
+            }
             _ => {}
         }
         Ok(())
@@ -1098,7 +1119,16 @@ impl Session {
                 machine.set_card(slot, image)?;
             }
         }
-        machine.load(&state)?;
+        if let Err(e) = machine.load(&state) {
+            if !machine.may_lack() {
+                return Err(e);
+            }
+            tracing::info!(error = e, "the room's state waits for a cartridge");
+            self.lacking = true;
+            self.resync_asked = None;
+            return Ok(());
+        }
+        self.lacking = false;
         for (id, f, p) in pending {
             self.store(id, f, p);
         }
@@ -1148,6 +1178,70 @@ impl Session {
         }
         self.say(format!("Got the game's state again, at frame {frame}."));
         Ok(())
+    }
+
+    /// What this member's cartridge has saved, for the host to link it.
+    pub fn bring(&mut self, save: Vec<u8>) {
+        if self.is_host() {
+            self.cartridge = Some(save);
+            return;
+        }
+        match gzip(&save) {
+            Ok(z) => {
+                let mut w = header(self.host, CARTRIDGE, self.epoch);
+                w.extend(z);
+                self.send(Out::Binary(w));
+            }
+            Err(e) => tracing::error!(error = %e, "packing a cartridge's save"),
+        }
+    }
+
+    /// Host: what a member brought, once.
+    pub fn brought(&mut self) -> Option<Vec<u8>> {
+        self.cartridge.take()
+    }
+
+    /// The member's cartridge is here now: a state that needed it is asked
+    /// for again.
+    pub fn no_longer_lacks(&mut self) {
+        if !std::mem::take(&mut self.lacking) {
+            return;
+        }
+        if self.started {
+            self.ask_for_state(self.host, "behind");
+        } else {
+            self.hello();
+        }
+    }
+
+    /// Host: changes the machine otherwise than by the controllers (a second
+    /// console linked), and gives everyone the result. With rollback, at the
+    /// last frame every input of which is known: nobody goes back before it.
+    pub fn change<M: Machine>(&mut self, machine: &mut M, what: impl FnOnce(&mut M)) {
+        if !self.started || !self.is_host() {
+            return;
+        }
+        let from = self.frontier;
+        if self.rollback && from < self.frame && self.frame - from < RING {
+            if let Err(e) = machine.back(slot(from)) {
+                tracing::error!(error = e, "a second console could not be linked");
+                return;
+            }
+            what(machine);
+            machine.keep(slot(from));
+            self.again(machine, from);
+        } else {
+            what(machine);
+        }
+        let others: Vec<u8> = self
+            .members
+            .iter()
+            .filter(|(id, m)| **id != self.me && m.playing)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in others {
+            self.send_state(id, machine);
+        }
     }
 
     /// Runs the next frame, if it can run.

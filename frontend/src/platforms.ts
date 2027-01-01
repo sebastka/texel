@@ -1,6 +1,6 @@
 // The consoles the library lists, by brand, and the header's brand button.
 
-import type { Cartridges, DiscConsole, Platform } from "./api";
+import type { Cartridges, CartridgeConsole, Console, DiscConsole, Platform } from "./api";
 import { h } from "./dom";
 import { dropdown } from "./menu";
 
@@ -44,6 +44,12 @@ const BRANDS: { id: Brand; name: string; icon: string }[] = [
 /** Whether its games are discs Texel plays, with memory cards and a BIOS. */
 export const isDiscConsole = (p: Platform): p is DiscConsole => p === "ps1" || p === "ps2";
 
+/** Whether Texel plays its cartridges. */
+export const isCartridgeConsole = (p: Platform): p is CartridgeConsole => p === "gb" || p === "gbc" || p === "gba" || p === "nes";
+
+/** Whether Texel plays its games. */
+export const isPlayed = (p: Platform): p is Console => isDiscConsole(p) || isCartridgeConsole(p);
+
 /** Whether its games are cartridges: listed by title, checked against No-Intro. */
 export const isCartridges = (p: Platform): p is Cartridges => ["nes", "gb", "snes", "n64", "gbc", "gba", "sg1000", "mastersystem", "megadrive"].includes(p);
 
@@ -74,8 +80,11 @@ function icon(path: string): SVGSVGElement {
   return svg;
 }
 
-/** The header's button naming the brand shown, and its menu of brands. */
-export function brandMenu(current: Brand, choose: (b: Brand) => void): HTMLElement {
+/** The header's button naming the brand shown, and its menu of brands: those
+ * with a console among `listed`. */
+export function brandMenu(current: Brand, listed: (p: Platform) => boolean, choose: (b: Brand) => void): HTMLElement {
+  const consoles = PLATFORMS.filter((p) => listed(p.id));
+  const brands = BRANDS.filter((b) => consoles.some((p) => p.brand === b.id));
   const shown = BRANDS.find((b) => b.id === current)!;
   const button = h(
     "button.ghost.brand-button",
@@ -85,7 +94,7 @@ export function brandMenu(current: Brand, choose: (b: Brand) => void): HTMLEleme
     h("span.brand-caret", { "aria-hidden": "true" }, "▾"),
   );
   let close: (focusButton: boolean) => void = () => undefined;
-  const entries = BRANDS.map((b) =>
+  const entries = brands.map((b) =>
     h(
       "button.menu-entry",
       {
@@ -100,11 +109,11 @@ export function brandMenu(current: Brand, choose: (b: Brand) => void): HTMLEleme
       },
       icon(b.icon),
       h("span", {}, b.name),
-      h("span.menu-detail", {}, PLATFORMS.filter((p) => p.brand === b.id).map((p) => p.name).join(", ")),
+      h("span.menu-detail", {}, consoles.filter((p) => p.brand === b.id).map((p) => p.name).join(", ")),
     ),
   );
   const menu = h("div.account-menu.brand-menu", { "aria-label": "Brand" }, ...entries);
-  const made = dropdown("brand-choice", button, menu, entries[BRANDS.indexOf(shown)]);
+  const made = dropdown("brand-choice", button, menu, entries[brands.indexOf(shown)]);
   close = made.close;
   return made.root;
 }

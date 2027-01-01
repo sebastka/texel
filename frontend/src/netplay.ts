@@ -46,7 +46,7 @@
 // player for the next. When the host leaves, the member who takes over
 // goes on, and the others get its state.
 
-import type { Emulator } from "./wasm/texel_web.js";
+import type { RoomMachine as Emulator } from "./machine";
 import { type Axes, type Half, type Member, type NetStatus, type Ports, type RoomSnapshot, type SplitView, sharedNow } from "./protocol";
 
 const OPPOSITE: Record<Half, Half> = { top: "bottom", bottom: "top", left: "right", right: "left" };
@@ -60,6 +60,8 @@ const SNAPSHOT = 2;
 const CHECK = 3;
 /** The last inputs of a member, and its frame (datagrams). */
 const INPUTS = 4;
+/** What a member's cartridge has saved, for the host to link its console. */
+const CARTRIDGE = 5;
 const BUNDLE = 8;
 /** The microphones' rate in packets. */
 export const SOUND_RATE = 16_000;
@@ -242,10 +244,12 @@ export interface SessionHooks {
   /** This member's microphones (SingStar), `frames` frames of them at
    * SOUND_RATE, interleaved left and right; null without any. */
   takeSound?: (frames: number) => Int16Array | null;
+  /** Resolves once the second console's cartridge, if there is one, is at
+   * hand: for a state that has both. */
+  ready?: () => Promise<void>;
+  /** Host: what a member's cartridge has saved. */
+  onCartridge?: (save: Uint8Array) => void;
 }
-
-/** The PS2 module's microphones (the PlayStation's has none). */
-type Singing = { microphoneSamples?: (rate: number, samples: Int16Array) => void };
 
 interface MemberState {
   name: string;
@@ -413,6 +417,33 @@ export class Session {
     this.started = false;
     this.timers.forEach(clearInterval);
     this.setState("ended", note ?? "");
+  }
+
+  /** Sends the host what this member's cartridge has saved. */
+  async sendCartridge(save: Uint8Array) {
+    const epoch = this.epoch;
+    const gz = await this.hooks.gzip(save);
+    if (epoch === this.epoch) this.sendBinary(this.host, new Writer().u8(CARTRIDGE).u8(epoch & 0xff).bytes(gz).done());
+  }
+
+  /** Host: changes the machine otherwise than by the controllers (a second
+   * console linked), and gives everyone the result. At the last frame all
+   * inputs of which are known, in a rollback room: nobody goes back before
+   * it. */
+  change(what: (emu: Emulator) => void) {
+    const emu = this.hooks.emu();
+    if (!emu || !this.started || !this.isHost) return;
+    if (this.rollback && this.frontier < this.frame && this.frame - this.frontier < RING) {
+      const from = this.frontier;
+      emu.rewindLoad(from % RING);
+      try {
+        what(emu);
+      } finally {
+        emu.rewindSave(from % RING);
+        this.rerun(emu, from, false);
+      }
+    } else what(emu);
+    for (const [id, m] of this.members) if (id !== this.me && m.playing) void this.sendSnapshot(id);
   }
 
   private sendText(msg: object) {
@@ -674,7 +705,7 @@ export class Session {
 
   private async snapshotTo(to: number, emu: Emulator) {
     let frame = this.frame;
-    let state: Uint8Array;
+    let state: Uint8Array | Promise<Uint8Array>;
     if (this.rollback && this.frontier < this.frame && this.frame - this.frontier < RING) {
       // Of the last frame every input of which is known (the frames since
       // ran on predictions), and back to where it was.
@@ -683,7 +714,7 @@ export class Session {
       state = emu.saveState();
       this.rerun(emu, frame, false);
     } else state = emu.saveState();
-    const cards = [0, 1].map((slot) => emu.memoryCard(slot) ?? new Uint8Array());
+    const cards = [0, 1].map((slot) => emu.memoryCard?.(slot) ?? new Uint8Array());
     const pending: [number, number, Packet][] = [];
     for (const [f, set] of this.inputs) if (f >= frame) for (const [id, p] of set) pending.push([id, f, p]);
     const epoch = this.epoch;
@@ -744,6 +775,9 @@ export class Session {
       }
       case SNAPSHOT:
         await this.load(r);
+        break;
+      case CARTRIDGE:
+        if (this.isHost) this.hooks.onCartridge?.(await this.hooks.gzip(r.bytes(r.left).slice(), true));
         break;
     }
   }
@@ -829,11 +863,11 @@ export class Session {
     try {
       for (let f = from; f < this.frame; f++) {
         if (f > from) emu.rewindSave(f % RING);
-        if (f >= this.frame - DRAWN_AGAIN) emu.redrawScaled();
+        if (f >= this.frame - DRAWN_AGAIN) emu.redrawScaled?.();
         this.runAt(emu, f, false);
       }
     } finally {
-      emu.holdScaled(false);
+      emu.holdScaled?.(false);
     }
     if (count) this.replayed += this.frame - from;
     this.hooks.spent?.(performance.now() - started);
@@ -912,14 +946,21 @@ export class Session {
     const epoch = this.epoch;
     const state = await this.hooks.gzip(gz, true);
     const cards = await Promise.all(gzCards.map((c) => (c.length ? this.hooks.gzip(c, true) : Promise.resolve(c))));
+    await this.hooks.ready?.();
     // A change while it was unpacked: no longer the room's game.
     if (epoch !== this.epoch || this.state === "ended") return;
     // The host's cards first: the state carries where each card was in
     // its conversation with the console, onto the cards in the slots.
     cards.forEach((c, slot) => {
-      if (c.length) emu.insertMemoryCard(slot, c);
+      if (c.length) emu.insertMemoryCard?.(slot, c);
     });
-    emu.loadState(state);
+    try {
+      emu.loadState(state);
+    } catch (e) {
+      // (Another member's cartridge, not on this computer yet: asked again.)
+      this.flash(`The host's game could not be loaded: ${e instanceof Error ? e.message : String(e)}`);
+      return;
+    }
     for (const [id, f, p] of pending) this.store(id, f, p);
     for (const [id, m] of this.members) m.playing = id === this.me || players.includes(id);
     this.checks.clear();
@@ -1098,7 +1139,7 @@ export class Session {
         for (let i = 0; i < s.length; i++) out[2 * i + side] = Math.max(-32768, Math.min(32767, out[2 * i + side]! + s[i]!));
       }
     });
-    (emu as unknown as Singing).microphoneSamples?.(SOUND_RATE, out);
+    emu.microphoneSamples?.(SOUND_RATE, out);
   }
 
   /** Rollback: corrects the frames run on predictions that were wrong,
@@ -1160,8 +1201,8 @@ export class Session {
         from.reduce((best, p) => (Math.abs(p.axes[i]! - 128) > Math.abs(best - 128) ? p.axes[i]! : best), 128),
       ) as Axes;
       emu.setButtons(port, buttons);
-      emu.setAxes(port, axes[0], axes[1], axes[2], axes[3]);
-      if (from.some((p) => p.analog)) emu.pressAnalogButton(port);
+      emu.setAxes?.(port, axes[0], axes[1], axes[2], axes[3]);
+      if (from.some((p) => p.analog)) emu.pressAnalogButton?.(port);
     });
     this.sing(emu, set, ports);
   }

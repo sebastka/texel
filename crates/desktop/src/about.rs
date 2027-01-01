@@ -13,11 +13,11 @@ use texel_library::artwork::{self, ImageKind};
 use texel_library::details::{self, Details};
 use texel_library::scan::{Game, GameFile};
 use texel_library::verify::{self, FileCheck};
-use texel_library::words;
+use texel_library::words::{self, Dump};
 
-use crate::library::Known;
+use crate::library::{Known, Version};
 use crate::server::{self, RemoteDetail};
-use crate::{App, Event, lock};
+use crate::{App, Entry, Event, lock};
 
 /// A file's SHA-1, for as long as it stays the same.
 #[derive(Clone, Serialize, Deserialize)]
@@ -108,6 +108,8 @@ pub struct About {
     pub sbi: bool,
     /// Why its YAML file is not used.
     pub overrides_error: Option<String>,
+    /// A cartridge's versions, itself included, if there are others.
+    pub versions: Vec<Version>,
 }
 
 /// `redump`: what to look for there, if it may be there.
@@ -144,6 +146,25 @@ fn count_note(listed: Option<usize>, files: usize) -> Option<String> {
     ))
 }
 
+/// What the checks tell of a cartridge.
+fn cartridge_explained(e: &Entry) -> String {
+    match (e.dump, &e.name) {
+        (Dump::Verified, Some(name)) => format!(
+            "This copy is the one No-Intro lists as \u{201c}{name}\u{201d}: the same size and checksum. It is complete and \
+             unmodified."
+        ),
+        (Dump::Unchecked | Dump::Pending, _) => {
+            "No-Intro's list is not here yet: there is nothing to compare it with.".into()
+        }
+        _ => "No-Intro's list has nothing with this checksum. It may be homebrew, a translation or another modified \
+              copy, or a damaged one. It may still play fine."
+            .into(),
+    }
+}
+
+const NO_INTRO: &str = "No-Intro is a preservation project that catalogues cartridges, with the size and checksums of \
+                        each.";
+
 fn is_program(files: &[FileCheck]) -> bool {
     !files.is_empty() && files.iter().all(|f| f.name.to_ascii_lowercase().ends_with(".exe"))
 }
@@ -156,9 +177,25 @@ impl App {
             .game(id)
             .ok_or_else(|| anyhow::anyhow!("the game is no longer in the library"))?;
         let sold = !entry.net_yaroze || entry.name.is_some();
+        let sold = sold && !entry.cartridge;
         let redump = sold.then(|| entry.serial.clone().unwrap_or_else(|| entry.sort.clone()));
         if let Some(remote) = server::id_of(id) {
             let d: RemoteDetail = serde_json::from_slice(&self.runtime.block_on(self.disc_facts(remote))?)?;
+            if entry.cartridge {
+                let versions = d.versions.iter().filter(|_| d.versions.len() > 1);
+                return Ok(About {
+                    sources: sources(d.details.as_ref(), None, &d.links),
+                    details: d.details,
+                    path: d.path,
+                    files: d.files,
+                    explained: cartridge_explained(&entry),
+                    redump: NO_INTRO,
+                    versions: versions
+                        .map(|v| Version::new(format!("{}{}", server::PREFIX, v.id), &v.tags))
+                        .collect(),
+                    ..About::default()
+                });
+            }
             let explained = entry.dump.explained(
                 entry.name.as_deref(),
                 d.files.len(),
@@ -176,6 +213,7 @@ impl App {
                 redump: words::REDUMP,
                 sbi: d.sbi,
                 overrides_error: d.overrides_error,
+                versions: Vec::new(),
             });
         }
         let hashes = lock(&self.checks).hashes.clone();
@@ -206,21 +244,26 @@ impl App {
                 })
                 .unwrap_or_default(),
             volume_id: first.and_then(|g| g.volume_id.clone()),
-            explained: entry.dump.explained(
-                // (All its discs, or the one.)
-                entry.name.as_deref().map(|n| match n.find(" (Disc ") {
-                    Some(at) if discs.len() > 1 => &n[..at],
-                    _ => n,
-                }),
-                files.len(),
-                is_program(&files),
-                entry.error.as_deref(),
-            ),
-            redump: words::REDUMP,
-            count_note: count_note(listed, files.len()),
+            explained: if entry.cartridge {
+                cartridge_explained(&entry)
+            } else {
+                entry.dump.explained(
+                    // (All its discs, or the one.)
+                    entry.name.as_deref().map(|n| match n.find(" (Disc ") {
+                        Some(at) if discs.len() > 1 => &n[..at],
+                        _ => n,
+                    }),
+                    files.len(),
+                    is_program(&files),
+                    entry.error.as_deref(),
+                )
+            },
+            redump: if entry.cartridge { NO_INTRO } else { words::REDUMP },
+            count_note: count_note(listed, files.len()).filter(|_| !entry.cartridge),
             files,
             sbi: first.is_some_and(|g| known.has_sbi(g)),
             overrides_error: first.and_then(|g| g.overrides_error.clone()),
+            versions: entry.versions,
             details: entry.details,
         })
     }
@@ -282,7 +325,7 @@ impl App {
     pub fn look_up(self: &Arc<Self>, id: &str) {
         let known = self.known();
         let told = lock(&self.details).contains_key(id);
-        if !told && known.find(id).is_some_and(|e| e.here && e.details.is_none()) {
+        if !told && known.find(id).is_some_and(|e| e.here && e.undescribed()) {
             let (app, id) = (self.clone(), id.to_owned());
             self.runtime.spawn(async move { app.describe(&known, &id).await });
         }
@@ -295,7 +338,9 @@ impl App {
             loop {
                 let known = app.known();
                 let mut refused = false;
-                for e in known.entries().iter().filter(|e| e.here && e.details.is_none()) {
+                // (Thousands of cartridges: only when their page is open.)
+                let wanted = |e: &&Entry| e.here && !e.cartridge && e.details.is_none();
+                for e in known.entries().iter().filter(wanted) {
                     let Some((title, _, overrides)) = known.sought(&e.id) else {
                         continue;
                     };
@@ -342,7 +387,8 @@ impl App {
             .entries()
             .iter()
             .filter(|e| e.here && e.error.is_none() && (ids.is_empty() || ids.contains(&e.id)))
-            .filter(|e| unchecked(&e.discs))
+            // (A cartridge's checksum is known without.)
+            .filter(|e| !e.cartridge && unchecked(&e.discs))
             .map(|e| (e.id.clone(), e.discs.clone()))
             .collect();
         let start = {

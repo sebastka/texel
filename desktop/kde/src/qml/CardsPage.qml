@@ -6,7 +6,8 @@ import org.kde.kirigami as Kirigami
 
 import io.github.sebastka.texel
 
-/// The memory cards, with the saves on them.
+/// The memory cards, with the saves on them, and what games saved in their
+/// cartridges.
 Kirigami.ScrollablePage {
     id: page
 
@@ -14,13 +15,22 @@ Kirigami.ScrollablePage {
     /// Read once at least: none is none.
     property bool ready: false
     property var server: ({})
-    readonly property string system: Backend.games.console
-    readonly property var cards: found[system]
+    readonly property string system: tabs.current
+    readonly property bool cartridge: !!Backend.consoles.find(c => c.id === system)?.cartridge
+    readonly property var cards: found[system] ?? []
+    /// What games saved in their cartridges, those nobody lists last.
+    property var inCartridges: []
+    readonly property var kept: cartridge ? inCartridges.filter(s => s.console === system).concat(inCartridges.filter(s => !s.console)) : []
 
-    title: i18nc("@title", "Memory Cards")
+    title: i18nc("@title", "Saves")
 
     function refresh(): void {
         server = Backend.call("server") ?? {};
+        Backend.ask("cartridgeSaves", {}, (ok, error) => {
+            if (JSON.stringify(ok ?? []) !== JSON.stringify(page.inCartridges)) {
+                page.inCartridges = ok ?? [];
+            }
+        });
         for (const s of ["ps1", "ps2"]) {
             Backend.ask("cards", {console: s}, (ok, error) => {
                 // (The same: what is chosen stays.)
@@ -40,11 +50,13 @@ Kirigami.ScrollablePage {
 
     actions: [
         Kirigami.Action {
+            visible: !page.cartridge
             text: i18nc("@action:button", "New Card…")
             icon.name: "list-add-symbolic"
             onTriggered: create.open()
         },
         Kirigami.Action {
+            visible: !page.cartridge
             text: i18nc("@action:button", "Import a Card File…")
             icon.name: "document-import-symbolic"
             onTriggered: {
@@ -57,8 +69,9 @@ Kirigami.ScrollablePage {
     header: ColumnLayout {
         spacing: 0
         ConsoleTabs {
+            id: tabs
             Layout.fillWidth: true
-            counts: [page.found.ps1.length, page.found.ps2.length]
+            counts: Backend.consoles.reduce((all, c) => Object.assign(all, {[c.id]: c.cartridge ? page.inCartridges.filter(s => s.console === c.id).length : page.found[c.id].length}), {})
         }
         Kirigami.Separator {
             Layout.fillWidth: true
@@ -79,16 +92,85 @@ Kirigami.ScrollablePage {
             Layout.fillWidth: true
             wrapMode: Text.Wrap
             opacity: 0.7
-            text: page.server.user ? i18n("Games save on these, as on the console's. Those on the server are the ones you have on its website. A game's page says which cards are in its slots.") : i18n("Games save on these, as on the console's. A game's page says which cards are in its slots.")
+            text: page.cartridge ? (page.server.user ? i18n("What each game saved in its cartridge, here and in your account: the website plays with the same ones. A game's page takes another emulator's.") : i18n("What each game saved in its cartridge. A game's page takes another emulator's.")) : page.server.user ? i18n("Games save on these, as on the console's. Those on the server are the ones you have on its website. A game's page says which cards are in its slots.") : i18n("Games save on these, as on the console's. A game's page says which cards are in its slots.")
         }
 
         Kirigami.PlaceholderMessage {
             Layout.fillWidth: true
             Layout.margins: Kirigami.Units.gridUnit * 2
-            visible: page.ready && page.cards.length === 0
+            visible: page.ready && !page.cartridge && page.cards.length === 0
             icon.name: "media-flash"
             text: i18n("No memory cards yet")
             explanation: i18n("The first game played makes one.")
+        }
+
+        Repeater {
+            model: page.kept
+            delegate: Kirigami.AbstractCard {
+                id: inCartridge
+                required property var modelData
+                Layout.fillWidth: true
+                contentItem: RowLayout {
+                    spacing: Kirigami.Units.smallSpacing
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        spacing: 0
+                        RowLayout {
+                            spacing: Kirigami.Units.smallSpacing
+                            Kirigami.Heading {
+                                Layout.fillWidth: true
+                                Layout.maximumWidth: implicitWidth + 1
+                                level: 3
+                                text: inCartridge.modelData.title ?? i18n("A game not in the library")
+                                textFormat: Text.PlainText
+                                elide: Text.ElideRight
+                            }
+                            Repeater {
+                                model: inCartridge.modelData.tags
+                                delegate: Badge {
+                                    required property string modelData
+                                    text: modelData
+                                }
+                            }
+                            Badge {
+                                visible: inCartridge.modelData.server
+                                text: i18nc("@info a save", "On the server")
+                            }
+                        }
+                        Controls.Label {
+                            Layout.fillWidth: true
+                            opacity: 0.7
+                            font: Kirigami.Theme.smallFont
+                            text: [Backend.size(inCartridge.modelData.size), i18nc("%1: when", "saved: %1", Backend.date(inCartridge.modelData.saved))].join(" · ")
+                        }
+                    }
+                    Tool {
+                        visible: !!inCartridge.modelData.game
+                        text: i18nc("@action:button", "Open the Game's Page")
+                        icon.name: "go-next-symbolic"
+                        onClicked: applicationWindow().pageStack.push(Qt.resolvedUrl("GamePage.qml"), {
+                            gameId: inCartridge.modelData.game,
+                            title: inCartridge.modelData.title,
+                        })
+                    }
+                    Tool {
+                        text: i18nc("@action:button", "Export…")
+                        icon.name: "document-export-symbolic"
+                        onClicked: {
+                            exportSave.save = inCartridge.modelData.key;
+                            exportSave.open();
+                        }
+                    }
+                    Tool {
+                        text: i18nc("@action:button", "Delete This Save…")
+                        icon.name: "edit-delete-symbolic"
+                        onClicked: {
+                            deleteSave.save = inCartridge.modelData;
+                            deleteSave.open();
+                        }
+                    }
+                }
+            }
         }
 
         Repeater {
@@ -309,6 +391,32 @@ Kirigami.ScrollablePage {
             onTriggered: {
                 replace.close();
                 page.act("replaceCard", importer.into.id, {file: replace.file});
+            }
+        }
+    }
+
+    FileDialog {
+        id: exportSave
+        property string save
+        title: i18nc("@title:window", "Export the Save")
+        fileMode: FileDialog.SaveFile
+        defaultSuffix: "sav"
+        onAccepted: Backend.call("exportCartridge", {id: save, file: Backend.path(selectedFile)})
+    }
+
+    Kirigami.PromptDialog {
+        id: deleteSave
+        property var save: ({})
+        title: i18nc("@title:window", "Delete a Save")
+        subtitle: save.server ? i18nc("%1: a game", "What %1 saved will be lost, on this computer and in your account.", save.title ?? i18n("the game")) : i18nc("%1: a game", "What %1 saved will be lost.", save.title ?? i18n("the game"))
+        standardButtons: Kirigami.Dialog.Cancel
+        customFooterActions: Kirigami.Action {
+            text: i18nc("@action:button", "Delete")
+            icon.name: "edit-delete-symbolic"
+            onTriggered: {
+                deleteSave.close();
+                Backend.call("deleteCartridge", {id: deleteSave.save.key});
+                page.refresh();
             }
         }
     }

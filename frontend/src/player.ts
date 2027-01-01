@@ -1,6 +1,6 @@
 // The player: owns the emulator worker, the canvas, audio and input.
 
-import { api, type Console, type DiscConsole, type GameDetail } from "./api";
+import { api, type CartridgeConsole, type Console, type DiscConsole, type GameDetail } from "./api";
 import { createRing } from "./audio";
 import { TRAITS } from "./consoles";
 import workletUrl from "./audio-worklet.ts?worker&url";
@@ -11,7 +11,7 @@ import { Input } from "./input";
 import type { Seat } from "./seats";
 import type { DiscFiles } from "./local-disc";
 import { Mouse } from "./mouse";
-import type { CartridgeStart, CodeSet, FromWorker, LocalStart, NetStatus, Ports, RoomSnapshot, Slots, SplitView, StartMessage, ToWorker } from "./protocol";
+import type { CartridgeStart, CodeSet, FromWorker, LocalStart, NetStatus, Ports, RoomSnapshot, SecondCartridge, Shades, Slots, SplitView, StartMessage, ToWorker } from "./protocol";
 import { keepScreenOn } from "./wake";
 
 export interface Callbacks {
@@ -39,6 +39,15 @@ export interface Callbacks {
   onLocalState?: (slot: number, state: Uint8Array, shot: Blob | null) => Promise<void>;
   /** A disc from the player's computer: a memory card the game wrote. */
   onCardWritten?: (slot: number, data: Uint8Array) => void;
+  /** A cartridge from the player's computer: what the game saved in it. */
+  onCartridgeWritten?: (data: Uint8Array, second: boolean) => void;
+  /** What the cartridge and its console have (see `senses` in
+   * crates/web-cartridge). */
+  onSenses?: (senses: string[]) => void;
+  /** A second console is linked now, or not; or could not be. */
+  onLinked?: (on: boolean, error: string | null) => void;
+  /** Paper came out of the printer (160 dots a line, 0 to 3). */
+  onPrint?: (lines: Uint8Array) => void;
 }
 
 const SMOOTH_KEY = "texel.smooth";
@@ -121,7 +130,7 @@ export class Player {
   /** The port played on from here: in a room, not always the first. */
   private mine = 0;
   /** One player, with all there is here. */
-  private single = false;
+  single = false;
   /** In a room: the ports held here (they rumble). */
   private holds: [boolean, boolean] = [false, false];
   /** Over the picture while the mouse is to be captured. */
@@ -231,20 +240,74 @@ export class Player {
     );
   }
 
-  /** A Game Boy's cartridge. */
-  async startCartridge(platform: "gb" | "gbc", game: GameDetail, cartridge: CartridgeStart) {
+  /** A cartridge: a library's game (`id`, `files`), or one from the
+   * player's computer (`cartridge.rom`; its `id` then only says where its
+   * saves are on the server, if they are). */
+  async startCartridge(
+    platform: CartridgeConsole,
+    game: { id: string | null; title: string; files: StartMessage["files"] },
+    cartridge: CartridgeStart,
+    room: RoomSnapshot | null = null,
+  ) {
     this.single = true;
     const { id, files } = game;
     await this.launch(
-      { console: platform, biosId: "", gameId: id, cards: [null, null], cue: null, files, sbi: false, room: null, codes: null, cartridge },
+      { console: platform, biosId: "", gameId: id, cards: [null, null], cue: null, files, sbi: false, room, codes: null, cartridge },
       false,
       game.title,
     );
   }
 
   /** The first Game Boy in greys, or greens. */
-  setGreys(on: boolean) {
-    this.send({ type: "greys", on });
+  setLook(look: Shades) {
+    this.send({ type: "look", look });
+  }
+
+  /** Links a second console with this cartridge; null: no more. */
+  setSecond(second: SecondCartridge | null) {
+    this.send({ type: "second", second });
+  }
+
+  /** What the cartridge's camera sees (128 by 112, black to white). */
+  setSeen(view: Uint8Array) {
+    this.send({ type: "seen", view }, [view.buffer]);
+  }
+
+  /** The sun on the cartridge's sensor, 0 to 255. */
+  setLight(light: number) {
+    this.send({ type: "light", light });
+  }
+
+  private unplugGun: (() => void) | null = null;
+
+  /** A light gun, which the pointer aims on the screen: a click shoots (the
+   * right button, away from the screen). */
+  plugGun(on: boolean) {
+    this.unplugGun?.();
+    this.unplugGun = null;
+    if (!on) return this.send({ type: "gun", aim: null });
+    const { screen } = this;
+    const aim = (e: PointerEvent) => {
+      const box = screen.getBoundingClientRect();
+      const [x, y] = [(e.clientX - box.left) / box.width, (e.clientY - box.top) / box.height];
+      const away = (e.buttons & 2) !== 0;
+      this.send({ type: "gun", aim: { x: away ? -1 : x, y, trigger: (e.buttons & 3) !== 0 } });
+    };
+    const menu = (e: Event) => e.preventDefault();
+    const events = ["pointermove", "pointerdown", "pointerup", "pointerleave"] as const;
+    for (const e of events) screen.addEventListener(e, aim);
+    screen.addEventListener("contextmenu", menu);
+    screen.classList.add("aimed");
+    this.unplugGun = () => {
+      for (const e of events) screen.removeEventListener(e, aim);
+      screen.removeEventListener("contextmenu", menu);
+      screen.classList.remove("aimed");
+    };
+    this.send({ type: "gun", aim: { x: -1, y: -1, trigger: false } });
+  }
+
+  plugPrinter(on: boolean) {
+    this.send({ type: "printer", on });
   }
 
   /** The cheat and patch codes enabled from now on. */
@@ -299,9 +362,9 @@ export class Player {
     singing = false,
     title: string | null = null,
   ) {
-    recordGame({ title, console: what.console, bios: what.biosId, disc: what.local ? "from the computer" : what.gameId ? "from the server" : "none" });
+    recordGame({ title, console: what.console, bios: what.biosId, disc: what.local || what.cartridge?.rom ? "from the computer" : what.gameId ? "from the server" : "none" });
     // For the administrators' activity log: never in the game's way.
-    if (what.gameId && !what.local) void api.played(what.gameId).catch(() => undefined);
+    if (what.gameId && !what.local && !what.cartridge?.rom) void api.played(what.gameId).catch(() => undefined);
     const canvas = newCanvas();
     const offscreen = canvas.transferControlToOffscreen();
     // Keep the canvas at its on-screen size in device pixels.
@@ -513,6 +576,22 @@ export class Player {
         break;
       case "saved":
         this.cb.onStatus(`Memory card ${msg.slot + 1} saved`);
+        break;
+      case "cartridge-written":
+        this.cb.onCartridgeWritten?.(msg.data, msg.second);
+        break;
+      case "senses":
+        this.cb.onSenses?.(msg.senses);
+        break;
+      case "size":
+        this.screen.style.setProperty("--ratio", `${msg.width} / ${msg.height}`);
+        break;
+      case "linked":
+        this.single = !msg.on;
+        this.cb.onLinked?.(msg.on, msg.error ?? null);
+        break;
+      case "print":
+        this.cb.onPrint?.(msg.lines);
         break;
       case "cartridge-saved":
         this.cb.onStatus("Cartridge saved");

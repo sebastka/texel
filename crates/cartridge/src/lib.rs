@@ -1,0 +1,698 @@
+//! Consoles played from cartridges, for whatever shows them (the browser's
+//! module, the desktop app): one interface whichever the console, with what
+//! surrounds a game: its saves and its clock, going back in time, the states
+//! rooms go back to, and a second console linked to the first.
+
+mod gb;
+mod gba;
+mod nes;
+mod past;
+mod saves;
+
+use past::Past;
+use saves::{Saves, WorldTime};
+
+/// The consoles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// Any Game Boy but the Advance: which one, `Start` and the cartridge
+    /// say.
+    Gb,
+    Gba,
+    Nes,
+}
+
+impl Kind {
+    /// By the name the library gives the console.
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "gb" | "gbc" => Some(Self::Gb),
+            "gba" => Some(Self::Gba),
+            "nes" => Some(Self::Nes),
+            _ => None,
+        }
+    }
+}
+
+/// How a console starts.
+#[derive(Clone, Debug, Default)]
+pub struct Start {
+    /// A Game Boy: the one an old game is played on.
+    pub look: Look,
+    /// The console's own start (its boot ROM, or BIOS).
+    pub boot: Option<Vec<u8>>,
+    /// The game's file's: a NES's region may be told by it alone.
+    pub name: String,
+    /// Where the player is, in seconds east of Greenwich: some cartridges'
+    /// clocks show the time there.
+    pub zone: i32,
+}
+
+/// What a game for the first Game Boy looks like.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Look {
+    #[default]
+    Greens,
+    Greys,
+    /// In a Game Boy Color.
+    Color,
+    /// In a Super Nintendo's adapter.
+    Super,
+}
+
+impl Look {
+    pub fn from_name(name: &str) -> Self {
+        match name {
+            "greys" => Self::Greys,
+            "color" => Self::Color,
+            "super" => Self::Super,
+            _ => Self::Greens,
+        }
+    }
+}
+
+/// What a cartridge has beyond its game, for the player to be offered it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Senses {
+    /// Feels how it is held.
+    pub tilt: bool,
+    /// Has a camera.
+    pub camera: bool,
+    /// A printer can be plugged in.
+    pub printer: bool,
+    /// A second console can be linked.
+    pub link: bool,
+    /// Takes cheat codes.
+    pub codes: bool,
+    /// Feels how fast it is turned.
+    pub gyro: bool,
+    /// Sees how strong the sun is.
+    pub light: bool,
+    /// A light gun can be plugged in.
+    pub zapper: bool,
+}
+
+/// A light gun: where on the picture it points, or away from it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Gun {
+    pub at: Option<(u8, u8)>,
+    pub trigger: bool,
+}
+
+/// The controllers' buttons as every part of Texel passes them (a
+/// PlayStation's).
+pub mod pad {
+    pub const SELECT: u16 = 1 << 0;
+    pub const START: u16 = 1 << 3;
+    pub const UP: u16 = 1 << 4;
+    pub const RIGHT: u16 = 1 << 5;
+    pub const DOWN: u16 = 1 << 6;
+    pub const LEFT: u16 = 1 << 7;
+    pub const L1: u16 = 1 << 10;
+    pub const R1: u16 = 1 << 11;
+    pub const TRIANGLE: u16 = 1 << 12;
+    pub const CIRCLE: u16 = 1 << 13;
+    pub const CROSS: u16 = 1 << 14;
+    pub const SQUARE: u16 = 1 << 15;
+}
+
+pub type Result<T> = std::result::Result<T, String>;
+
+/// A console, or two linked (`k`: which one). Given the same, it does the
+/// same, on any computer.
+pub trait Core {
+    /// How many.
+    fn count(&self) -> usize {
+        1
+    }
+    /// Frames a second.
+    fn rate(&self) -> f64;
+    fn run_frame(&mut self);
+    /// The last picture's width and height, and its pixels (RGBA).
+    fn size(&self, k: usize) -> (usize, usize);
+    fn frame(&self, k: usize) -> Vec<u8>;
+    /// A pixel's width, its height being 1.
+    fn pixel(&self) -> f64 {
+        1.0
+    }
+    /// Its sound since last asked: 44.1 kHz, left and right.
+    fn take_audio(&mut self, k: usize) -> Vec<i16>;
+    /// The buttons held on each controller (`pad`).
+    fn press(&mut self, pads: [u16; 2]);
+    fn reset(&mut self);
+    fn rumble(&self, _k: usize) -> bool {
+        false
+    }
+
+    fn senses(&self) -> Senses {
+        Senses::default()
+    }
+    /// Held to the left and up, from -1 to 1 (or turned to the left so
+    /// fast).
+    fn set_tilt(&mut self, _k: usize, _left: f32, _up: f32) {}
+    /// What its camera sees: 128 by 112, from black to white.
+    fn set_view(&mut self, _k: usize, _view: &[u8]) {}
+    /// The sun on its sensor, from night to noon.
+    fn set_light(&mut self, _light: u8) {}
+    /// The gun plugged in, if one is.
+    fn set_gun(&mut self, _gun: Option<Gun>) {}
+    fn plug_printer(&mut self, _on: bool) {}
+    /// The next strip of paper: 160 dots a line, 0 (white) to 3.
+    fn take_print(&mut self) -> Option<Vec<u8>> {
+        None
+    }
+    /// Colours chosen while it runs.
+    fn set_look(&mut self, _look: Look) {}
+    /// The codes of a name; why not, if they cannot be.
+    fn check_code(&self, _code: &str) -> Result<()> {
+        Err("there are no codes for this console".to_owned())
+    }
+    /// The codes from now on, each checked before.
+    fn set_codes(&mut self, _codes: &[&str]) {}
+
+    /// Links a second console, with this cartridge and what was saved in it.
+    fn plug(&mut self, _rom: &[u8], _look: Look) -> Result<()> {
+        Err("this console cannot be linked to another".to_owned())
+    }
+    /// Takes the second away.
+    fn unplug(&mut self) {}
+
+    fn has_battery(&self, k: usize) -> bool;
+    /// What the cartridge keeps, its clock at `now` (Unix, seconds).
+    fn battery(&mut self, k: usize, now: u64) -> Vec<u8>;
+    fn battery_size(&self, k: usize) -> usize;
+    fn is_battery_size(&self, k: usize, len: usize) -> bool;
+    fn set_battery(&mut self, k: usize, data: &[u8], now: u64) -> Result<()>;
+    /// Whether the game wrote to it since last asked.
+    fn take_written(&mut self, k: usize) -> bool;
+
+    /// Whether any cartridge has a clock.
+    fn has_clock(&self) -> bool {
+        false
+    }
+    /// The time where the player is (seconds since 1970), for the clocks
+    /// that start from it.
+    fn set_time(&mut self, _local: u64) {}
+    fn hold_clock(&mut self, _held: bool) {}
+    fn skip_clock(&mut self, _seconds: u64) {}
+
+    fn save_state(&self) -> Vec<u8>;
+    /// One of as many consoles, with the same cartridges.
+    fn load_state(&mut self, data: &[u8]) -> Result<()>;
+}
+
+pub fn open(kind: Kind, rom: &[u8], start: &Start) -> Result<Box<dyn Core>> {
+    match kind {
+        Kind::Gb => Ok(Box::new(gb::Gb::new(rom, start)?)),
+        Kind::Gba => Ok(Box::new(gba::Gba::new(rom, start)?)),
+        Kind::Nes => Ok(Box::new(nes::Nes::new(rom, start)?)),
+    }
+}
+
+/// Whether a file may be what this game saves: why, when it is not.
+pub fn check_save(kind: Kind, rom: &[u8], save: &[u8]) -> Result<()> {
+    let core = open(kind, rom, &Start::default())?;
+    if !core.has_battery(0) {
+        return Err("this game saves nothing in its cartridge".to_owned());
+    }
+    if !core.is_battery_size(0, save.len()) {
+        // (Some games' chip, and so its size, is only known once it is used.)
+        return Err(format!(
+            "not a save of this game: a file of {} bytes does not fit its cartridge",
+            save.len()
+        ));
+    }
+    Ok(())
+}
+
+/// Of a game for the Game Boy Color, or for both.
+pub fn is_for_color(rom: &[u8]) -> Result<bool> {
+    Ok(texel_gb::Header::read(rom).map_err(|e| e.to_string())?.cgb)
+}
+
+/// Before the state of two linked consoles.
+const TWO: &[u8; 8] = b"TXLINK\0\x01";
+
+/// Which console the player sees and hears.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shown {
+    One(usize),
+    /// Both, side by side; the first is heard.
+    Both,
+}
+
+/// The second console's cartridge, ready to be linked.
+struct Second {
+    rom: Vec<u8>,
+    look: Look,
+}
+
+/// A game being played.
+pub struct Machine {
+    core: Box<dyn Core>,
+    held: [u16; 2],
+    time: WorldTime,
+    saves: [Saves; 2],
+    past: Past,
+    second: Option<Second>,
+    shown: Shown,
+    /// In a room: nothing of this computer's own counts.
+    together: bool,
+    /// The states a room goes back to, by slot.
+    kept: Vec<Option<Vec<u8>>>,
+}
+
+impl Machine {
+    /// `now`: the world's time, here and below (Unix, ms).
+    pub fn new(kind: Kind, rom: &[u8], start: &Start, now: f64) -> Result<Self> {
+        let mut core = open(kind, rom, start)?;
+        core.set_time(((now / 1000.0) as u64).saturating_add_signed(i64::from(start.zone)));
+        Ok(Self {
+            core,
+            held: [0; 2],
+            time: WorldTime::new(now),
+            saves: Default::default(),
+            past: Past::default(),
+            second: None,
+            shown: Shown::One(0),
+            together: false,
+            kept: Vec::new(),
+        })
+    }
+
+    pub fn core(&self) -> &dyn Core {
+        &*self.core
+    }
+
+    pub fn core_mut(&mut self) -> &mut dyn Core {
+        &mut *self.core
+    }
+
+    pub fn run_frame(&mut self, now: f64) {
+        if self.together {
+            self.time.by_frames(&mut *self.core);
+        } else {
+            if self.past.frame() {
+                let state = self.save_state();
+                self.past.keep(state);
+            }
+            self.time.before_frame(&mut *self.core, now);
+        }
+        self.core.run_frame();
+    }
+
+    /// Goes back a tenth of a second, and shows it. False: no further.
+    pub fn rewind(&mut self) -> bool {
+        let Some(state) = self.past.back() else { return false };
+        if self.load_state(&state).is_err() {
+            return false;
+        }
+        // For its picture, without a sound.
+        self.core.run_frame();
+        for k in 0..self.core.count() {
+            self.core.take_audio(k);
+        }
+        true
+    }
+
+    pub fn press(&mut self, port: usize, pressed: u16) {
+        if let Some(held) = self.held.get_mut(port) {
+            *held = pressed;
+        }
+        self.core.press(self.held);
+    }
+
+    pub fn size(&self) -> (usize, usize) {
+        match self.shown() {
+            Shown::One(k) => self.core.size(k),
+            Shown::Both => {
+                let [(w, h), (w2, h2)] = [self.core.size(0), self.core.size(1)];
+                (w + w2, h.max(h2))
+            }
+        }
+    }
+
+    fn shown(&self) -> Shown {
+        if self.core.count() == 1 {
+            Shown::One(0)
+        } else {
+            self.shown
+        }
+    }
+
+    pub fn frame(&self) -> Vec<u8> {
+        let k = match self.shown() {
+            Shown::One(k) => return self.core.frame(k),
+            Shown::Both => 0,
+        };
+        let (width, height) = self.size();
+        let mut out = [0, 0, 0, 0xFF].repeat(width * height);
+        let mut left = 0;
+        for k in [k, k + 1] {
+            let (w, h) = self.core.size(k);
+            let top = (height - h) / 2;
+            for (y, line) in self.core.frame(k).chunks_exact(4 * w).enumerate() {
+                let at = 4 * ((top + y) * width + left);
+                out[at..at + 4 * w].copy_from_slice(line);
+            }
+            left += w;
+        }
+        out
+    }
+
+    pub fn take_audio(&mut self) -> Vec<i16> {
+        let heard = match self.shown() {
+            Shown::One(k) => k,
+            Shown::Both => 0,
+        };
+        let mut sound = Vec::new();
+        for k in 0..self.core.count() {
+            let of = self.core.take_audio(k);
+            if k == heard {
+                sound = of;
+            }
+        }
+        sound
+    }
+
+    pub fn show(&mut self, shown: Shown) {
+        self.shown = shown;
+    }
+
+    /// In a room, or alone again.
+    pub fn set_together(&mut self, on: bool) {
+        self.together = on;
+        if on {
+            self.past = Past::default();
+        }
+    }
+
+    // The second console.
+
+    /// Keeps the cartridge of a second console at hand: for `plug`, or for a
+    /// state that has it.
+    pub fn prepare(&mut self, rom: Vec<u8>, look: Look) {
+        self.second = Some(Second { rom, look });
+    }
+
+    /// Links the second console prepared, with what its cartridge has kept.
+    pub fn plug(&mut self, save: &[u8]) -> Result<()> {
+        let Some(second) = &self.second else {
+            return Err("no second cartridge".to_owned());
+        };
+        self.core.unplug();
+        self.core.plug(&second.rom, second.look)?;
+        if !save.is_empty()
+            && let Err(e) = self.core.set_battery(1, save, self.time.seconds())
+        {
+            self.core.unplug();
+            return Err(e);
+        }
+        self.saves[1] = Saves::default();
+        self.past = Past::default();
+        self.core.press(self.held);
+        Ok(())
+    }
+
+    pub fn unplug(&mut self) {
+        self.core.unplug();
+        self.past = Past::default();
+        self.core.press(self.held);
+    }
+
+    pub fn is_linked(&self) -> bool {
+        self.core.count() > 1
+    }
+
+    // What the cartridges keep.
+
+    pub fn load_save(&mut self, k: usize, data: &[u8]) -> Result<()> {
+        self.core.set_battery(k, data, self.time.seconds())
+    }
+
+    /// A cartridge's memory, to be kept, if the game wrote to it: once it is
+    /// done writing, or it has been a while; at once when `now`. To be asked
+    /// every few seconds.
+    pub fn take_save(&mut self, k: usize, now: bool) -> Option<Vec<u8>> {
+        if k >= self.core.count() {
+            return None;
+        }
+        let written = self.core.take_written(k);
+        self.saves[k]
+            .due(written, now)
+            .then(|| self.core.battery(k, self.time.seconds()))
+    }
+
+    // States.
+
+    /// The consoles', then the world's time their clocks show.
+    pub fn save_state(&self) -> Vec<u8> {
+        let mut state = if self.is_linked() { TWO.to_vec() } else { Vec::new() };
+        state.extend(self.core.save_state());
+        state.extend(self.time.shown().to_le_bytes());
+        state
+    }
+
+    pub fn load_state(&mut self, data: &[u8]) -> Result<()> {
+        let (state, time) = data.split_last_chunk::<8>().unwrap_or((data, &[0; 8]));
+        if let Some(two) = state.strip_prefix(TWO) {
+            let was = self.is_linked();
+            if !was {
+                let Some(second) = &self.second else {
+                    return Err("this state is of two linked consoles".to_owned());
+                };
+                self.core.plug(&second.rom, second.look)?;
+            }
+            if let Err(e) = self.core.load_state(two) {
+                if !was {
+                    self.core.unplug();
+                }
+                return Err(e);
+            }
+        } else if self.is_linked() {
+            // (Put back if it does not load.)
+            let before = self.core.save_state();
+            self.core.unplug();
+            if let Err(e) = self.core.load_state(state) {
+                if let Some(second) = &self.second {
+                    self.core.plug(&second.rom, second.look)?;
+                    self.core.load_state(&before)?;
+                }
+                return Err(e);
+            }
+        } else {
+            self.core.load_state(state)?;
+        }
+        // The clock catches up with the time gone by since, at the next
+        // frame.
+        self.time.set(f64::from_le_bytes(*time));
+        Ok(())
+    }
+
+    /// For a room's members to compare theirs.
+    pub fn checksum(&self) -> u32 {
+        checksum(&self.core.save_state())
+    }
+
+    /// Keeps the state now in a room's `slot`.
+    pub fn keep(&mut self, slot: usize) {
+        if self.kept.len() <= slot {
+            self.kept.resize(slot + 1, None);
+        }
+        self.kept[slot] = Some(self.save_state());
+    }
+
+    /// Back to the one kept there.
+    pub fn back_to(&mut self, slot: usize) -> Result<()> {
+        let Some(state) = self.kept.get_mut(slot).and_then(Option::take) else {
+            return Err("no state kept there".to_owned());
+        };
+        let done = self.load_state(&state);
+        self.kept[slot] = Some(state);
+        done
+    }
+
+    /// `checksum` of the one kept there.
+    pub fn kept_checksum(&self, slot: usize) -> Option<u32> {
+        let state = self.kept.get(slot)?.as_ref()?;
+        let state = state.strip_prefix(TWO).unwrap_or(state);
+        Some(checksum(&state[..state.len() - 8]))
+    }
+
+    /// Applies cheat codes, one a line, those of a name in a block (`name`,
+    /// then its lines); gives back those refused, with why.
+    pub fn set_codes(&mut self, blocks: &str) -> Vec<(String, String)> {
+        let mut refused = Vec::new();
+        let mut all = Vec::new();
+        for block in blocks.split("\n\n").filter(|b| !b.trim().is_empty()) {
+            let (name, lines) = block.split_once('\n').unwrap_or((block, ""));
+            // (Behind when it applies, which is always here.)
+            let name = name.rsplit('\t').next().unwrap_or(name);
+            match self.core.check_code(lines) {
+                Ok(()) => all.push(lines),
+                Err(why) => refused.push((name.to_owned(), why)),
+            }
+        }
+        self.core.set_codes(&all);
+        refused
+    }
+}
+
+fn checksum(state: &[u8]) -> u32 {
+    // FNV-1a, by words of 8 bytes.
+    let (words, rest) = state.as_chunks::<8>();
+    let hash = words
+        .iter()
+        .map(|w| u64::from_le_bytes(*w))
+        .chain(rest.iter().map(|&b| u64::from(b)))
+        .fold(0xCBF2_9CE4_8422_2325, |h: u64, w| {
+            (h ^ w).wrapping_mul(0x0100_0000_01B3).rotate_left(23)
+        });
+    (hash ^ hash >> 32) as u32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A loop, in a cartridge with memory and a clock.
+    pub fn clock_rom() -> Vec<u8> {
+        let mut rom = vec![0; 0x8000];
+        rom[0x100..0x104].copy_from_slice(&[0, 0xC3, 0x50, 0x01]);
+        rom[0x150..0x152].copy_from_slice(&[0x18, 0xFE]);
+        rom[0x147] = 0x10;
+        rom[0x149] = 2;
+        rom
+    }
+
+    fn machine() -> Machine {
+        Machine::new(Kind::Gb, &clock_rom(), &Start::default(), 1e12).unwrap()
+    }
+
+    #[test]
+    fn two_linked() {
+        let mut a = machine();
+        assert_eq!(a.size(), (160, 144));
+        assert!(a.plug(&[]).is_err());
+        a.run_frame(1e12);
+        let alone = a.save_state();
+        a.prepare(clock_rom(), Look::Greys);
+        a.plug(&[7; 0x2000]).unwrap();
+        a.show(Shown::Both);
+        assert_eq!(a.size(), (320, 144));
+        assert_eq!(a.frame().len(), 4 * 320 * 144);
+        a.run_frame(1e12);
+        assert!(a.core_mut().battery(1, 0).starts_with(&[7; 32]));
+        // Another member's, which has the cartridge at hand.
+        let both = a.save_state();
+        let mut b = machine();
+        assert!(b.load_state(&both).is_err());
+        b.prepare(clock_rom(), Look::Greys);
+        b.load_state(&both).unwrap();
+        assert!(b.is_linked());
+        for m in [&mut a, &mut b] {
+            m.set_together(true);
+        }
+        for n in 0..30 {
+            a.run_frame(1e12);
+            b.run_frame(2e12 + f64::from(n));
+        }
+        assert_eq!(a.checksum(), b.checksum());
+        // Alone again.
+        a.load_state(&alone).unwrap();
+        assert!(!a.is_linked());
+        assert_eq!(a.save_state(), alone);
+        b.unplug();
+        assert_eq!(b.size(), (160, 144));
+    }
+
+    /// A loop, on the NES.
+    fn nes_rom() -> Vec<u8> {
+        let mut rom = b"NES\x1a\x02\x01\x02\0".to_vec();
+        rom.resize(16 + 0x8000 + 0x2000, 0);
+        rom[16..19].copy_from_slice(&[0x4C, 0x00, 0x80]);
+        rom[16 + 0x7FFC..16 + 0x7FFE].copy_from_slice(&[0x00, 0x80]);
+        rom
+    }
+
+    #[test]
+    fn a_nes_of_the_games_region() {
+        let on = |name: &str| {
+            let start = Start {
+                name: name.to_owned(),
+                ..Start::default()
+            };
+            Machine::new(Kind::Nes, &nes_rom(), &start, 1e12).unwrap()
+        };
+        let (mut europe, mut usa) = (on("Game (Europe).nes"), on("Game (USA).nes"));
+        assert!(europe.core().rate() < 51.0 && usa.core().rate() > 60.0);
+        europe.run_frame(1e12);
+        assert_eq!(europe.size(), (256, 224));
+        assert_eq!(europe.frame().len(), 4 * 256 * 224);
+        // (The battery's, as the header says.)
+        europe.load_save(0, &[5; 0x2000]).unwrap();
+        // Another member's file has another name.
+        usa.load_state(&europe.save_state()).unwrap();
+        assert!(usa.core().rate() < 51.0);
+        assert_eq!(usa.checksum(), europe.checksum());
+        assert!(usa.load_state(b"none").is_err());
+    }
+
+    /// A loop, in a cartridge with memory.
+    fn gba_rom() -> Vec<u8> {
+        let mut rom = vec![0; 0x200];
+        rom[..4].copy_from_slice(&0xEAFF_FFFE_u32.to_le_bytes());
+        rom[0xB2] = 0x96;
+        rom[0x100..0x10A].copy_from_slice(b"SRAM_V113\0");
+        rom
+    }
+
+    #[test]
+    fn two_advances_linked() {
+        let new = || Machine::new(Kind::Gba, &gba_rom(), &Start::default(), 1e12).unwrap();
+        let (mut a, mut b) = (new(), new());
+        a.run_frame(1e12);
+        assert_eq!(a.size(), (240, 160));
+        a.prepare(gba_rom(), Look::default());
+        a.plug(&[7; 0x8000]).unwrap();
+        b.prepare(gba_rom(), Look::default());
+        b.load_state(&a.save_state()).unwrap();
+        for m in [&mut a, &mut b] {
+            m.set_together(true);
+            m.press(1, pad::L1 | pad::CIRCLE);
+            m.run_frame(1e12);
+        }
+        assert_eq!(a.checksum(), b.checksum());
+        assert!(b.core_mut().battery(1, 0).starts_with(&[7; 32]));
+    }
+
+    #[test]
+    fn rooms_go_back() {
+        let mut m = machine();
+        m.set_together(true);
+        m.run_frame(0.0);
+        m.keep(3);
+        let then = m.checksum();
+        assert_eq!(m.kept_checksum(3), Some(then));
+        m.press(0, pad::START);
+        m.run_frame(0.0);
+        assert_ne!(m.checksum(), then);
+        m.back_to(3).unwrap();
+        assert_eq!(m.checksum(), then);
+        assert!(m.back_to(0).is_err());
+    }
+
+    #[test]
+    fn codes_refused() {
+        let mut m = machine();
+        let refused = m.set_codes("\tLives\n010238CD\n\n\tBad\nhello");
+        assert_eq!(refused.len(), 1);
+        assert_eq!(refused[0].0, "Bad");
+    }
+
+    #[test]
+    fn saves_are_checked() {
+        assert!(check_save(Kind::Gb, &clock_rom(), &[0; 0x2000]).is_ok());
+        assert!(check_save(Kind::Gb, &clock_rom(), &[0; 77]).is_err());
+    }
+}

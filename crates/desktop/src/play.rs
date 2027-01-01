@@ -12,7 +12,7 @@ use texel_library::codes::GameCodes;
 use texel_library::images::Virtual;
 use texel_library::scan::Console;
 use texel_library::{names, scan, zipimage};
-use texel_player::{self as player, Codes, Line, Player};
+use texel_player::{self as player, Codes, Line, Player, Shape};
 
 use crate::library::why_not;
 use crate::reads::Learnt;
@@ -37,7 +37,7 @@ pub struct Playing {
     pub cards: [String; 2],
     /// The BIOS's id: states need it.
     bios: String,
-    codes: GameCodes,
+    codes: Mutex<GameCodes>,
     /// The codes on, and their values.
     on: Mutex<BTreeMap<String, u32>>,
     /// A room's guest: the codes are the host's.
@@ -52,7 +52,10 @@ impl App {
         if let Some(c) = self.settings().own.get(&e.key).and_then(|o| o.cards.clone()) {
             return c;
         }
-        let first = self.card_names(e.console).into_iter().next().unwrap_or_default();
+        let Some(console) = e.console.console() else {
+            return Default::default();
+        };
+        let first = self.card_names(console).into_iter().next().unwrap_or_default();
         if let Some(there) = self.last_cards(e)
             && !self.has_saves(e, &first)
         {
@@ -159,15 +162,16 @@ impl App {
         player::Settings {
             volume: s.volume,
             smooth: s.smooth,
-            ratio: match shape {
-                Some("fill") => None,
-                Some("16:9") => Some(16.0 / 9.0),
-                None if widescreen || wide => Some(16.0 / 9.0),
-                _ => Some(4.0 / 3.0),
+            shape: match shape {
+                Some("fill") => Shape::Fill,
+                Some("16:9") => Shape::Ratio(16.0 / 9.0),
+                None if widescreen || wide => Shape::Ratio(16.0 / 9.0),
+                _ => Shape::Own,
             },
             scale: s.scale,
             precise: s.precise,
             widescreen,
+            colours: self.colours(e.console),
             codes,
         }
     }
@@ -183,7 +187,7 @@ impl App {
 
     /// Deletes a state, here or on the server. Blocking.
     pub fn delete_state(&self, id: &str, slot: u8) -> anyhow::Result<()> {
-        let e = self.game(id).context("the game is no longer in the library")?;
+        let e = self.entry(id).context("the game is no longer in the library")?;
         if slot > SLOTS_FROM {
             let id = e.server.as_deref().context("the game is not on the server")?;
             return self.delete_server_state(id, slot);
@@ -229,10 +233,7 @@ impl App {
         events: impl Fn(player::Event) + Send + Sync + 'static,
     ) -> anyhow::Result<Playing> {
         let known = self.known();
-        let entry = known
-            .find(id)
-            .cloned()
-            .context("the game is no longer in the library")?;
+        let entry = self.entry(id).context("the game is no longer in the library")?;
         if let Some(why) = &entry.error {
             bail!("{why}");
         }
@@ -244,6 +245,28 @@ impl App {
             None => Vec::new(),
         };
         let slot = slots.into_iter().find(|s| Some(s.slot) == options.state);
+        if entry.cartridge {
+            let state = slot.as_ref().map(|s| self.read_state(&entry, s.slot)).transpose()?;
+            let playing = self.start(
+                Start {
+                    bios: String::new(),
+                    disc: None,
+                    cartridge: Some(self.insert(&entry)?),
+                    names: Default::default(),
+                    cards: [None, None],
+                    state,
+                    shared: None,
+                    entry,
+                },
+                events,
+            )?;
+            self.played(&playing);
+            if room.is_some() {
+                self.share_running();
+            }
+            return Ok(playing);
+        }
+        let console = entry.console.console().context("no emulator for this console")?;
         // A state needs the BIOS it was saved with.
         let wanted = slot.as_ref().and_then(|s| s.bios.clone()).or(own.bios);
         // For a room, one everybody can have.
@@ -276,7 +299,7 @@ impl App {
             if name.is_empty() {
                 return Ok(None);
             }
-            self.card(entry.console, name).map(Some)
+            self.card(console, name).map(Some)
         };
         if names[0] == names[1] && !names[0].is_empty() {
             bail!("the same memory card is in both slots");
@@ -286,6 +309,7 @@ impl App {
             Start {
                 bios: bios.id.clone(),
                 disc: Some(disc),
+                cartridge: None,
                 names,
                 cards,
                 state,
@@ -294,15 +318,20 @@ impl App {
             },
             events,
         )?;
+        self.played(&playing);
+        if room.is_some() {
+            self.share_running();
+        }
+        Ok(playing)
+    }
+
+    /// A game started: when is kept.
+    fn played(self: &Arc<Self>, playing: &Playing) {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
         self.change(|s| s.own.entry(playing.entry.key.clone()).or_default().played = Some(now));
         if let Some(id) = &playing.entry.server {
             self.remote_played(id.clone());
         }
-        if room.is_some() {
-            self.share_running();
-        }
-        Ok(playing)
     }
 
     /// Plays the room's game with the others: the host's state and memory
@@ -314,6 +343,9 @@ impl App {
     ) -> anyhow::Result<Playing> {
         let room = self.room().context("this is no longer in a room")?;
         let game = room.game().context("the room plays no game now")?;
+        if game.bios.is_empty() {
+            return self.play_room_cartridge(&room, &game, events);
+        }
         let known = self.known();
         let (mut entry, disc) = match &game.local {
             None => {
@@ -384,6 +416,7 @@ impl App {
                 entry,
                 bios,
                 disc: Some(disc),
+                cartridge: None,
                 names: Default::default(),
                 // Blank until the host's come.
                 cards: [Some(Vec::new()), Some(Vec::new())],
@@ -393,6 +426,35 @@ impl App {
             events,
         )?;
         room.attach(playing.player.line());
+        Ok(playing)
+    }
+
+    /// The same with a cartridge, whose saves are the host's.
+    fn play_room_cartridge(
+        self: &Arc<Self>,
+        room: &Arc<Room>,
+        game: &RoomGame,
+        events: impl Fn(player::Event) + Send + Sync + 'static,
+    ) -> anyhow::Result<Playing> {
+        let (mut entry, cartridge) = self.room_cartridge(&game.game, game.local.as_ref())?;
+        if let Some(t) = room.status().title {
+            entry.title = t;
+        }
+        let playing = self.start(
+            Start {
+                entry,
+                bios: String::new(),
+                disc: None,
+                cartridge: Some(cartridge),
+                names: Default::default(),
+                cards: [None, None],
+                state: None,
+                shared: Some(Default::default()),
+            },
+            events,
+        )?;
+        room.attach(playing.player.line());
+        room.take_link();
         Ok(playing)
     }
 
@@ -409,20 +471,22 @@ impl App {
         );
         let known = self.known();
         let bios = known.bios(bios).context("the BIOS is no longer in the library")?;
-        let entry = Entry::console(bios.console);
+        let console = bios.console;
+        let entry = Entry::console(console);
         let names = self.cards_of(&entry);
         ensure!(
             names[0] != names[1] || names[0].is_empty(),
             "the same memory card is in both slots"
         );
         let image = |name: &String| -> anyhow::Result<Option<Vec<u8>>> {
-            (!name.is_empty()).then(|| self.card(entry.console, name)).transpose()
+            (!name.is_empty()).then(|| self.card(console, name)).transpose()
         };
         let cards = [image(&names[0])?, image(&names[1])?];
         self.start(
             Start {
                 bios: bios.id.clone(),
                 disc: None,
+                cartridge: None,
                 names,
                 cards,
                 state: None,
@@ -440,22 +504,31 @@ impl App {
     ) -> anyhow::Result<Playing> {
         let in_room = s.shared.is_some() || self.room().is_some_and(|r| r.is_host());
         let (codes, wide) = s.shared.clone().unwrap_or_default();
+        let cartridge = s.cartridge;
+        // (A room's guest has the host's.)
+        let key = cartridge.as_ref().map(|c| c.key.clone()).filter(|k| !k.is_empty());
         let game = player::Game {
             console: s.entry.console,
-            bios: self.read_bios(&s.bios)?,
+            bios: if cartridge.is_some() {
+                Vec::new()
+            } else {
+                self.read_bios(&s.bios)?
+            },
+            cartridge,
             disc: s.disc.as_deref().map(|d| self.disc(d)).transpose()?,
             cards: s.cards,
             state: s.state,
             microphones: s.entry.console == Console::Ps2 && s.entry.title.to_lowercase().contains("singstar"),
             settings: self.player_settings(&s.entry, codes, wide, in_room),
         };
-        let of_server = s.disc.as_deref().is_some_and(|d| server::id_of(d).is_some());
+        let image = s.disc.as_deref().or(s.entry.cartridge.then_some(s.entry.id.as_str()));
+        let of_server = image.is_some_and(|d| server::id_of(d).is_some());
         self.record_game(
             json!({
                 "title": s.entry.title,
                 "console": s.entry.console,
                 "bios": s.bios,
-                "disc": match &s.disc {
+                "disc": match image {
                     None => "none",
                     Some(_) if of_server => "from the server",
                     Some(_) => "from the computer",
@@ -464,15 +537,22 @@ impl App {
             of_server,
         );
         let cards = s.names.clone();
-        let (app, console, names) = (self.clone(), s.entry.console, s.names);
+        let (app, console, names) = (self.clone(), s.entry.console.console(), s.names);
         let player = Player::start(game, move |e| match e {
             // (A room's guest has the host's cards: not kept.)
             player::Event::Card { slot, image } if !names[slot].is_empty() => {
-                if let Err(e) = app.save_card(console, &names[slot], &image) {
+                if let Some(console) = console
+                    && let Err(e) = app.save_card(console, &names[slot], &image)
+                {
                     app.problem(format!("The memory card {} could not be saved: {e:#}", names[slot]));
                 }
             }
             player::Event::Card { .. } => {}
+            player::Event::Cartridge { key, save } => {
+                if let Err(e) = app.keep_save(&key, &save) {
+                    app.problem(format!("What the game saved could not be kept: {e:#}"));
+                }
+            }
             player::Event::Room(status) => {
                 if let Some(r) = app.room() {
                     r.heard(status);
@@ -480,7 +560,7 @@ impl App {
             }
             e => {
                 match &e {
-                    player::Event::Started { renderer } => app.record_started(renderer),
+                    player::Event::Started { renderer, .. } => app.record_started(renderer),
                     player::Event::Speed { fps, size, .. } => app.record_speed(*fps, *size),
                     player::Event::Failed(why) => app.record_log("error", "game", why),
                     _ => {}
@@ -490,19 +570,21 @@ impl App {
         });
         *lock(&self.running) = Some(Running {
             line: player.line(),
-            title: s.entry.title.clone(),
+            entry: s.entry.clone(),
             disc: s.disc.clone().unwrap_or_default(),
             bios: s.bios.clone(),
+            cartridge: key,
+            second: None,
             codes: (Codes::default(), false),
             shared: None,
         });
         Ok(Playing {
             app: self.clone(),
-            codes: if s.shared.is_some() {
+            codes: Mutex::new(if s.shared.is_some() {
                 GameCodes::default()
             } else {
                 self.file_codes(&s.entry.id)
-            },
+            }),
             cards,
             bios: s.bios,
             shared: s.shared,
@@ -527,6 +609,7 @@ impl App {
                 bios: bios.to_owned(),
                 codes: None,
                 local: None,
+                link: None,
             });
         }
         let game = known
@@ -547,13 +630,14 @@ impl App {
             bios: own_hash.map_or_else(|| bios.to_owned(), |h| format!("local:{h}")),
             codes: None,
             local: Some(Identity {
-                console: game.console.console().context("no emulator for this console")?,
+                console: game.console,
                 title: Some(title.to_owned()),
                 serial: game.serial.clone(),
                 size: game.files.iter().map(|f| f.size).sum(),
                 hash,
                 bios_name: name,
             }),
+            link: None,
         })
     }
 
@@ -563,11 +647,24 @@ impl App {
         let Some(room) = self.room().filter(|r| r.is_host()) else {
             return;
         };
+        let cartridge = lock(&self.running)
+            .as_ref()
+            .and_then(|r| Some((r.entry.clone(), r.cartridge.clone()?)));
+        if let Some((entry, key)) = cartridge {
+            let game = self.as_room_cartridge(&entry, &key);
+            let mut running = lock(&self.running);
+            if let Some(r) = running.as_mut().filter(|r| r.cartridge.as_ref() == Some(&key)) {
+                // (A second console of this computer's goes.)
+                (r.shared, r.second) = (Some(game.clone()), None);
+                room.load(&game);
+            }
+            return;
+        }
         let running = lock(&self.running)
             .as_ref()
             // (Not a console without a disc.)
             .filter(|r| !r.disc.is_empty())
-            .map(|r| (r.disc.clone(), r.bios.clone(), r.title.clone(), r.codes.clone()));
+            .map(|r| (r.disc.clone(), r.bios.clone(), r.entry.title.clone(), r.codes.clone()));
         let Some((disc, bios, title, codes)) = running else {
             return;
         };
@@ -582,6 +679,14 @@ impl App {
                 room.load(&game);
             }
             Err(e) => self.problem(format!("The others cannot play this with you: {e:#}")),
+        }
+    }
+
+    /// The second console's cartridge, whose save is this player's: not
+    /// touched while it is played.
+    pub(crate) fn seconds(&self, second: Option<&player::Second>) {
+        if let Some(r) = &mut *lock(&self.running) {
+            r.second = second.map(|s| s.cartridge.key.clone()).filter(|k| !k.is_empty());
         }
     }
 
@@ -607,6 +712,8 @@ struct Start {
     bios: String,
     /// The disc's id, here or on the server (None: the console alone).
     disc: Option<String>,
+    /// A cartridge instead.
+    cartridge: Option<player::Cartridge>,
     /// The memory cards to keep, and all their images.
     names: [String; 2],
     cards: [Option<Vec<u8>>; 2],
@@ -618,9 +725,14 @@ struct Start {
 /// The game that runs, for a room.
 pub(crate) struct Running {
     line: Line,
-    title: String,
+    entry: Entry,
+    /// (Empty: none, which no room can play.)
     disc: String,
     bios: String,
+    /// What its cartridge's save is kept under.
+    pub(crate) cartridge: Option<String>,
+    /// The same of a second console's, if it is this player's.
+    pub(crate) second: Option<String>,
     codes: (Codes, bool),
     /// As the room was told of it.
     shared: Option<RoomGame>,
@@ -641,6 +753,29 @@ impl Playing {
     /// It is a room's, run in step with the others.
     fn in_room(&self) -> bool {
         self.app.room().is_some_and(|r| r.in_game())
+    }
+
+    /// Links a second console with this cartridge, or takes it away (None).
+    /// In a room: beside the host's, for everyone. Blocking: a moment.
+    pub fn link(&self, id: Option<&str>) -> anyhow::Result<()> {
+        let app = &self.app;
+        let entry = |id: &str| app.entry(id).context("the game is no longer in the library");
+        if let Some(room) = app.room().filter(|r| r.in_game()) {
+            let game = match id {
+                Some(id) => {
+                    let e = entry(id)?;
+                    let key = app.key_of_cartridge(&e)?;
+                    Some(app.as_room_cartridge(&e, &key))
+                }
+                None => None,
+            };
+            room.link_console(game.as_ref());
+            return Ok(());
+        }
+        let second = id.map(|id| app.second(&entry(id)?, true)).transpose()?;
+        app.seconds(second.as_ref());
+        self.player.line().link(second);
+        Ok(())
     }
 
     /// Saves a state in a slot, here or on the server; `done` is told, from
@@ -714,10 +849,14 @@ impl Playing {
 
     /// Tells the player the settings as they are now.
     pub fn refresh(&self) {
+        // (Typed while it runs.)
+        if self.entry.cartridge {
+            *lock(&self.codes) = self.app.file_codes(&self.entry.id);
+        }
         let (codes, wide) = self
             .shared
             .clone()
-            .unwrap_or_else(|| code_set(&self.codes, &lock(&self.on)));
+            .unwrap_or_else(|| code_set(&lock(&self.codes), &lock(&self.on)));
         if let Some(r) = &mut *lock(&self.app.running) {
             r.codes = (codes.clone(), wide);
         }

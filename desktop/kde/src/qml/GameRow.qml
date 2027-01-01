@@ -28,6 +28,7 @@ Controls.ItemDelegate {
     required property url cover
     /// The columns' widths, by name (0: not shown).
     required property var columns
+    readonly property bool cartridge: !["ps1", "ps2"].includes(system)
 
     readonly property var notes: {
         const list = marks.filter(m => !m.tag.startsWith("Disc ")).map(m => ({text: m.tag, more: m.note ?? ""}));
@@ -88,7 +89,7 @@ Controls.ItemDelegate {
                 visible: image.status !== Image.Ready
                 width: Kirigami.Units.iconSizes.medium
                 height: width
-                source: "media-optical"
+                source: row.cartridge ? "media-flash" : "media-optical"
                 opacity: 0.5
             }
         }
@@ -97,6 +98,8 @@ Controls.ItemDelegate {
             Layout.fillWidth: true
             Layout.minimumWidth: 0
             Layout.preferredWidth: 0
+            // (A title alone would be as wide as it is only.)
+            Layout.maximumWidth: Infinity
             Layout.alignment: Qt.AlignTop
             spacing: 0
             RowLayout {
@@ -204,6 +207,7 @@ Controls.ItemDelegate {
                 width: Math.min(implicitWidth, parent.width)
                 gameId: row.gameId
                 dump: row.dump
+                cartridge: row.cartridge
             }
         }
     }
