@@ -458,6 +458,7 @@ async fn catalog_image(
     viewer: Viewer,
     Client(client): Client,
     Path((console, serial, kind)): Path<(String, String, String)>,
+    Query(size): Query<PictureQuery>,
     req: Request,
 ) -> Response {
     let Some(kind) = ImageKind::parse(&kind) else {
@@ -479,7 +480,7 @@ async fn catalog_image(
     )
     .await
     {
-        Some(path) => serve_path(path, req, "image/png").await,
+        Some(path) => serve_picture(path, size, req).await,
         None => no_picture(),
     }
 }
@@ -580,6 +581,28 @@ async fn serve_path(path: std::path::PathBuf, req: Request, content_type: &'stat
     if resp.status().is_success() {
         resp.headers_mut()
             .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    }
+    resp
+}
+
+#[derive(serde::Deserialize)]
+struct PictureQuery {
+    /// `small`: for a list.
+    size: Option<String>,
+}
+
+async fn serve_picture(path: std::path::PathBuf, size: PictureQuery, req: Request) -> Response {
+    if size.size.as_deref() != Some("small") {
+        return serve_path(path, req, "image/png").await;
+    }
+    let (path, kind) = texel_library::small::small(path).await;
+    let mut resp = serve_path(path, req, kind).await;
+    if resp.status().is_success() {
+        // A list asks for hundreds: not again each time it is scrolled.
+        resp.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("private, max-age=86400"),
+        );
     }
     resp
 }
@@ -1181,6 +1204,7 @@ async fn game_image(
     State(state): AppStateRef,
     viewer: Viewer,
     Path((id, kind)): Path<(String, String)>,
+    Query(size): Query<PictureQuery>,
     req: Request,
 ) -> Response {
     if !viewer.may_read(&state, Some(&id), None) {
@@ -1218,7 +1242,7 @@ async fn game_image(
             .flatten()
     });
     match found {
-        Some(path) => serve_path(path, req, "image/png").await,
+        Some(path) => serve_picture(path, size, req).await,
         None => no_picture(),
     }
 }

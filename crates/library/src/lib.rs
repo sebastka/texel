@@ -21,6 +21,7 @@ pub mod platform;
 pub mod preview;
 pub mod scan;
 pub mod seen;
+pub mod small;
 pub mod verify;
 pub mod words;
 pub mod zipimage;

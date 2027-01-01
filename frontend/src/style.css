@@ -508,8 +508,45 @@ th.sorted {
   font-size: 10px;
 }
 
+/* (Widths of their own: the rows on the page change as it is scrolled.) */
+table.games {
+  table-layout: fixed;
+}
+
+table.games .col-year {
+  width: 90px;
+}
+
+table.games .col-genre,
+table.games .col-dev {
+  width: 16%;
+}
+
+table.games .col-region {
+  width: 150px;
+}
+
+table.games .col-verified {
+  width: 150px;
+}
+
+table.games td {
+  overflow-wrap: break-word;
+}
+
 table.games tbody tr {
   cursor: pointer;
+}
+
+/* Where rows are not on the page. */
+table.games tr.room:hover {
+  background: none;
+}
+
+table.games tr.room td {
+  padding: 0;
+  border: 0;
+  cursor: default;
 }
 
 table.games tbody tr:hover,
@@ -1876,6 +1913,9 @@ main.join {
   .col-year,
   .col-region {
     display: none;
+  }
+  table.games .col-verified {
+    width: 112px;
   }
 }
 

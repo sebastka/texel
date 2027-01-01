@@ -60,6 +60,7 @@ import {
 import type { NetStatus, Slots } from "./protocol";
 import { cardSlots, parseSlots, slotsParam } from "./card-slots";
 import { reportChip } from "./diagnostics";
+import { LongList } from "./long-list";
 import { roomBar, saveName, savedName } from "./room";
 import { Room, wsUrl, type LocalIdentity, type RoomGame } from "./room-link";
 import {
@@ -714,11 +715,11 @@ function firmwareTable(list: Firmware[]) {
   );
 }
 
-function cover(g: Game, kind: "boxart" | "title" | "snap" = "boxart", cls = "cover") {
+function cover(g: Game, kind: "boxart" | "title" | "snap" = "boxart", cls = "cover", small = false) {
   const fallback = h("div.cover-fallback", {}, kind === "boxart" ? shownTitle(g.title) : "");
   // A disc from this computer: its serial's, from the catalog.
   if (isLocal(g) && !g.known) return fallback;
-  const src = isLocal(g) ? api.catalogImage(g.console, g.known!, kind) : image(g.id, kind);
+  const src = isLocal(g) ? api.catalogImage(g.console, g.known!, kind, small) : image(g.id, kind, small);
   const img = h(`img.${cls}`, { src, alt: "", loading: "lazy", decoding: "async" });
   // No picture: the server answers 204 (not 404), an error for an <img> too.
   img.addEventListener("error", () => img.replaceWith(fallback));
@@ -879,12 +880,14 @@ function sortValue(g: GameListItem, key: SortKey): string {
 /** Its regions: for a cartridge's title, all of its versions'. */
 const regionsOf = (g: GameListItem): string[] => ("regions" in g ? (g as CartridgeTitle).regions : parseTags(g.tags).regions);
 
-function matches(g: GameListItem, needle: string): boolean {
-  if (!needle) return true;
+/** What the search looks in. */
+function searchable(g: GameListItem): string {
   const d = g.details;
-  const hay = [g.title, shownTitle(g.title), g.serial ?? "", ...g.tags, ...regionsOf(g), ...(d?.genres ?? []), ...(d?.developers ?? []), ...(d?.publishers ?? []), year(d?.releaseDate)];
-  return hay.some((s) => s.toLowerCase().includes(needle));
+  return [g.title, shownTitle(g.title), g.serial ?? "", ...g.tags, ...regionsOf(g), ...(d?.genres ?? []), ...(d?.developers ?? []), ...(d?.publishers ?? []), year(d?.releaseDate)].join("\n").toLowerCase();
 }
+
+/** Compares titles, names...: quicker than `localeCompare` by the thousand. */
+const byName = new Intl.Collator().compare;
 
 // Filters, under the console tabs: a value per field, per console.
 type FilterKey = "year" | "genre" | "developer" | "publisher" | "region" | "dump";
@@ -919,18 +922,6 @@ function filterValues(g: GameListItem, key: FilterKey): string[] {
   }
 }
 
-function passes(g: GameListItem, active: Partial<Record<FilterKey, string>>, except?: FilterKey): boolean {
-  return FILTERS.every(({ key }) => {
-    const want = active[key];
-    if (want === undefined || key === except) return true;
-    const values = filterValues(g, key);
-    return want === UNKNOWN ? !values.length : values.includes(want);
-  });
-}
-
-/** Rows shown at once; more as the page is scrolled to them. */
-const ROWS = 150;
-
 function renderGames(platform: Platform = parsePlatform(undefined), kind: CartridgeKind = "release") {
   stopPlayer();
   show(platform);
@@ -953,13 +944,34 @@ function renderGames(platform: Platform = parsePlatform(undefined), kind: Cartri
     }
   }
   const listed = isCartridges(platform) ? (cartridgeLists.get(platform)?.titles ?? []).filter((t) => t.kind === kind) : gamesOf(platform);
-  const tbody = h("tbody");
   const count = h("span.count");
   const active = filters[platform];
   const filterBar = h("div.filters", { role: "group", "aria-label": "Filters" });
   // Discs from this computer, with the library's games.
   let locals: LocalItem[] = [];
-  const all = () => [...locals, ...listed];
+  // All of them, in order, with what each is searched and filtered by:
+  // worked out once, not at each letter typed.
+  type Entry = { game: GameListItem; text: string; values: Record<FilterKey, string[]> };
+  let all: Entry[] = [];
+  const order = () => {
+    all = [...locals, ...listed]
+      .map((game) => ({ game, key: sortValue(game, sortKey) }))
+      .sort((a, b) => {
+        const c = byName(a.key, b.key);
+        return (sortAsc ? c : -c) || byName(a.game.title, b.game.title);
+      })
+      .map(({ game }) => ({
+        game,
+        text: searchable(game),
+        values: Object.fromEntries(FILTERS.map(({ key }) => [key, filterValues(game, key)])) as Record<FilterKey, string[]>,
+      }));
+  };
+  const passes = ({ values }: Entry, except?: FilterKey) =>
+    FILTERS.every(({ key }) => {
+      const want = active[key];
+      if (want === undefined || key === except) return true;
+      return want === UNKNOWN ? !values[key].length : values[key].includes(want);
+    });
   const addError = h("p.error", { hidden: true, role: "alert" });
   const addFailed = (e: unknown) => {
     addError.textContent = e instanceof Error ? e.message : String(e);
@@ -995,15 +1007,16 @@ function renderGames(platform: Platform = parsePlatform(undefined), kind: Cartri
         : null;
   // The filters' choices: the values of the games the search and the other
   // filters let through, with how many games have each.
-  const fillFilters = (searched: GameListItem[]) => {
+  const fillFilters = (searched: Entry[]) => {
     const selects = FILTERS.map(({ key, label }) => {
       const counts = new Map<string, number>();
-      for (const g of searched.filter((g) => passes(g, active, key))) {
-        const values = filterValues(g, key);
+      for (const g of searched) {
+        if (!passes(g, key)) continue;
+        const values = g.values[key];
         for (const v of values.length ? new Set(values) : [UNKNOWN]) counts.set(v, (counts.get(v) ?? 0) + 1);
       }
       const values = [...counts.keys()].filter((v) => v !== UNKNOWN);
-      values.sort(key === "year" ? (a, b) => b.localeCompare(a) : (a, b) => a.localeCompare(b));
+      values.sort(key === "year" ? (a, b) => byName(b, a) : byName);
       if (counts.has(UNKNOWN)) values.push(UNKNOWN);
       const chosen = active[key];
       // A choice no game has any more stays listed, with none.
@@ -1045,52 +1058,29 @@ function renderGames(platform: Platform = parsePlatform(undefined), kind: Cartri
     );
     filterBar.replaceChildren(...selects, clear);
   };
-  let watch: IntersectionObserver | null = null;
-  const fill = () => {
+  let filtersLater = 0;
+  const fill = (typing = false) => {
     const needle = searchText.trim().toLowerCase();
-    const searched = all().filter((g) => matches(g, needle));
-    fillFilters(searched);
-    const shown = searched
-      .filter((g) => passes(g, active))
-      .sort((a, b) => {
-        const c = sortValue(a, sortKey).localeCompare(sortValue(b, sortKey));
-        return (sortAsc ? c : -c) || a.title.localeCompare(b.title);
-      });
-    const total = all().length;
+    const searched = needle ? all.filter((g) => g.text.includes(needle)) : all;
+    // (Hundreds of choices each: once the typing stops.)
+    clearTimeout(filtersLater);
+    if (typing) filtersLater = window.setTimeout(() => fillFilters(searched), 250);
+    else fillFilters(searched);
+    const shown = searched.filter((g) => passes(g)).map((g) => g.game);
+    const total = all.length;
     count.textContent = `${shown.length} of ${total} game${total === 1 ? "" : "s"}`;
-    if (!shown.length) {
-      const none = !isPlayed(platform)
-        ? `No games in the library's ${platform}/games/ directory.`
-        : me
+    if (shown.length) {
+      rows.show(shown);
+      return;
+    }
+    const none = !isPlayed(platform)
+      ? `No games in the library's ${platform}/games/ directory.`
+      : me
         ? `No games in the library's ${platform}/games/ directory, nor from this computer.`
         : isCartridgeConsole(platform)
           ? "No game from this computer yet: add some. They stay on your computer, kept in this browser."
           : "No disc from this computer yet: add one. It stays on your computer; the browser reads it as the game runs.";
-      tbody.replaceChildren(h("tr", {}, h("td.empty", { colSpan: 7 }, total ? "No game matches the search and filters." : none)));
-      return;
-    }
-    // A long list's rows come as they are scrolled to.
-    let next = 0;
-    const more = h("tr", {}, h("td", { colSpan: 7 }, ""));
-    watch?.disconnect();
-    const add = () => {
-      more.remove();
-      tbody.append(...shown.slice(next, next + ROWS).map(gameRow));
-      next += ROWS;
-      if (next >= shown.length) return;
-      tbody.append(more);
-      watch = new IntersectionObserver(
-        (seen, w) => {
-          if (!seen.some((s) => s.isIntersecting)) return;
-          w.disconnect();
-          add();
-        },
-        { rootMargin: "1500px" },
-      );
-      watch.observe(more);
-    };
-    tbody.replaceChildren();
-    add();
+    rows.say(total ? "No game matches the search and filters." : none);
   };
   const th = (key: SortKey, label: string, cls = "") => {
     const active = key === sortKey;
@@ -1115,7 +1105,7 @@ function renderGames(platform: Platform = parsePlatform(undefined), kind: Cartri
     value: searchText,
     oninput: (e: Event) => {
       searchText = (e.target as HTMLInputElement).value;
-      fill();
+      fill(true);
     },
   });
   const rescan = h(
@@ -1157,26 +1147,33 @@ function renderGames(platform: Platform = parsePlatform(undefined), kind: Cartri
         th("verified", "Dump", ".col-verified"),
       ),
     ),
-    tbody,
   );
+  const rows = new LongList<GameListItem>(table, gameRow);
+  order();
   fill();
   if (isDiscConsole(platform)) void localDiscs(platform).then(async (discs) => {
     if (!discs.length) return;
     locals = discs.map((d) => localItem(d, null));
+    order();
     fill();
     // Their names, regions and details, from the catalog by serial.
     const entries = await Promise.all(discs.map((d) => (d.serial ? catalogOf(platform, d.serial) : Promise.resolve(null))));
     locals = discs.map((d, i) => localItem(d, entries[i] ?? null));
-    if (document.body.contains(tbody)) fill();
+    if (!document.body.contains(table)) return;
+    order();
+    fill();
   });
   // (Among the releases: what they are is not sorted further.)
   if (isCartridgeConsole(platform) && kind === "release") void localRoms(platform).then(async (roms) => {
     if (!roms.length) return;
     locals = roms.map((r) => localRomItem(r, null));
+    order();
     fill();
     const entries = await Promise.all(roms.map((r) => (r.known ? catalogOf(platform, r.hash) : Promise.resolve(null))));
     locals = roms.map((r, i) => localRomItem(r, entries[i] ?? null));
-    if (document.body.contains(tbody)) fill();
+    if (!document.body.contains(table)) return;
+    order();
+    fill();
   });
   app.replaceChildren(
     header("games", search, ...(me?.role === "admin" ? [rescan] : [])),
@@ -1192,7 +1189,7 @@ function renderGames(platform: Platform = parsePlatform(undefined), kind: Cartri
       ...gamesTabs(platform),
       filterBar,
       platform === "ps2"
-        ? h("p.muted.small.console-note", {}, "The PlayStation 2 emulator is in progress: many games do not get far yet.")
+        ? h("p.muted.small.console-note", {}, "The PlayStation 2 is the heaviest console here: some games are slow on a modest computer, and a few do not run yet.")
         : !isPlayed(platform)
           ? h("p.muted.small.console-note", {}, `Listed only: Texel does not emulate the ${platformName(platform)} yet.`)
           : null,
@@ -1307,7 +1304,7 @@ function gameRow(g: GameListItem) {
     { onclick: (e: MouseEvent) => !(e.target as Element).closest("a") && (location.hash = href) },
     // The PlayStation's and the Dreamcast's are CD cases, the others taller
     // than wide.
-    h("td.col-cover", {}, h(!["ps1", "dreamcast"].includes(g.console) ? "div.thumb.tall" : "div.thumb", {}, cover(g))),
+    h("td.col-cover", {}, h(!["ps1", "dreamcast"].includes(g.console) ? "div.thumb.tall" : "div.thumb", {}, cover(g, "boxart", "cover", true))),
     h(
       "td",
       {},
@@ -1934,7 +1931,7 @@ function playSection(g: GameDetail & { console: DiscConsole }) {
           "p.muted.small",
           {},
           "The game starts directly: the console boots its BIOS, which then runs the game rather than its browser (no logo, " +
-            "no region check). The PlayStation 2 emulator is in progress: many games do not get far yet. Its memory cards and " +
+            "no region check). Some games are slow on a modest computer, and a few do not run yet. Memory cards and " +
             "save states are kept by the server, as the PlayStation's (a new card is unformatted: the game offers to format it).",
         )
       : null,
@@ -3228,7 +3225,7 @@ function renderConsole(biosId: string, game?: Game, cards: Slots | null = null, 
     notes:
       platform === "ps2"
         ? [
-            "The PlayStation 2 is in progress: its browser runs, and games start, but many do not get far yet. ",
+            "Some PlayStation 2 games are slow on a modest computer, and a few do not run yet. ",
             ...(game ? stateKeys() : []),
             "Gamepads work too, with the standard layout: their sticks are the DualShock 2's, pressed in for L3 and R3, " +
               "and their Home button is the Analog button. Buttons read as fully pressed (games asking how hard get 255).",

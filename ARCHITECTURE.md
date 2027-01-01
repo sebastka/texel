@@ -88,7 +88,7 @@ The emulators run entirely in the browser, or in the desktop app: the server ser
 - **Compressed images** (`images.rs`, `zipimage.rs`): CHD and PBP are decompressed by the server, which presents their tracks as BIN files (D11). Zipped images are read in the zip, without unpacking it: a deflated image is indexed once (a resume point every 4 MiB, kept in the state directory, about 1% of the image), then read from the nearest point (D51, D56).
 - **Verification** (`verify.rs`): games are hashed in the background, track by track, against Redump's SHA-1s; hashes are kept in the database by path, size and modification time. Files read once in bulk (hashed, indexed) are dropped from the page cache as they are read (`pagecache.rs`).
 - **Pictures of Net Yaroze games** (`previews.rs`, `texel_library::preview`): each game is run once in the background, without a screen; the frame with the most to see is kept in the cache, and served as its cover. The desktop app takes them as they are looked at (D289).
-- **Metadata** (in `crates/library`: `dat.rs`, `artwork.rs`, `details.rs`, `infobox.rs`, `openbios.rs`, `codes.rs`): DATs, artwork and game details, cached in the state directory; the browser never contacts third parties (the server proxies the artwork). Artwork is looked for under Redump's name, then under the older names and other casings libretro-thumbnails keeps (D58).
+- **Metadata** (in `crates/library`: `dat.rs`, `artwork.rs`, `details.rs`, `infobox.rs`, `openbios.rs`, `codes.rs`): DATs, artwork and game details, cached in the state directory; the browser never contacts third parties (the server proxies the artwork). Artwork is looked for under Redump's name, then under the older names and other casings libretro-thumbnails keeps (D58). Lists ask for small copies (`?size=small`, `small.rs`), made once and kept next to the pictures (D318).
 
   | Source | Used for |
   |---|---|
@@ -113,7 +113,7 @@ The emulators run entirely in the browser, or in the desktop app: the server ser
 
 ## The web app
 
-`frontend` is a single-page app without a framework (`dom.ts`'s small `h()`): the library (`main.ts`), the BIOS page, memory cards (`cards.ts`), accounts and administration, rooms (`room.ts`, `netplay.ts`), and the player (`player.ts`). What playing a console needs (its sound's rate, sticks, WebGPU) is in one table (`consoles.ts`); what the worker asks of its emulator, with what only some have (discs, memory cards, sticks) optional, in `machine.ts` (D304).
+`frontend` is a single-page app without a framework (`dom.ts`'s small `h()`): the library (`main.ts`; its lists of thousands keep only the rows near the screen on the page, `long-list.ts`, D318), the BIOS page, memory cards (`cards.ts`), accounts and administration, rooms (`room.ts`, `netplay.ts`), and the player (`player.ts`). What playing a console needs (its sound's rate, sticks, WebGPU) is in one table (`consoles.ts`); what the worker asks of its emulator, with what only some have (discs, memory cards, sticks) optional, in `machine.ts` (D304).
 
 The player runs a console in workers:
 

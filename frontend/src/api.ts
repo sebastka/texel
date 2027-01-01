@@ -455,8 +455,8 @@ export const api = {
   lastUsed: (id: string) =>
     json<{ lastBios: string | null; lastCards: [number | null, number | null]; savedAt: number | null }>(`/api/games/${encodeURIComponent(id)}/last`),
   /** A serial's picture (its cover: "boxart"), for games from computers. */
-  catalogImage: (console: Console, serial: string, kind: "boxart" | "title" | "snap" = "boxart") =>
-    `/api/catalog/${console}/${encodeURIComponent(serial)}/images/${kind}`,
+  catalogImage: (console: Console, serial: string, kind: "boxart" | "title" | "snap" = "boxart", small = false) =>
+    `/api/catalog/${console}/${encodeURIComponent(serial)}/images/${kind}${small ? "?size=small" : ""}`,
   /** A PlayStation serial's LibCrypt data (Redump's), when the serial
    * tells it; null otherwise. */
   catalogSbi: async (serial: string): Promise<Uint8Array | null> => {
@@ -551,8 +551,9 @@ export const api = {
   rescan: () => fetch("/api/library/rescan", { method: "POST" }).then(check),
 };
 
-export const image = (id: string, kind: "boxart" | "title" | "snap") =>
-  `/api/games/${encodeURIComponent(id)}/images/${kind}`;
+/** A game's picture; `small`: a copy of a few KB, for a list. */
+export const image = (id: string, kind: "boxart" | "title" | "snap", small = false) =>
+  `/api/games/${encodeURIComponent(id)}/images/${kind}${small ? "?size=small" : ""}`;
 
 /** The region of a game, from its Redump tags or its serial. */
 export function gameRegion(game: Game): Bios["region"] | null {

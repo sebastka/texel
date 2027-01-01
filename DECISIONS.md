@@ -2915,3 +2915,19 @@ Most codes published for the console are for these devices: GameShark's (Action 
 - **Conditions** hold for the next row or two, for so many, or until an "else" or an end. They see the keys, so "hold L to..." works.
 - **What is for the device only does nothing**: master codes, which hook it into the game, and the game's identity. Refused, and saying why: codes that wait for the device's own button, write to the console's hardware, or change the encryption.
 - **The box for a code takes several lines**, as they are published; Enter adds it. A refused code keeps its reason when others are added.
+
+## D318: lists of thousands of games (2027-01-01)
+
+The page was slow with a few thousand games. Rows were already added 150 at a time as the page was scrolled; the time went elsewhere. Measured on the NES's 2,114 releases, scrolling 90,000 pixels in Chromium with its processor slowed four times:
+
+| | Before | After |
+|---|---|---|
+| Covers fetched (1,059 of them) | 436 MB | 9 MB |
+| Frames over 50 ms, of 150 | 88 | 1 |
+| Elements on the page at the end | 18,544 | 2,723 |
+| A letter typed in the search | 210 to 540 ms | 40 to 70 ms |
+
+- **Covers in lists are small copies**, which the server makes the first time (JPEG, or PNG when a picture is see-through) and keeps in its cache: libretro's are 250 KB each, for 46 pixels. They cover 120 by 128 pixels, enough for screens of two dots a pixel. Browsers keep them a day. A game's page has the whole picture, as before.
+- **Only the rows near the screen are on the page**, 40 at a time; the others are room as high as they were measured, so that the scroll bar stands for the whole list and nothing jumps. The columns have fixed widths, as a table otherwise measures every row again at each change.
+- **The list is sorted once**, not at each letter typed, and what each game is searched by is worked out then too. The filters' choices follow once the typing stops.
+- Left as they were: the lists themselves (1 to 2.3 MB, 90 to 210 KB compressed, in some 20 ms), and the Net Yaroze tab, whose pictures are shown large.
