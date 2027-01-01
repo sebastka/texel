@@ -156,7 +156,7 @@ Environment variables (or the server's options of the same names: `texel --help`
 | `TEXEL_N64_GAMES` | `/library/n64/games` | Nintendo 64 cartridges (`.z64`, `.n64`, `.v64`, zipped or not), listed only |
 | `TEXEL_GBC_GAMES` | `/library/gbc/games` | Game Boy Color cartridges (`.gbc`, zipped or not) |
 | `TEXEL_GBA_GAMES` | `/library/gba/games` | Game Boy Advance cartridges (`.gba`, zipped or not) |
-| `TEXEL_GAMECUBE_BIOS`, `TEXEL_GAMECUBE_GAMES` | `/library/gamecube/bios`, `/library/gamecube/games` | GameCube BIOS images and games, listed only |
+| `TEXEL_GAMECUBE_BIOS`, `TEXEL_GAMECUBE_GAMES` | `/library/gamecube/bios`, `/library/gamecube/games` | GameCube BIOS images (and the disc drive's firmware) and games, listed only |
 | `TEXEL_SG1000_GAMES` | `/library/sg1000/games` | SG-1000 cartridges (`.sg`, `.sc`, `.sf`, zipped or not), listed only |
 | `TEXEL_MASTERSYSTEM_GAMES` | `/library/mastersystem/games` | Master System cartridges (`.sms`, zipped or not), listed only |
 | `TEXEL_MEGADRIVE_GAMES` | `/library/megadrive/games` | Mega Drive cartridges (`.md`, `.gen`, zipped or not), listed only |

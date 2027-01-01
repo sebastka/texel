@@ -95,7 +95,7 @@ let ps2BiosList: Bios[] = [];
 /** The BIOSes of the other consoles: listed only, but for the Game Boys' (see
  * `bootRoms`). */
 let listedBios: Bios[] = [];
-/** PS2 firmware other than BIOSes (DVD player, arcade, MechaCon). */
+/** Firmware other than BIOSes: the PS2's (DVD player, arcade, MechaCon), the GameCube's disc drive's. */
 let firmwareList: Firmware[] = [];
 let games: GameListItem[] = [];
 /** How many cartridge games there are, and the lists asked for so far:
@@ -667,6 +667,11 @@ const FIRMWARE_KINDS: Record<Firmware["kind"], { title: string; name: string; no
     name: "MechaCon",
     note: "The firmware of the disc drive's controller in slim consoles. Listed only: Texel answers the drive's commands itself.",
   },
+  "gamecube-drive": {
+    title: "Disc drive",
+    name: "Disc drive",
+    note: "The firmware of the console's disc drive, which reads and checks the discs. Listed only: Texel does not play GameCube games yet.",
+  },
 };
 
 function firmwareBadge(f: Firmware) {
@@ -675,9 +680,9 @@ function firmwareBadge(f: Firmware) {
   return h("span.badge.warn", { title: "Not in Redump's BIOS DAT: modified or bad dump" }, "Unknown dump");
 }
 
-/** The PS2 tab's table of firmware other than BIOSes, by kind. */
+/** A console's table of firmware other than BIOSes, by kind. */
 function firmwareTable(list: Firmware[]) {
-  const kinds = ["dvd", "arcade", "mechacon"] as const;
+  const kinds = ["dvd", "arcade", "mechacon", "gamecube-drive"] as const;
   const sorted = [...list].sort(
     (a, b) => kinds.indexOf(a.kind) - kinds.indexOf(b.kind) || (a.date ?? "").localeCompare(b.date ?? "") || a.file.localeCompare(b.file),
   );
@@ -2147,6 +2152,7 @@ function renderBios(platform: Platform = parsePlatform(undefined)) {
           : h("ul.regions", {}, ...c.map(([name, text]) => h("li", {}, h("strong", {}, name), " ", text))),
       ),
     );
+  const firmware = firmwareList.filter((f) => f.console === platform);
   app.replaceChildren(
     header("bios"),
     h(
@@ -2180,7 +2186,7 @@ function renderBios(platform: Platform = parsePlatform(undefined)) {
             h("tbody", {}, ...rows),
           )
         : null,
-      platform === "ps2" && firmwareList.length ? firmwareTable(firmwareList) : null,
+      firmware.length ? firmwareTable(firmware) : null,
       ...(isDiscConsole(platform) && (me || visitorsAllowed) ? localBios(platform) : []),
     ),
   );

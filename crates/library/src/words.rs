@@ -362,6 +362,11 @@ pub fn firmware(kind: &str) -> (&'static str, &'static str, &'static str) {
             "Arcade BIOS",
             "The BIOS of a PS2-based arcade board. Listed only: arcade games are not emulated.",
         ),
+        "gamecube-drive" => (
+            "Disc drive",
+            "Disc drive",
+            "The firmware of the GameCube's disc drive, which reads and checks the discs. Listed only.",
+        ),
         _ => (
             "MechaCon",
             "MechaCon",

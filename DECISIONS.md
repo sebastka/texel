@@ -2991,3 +2991,10 @@ After D323, the picture of each of the 257 saved PlayStation 2 scenes was looked
 - **V4-5 takes no MODE.** An UNPACK adds the row register as STMOD asks, "except when the input data is in V4-5 format" (the EE User's Manual, 6.3.7). 007: From Russia with Love sends its normals and a flag so, between vectors the row is added to. With the row added, the flag moved each vertex's address by 0x80 quadwords: the program wrote over its own input, read a wrong count from it, and never ended. The game stopped as its first mission began; it plays now.
 - **Checked.** A test for each rule. With the first, only scenes of the two Bond games, SSX, SSX Tricky and Tony Hawk's Underground changed; with the second, only From Russia with Love's. Both Bond games and SSX in Chromium with WebGPU: right. From Russia with Love's mission runs at about 40 frames a second there, uncapped.
 - **A disc in another's place misleads.** `run-ps2` takes any disc with a state, but the exact arithmetic goes by the disc's serial: three Tony Hawk games looked broken only for that (`EXACT=adds` gives it).
+
+## D325: the GameCube's disc drive's firmware is listed (2027-01-01)
+
+Redump's set of GameCube BIOSes has five images of 128 KiB that are no BIOS: the firmware of the disc drive (Matsushita's), four of the consoles' and one of the developers' consoles', which read another kind of disc. They were passed over without a word.
+
+- **Listed as the PlayStation 2's other firmware is** (D62): in a table of their own under the BIOSes, with version, date and Redump's word. Told by the drive's name inside (`MATSHITA DVD`); the version and date by SHA-1, as the image does not say them plainly.
+- **For the website.** `/api/firmware` answers the PlayStation 2's alone, and every console's with `?all=true`, as `/api/bios` does (D300): a desktop app from before would show the drives among the PlayStation 2's. The app has no GameCube page yet.

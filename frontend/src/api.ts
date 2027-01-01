@@ -15,10 +15,11 @@ export type Cartridges = "nes" | "gb" | "snes" | "n64" | "gbc" | "gba" | "sg1000
 /** What was sold; prototypes and demos; homebrew and pirated games. */
 export type CartridgeKind = "release" | "prototype" | "homebrew";
 
-/** PS2 firmware other than BIOSes: listed, never booted. */
+/** Firmware other than BIOSes: listed, never booted. */
 export interface Firmware {
   id: string;
-  kind: "dvd" | "arcade" | "mechacon";
+  console: Platform;
+  kind: "dvd" | "arcade" | "mechacon" | "gamecube-drive";
   file: string;
   sha1: string;
   /** e.g. "1.10U" (a DVD player's, with its region letter), "1.00", "5.04". */
@@ -550,7 +551,7 @@ export const api = {
   states: (id: string) => json<SaveState[]>(`/api/games/${encodeURIComponent(id)}/states`),
   /** (`all`: of the consoles only listed too.) */
   bios: () => json<Bios[]>("/api/bios?all=true"),
-  firmware: () => json<Firmware[]>("/api/firmware"),
+  firmware: () => json<Firmware[]>("/api/firmware?all=true"),
   games: () => json<GameListItem[]>("/api/games?all=true"),
   cartridgeCounts: () => json<CartridgeCounts[]>("/api/cartridges"),
   cartridges: (console: Cartridges) => json<CartridgeTitle[]>(`/api/cartridges/${console}`),

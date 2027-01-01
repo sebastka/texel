@@ -539,12 +539,13 @@ async fn catalog_sbi(
     }
 }
 
-/// PS2 firmware other than BIOSes, checked against Redump.
+/// Firmware other than BIOSes, checked against Redump.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct FirmwareJson {
     id: String,
-    /// "dvd", "arcade" or "mechacon".
+    console: Platform,
+    /// "dvd", "arcade", "mechacon" or "gamecube-drive".
     kind: &'static str,
     file: String,
     sha1: String,
@@ -556,13 +557,20 @@ struct FirmwareJson {
     verified: Option<bool>,
 }
 
-async fn list_firmware(State(state): AppStateRef, _: CurrentUser) -> Json<Vec<FirmwareJson>> {
+async fn list_firmware(
+    State(state): AppStateRef,
+    _: CurrentUser,
+    Query(q): Query<ListQuery>,
+) -> Json<Vec<FirmwareJson>> {
     let lib = state.library.read().await.clone();
     let mut out = Vec::with_capacity(lib.firmware.len());
-    for f in &lib.firmware {
-        let (model, dat_loaded) = state.bios_model(Platform::Ps2, &f.sha1).await;
+    // (Asked without `all`, by older desktop apps: the PS2's alone.)
+    for f in lib.firmware.iter().filter(|f| q.lists(f.kind.console())) {
+        let console = f.kind.console();
+        let (model, dat_loaded) = state.bios_model(console, &f.sha1).await;
         out.push(FirmwareJson {
             id: f.id.clone(),
+            console,
             kind: f.kind.as_str(),
             file: f.file.clone(),
             sha1: f.sha1.clone(),

@@ -217,7 +217,7 @@ impl Game {
 #[derive(Default)]
 pub struct Library {
     pub bios: Vec<Bios>,
-    /// PS2 firmware other than BIOSes (DVD player, arcade, MechaCon):
+    /// Firmware other than BIOSes (the PS2's, the GameCube's disc drive's):
     /// listed, never booted.
     pub firmware: Vec<Firmware>,
     pub games: Vec<Game>,
@@ -251,12 +251,36 @@ fn unopened(console: Platform, games: bool, dir: &Path) -> Option<Unopened> {
     })
 }
 
-/// PS2 firmware found with the BIOSes: the DVD player, an arcade board's
-/// BIOS, the MechaCon's (`texel_ps2::bios::identify_firmware`).
+/// What a firmware that is no BIOS is of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FirmwareKind {
+    /// The PS2's DVD player, an arcade board's BIOS, the MechaCon's.
+    Ps2(texel_ps2::bios::FirmwareKind),
+    /// The GameCube's disc drive.
+    GameCubeDrive,
+}
+
+impl FirmwareKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ps2(k) => k.as_str(),
+            Self::GameCubeDrive => "gamecube-drive",
+        }
+    }
+
+    pub fn console(self) -> Platform {
+        match self {
+            Self::Ps2(_) => Platform::Ps2,
+            Self::GameCubeDrive => Platform::GameCube,
+        }
+    }
+}
+
+/// Firmware found with the BIOSes that is none.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Firmware {
     pub id: String,
-    pub kind: texel_ps2::bios::FirmwareKind,
+    pub kind: FirmwareKind,
     /// Path relative to the library, for display.
     pub file: String,
     pub sha1: String,
@@ -430,7 +454,7 @@ pub fn scan(roots: &[Root], index_dir: &Path, dats: &crate::dat::AllDats, seen: 
     lib
 }
 
-/// The BIOSes in `dir`, and (PS2) the other firmware there.
+/// The BIOSes in `dir`, and the other firmware there.
 fn scan_bios(console: Platform, dir: &Path, seen: &Seen) -> (Vec<Bios>, Vec<Firmware>) {
     // Any layout of subdirectories (original/, psxonpsp/, openbios/...):
     // BIOSes are identified by their content.
@@ -441,12 +465,13 @@ fn scan_bios(console: Platform, dir: &Path, seen: &Seen) -> (Vec<Bios>, Vec<Firm
         let look = || match console {
             Platform::Ps1 => (ps1_bios_in(dir, &path), Vec::new()),
             Platform::Ps2 => ps2_bios_in(dir, &path),
-            other => (bios_in(other, dir, &path), Vec::new()),
+            other => bios_in(other, dir, &path),
         };
         // What SOURCE.md says next to a file may change without it.
         let (b, f) = match path.metadata() {
             Ok(m) if !path.with_file_name("SOURCE.md").is_file() => {
-                let key = format!("{} bios\n{}\n{}", console.name(), dir.display(), path.display());
+                // ("2": raised as more is looked for in these files.)
+                let key = format!("{} bios 2\n{}\n{}", console.name(), dir.display(), path.display());
                 let found: Result<_, std::convert::Infallible> = seen.or_find(&key, &stamp(&m), || Ok(look()));
                 let Ok(found) = found;
                 found
@@ -499,31 +524,52 @@ fn ps1_bios_in(dir: &Path, file: &Path) -> Vec<Bios> {
 
 /// The BIOSes in a file, for the consoles without an emulator: images of
 /// the console's size, told by their SHA-1. Those nobody lists are kept,
-/// as unknown dumps.
-fn bios_in(platform: Platform, dir: &Path, file: &Path) -> Vec<Bios> {
+/// as unknown dumps. And the GameCube's disc drive's firmware.
+fn bios_in(platform: Platform, dir: &Path, file: &Path) -> (Vec<Bios>, Vec<Firmware>) {
+    let (mut bios, mut firmware) = (Vec::new(), Vec::new());
     let Some(size) = known_bios::size(platform) else {
-        return Vec::new();
+        return (bios, firmware);
     };
     let kind = format!("{}bios", platform.prefix());
-    bios_candidates(file, &[size])
-        .map(|(path, entry, rom)| {
-            let sha1 = hex::encode(sha1::Sha1::digest(&rom));
-            let known = known_bios::find(platform, &sha1);
-            Bios {
-                console: platform,
-                id: sha1[..16].to_owned(),
-                file: rel_with_entry(rel_path(&kind, dir, &path), entry.as_deref()),
-                entry,
-                path,
-                sha1,
-                version: known.map(|k| k.version.to_owned()),
-                date: known.and_then(|k| k.date).map(str::to_owned),
-                region: known.map_or("unknown", |k| k.region).into(),
-                variant: None,
-                commit: None,
+    let sizes = [size, known_bios::GAMECUBE_DRIVE_SIZE];
+    let sizes = if platform == Platform::GameCube {
+        &sizes[..]
+    } else {
+        &sizes[..1]
+    };
+    for (path, entry, rom) in bios_candidates(file, sizes) {
+        let sha1 = hex::encode(sha1::Sha1::digest(&rom));
+        let id = sha1[..16].to_owned();
+        let file = rel_with_entry(rel_path(&kind, dir, &path), entry.as_deref());
+        if rom.len() as u64 != size {
+            if let Some((version, date)) = known_bios::gamecube_drive(&rom, &sha1) {
+                firmware.push(Firmware {
+                    id,
+                    kind: FirmwareKind::GameCubeDrive,
+                    file,
+                    sha1,
+                    version: version.to_owned(),
+                    date: date.map(str::to_owned),
+                });
             }
-        })
-        .collect()
+            continue;
+        }
+        let known = known_bios::find(platform, &sha1);
+        bios.push(Bios {
+            console: platform,
+            id,
+            file,
+            entry,
+            path,
+            sha1,
+            version: known.map(|k| k.version.to_owned()),
+            date: known.and_then(|k| k.date).map(str::to_owned),
+            region: known.map_or("unknown", |k| k.region).into(),
+            variant: None,
+            commit: None,
+        });
+    }
+    (bios, firmware)
 }
 
 /// The PlayStation 2's BIOSes and other firmware in a file.
@@ -544,7 +590,7 @@ fn ps2_bios_in(dir: &Path, file: &Path) -> (Vec<Bios>, Vec<Firmware>) {
                     let sha1 = hex::encode(sha1::Sha1::digest(&rom));
                     firmware.push(Firmware {
                         id: sha1[..16].to_owned(),
-                        kind: f.kind,
+                        kind: FirmwareKind::Ps2(f.kind),
                         file: rel_with_entry(rel_path("ps2/bios", dir, &path), entry.as_deref()),
                         sha1,
                         version: f.version,
@@ -1783,6 +1829,27 @@ mod tests {
         };
         assert_eq!(b.file, "bios/sub/bios.zip#SCPH-1002/scph1002.bin");
         assert!(read_bios(&b).unwrap() == rom);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_gamecubes_disc_drive_is_no_bios() {
+        let dir = std::env::temp_dir().join(format!("texel-gcdrive-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut rom = vec![0u8; 128 << 10];
+        std::fs::write(dir.join("other.bin"), &rom).unwrap();
+        rom[0x802..0x80E].copy_from_slice(b"MATSHITA DVD");
+        std::fs::write(dir.join("drive.bin"), &rom).unwrap();
+        std::fs::write(dir.join("ipl.bin"), vec![0u8; 2 << 20]).unwrap();
+        let (bios, firmware) = scan_bios(Platform::GameCube, &dir, &Seen::default());
+        assert_eq!(bios.len(), 1);
+        assert_eq!(bios[0].file, "gamecube/bios/ipl.bin");
+        assert_eq!(firmware.len(), 1);
+        assert_eq!(firmware[0].file, "gamecube/bios/drive.bin");
+        assert_eq!(firmware[0].kind, FirmwareKind::GameCubeDrive);
+        assert_eq!(firmware[0].version, "unknown");
+        // Another console's folder has none.
+        assert!(scan_bios(Platform::Dreamcast, &dir, &Seen::default()).1.is_empty());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

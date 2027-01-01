@@ -23,6 +23,27 @@ pub fn size(platform: Platform) -> Option<u64> {
     }
 }
 
+/// The size of the GameCube's disc drive's firmware.
+pub const GAMECUBE_DRIVE_SIZE: u64 = 128 << 10;
+
+/// The GameCube's disc drive's firmware: (version, date), as Redump tells
+/// them, for an image of `GAMECUBE_DRIVE_SIZE`. `None` for anything else:
+/// it is told by the name the drive answers with.
+pub fn gamecube_drive(rom: &[u8], sha1: &str) -> Option<(&'static str, Option<&'static str>)> {
+    if rom.len() as u64 != GAMECUBE_DRIVE_SIZE || !rom[0x802..].starts_with(b"MATSHITA DVD") {
+        return None;
+    }
+    Some(match sha1 {
+        "27872c201e87b06a19bf85d36c796ef383f8d52d" => ("D2 B", Some("2001-06-08")),
+        "ae7233cae8f94749796e0b740d6021e3b00a8926" => ("D3", Some("2001-08-31")),
+        "691e46213d8428befdf568157e670b971ab94e1d" => ("D2 C", Some("2002-04-02")),
+        "2faaf92bcaffe675f54f7249d30f3791507e22ab" => ("D2 D", Some("2002-08-23")),
+        // Of the consoles for developers, whose discs are another kind.
+        "ed00b63e9f56b295ebe08b4fa0e5ca83814cb31e" => ("RD2 A", Some("2001-06-08")),
+        _ => ("unknown", None),
+    })
+}
+
 pub fn find(platform: Platform, sha1: &str) -> Option<&'static KnownBios> {
     list(platform).iter().find(|b| b.sha1 == sha1)
 }
