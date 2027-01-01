@@ -11,6 +11,7 @@ import type { ArchiveContents, DiscInfo, DiscReply, DiscRequest } from "./disc-w
 import * as store from "./local-store";
 import { type LocalDisc, sha256 } from "./local-store";
 import type { LocalArchive } from "./protocol";
+import { checkUpdated } from "./updated";
 
 export type { DiscInfo } from "./disc-worker";
 
@@ -92,7 +93,10 @@ function discWorker(req: DiscRequest, progress?: Progress): Promise<{ info: Disc
       else if ("info" in r) resolve(r);
       else reject(new Error(r.error));
     };
-    worker.onerror = (e) => reject(new Error(e.message || "the disc could not be read"));
+    worker.onerror = (e) => {
+      void checkUpdated();
+      reject(new Error(e.message || "the disc could not be read"));
+    };
     worker.postMessage(req);
   }).finally(() => worker.terminate());
 }

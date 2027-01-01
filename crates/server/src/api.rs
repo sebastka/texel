@@ -56,8 +56,7 @@ fn datagram_source(state: &AppState) -> Option<String> {
 }
 
 pub fn router(state: Arc<AppState>) -> Router {
-    let web = &state.config.web;
-    let spa = ServeDir::new(web).fallback(ServeFile::new(web.join("index.html")));
+    let web = state.config.web.clone();
     let api = Router::new()
         .route("/auth/config", get(auth::config))
         .route("/auth/login", post(auth::password_login))
@@ -198,14 +197,14 @@ pub fn router(state: Arc<AppState>) -> Router {
         ("referrer-policy", "no-referrer".to_owned()),
         ("content-security-policy", csp),
     ];
-    let mut app = Router::new()
+    let app = Router::new()
         .nest("/api", api)
         .route("/auth/oidc/login", get(auth::oidc_login))
         .route("/auth/oidc/callback", get(auth::oidc_callback))
         .route("/mcp", post(crate::mcp::serve).layer(DefaultBodyLimit::max(64 << 10)))
         .route("/healthz", get(|| async { "ok" }))
-        .route("/readyz", get(readyz))
-        .fallback_service(spa)
+        .route("/readyz", get(readyz));
+    let mut app = web_app(app, &web)
         .layer(axum::middleware::from_fn(cache_control))
         .layer(axum::middleware::from_fn_with_state(state.clone(), auth::same_origin))
         .with_state(state);
@@ -222,12 +221,20 @@ pub fn router(state: Arc<AppState>) -> Router {
     app.layer(tower_http::trace::TraceLayer::new_for_http())
 }
 
+/// The web app: its built files, and the page (`index.html`) for every path
+/// it does not know. A built file that is not there (an older build's, asked
+/// for by a page opened before an update) is not found: answered with the
+/// page, it was taken for a broken one.
+fn web_app<S: Clone + Send + Sync + 'static>(app: Router<S>, web: &std::path::Path) -> Router<S> {
+    app.nest_service("/assets", ServeDir::new(web.join("assets")))
+        .fallback_service(ServeDir::new(web).fallback(ServeFile::new(web.join("index.html"))))
+}
+
 /// The web app's caching: its built files (`/assets/`) are named by their
 /// content's hash, so browsers keep them for good (the WebAssembly cores
 /// are megabytes); the page itself (`index.html`, served for every other
-/// path) is checked again each time, to pick up a new build. An unknown
-/// asset is answered with the page: that answer is not kept. The API sets
-/// its own.
+/// path) is checked again each time, to pick up a new build, as is that an
+/// asset is not found. The API sets its own.
 async fn cache_control(req: Request, next: axum::middleware::Next) -> Response {
     let path = req.uri().path();
     let web =
@@ -2385,7 +2392,6 @@ mod cache_tests {
     use axum::body::Body;
     use axum::http::{Request, header};
     use tower::ServiceExt;
-    use tower_http::services::{ServeDir, ServeFile};
 
     #[tokio::test]
     async fn assets_are_kept_the_page_is_checked() {
@@ -2393,9 +2399,7 @@ mod cache_tests {
         std::fs::create_dir_all(dir.join("assets")).unwrap();
         std::fs::write(dir.join("index.html"), "<!doctype html>").unwrap();
         std::fs::write(dir.join("assets/index-AbC123.js"), "1").unwrap();
-        let app = axum::Router::new()
-            .fallback_service(ServeDir::new(&dir).fallback(ServeFile::new(dir.join("index.html"))))
-            .layer(axum::middleware::from_fn(super::cache_control));
+        let app = super::web_app(axum::Router::new(), &dir).layer(axum::middleware::from_fn(super::cache_control));
         let cache = |path: &'static str| {
             let app = app.clone();
             async move {
@@ -2403,17 +2407,18 @@ mod cache_tests {
                     .oneshot(Request::get(path).body(Body::empty()).unwrap())
                     .await
                     .unwrap();
-                resp.headers()[header::CACHE_CONTROL].to_str().unwrap().to_owned()
+                let cache = resp.headers()[header::CACHE_CONTROL].to_str().unwrap().to_owned();
+                (resp.status().as_u16(), cache)
             }
         };
         assert_eq!(
             cache("/assets/index-AbC123.js").await,
-            "public, max-age=31536000, immutable"
+            (200, "public, max-age=31536000, immutable".to_owned())
         );
-        // An asset of an older build: the page answers, and is not kept.
-        assert_eq!(cache("/assets/index-Old999.js").await, "no-cache");
-        assert_eq!(cache("/").await, "no-cache");
-        assert_eq!(cache("/register").await, "no-cache");
+        // An asset of an older build is not found, which is not kept.
+        assert_eq!(cache("/assets/index-Old999.js").await, (404, "no-cache".to_owned()));
+        assert_eq!(cache("/").await, (200, "no-cache".to_owned()));
+        assert_eq!(cache("/register").await, (200, "no-cache".to_owned()));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

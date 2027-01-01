@@ -14,6 +14,7 @@ import { Mouse } from "./mouse";
 import { PORTS } from "./protocol";
 import type { CartridgeStart, CodeSet, FromWorker, LocalStart, NetStatus, OtherConsole, Ports, RoomSnapshot, Shades, Slots, SplitView, StartMessage, ToWorker } from "./protocol";
 import { keepScreenOn } from "./wake";
+import { checkUpdated } from "./updated";
 
 export interface Callbacks {
   onStatus: (s: string) => void;
@@ -181,8 +182,11 @@ export class Player {
     this.worker = new Worker(new URL("./worker.ts", import.meta.url), { type: "module" });
     this.worker.onmessage = (e: MessageEvent<FromWorker>) => this.onMessage(e.data);
     this.worker.onerror = (e) => {
-      cb.onStatus(`Error: ${e.message}`);
-      recordLog("error", "worker", e.message);
+      // (Nothing is said of a worker whose file could not be loaded.)
+      const message = e.message || "the emulator could not be loaded";
+      cb.onStatus(`Error: ${message}`);
+      recordLog("error", "worker", message);
+      void checkUpdated();
     };
     document.addEventListener("visibilitychange", this.onVisibility);
     this.mouse = new Mouse(screen);
@@ -615,6 +619,7 @@ export class Player {
         break;
       case "error":
         recordLog("error", "game", msg.message);
+        void checkUpdated();
         this.cb.onStatus(`Error: ${msg.message.replace(/^Error: /, "")}`);
         break;
     }

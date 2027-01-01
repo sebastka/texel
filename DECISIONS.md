@@ -3031,3 +3031,12 @@ Scrolling quickly through a long list asked for every cover on the way, hundreds
 - **Not while scrolling fast** (`pictures.ts`): covers near the screen are asked for, six at a time, once the page moves slower than 2000 pixels a second. Scrolled slowly, they still come ahead of the screen. The browser's own lazy loading has no such rule, and asks from much further away.
 - **Refused is not missing.** After "too many requests", or a proxy's error, nothing is asked for during 5 s (or as long as the answer says), then twice as long each time, up to a minute; a cover is tried again four times. Before, its title took its place until the page was opened again.
 - **Checked** in Chromium with 600 made-up games and a limit of 300: scrolling to the end in 6 s asked for 600 covers before, half of them refused, and 53 (table) to 105 (Net Yaroze's grid) now, none refused.
+
+## D329: a page from before an update says so (2027-01-01)
+
+The web app's files are named by their content, so an update replaces them. A page left open since before asked for an emulator that was gone, got `index.html` in its place, and failed with "failed to match magic number".
+
+- **Not found.** The server answers 404 for a file of `/assets/` it does not have; every other unknown path still gets the page.
+- **Looked at when something fails** (`updated.ts`): an emulator or a disc's reader that does not start asks whether the page's own main script still exists (its name changes with each version). If not: "Texel was updated. Reload the page to play.", with a button. An old page that works is left alone.
+- **Never reloaded by itself**: a game or a room may be under way.
+- **Checked** in Chromium on a server of its own, its files replaced under an open page: the notice, then the game after Reload; PlayStation and PlayStation 2 games start as before.

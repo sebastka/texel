@@ -12,6 +12,7 @@ import { assemble, chooseFiles, describe, type DiscFiles, openArchive } from "./
 import * as store from "./local-store";
 import type { LocalCard, LocalDisc } from "./local-store";
 import { biosName } from "./meta";
+import { checkUpdated } from "./updated";
 
 /** What these need from main.ts. */
 export interface LocalShell {
@@ -109,6 +110,7 @@ function cardTools() {
     await m.default();
     return m;
   });
+  filesModule.catch(() => void checkUpdated());
   return filesModule;
 }
 
