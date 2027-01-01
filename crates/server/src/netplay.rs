@@ -1612,11 +1612,7 @@ mod tests {
     /// has more than one linked.
     #[test]
     fn advances() {
-        let lib = crate::library::Library {
-            bios: Vec::new(),
-            firmware: Vec::new(),
-            games: Vec::new(),
-        };
+        let lib = crate::library::Library::default();
         let mut p = playing(true);
         for (console, may) in [("gba", true), ("gbc", false)] {
             p.local = Some(json!({ "console": console }));
@@ -1680,8 +1676,7 @@ mod tests {
                 bios("scph", Console::Ps1, None),
                 bios("ps2", Console::Ps2, None),
             ],
-            firmware: Vec::new(),
-            games: Vec::new(),
+            ..Default::default()
         };
         let request = |bios: &str| LoadRequest {
             game: HASH.to_owned(),

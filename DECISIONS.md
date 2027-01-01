@@ -2965,3 +2965,11 @@ A Game Boy Advance's cable joins up to four consoles, and so does ours now: alon
 - **A change now also reaches members who are still loading the game.** They kept the state from before it, and were put right two seconds later, when the machines were compared. Seen as rooms go in and out of rollback just when a console is linked; the browser also dropped a change made while an earlier state was being packed.
 - **A change of game says whether rollback is on** again, and a browser that gets a state before the cartridge of a console just linked waits for it (up to ten seconds), as the desktop application did, rather than say that the game could not be loaded.
 - Tried: a battle of Mario Kart Super Circuit with four browsers in a room, the start of its race from one cartridge with four, and the desktop application in rooms with browsers, as the host and as a guest.
+
+## D322: folders that cannot be opened are told to administrators (2027-01-01)
+
+A path left behind when a library's folders moved made the Net Yaroze tab go away: the tab is there when there are such games, and only the log said that their folder was not found. The Settings tab of the administration page now names each folder of BIOSes or games the last scan could not open, and whether it is not there or not readable, with a button to look again.
+
+- **Only folders the configuration names**: the default ones (`/library/ps2/games`) are not there for who has no such console.
+- **Cartridges' folders too**: a missing one was not even in the log.
+- An empty folder is not told: nothing says it should hold something.

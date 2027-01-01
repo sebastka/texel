@@ -447,13 +447,7 @@ impl Config {
         // is left out, without the scan's warning.
         let listed = |given: &[PathBuf]| {
             let mut dirs: Vec<PathBuf> = dirs(given);
-            let default = |d: &PathBuf| {
-                Platform::ALL.iter().any(|p| {
-                    let of = std::path::Path::new("/library").join(p.key());
-                    *d == of.join("bios") || *d == of.join("games")
-                })
-            };
-            dirs.retain(|d| !default(d) || d.is_dir());
+            dirs.retain(|d| !is_default_dir(d) || d.is_dir());
             dirs
         };
         vec![
@@ -534,6 +528,15 @@ impl Config {
             },
         ]
     }
+}
+
+/// Is this where a console's BIOSes or games are when the configuration does
+/// not say (`/library/ps1/games`...)?
+pub fn is_default_dir(dir: &std::path::Path) -> bool {
+    library::Platform::ALL.iter().any(|p| {
+        let of = std::path::Path::new("/library").join(p.key());
+        dir == of.join("bios") || dir == of.join("games")
+    })
 }
 
 /// The TLS backend (outgoing connections: OpenID Connect, avatars, the

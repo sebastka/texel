@@ -2519,6 +2519,23 @@ main.page .error,
   margin: 12px 0;
 }
 
+.admin-folders {
+  margin: 12px 0;
+  padding: 12px 14px;
+  background: var(--surface);
+  border: 1px solid color-mix(in srgb, var(--warn) 60%, transparent);
+  border-radius: 8px;
+}
+
+.admin-folders ul {
+  margin: 8px 0;
+  padding-left: 20px;
+}
+
+.admin-folders code {
+  overflow-wrap: anywhere;
+}
+
 .admin-feature {
   display: flex;
   align-items: flex-start;

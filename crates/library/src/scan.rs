@@ -221,6 +221,34 @@ pub struct Library {
     /// listed, never booted.
     pub firmware: Vec<Firmware>,
     pub games: Vec<Game>,
+    /// The directories that gave nothing because they could not be opened.
+    pub unopened: Vec<Unopened>,
+}
+
+/// A directory of BIOSes or games that is not there, or that may not be
+/// read.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Unopened {
+    pub console: Platform,
+    /// Of games, not of BIOSes.
+    pub games: bool,
+    pub dir: PathBuf,
+    /// Not there, or not a directory; else it is there and not readable.
+    pub missing: bool,
+}
+
+/// `dir`, when it cannot be opened (told in the log too).
+fn unopened(console: Platform, games: bool, dir: &Path) -> Option<Unopened> {
+    let error = std::fs::read_dir(dir).err()?;
+    let what = if games { "game" } else { "BIOS" };
+    tracing::warn!(console = console.name(), dir = %dir.display(), %error, "no {what} directory");
+    Some(Unopened {
+        console,
+        games,
+        dir: dir.to_owned(),
+        missing: !dir.is_dir(),
+    })
 }
 
 /// PS2 firmware found with the BIOSes: the DVD player, an arcade board's
@@ -328,6 +356,10 @@ pub fn scan(roots: &[Root], index_dir: &Path, dats: &crate::dat::AllDats, seen: 
     let mut games_seen: std::collections::HashMap<String, PathBuf> = std::collections::HashMap::new();
     for root in roots {
         for dir in &root.bios {
+            if let Some(u) = unopened(root.console, false, dir) {
+                lib.unopened.push(u);
+                continue;
+            }
             let (bios, firmware) = scan_bios(root.console, dir, seen);
             for b in bios {
                 if bios_seen.insert(b.id.clone()) {
@@ -342,6 +374,10 @@ pub fn scan(roots: &[Root], index_dir: &Path, dats: &crate::dat::AllDats, seen: 
         }
         let first_game = lib.games.len();
         for dir in &root.games {
+            if let Some(u) = unopened(root.console, true, dir) {
+                lib.unopened.push(u);
+                continue;
+            }
             let found = if root.console.is_cartridge() {
                 let mut files = Vec::new();
                 walk(dir, &mut files, 0);
@@ -396,10 +432,6 @@ pub fn scan(roots: &[Root], index_dir: &Path, dats: &crate::dat::AllDats, seen: 
 
 /// The BIOSes in `dir`, and (PS2) the other firmware there.
 fn scan_bios(console: Platform, dir: &Path, seen: &Seen) -> (Vec<Bios>, Vec<Firmware>) {
-    if !dir.is_dir() {
-        tracing::warn!(console = console.name(), dir = %dir.display(), "no BIOS directory");
-        return (Vec::new(), Vec::new());
-    }
     // Any layout of subdirectories (original/, psxonpsp/, openbios/...):
     // BIOSes are identified by their content.
     let mut files = Vec::new();
@@ -780,10 +812,6 @@ fn resolve(dir: &Path, name: &str) -> Option<PathBuf> {
 }
 
 fn scan_games(console: Platform, dir: &Path, index_dir: &Path, dats: &crate::dat::Dats, seen: &Seen) -> Vec<Game> {
-    if !dir.is_dir() {
-        tracing::warn!(console = console.name(), dir = %dir.display(), "no game directory");
-        return Vec::new();
-    }
     let mut files = Vec::new();
     walk(dir, &mut files, 0);
     games_among(console, dir, &files, index_dir, dats, seen)
@@ -1428,6 +1456,45 @@ mod tests {
             lib.games.iter().find(|g| g.rel == "games/other.iso").unwrap().id,
             short_id("games/other.iso")
         );
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn directories_that_cannot_be_opened_are_told() {
+        let base = std::env::temp_dir().join(format!("texel-unopened-{}", std::process::id()));
+        let here = base.join("here");
+        std::fs::create_dir_all(&here).unwrap();
+        std::fs::write(here.join("game.iso"), vec![0u8; 2048 * 16]).unwrap();
+        std::fs::write(base.join("file"), b"").unwrap();
+        let roots = [
+            Root {
+                console: Platform::Ps1,
+                bios: vec![base.join("bios"), here.clone()],
+                games: vec![base.join("moved"), here],
+            },
+            Root {
+                console: Platform::Gba,
+                bios: Vec::new(),
+                games: vec![base.join("file")],
+            },
+        ];
+        let lib = scan(&roots, &base.join("index"), &Default::default(), &Seen::default());
+        let of = |console, games, dir: &str| Unopened {
+            console,
+            games,
+            dir: base.join(dir),
+            missing: true,
+        };
+        assert_eq!(
+            lib.unopened,
+            [
+                of(Platform::Ps1, false, "bios"),
+                of(Platform::Ps1, true, "moved"),
+                of(Platform::Gba, true, "file"),
+            ]
+        );
+        // The others are read all the same.
+        assert_eq!(lib.games.len(), 1);
         std::fs::remove_dir_all(&base).unwrap();
     }
 

@@ -5,11 +5,12 @@
 // rooms ran, see admin-diagnostics.ts).
 
 import { avatar } from "./account-menu";
-import { ApiError, api, type ActivityEntry, type InviteRow, type PlayedGame, type Settings, type UserRow } from "./api";
+import { ApiError, api, type ActivityEntry, type InviteRow, type PlayedGame, type Settings, type UnopenedFolder, type UserRow } from "./api";
 import { diagnosticsSection } from "./admin-diagnostics";
 import { h } from "./dom";
 import { shownTitle } from "./meta";
 import type { Shell } from "./main";
+import { platformName } from "./platforms";
 
 const when = (secs: number | null) => (secs ? new Date(secs * 1000).toLocaleString() : "—");
 
@@ -174,6 +175,40 @@ export async function renderAdmin(shell: Shell, tab: AdminTab) {
     );
   };
 
+  const folders = h("div");
+  /** The library's folders that could not be opened: their games are missing
+   * from the lists, without a word there. */
+  const renderFolders = (list: UnopenedFolder[]) => {
+    if (!list.length) return folders.replaceChildren();
+    const again = h("button.ghost.small-button", {}, "Look again") as HTMLButtonElement;
+    again.onclick = () => {
+      again.disabled = true;
+      again.textContent = "Looking…";
+      void api
+        .rescan()
+        .then(() => api.unopenedFolders())
+        .then(renderFolders)
+        .catch((e: unknown) => {
+          fail(e);
+          renderFolders(list);
+        });
+    };
+    folders.replaceChildren(
+      h(
+        "section.admin-folders",
+        { "aria-label": "Folders that could not be opened" },
+        h("strong", {}, list.length === 1 ? "A folder of the library could not be opened" : `${list.length} folders of the library could not be opened`),
+        h("p.muted.small", {}, "What they hold is missing from the lists. Check the paths in the server's configuration, and that the storage is mounted."),
+        h(
+          "ul",
+          {},
+          ...list.map((f) => h("li", {}, `${platformName(f.console)} ${f.games ? "games" : "BIOSes"}: `, h("code", {}, f.dir), f.missing ? " (not found)" : " (not readable)")),
+        ),
+        again,
+      ),
+    );
+  };
+
   const confirmButton = (label: string, run: () => void) => {
     const b = h(
       "button.ghost.small-button.danger",
@@ -254,7 +289,11 @@ export async function renderAdmin(shell: Shell, tab: AdminTab) {
         const [invites, users] = await Promise.all([api.invites(), api.users()]);
         invitesBody.replaceChildren(...invites.map(inviteRow));
         usersBody.replaceChildren(...users.map(userRow));
-      } else if (tab === "settings") renderFeatures(await api.settings());
+      } else if (tab === "settings") {
+        const [settings, unopened] = await Promise.all([api.settings(), api.unopenedFolders()]);
+        renderFeatures(settings);
+        renderFolders(unopened);
+      }
       else if (tab === "activity") activity.users(await api.users());
       else diagnostics.recording((await api.settings()).diagnostics);
     } catch (e) {
@@ -304,6 +343,7 @@ export async function renderAdmin(shell: Shell, tab: AdminTab) {
       table(["Name", "Signs in with", "Since", "Last seen", "Saves", ""], usersBody),
     ],
     settings: [
+      folders,
       h(
         "p.muted",
         {},

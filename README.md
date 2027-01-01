@@ -202,6 +202,8 @@ Everyone signs in; each user has their own memory cards, cartridge saves and sav
 - **OpenID Connect** (single sign-on): set `TEXEL_OIDC_ISSUER`, `TEXEL_OIDC_CLIENT_ID` (and `TEXEL_OIDC_CLIENT_SECRET` for a confidential client) and `TEXEL_PUBLIC_URL`, and register `<TEXEL_PUBLIC_URL>/auth/oidc/callback` as the client's redirect URI (and `<TEXEL_PUBLIC_URL>/` to come back after signing out). Administrators are the users of `TEXEL_OIDC_ADMIN_GROUPS` or `TEXEL_OIDC_ADMIN_USERS`; `TEXEL_OIDC_USER_GROUPS` restricts who may sign in at all.
 - **Invitations**, for people without an account at the provider: an administrator creates one (Admin, in the account menu) and hands over its token or its link. They register with it, choosing an e-mail address, a name and a password. Tokens are used once and expire after `TEXEL_INVITE_DAYS`. A forgotten password gets a reset token from the Admin page (its Users tab). Without OpenID Connect (so without administrators), `texel --create-invite "note"` prints an invitation.
 
+A folder of BIOSes or games that the configuration names and the server cannot open is told to administrators in the Settings tab of the administration page, and in the log.
+
 Users who are not administrators are guests: they play, keep saves, open and join rooms; administrators also invite people, manage users and rescan the library.
 
 ## Playing

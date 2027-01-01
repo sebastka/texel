@@ -307,6 +307,16 @@ export interface Settings {
   diagnostics: boolean;
 }
 
+/** A directory of the library the server's last scan could not open. */
+export interface UnopenedFolder {
+  console: Platform;
+  /** Of games, not of BIOSes. */
+  games: boolean;
+  dir: string;
+  /** Not there; else there, and not readable. */
+  missing: boolean;
+}
+
 /** A recorded room, game or connection test, for administrators. */
 export interface DiagSession {
   id: string;
@@ -483,6 +493,8 @@ export const api = {
   resetUser: (id: number) => send<{ id: number; token: string }>("POST", `/api/admin/users/${id}/reset`),
   invites: () => json<InviteRow[]>("/api/admin/invites"),
   settings: () => json<Settings>("/api/admin/settings"),
+  /** For administrators. */
+  unopenedFolders: () => json<UnopenedFolder[]>("/api/admin/folders"),
   saveSettings: (settings: Settings) => send<Settings>("PUT", "/api/admin/settings", settings),
   createInvite: (note: string) => send<{ id: number; token: string }>("POST", "/api/admin/invites", { note }),
   deleteInvite: (id: number) => send("DELETE", `/api/admin/invites/${id}`),

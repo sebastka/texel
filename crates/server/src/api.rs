@@ -73,6 +73,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/admin/invites", get(auth::list_invites).post(auth::create_invite))
         .route("/admin/invites/{id}", axum::routing::delete(auth::delete_invite))
         .route("/admin/settings", get(crate::settings::get).put(crate::settings::put))
+        .route("/admin/folders", get(unopened_folders))
         .route("/admin/activity", get(crate::activity::list))
         .route("/admin/played", get(crate::activity::played))
         .route("/admin/diagnostics", get(crate::diagnostics::list))
@@ -1780,6 +1781,14 @@ async fn last_used(State(state): AppStateRef, CurrentUser(user, _): CurrentUser,
         saved_at,
     })
     .into_response()
+}
+
+/// The library's directories the last scan could not open, among those the
+/// configuration names: not every library has the default ones.
+async fn unopened_folders(State(state): AppStateRef, _: Admin) -> Response {
+    let lib = state.library.read().await.clone();
+    let named: Vec<_> = lib.unopened.iter().filter(|u| !crate::is_default_dir(&u.dir)).collect();
+    Json(named).into_response()
 }
 
 /// Rescans the library and answers once it is done (on network storage, a
