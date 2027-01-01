@@ -4,6 +4,7 @@
 !.github
 !.dockerignore
 !.envrc
+!.mcp.json
 !.gitignore
 !.yamllint.yaml
 
