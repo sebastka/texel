@@ -936,6 +936,12 @@ pub struct Vu {
     pub exact_divider: bool,
     #[serde(skip)]
     pub t_stopped: bool,
+    /// VU1 stopped by a T bit, until the EE starts it again (CMSAR1) or
+    /// resets it: what VIF1 gave it since (`vif::Late`). To VIF1 a stopped
+    /// VU is a running one (VU User's Manual, 1.3.3): it waits. Saved apart
+    /// (`Ps2::save_core`).
+    #[serde(skip)]
+    pub after_t: Option<Vec<crate::vif::Late>>,
     /// Where the running program started, and its XGKICKs when set
     /// (diagnostics).
     #[serde(skip)]
@@ -1066,6 +1072,7 @@ impl Vu {
             exact_adds: false,
             exact_divider: false,
             t_stopped: false,
+            after_t: None,
             start: 0,
             kicks: None,
             trace_from: None,

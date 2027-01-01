@@ -427,6 +427,8 @@ impl Texture {
         let [min, max] = self.regions[axis];
         let size = self.size[axis];
         match self.modes[axis] {
+            // (Halved with each level.)
+            3 if self.levels => return 3,
             // REGION_REPEAT: (v & MIN) | MAX.
             3 if max >> bit & 1 != 0 => return 2,
             3 if min >> bit & 1 == 0 => return 1,

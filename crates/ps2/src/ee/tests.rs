@@ -331,6 +331,33 @@ fn waits_for_the_rest_of_a_vu0_program() {
     }
 }
 
+/// A VU0 program waiting for a VI register goes on as the EE writes it,
+/// with the data of then: the EE loads the next without waiting (Rayman M's
+/// skinning).
+#[test]
+fn a_woken_vu0_program_takes_the_data_it_was_woken_for() {
+    // VCALLMS 0; CTC2 r8, vi6; LQC2 vf2, 0x20(r0)
+    let program = [0x4A00_0038, 0x48C8_3000, 0xD802_0020];
+    let (_, bus) = run(&program, program.len(), |ee, bus| {
+        ee.gpr[8] = 1;
+        bus.vu0.vf[2] = [1, 2, 3, 4].map(|x| f32::to_bits(x as f32));
+        // IBEQ vi6, vi0, itself; NOP; ADDx vf1, vf2, vf0x; NOP[E]; NOP
+        let micro: [(u32, u32); 5] = [
+            (0x0000_02FF, 0x5006_07FF),
+            (0x2FF, 0x8000_033C),
+            (0x01E0_1040, 0x8000_033C),
+            (0x4000_02FF, 0x8000_033C),
+            (0x2FF, 0x8000_033C),
+        ];
+        for (k, (upper, lower)) in micro.into_iter().enumerate() {
+            bus.vu0.micro[8 * k..8 * k + 4].copy_from_slice(&lower.to_le_bytes());
+            bus.vu0.micro[8 * k + 4..8 * k + 8].copy_from_slice(&upper.to_le_bytes());
+        }
+    });
+    assert_eq!(bus.vu0.vf[1], [1, 2, 3, 4].map(|x| f32::to_bits(x as f32)));
+    assert_eq!(bus.vu0.vf[2], [0; 4]);
+}
+
 /// The loads `ipu_load` does give what the bus reads, and change nothing
 /// else; it leaves the others.
 #[test]

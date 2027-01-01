@@ -481,11 +481,16 @@ impl Gs {
         // steps per pixel and per row, from the barycentric weights'.
         let inv = 1.0 / (area * sign) as f64;
         let attr = |f: &dyn Fn(&Vertex) -> f64| -> (f64, f64, f64) {
-            let a = [f(&v[0]), f(&v[1]), f(&v[2])];
-            // Weight k is w_k / area, for the vertex opposite edge k.
-            let at = |w: [f64; 3]| a[0] * w[0] + a[1] * w[1] + a[2] * w[2];
+            let a = f(&v[0]);
+            // Weight k is w_k / area, for the vertex opposite edge k. From
+            // the first vertex's value: what the three share stays exactly
+            // that (an alpha of 0x80 summed from its thirds came out 0x7F
+            // in places, failing an EQUAL test: holes in Tekken 4's
+            // fighters).
+            let [b, c] = [f(&v[1]) - a, f(&v[2]) - a];
+            let at = |w: [f64; 3]| b * w[1] + c * w[2];
             (
-                at(w_row.map(|w| w as f64 * inv)),
+                a + at(w_row.map(|w| w as f64 * inv)),
                 at(step_x.map(|w| w as f64 * inv)),
                 at(step_y.map(|w| w as f64 * inv)),
             )
@@ -639,16 +644,19 @@ impl Gs {
         } else {
             let (tbp, tbw) = tex.mips[level as usize - 1];
             let n = level as i32;
-            let clamped = |c: i32, wm: u32| if wm == 2 { c >> n } else { c };
+            // A region's bounds are level 0's texels: halved each level, for
+            // a clamp as the manual says, for a repeat's mask and offset too
+            // (TOCA Race Driver 2's billboards, each a strip of a texture
+            // with its mipmaps).
             (
                 tbp,
                 tbw,
                 (tex.w >> n).max(1),
                 (tex.h >> n).max(1),
-                clamped(tex.minu, tex.wms),
-                clamped(tex.maxu, tex.wms),
-                clamped(tex.minv, tex.wmt),
-                clamped(tex.maxv, tex.wmt),
+                tex.minu >> n,
+                tex.maxu >> n,
+                tex.minv >> n,
+                tex.maxv >> n,
             )
         };
         let u = Self::wrap(tex.wms, u, w, minu, maxu);

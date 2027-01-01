@@ -3011,6 +3011,19 @@ Finding out what goes wrong on a server meant reading its log, which starts agai
 - **Which build runs** is told too: the container image sets `TEXEL_COMMIT`.
 - **Checked** against a server of its own, with both versions of the protocol and Claude Code's client: refused when off, without a token, with a wrong, expired or revoked one, and from another site; the token refused by the rest of the API.
 
+## D327: PlayStation 2 games seen in play: TOCA Race Driver 2 and 3, Rayman M, Tekken 4, The Sims (2027-01-01)
+
+The 27 games whose saved scenes only showed menus were played and their pictures looked at.
+
+- **Values from the first vertex.** The software GS summed a triangle's values from three weighted vertices: a constant alpha of 0x80 came out 0x7F in places and failed an EQUAL test (holes in Tekken 4's fighters). They now start from the first vertex's value.
+- **REGION_REPEAT in mipmaps.** Its mask and offset are halved at each level, as REGION_CLAMP's bounds are in the GS manual (3.4.5), in both renderers. The manual does not say so for REPEAT; TOCA Race Driver 2's billboards do, their offset lying outside the smaller levels.
+- **Path 3 and masked lists.** A path 3 transfer under way when a VIF1 list ends with path 3 masked waits for the next list (EE manual 7.1.4). A chain's empty end tag waits for none. TOCA Race Driver 2's and 3's cars.
+- **VU0 woken by CTC2.** A VU0 program waiting on a register the EE writes goes on at once, before the EE loads its next data. Rayman M skins its characters so, without waiting.
+- **VU1 stopped by a T bit.** To VIF1 it is still running (VU manual, 1.3.3): what the list sends it waits (`Vu::after_t`) until the EE writes CMSAR1 or resets VU1, alike wherever VU1 runs. Its interrupt comes 8 slices (14 µs) after the program starts, not at once: a value found by trying (0 and 2 stop the game, 8 and 64 do not). The Sims needs both: it stopped before its first house.
+- **States.** Format 17 adds what waits for a stopped VU1. Older states load without it.
+- **Checks.** Each rule has a test. Of 296 saved scenes drawn in software, 95 are the same; the 32 largest differences were looked at, better or equal; the other 169 were not (at most 0.009% of their pixels differ by more than 8 levels). Speed in Chromium is within 2% in five games; software drawing natively is 0–3% slower in most, 5% in THPS4, 9% in TOCA Race Driver 2.
+- **Left.** The Sims stops about 25 seconds into its first house, and can lose its menu text; Final Fantasy X-2's films sit too high (DEFERRED).
+
 ## D328: covers are asked for when scrolling slows down (2027-01-01)
 
 Scrolling quickly through a long list asked for every cover on the way, hundreds within seconds. Behind a proxy that limits requests (300 a minute, say), the rest was refused, and then the whole site for that address, which looked like a crash.

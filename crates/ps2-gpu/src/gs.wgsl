@@ -341,7 +341,7 @@ fn expand16_texa(p: u32, raw: u32) -> u32 {
 }
 
 // A level's texel (draw.rs's texel): levels above 0 halve the size and
-// the region clamp's bounds each.
+// the region's bounds each.
 fn texel(p: u32, level: u32, uu: i32, vv: i32) -> vec4<u32> {
     let t0 = rw(p, REG_TEX0);
     let t1 = rw(p, REG_TEX0_HI);
@@ -364,8 +364,10 @@ fn texel(p: u32, level: u32, uu: i32, vv: i32) -> vec4<u32> {
         tbw = field(m, 14u, 6u);
         w = max(w >> level, 1);
         h = max(h >> level, 1);
-        if (wms == 2u) { minu = minu >> level; maxu = maxu >> level; }
-        if (wmt == 2u) { minv = minv >> level; maxv = maxv >> level; }
+        minu = minu >> level;
+        maxu = maxu >> level;
+        minv = minv >> level;
+        maxv = maxv >> level;
     }
     let u = wrap(wms, uu, i32(w), minu, maxu);
     let v = wrap(wmt, vv, i32(h), minv, maxv);

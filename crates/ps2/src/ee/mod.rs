@@ -1238,7 +1238,19 @@ impl Ee {
                         bus.cmsar1 = v & 0xFFFF;
                         bus.vu1q.feed(&mut bus.vu1).start_at(v & 0xFFFF);
                     }
-                    _ => bus.vu0.set_control(rd, v),
+                    _ => {
+                        let waited = bus.vu0.busy() && !bus.vu0.running();
+                        bus.vu0.set_control(rd, v);
+                        // What a program waited for: it goes on at once, as
+                        // one started does, before the EE loads VU0's next
+                        // data. An EE that knows how long it takes may not
+                        // wait (Rayman M's skinning: a slice ending at the
+                        // wrong time mixed two vertices).
+                        if waited && bus.vu0.running() {
+                            self.beside_vu0(bus);
+                            bus.vu0.resume(VU0_SLICE, &mut bus.gif, &mut bus.gs);
+                        }
+                    }
                 }
             }
             // BC2F, BC2T...: on VU0 running (a program paused; most run

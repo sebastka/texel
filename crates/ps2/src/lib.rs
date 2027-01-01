@@ -124,8 +124,9 @@ const STATE_MAGIC: &[u8; 8] = b"TEXELPS2";
 /// ahead of the EE, which waits for it, was lost with a state. Format 16:
 /// what VU1's work, done for the save, has the EE still to see
 /// (`vu1q::Told`), and what may be under way between two frames
-/// (`bus::Carried`: sound DMA above all).
-const STATE_VERSION: u32 = 16;
+/// (`bus::Carried`: sound DMA above all). Format 17: VU1 stopped by a T
+/// bit, and what waits for it (`Vu::after_t`).
+const STATE_VERSION: u32 = 17;
 
 #[derive(serde::Serialize)]
 struct StateRef<'a> {
@@ -235,6 +236,7 @@ impl Ps2 {
         core = postcard::to_extend(&self.bus.vu0.pace(), core).expect("serialising to memory cannot fail");
         core = postcard::to_extend(&(self.bus.vu1q.told(), self.bus.carried()), core)
             .expect("serialising to memory cannot fail");
+        core = postcard::to_extend(&self.bus.vu1.after_t, core).expect("serialising to memory cannot fail");
         core.extend_from_slice(&fnv1a(&self.bus.bios).to_le_bytes());
         core
     }
@@ -389,10 +391,15 @@ impl Ps2 {
                                                         // EE still to see, and what is under
                                                         // way.
                                                         if version >= 16 {
-                                                            let carried;
-                                                            (told, carried) = postcard::from_bytes(more)
+                                                            let (carried, after);
+                                                            ((told, carried), after) = postcard::take_from_bytes(more)
                                                                 .map_err(|e| e.to_string())?;
                                                             new.bus.set_carried(carried);
+                                                            // Format 17: what waits for VU1.
+                                                            if version >= 17 {
+                                                                new.bus.vu1.after_t = postcard::from_bytes(after)
+                                                                    .map_err(|e| e.to_string())?;
+                                                            }
                                                         }
                                                     }
                                                 }
@@ -1434,7 +1441,7 @@ mod tests {
     fn core_before_format_16(ps2: &Ps2) -> Vec<u8> {
         let mut core = ps2.save_core();
         let told = (ps2.bus.vu1q.told(), ps2.bus.carried());
-        let n = postcard::to_stdvec(&told).unwrap().len();
+        let n = postcard::to_stdvec(&told).unwrap().len() + postcard::to_stdvec(&ps2.bus.vu1.after_t).unwrap().len();
         core.drain(core.len() - 8 - n..core.len() - 8);
         core
     }
@@ -1616,6 +1623,31 @@ mod tests {
         v9[8..12].copy_from_slice(&9u32.to_le_bytes());
         other.load_state(&v9).unwrap();
         assert_eq!(other.ee.debt, 0);
+    }
+
+    /// VU1 stopped by a T bit, and what waits for it, come back with the
+    /// state (format 17); a state of format 16 loads with it not stopped.
+    #[test]
+    fn states_keep_what_waits_for_vu1() {
+        let mut ps2 = Ps2::new(&counting_bios());
+        let late = Some(vec![
+            vif::Late::Start(Some(8), 1, None),
+            vif::Late::Direct(vec![1, 2, 3, 4]),
+        ]);
+        ps2.bus.vu1.after_t = late.clone();
+        let mut other = Ps2::new(&counting_bios());
+        let state = ps2.save_state();
+        other.load_state(&state).unwrap();
+        assert_eq!(other.bus.vu1.after_t, late);
+        assert!(other.save_state() == state);
+
+        let mut core = ps2.save_core();
+        let n = postcard::to_stdvec(&late).unwrap().len();
+        core.drain(core.len() - 8 - n..core.len() - 8);
+        let mut v16 = Ps2::pack_state(&core, &ps2.bus.gs.mem.words, ps2.bus.gs.clut());
+        v16[8..12].copy_from_slice(&16u32.to_le_bytes());
+        other.load_state(&v16).unwrap();
+        assert_eq!(other.bus.vu1.after_t, None);
     }
 
     /// FBRST's TE bits come back with the state (format 11); a state of

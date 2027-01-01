@@ -47,6 +47,12 @@ const LINE_CYCLES: u64 = FRAME_CYCLES / 262;
 /// Downhill Jam's work between two (D287).
 const SIGNAL_LATE: u32 = 256;
 
+/// The same for VU1's programs with their T bits interrupting: 4096 EE
+/// cycles, 14 µs, no more than a console takes to move a short list and run
+/// its program. With the interrupt there at once, The Sims stopped: it came
+/// before the thread that had started the list was done noting it.
+const T_LATE: u32 = 8;
+
 /// The vertical blank starts with line 240.
 const VBLANK_START: u64 = LINE_CYCLES * 240;
 /// PAL: 50 fields a second, of 312.5 lines (15,625 a second); the
@@ -248,7 +254,7 @@ pub struct Bus {
     /// save states but by `carried`.
     #[serde(skip)]
     path3_seen: bool,
-    /// Slices VU1's work writing SIGNAL has waited (`advance`). In save
+    /// Slices VU1's work that interrupts has waited (`advance`). In save
     /// states since format 16 (see `Ps2::save_core`).
     #[serde(skip)]
     pub(crate) signal_late: u32,
@@ -459,10 +465,18 @@ impl Bus {
         // The same number too where the signal is known without waiting
         // (`Vu1Queue::signal`, drawing on the GPU): a room's members, or a
         // game that changes renderer, see it at the same time.
-        if self.signal_due() {
-            if self.signal_late >= SIGNAL_LATE {
+        // VU1's T bits interrupting: its work is waited for likewise, sooner,
+        // so that a program the EE waits on ends. Its interrupt comes then,
+        // not with a sync for something else before.
+        if let Some(late) = self.late() {
+            if self.signal_late >= late {
                 self.signal_late = 0;
-                if !self.vu1q.signal(&mut self.gs) {
+                if self.t_due() {
+                    self.sync_vu1(Why::TBit);
+                    if std::mem::take(&mut self.vu1q.t_stopped) {
+                        self.intc.raise(Interrupt::Vu1);
+                    }
+                } else if !self.vu1q.signal(&mut self.gs) {
                     self.sync_vu1(Why::Signal);
                 }
             } else {
@@ -530,19 +544,16 @@ impl Bus {
             || self.vu0.running()
             || self.path3_paced && self.reg(GIF_BASE) & CHCR_STR != 0 && !self.path3_masked()
             || self.sif_moves()
-            || self.vu1.t_enabled && self.vu1q.pending()
         {
             return 1;
         }
         let (frame, line, blank) = self.timing();
         let next = if self.frame_pos < blank { blank } else { frame };
         let blank = next.saturating_sub(self.frame_pos).div_ceil(crate::SLICE);
-        // (Until a SIGNAL is waited for.)
-        let signal = if self.signal_due() {
-            u64::from(SIGNAL_LATE.saturating_sub(self.signal_late)) + 1
-        } else {
-            u64::MAX
-        };
+        // (Until VU1's work is waited for.)
+        let signal = self
+            .late()
+            .map_or(u64::MAX, |late| u64::from(late.saturating_sub(self.signal_late)) + 1);
         let max = u64::from(max).min(blank).min(signal).max(1);
         self.timers
             .quiet(crate::SLICE, self.bus_remainder, self.line_pos, line, max) as u32
@@ -553,10 +564,25 @@ impl Bus {
         self.gs.privileged.imr & 1 << 8 == 0 && self.vu1q.signal_queued()
     }
 
-    /// VU1's worker starts on work that writes a SIGNAL (`advance`), at a
+    /// Whether VU1 has work whose T bits may interrupt, or one did since.
+    fn t_due(&self) -> bool {
+        self.vu1.t_enabled && self.vu1q.unseen() || self.vu1q.t_stopped
+    }
+
+    /// The slices VU1's work queued may run beside the EE before it is
+    /// waited for (`advance`); `None` when it raises no interrupt.
+    fn late(&self) -> Option<u32> {
+        if self.t_due() {
+            Some(T_LATE)
+        } else {
+            self.signal_due().then_some(SIGNAL_LATE)
+        }
+    }
+
+    /// VU1's worker starts on work that interrupts (`advance`), at a
     /// stretch's start already, not to be waited for longer.
     pub(crate) fn signal_soon(&mut self) {
-        if self.signal_due() {
+        if self.late().is_some() {
             self.vu1q.start();
         }
     }
@@ -580,7 +606,7 @@ impl Bus {
             return;
         }
         let cycles = u64::from(slices) * crate::SLICE;
-        if self.signal_due() {
+        if self.late().is_some() {
             self.signal_late += slices;
         } else {
             self.signal_late = 0;
@@ -1654,8 +1680,11 @@ impl Bus {
     /// console the list would still be running, the transfer going before
     /// it reaches the mask (games end a list masking path 3, start an
     /// upload, and wait for it before the next list, which unmasks it).
-    /// From the next vertical blank it holds (see `advance`). One the EE
-    /// writes to VIF1's FIFO holds, as on the console.
+    /// From the next vertical blank it holds (see `advance`), and at once
+    /// a transfer started before the list's end, which waits for the next
+    /// list (TOCA Race Driver 3's textures for a damaged car: let go early,
+    /// its shadow was drawn over them). One the EE writes to VIF1's FIFO
+    /// holds, as on the console.
     fn path3_masked(&self) -> bool {
         self.reg(GIF_MODE) & 1 != 0 || (self.vif1.mask_path3 && !self.path3_mask_by_dma)
     }
@@ -1708,6 +1737,11 @@ impl Bus {
         let sqwc = self.reg(D_SQWC);
         let (skip, run) = (sqwc & 0xFF, (sqwc >> 16) & 0xFF);
         let mut in_run = 0;
+        // A paced path 3 stops at the end of its packet group, when more
+        // data follows: the chain's tags go on to it, or to its end (TOCA
+        // Race Driver 3 ends a frame's textures with an empty tag, and lets
+        // none go for it).
+        let mut held = false;
         for _ in 0..0x40_0000 {
             // A VIF stalled by a code's IRQ bit takes no more: the channel
             // fills its FIFO (`Vif::held`), then waits until STC (see
@@ -1767,6 +1801,9 @@ impl Bus {
                 }
                 continue;
             }
+            if held {
+                return;
+            }
             // VIF1's quadwords in one go (not with a diagnostic watching
             // each one's address).
             if ch == 1 && self.vif1_takes_runs() {
@@ -1790,9 +1827,7 @@ impl Bus {
             if ch == 2 && self.mfifo_drain().is_none() {
                 let madr = self.reg(base + MADR);
                 if madr & 0x8000_0000 == 0 && Self::dma_address(madr) as usize + 16 * qwc as usize <= RAM_SIZE {
-                    if self.gif_run(base, madr, qwc, chain) {
-                        return;
-                    }
+                    held = self.gif_run(base, madr, qwc);
                     continue;
                 }
             }
@@ -1835,15 +1870,7 @@ impl Bus {
                 }
                 let words: [u32; 4] = std::array::from_fn(|k| (q >> (32 * k)) as u32);
                 self.dma_sink(ch, &words, q);
-                // A paced path 3 stops at the end of its packet group, when
-                // more follows.
-                if ch == 2
-                    && self.path3_paced
-                    && self.gif.at_eop(2)
-                    && (self.qwc(base) != 0 || (chain && !self.chain_end[2]))
-                {
-                    return;
-                }
+                held = ch == 2 && self.path3_paced && self.gif.at_eop(2);
             }
         }
         if ch == 2 {
@@ -1851,9 +1878,10 @@ impl Bus {
         }
         self.dma_complete(ch);
         // VIF1's data may have lifted path 3's mask; one it left on is a
-        // list's (see `path3_masked`).
+        // list's (see `path3_masked`), but holds a transfer under way
+        // already: what is left of it is for the next list to let go.
         if ch == 1 {
-            self.path3_mask_by_dma = self.vif1.mask_path3;
+            self.path3_mask_by_dma = self.vif1.mask_path3 && self.reg(GIF_BASE) & CHCR_STR == 0;
             self.resume_path3();
         }
         // The memory FIFO filled: its drain goes on.
@@ -1935,7 +1963,7 @@ impl Bus {
     /// takes them one at a time (megabytes a second in Kya), without its
     /// checks for each: whether a paced path 3 stopped at the end of its
     /// packet group.
-    fn gif_run(&mut self, base: u32, madr: u32, qwc: u32, chain: bool) -> bool {
+    fn gif_run(&mut self, base: u32, madr: u32, qwc: u32) -> bool {
         let start = Self::dma_address(madr) as usize;
         let mut k = 0;
         while k < qwc {
@@ -1959,7 +1987,7 @@ impl Bus {
             let left = qwc - k;
             self.regs.insert(base + MADR, madr.wrapping_add(16 * k));
             self.regs.insert(base + QWC, left);
-            if self.path3_paced && self.gif.at_eop(2) && (left != 0 || (chain && !self.chain_end[2])) {
+            if self.path3_paced && self.gif.at_eop(2) {
                 return true;
             }
         }
@@ -2334,9 +2362,6 @@ impl Bus {
         if !foreseen && !csr & self.gs.privileged.csr & 1 != 0 {
             self.vu1q.vu_signals = true;
         }
-        if why != Why::Save && std::mem::take(&mut self.vu1q.t_stopped) {
-            self.intc.raise(Interrupt::Vu1);
-        }
     }
 
     /// Interrupts from the GS and the VIFs, to the INTC.
@@ -2352,11 +2377,6 @@ impl Bus {
         }
         if std::mem::take(&mut self.vu0.t_stopped) {
             self.intc.raise(Interrupt::Vu0);
-        }
-        // VU1's T bits interrupting: its work runs each slice, so that a
-        // program the EE waits on ends (its interrupt raised by the sync).
-        if self.vu1.t_enabled && self.vu1q.pending() {
-            self.sync_vu1(Why::TBit);
         }
     }
 }
@@ -2884,6 +2904,61 @@ mod tests {
         bus.advance(1);
         assert_eq!(bus.read32(GIF_BASE + MADR), 0x1030);
         assert_eq!(bus.read32(GIF_BASE) & CHCR_STR, 0);
+    }
+
+    /// What a VIF1 list masking path 3 at its end left of a transfer waits
+    /// for the next list, which lets the next packet go; the chain's empty
+    /// end tag waits for none (TOCA Race Driver 3).
+    #[test]
+    fn path3_keeps_to_the_lists_that_let_it_go() {
+        let mut bus = Bus::new(&[]);
+        bus.write128(0x1000_5000, 0x0600_8000);
+        // Two tags (CNT) of one quadword, an empty GIF tag (EOP), then END.
+        for k in 0..2 {
+            bus.write128(0x1000 + 32 * k, 1 << 28 | 1);
+            bus.write128(0x1010 + 32 * k, 1 << 15);
+        }
+        bus.write128(0x1040, 7 << 28);
+        bus.write32(GIF_BASE + QWC, 0);
+        bus.write32(GIF_BASE + TADR, 0x1000);
+        bus.write32(GIF_BASE, CHCR_STR | 1 << 2);
+        // A list: path 3 let go, then masked.
+        bus.write128(0x2000, 0x0600_8000 << 32 | 0x0600_0000);
+        let list = |bus: &mut Bus| {
+            bus.write32(0x1000_9000 + MADR, 0x2000);
+            bus.write32(0x1000_9000 + QWC, 1);
+            bus.write32(0x1000_9000, CHCR_STR | 1);
+        };
+        list(&mut bus);
+        bus.advance(1);
+        bus.advance(1);
+        assert_eq!(bus.read32(GIF_BASE + MADR), 0x1030, "the second packet next");
+        assert_ne!(bus.read32(GIF_BASE) & CHCR_STR, 0);
+        list(&mut bus);
+        assert_eq!(bus.read32(GIF_BASE) & CHCR_STR, 0);
+    }
+
+    /// VU1's interrupt for a T bit comes `T_LATE` slices after VIF1 started
+    /// the program, not before when something else waits for VU1 meanwhile;
+    /// a quiet stretch ends there (The Sims).
+    #[test]
+    fn a_t_bit_interrupts_a_little_later() {
+        for synced in [false, true] {
+            let mut bus = Bus::new(&[]);
+            bus.vu1q.feed(&mut bus.vu1).t_enable(true);
+            // MPG: a T bit on NOPs; MSCAL 0.
+            bus.vif1(&[0x4A01_0000, 0x8000_033C, 0x2FF | 1 << 27, 0x1400_0000]);
+            for k in 0..T_LATE {
+                assert_eq!(bus.quiet(100), T_LATE - k + 1, "synced {synced}");
+                bus.advance(512);
+                if synced {
+                    bus.sync_vu1(Why::VuMemory);
+                }
+                assert_eq!(bus.intc.stat & 1 << 7, 0, "synced {synced}, slice {k}");
+            }
+            bus.advance(512);
+            assert_ne!(bus.intc.stat & 1 << 7, 0, "synced {synced}");
+        }
     }
 
     /// Path 3's DMA moves at once, but GIF_STAT shows it under way (OPH,

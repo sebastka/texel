@@ -1263,6 +1263,75 @@ mod tests {
         }
     }
 
+    /// A region's repeat on level 1 is half level 0's: of a 4×8 texture,
+    /// VMSK 1 and VFIX 4 take level 0's rows 4 and 5, so level 1's row 2
+    /// (TOCA Race Driver 2's billboards, each a strip of a texture).
+    #[test]
+    fn a_region_repeats_in_mipmaps_too() {
+        let mut gs = Gs::default();
+        gs.write_reg(reg::FRAME_1, 1 << 16);
+        gs.write_reg(reg::SCISSOR_1, (63 << 16) | (63 << 48));
+        gs.write_reg(reg::PRMODECONT, 1);
+        // Level 1, at block 96: 2×4 CT32, each row its number.
+        gs.write_reg(reg::BITBLTBUF, (96 << 32) | (1 << 48) | (u64::from(psm::CT32) << 56));
+        gs.write_reg(reg::TRXPOS, 0);
+        gs.write_reg(reg::TRXREG, 2 | (4 << 32));
+        gs.write_reg(reg::TRXDIR, 0);
+        for row in 0..4 {
+            gs.write_reg(reg::HWREG, 0x8000_0000_8000_0000 | row << 32 | row);
+        }
+        gs.write_reg(reg::MIPTBP1_1, 96 | (1 << 14));
+        // As below: level 1, point sampled.
+        gs.write_reg(reg::TEX1_1, 1 | (1 << 2) | (2 << 6) | (16 << 32));
+        gs.write_reg(reg::CLAMP_1, 3 | 3 << 2 | 3 << 4 | 1 << 24 | 4 << 34);
+        gs.write_reg(
+            reg::TEX0_1,
+            64 | (1 << 14) | (2 << 26) | (3 << 30) | (1 << 34) | (1 << 35),
+        );
+        gs.write_reg(reg::PRIM, 6 | (1 << 4) | (1 << 8));
+        gs.write_reg(reg::UV, 0);
+        gs.write_reg(reg::XYZ2, 0);
+        gs.write_reg(reg::UV, (4 * 16) | ((8 * 16) << 16));
+        gs.write_reg(reg::XYZ2, (8 * 16) | ((16 * 16) << 16));
+        for y in 0..16 {
+            assert_eq!(gs.mem.read(psm::CT32, 0, 1, 3, y) & 0xFF_FFFF, 2, "row {y}");
+        }
+    }
+
+    /// An alpha the three vertices share stays exactly that over the
+    /// triangle: with an alpha test EQUAL to it, every pixel writes its
+    /// depth (Tekken 4's fighters had holes, the floor drawn over them).
+    #[test]
+    fn a_flat_alpha_passes_equal_everywhere() {
+        let mut gs = Gs::default();
+        gs.write_reg(reg::FRAME_1, 1 << 16);
+        gs.write_reg(reg::SCISSOR_1, (63 << 16) | (63 << 48));
+        gs.write_reg(reg::PRMODECONT, 1);
+        // ATE, EQUAL to 0x80, AFAIL KEEP.
+        gs.write_reg(reg::TEST_1, 1 | 4 << 1 | 0x80 << 4);
+        gs.write_reg(reg::PRIM, 3 | 1 << 3);
+        gs.write_reg(reg::RGBAQ, 0x80FF_FFFF);
+        // (Many shapes: which ones rounding took below depends on them.)
+        for k in 0..16u64 {
+            gs.write_reg(reg::XYZ2, (k * 7) | (k * 5) << 16);
+            gs.write_reg(reg::XYZ2, (1000 - k * 11) | (k * 13) << 16);
+            gs.write_reg(reg::XYZ2, (k * 3) | (1000 - k * 9) << 16);
+            for (x, y) in (1..40)
+                .flat_map(|x| (1..40).map(move |y| (x, y)))
+                .filter(|(x, y)| x + y < 40)
+            {
+                if x * 16 > k as u32 * 7 && y * 16 > k as u32 * 13 {
+                    assert_eq!(
+                        gs.mem.read(psm::CT32, 0, 1, x, y),
+                        0x80FF_FFFF,
+                        "shape {k}, pixel {x},{y}"
+                    );
+                    gs.mem.write(psm::CT32, 0, 1, x, y, 0);
+                }
+            }
+        }
+    }
+
     /// A level of detail fixed at 1 (LCM, K = 1), MMIN nearest-mipmap
     /// (point), MXL 1: a sprite takes level 1's texels, not level 0's.
     #[test]

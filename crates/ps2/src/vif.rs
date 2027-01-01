@@ -71,6 +71,15 @@ pub trait VuSink {
     }
 }
 
+/// What VIF1 gave VU1 while a T bit had it stopped (`Vu::after_t`).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Late {
+    Lanes(u32, [Option<u32>; 4]),
+    Micro(u32, u32),
+    Start(Option<u32>, u16, Option<u16>),
+    Direct(Vec<u32>),
+}
+
 /// Acting on a VU at once.
 pub struct Direct<'a> {
     pub vu: &'a mut Vu,
@@ -78,8 +87,48 @@ pub struct Direct<'a> {
     pub gs: &'a mut Gs,
 }
 
+impl Direct<'_> {
+    /// The EE starts VU1 (CMSAR1), one a T bit stopped too: then what VIF1
+    /// gave it since goes on.
+    pub fn start_at(&mut self, pc: u32) {
+        let late = self.vu.after_t.take();
+        let itop = self.vu.itop;
+        self.start(Some(pc), itop, None);
+        self.go_on(late);
+    }
+
+    /// FBRST: VU1 reset, no longer stopped.
+    pub fn reset(&mut self) {
+        let late = self.vu.after_t.take();
+        self.vu.reset();
+        self.go_on(late);
+    }
+
+    /// Gives VU1 `late`, up to the next T bit's stop.
+    fn go_on(&mut self, late: Option<Vec<Late>>) {
+        let mut late = late.unwrap_or_default().into_iter();
+        while self.vu.after_t.is_none()
+            && let Some(l) = late.next()
+        {
+            match l {
+                Late::Lanes(qaddr, lanes) => self.write_lanes(qaddr, lanes),
+                Late::Micro(at, word) => self.write_micro(at, word),
+                Late::Start(pc, itop, top) => self.start(pc, itop, top),
+                Late::Direct(words) => self.direct_run(&words),
+            }
+        }
+        if let Some(w) = &mut self.vu.after_t {
+            w.extend(late);
+        }
+    }
+}
+
 impl VuSink for Direct<'_> {
     fn write_lanes(&mut self, qaddr: u32, lanes: [Option<u32>; 4]) {
+        if let Some(w) = &mut self.vu.after_t {
+            w.push(Late::Lanes(qaddr, lanes));
+            return;
+        }
         for (k, v) in lanes.iter().enumerate() {
             if let Some(v) = v {
                 self.vu.write_lane(qaddr, k, *v);
@@ -88,14 +137,22 @@ impl VuSink for Direct<'_> {
     }
 
     fn write_vec(&mut self, qaddr: u32, v: [u32; 4]) {
+        if self.vu.after_t.is_some() {
+            self.write_lanes(qaddr, v.map(Some));
+            return;
+        }
         self.vu.write_vec(qaddr, v);
     }
 
     fn data(&mut self) -> Option<&mut [u8]> {
-        Some(&mut self.vu.data)
+        self.vu.after_t.is_none().then_some(&mut self.vu.data)
     }
 
     fn write_micro(&mut self, at: u32, word: u32) {
+        if let Some(w) = &mut self.vu.after_t {
+            w.push(Late::Micro(at, word));
+            return;
+        }
         let at = at as usize & (self.vu.micro.len() - 1);
         self.vu.micro[at..at + 4].copy_from_slice(&word.to_le_bytes());
         self.vu.micro_gen += 1;
@@ -109,6 +166,10 @@ impl VuSink for Direct<'_> {
     }
 
     fn start(&mut self, pc: Option<u32>, itop: u16, top: Option<u16>) {
+        if let Some(w) = &mut self.vu.after_t {
+            w.push(Late::Start(pc, itop, top));
+            return;
+        }
         self.vu.itop = itop;
         if let Some(top) = top {
             self.vu.top = top;
@@ -122,15 +183,27 @@ impl VuSink for Direct<'_> {
             && let Some(c) = self.gif.capture.as_mut()
         {
             self.vu.t_stopped = false;
+            self.vu.after_t = Some(Vec::new());
             c.t_stop();
         }
     }
 
     fn direct(&mut self, q: u128) {
+        if self.vu.after_t.is_some() {
+            self.direct_run(&bytemuck::cast::<[u8; 16], [u32; 4]>(q.to_le_bytes()));
+            return;
+        }
         self.gif.write(1, q, self.gs);
     }
 
     fn direct_run(&mut self, words: &[u32]) {
+        if let Some(w) = &mut self.vu.after_t {
+            match w.last_mut() {
+                Some(Late::Direct(d)) => d.extend_from_slice(words),
+                _ => w.push(Late::Direct(words.to_vec())),
+            }
+            return;
+        }
         self.gif.write_bytes(1, bytemuck::cast_slice(words), self.gs);
     }
 }

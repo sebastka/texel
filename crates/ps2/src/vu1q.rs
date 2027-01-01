@@ -44,7 +44,7 @@ mod op {
     /// (micro memory, then data), u8 n, n bytes.
     pub const POKE: u8 = 7;
     /// VU1's, the GIF's and VIF1's states, from the EE side (a state
-    /// loaded): u32 n, n bytes (postcard of the three).
+    /// loaded): u32 n, n bytes (postcard of the three, and `Vu::after_t`).
     pub const LOAD: u8 = 8;
     /// VU1's state wanted (a `STATE` record).
     pub const REPORT: u8 = 9;
@@ -66,7 +66,7 @@ mod rec {
     pub const PATH: u8 = 1;
     /// An XGKICK's packet ends (the GIF's path 1 is reset).
     pub const KICK_END: u8 = 2;
-    /// VU1's state: u32 n, n bytes (postcard).
+    /// VU1's state: u32 n, n bytes (postcard, with `Vu::after_t`).
     pub const STATE: u8 = 3;
     /// The GS's SIGNAL, FINISH or LABEL (or a readback's registers, see
     /// `Gif::follow`) written by VU1's GIF data, when
@@ -250,9 +250,12 @@ fn execute(ops: &[u8], vu: &mut Vu, gif: &mut Gif, gs: &mut Gs, vif: &mut Vif, w
                 let pc = (flags & 1 != 0).then(|| r.u32());
                 let itop = if flags & 2 != 0 { r.u16() } else { d.vu.itop };
                 let top = (flags & 4 != 0).then(|| r.u16());
-                d.start(pc, itop, top);
+                match pc {
+                    Some(pc) if itop == d.vu.itop && top.is_none() => d.start_at(pc),
+                    _ => d.start(pc, itop, top),
+                }
             }
-            op::RESET => d.vu.reset(),
+            op::RESET => d.reset(),
             op::POKE => {
                 let at = r.u32() as usize;
                 let n = r.u8() as usize;
@@ -267,7 +270,9 @@ fn execute(ops: &[u8], vu: &mut Vu, gif: &mut Gif, gs: &mut Gs, vif: &mut Vif, w
             }
             op::LOAD => {
                 let n = r.u32() as usize;
-                let (vu, gif, v): (Vu, Gif, Vif) = postcard::from_bytes(r.bytes(n)).expect("a state from the EE side");
+                let (mut vu, gif, v, after_t): (Vu, Gif, Vif, _) =
+                    postcard::from_bytes(r.bytes(n)).expect("a state from the EE side");
+                vu.after_t = after_t;
                 *vif = v;
                 install(d.vu, vu);
                 let capture = d.gif.capture.take();
@@ -297,7 +302,7 @@ fn execute(ops: &[u8], vu: &mut Vu, gif: &mut Gif, gs: &mut Gs, vif: &mut Vif, w
                 (d.vu.exact_adds, d.vu.exact_divider) = (bits & 1 != 0, bits & 2 != 0);
             }
             op::REPORT => {
-                let state = postcard::to_stdvec(&*d.vu).expect("serialising to memory cannot fail");
+                let state = postcard::to_stdvec(&(&*d.vu, &d.vu.after_t)).expect("serialising to memory cannot fail");
                 if let Some(c) = d.gif.capture.as_mut() {
                     c.sized(rec::STATE, &state);
                 }
@@ -365,7 +370,9 @@ fn replay(records: &[u8], vu: &mut Vu, gif: &mut Gif, gs: &mut Gs, mut applied: 
             rec::KICK_END => gif.end_kick(),
             rec::STATE => {
                 let n = r.u32() as usize;
-                install(vu, postcard::from_bytes(r.bytes(n)).expect("a state from the engine"));
+                let (mut new, after_t): (Vu, _) = postcard::from_bytes(r.bytes(n)).expect("a state from the engine");
+                new.after_t = after_t;
+                install(vu, new);
             }
             rec::REG => {
                 let path = r.u8();
@@ -928,6 +935,9 @@ pub struct Vu1Queue {
     /// A T bit ended a VU1 program in what the last syncs replayed
     /// (`rec::T_STOP`): VU1's interrupt, for the bus to raise.
     pub t_stopped: bool,
+    /// VU1's T bits may stop it (TE1): what it writes may come later than it
+    /// was queued, so the GS's signals are not told ahead (`signal`).
+    t_bits: bool,
     /// UNPACK's data queued since the last sync may have VU1 write them
     /// (see `may_signal`); and whether it once did without.
     signal_data: bool,
@@ -976,6 +986,7 @@ impl Default for Vu1Queue {
             signals: Vec::new(),
             signaled: 0,
             t_stopped: false,
+            t_bits: false,
             signal_data: false,
             direct_signals: false,
             vu_signals: false,
@@ -1044,6 +1055,12 @@ impl Vu1Queue {
     /// done early.
     pub fn pending(&self) -> bool {
         self.held.is_some() || !self.is_empty()
+    }
+
+    /// Whether VU1 was given something the EE saw nothing of yet, the same
+    /// wherever VU1 runs.
+    pub fn unseen(&self) -> bool {
+        self.unseen
     }
 
     /// For a save state, after `Why::Save`'s run: what the EE is still to
@@ -1164,6 +1181,7 @@ impl Vu1Queue {
     /// The EE side's VU1 and GIF, now theirs (a state loaded): for the
     /// engine, or for the GIF recording here.
     pub fn load(&mut self, vu: &Vu, gif: &Gif, vif: &Vif) {
+        self.t_bits = vu.t_enabled;
         self.path2 = gif.follower();
         if self.backend.is_none() {
             let capture = self.gif.capture.take();
@@ -1172,7 +1190,7 @@ impl Vu1Queue {
             self.gif.set_forward(false);
             return;
         }
-        let state = postcard::to_stdvec(&(vu, gif, vif)).expect("serialising to memory cannot fail");
+        let state = postcard::to_stdvec(&(vu, gif, vif, &vu.after_t)).expect("serialising to memory cannot fail");
         if self.is_empty() {
             self.since = self.now;
         }
@@ -1348,7 +1366,7 @@ impl Vu1Queue {
     /// through VIF1, so it is in what was queued; unless VU1 makes it, or
     /// keeps it from before: once seen, always expected.
     pub fn may_signal(&self) -> bool {
-        self.signal_data || self.unforeseen || self.vu_signals
+        self.signal_data || self.unforeseen || self.vu_signals || self.t_bits
     }
 
     /// Whether the work queued may write the GS's SIGNAL: its DIRECT data
@@ -1445,8 +1463,7 @@ impl Feed<'_> {
             self.q.enc_start(Some(pc), None, None);
         } else {
             self.q.begin();
-            let itop = self.vu.itop;
-            self.q.here(self.vu).start(Some(pc), itop, None);
+            self.q.here(self.vu).start_at(pc);
         }
     }
 
@@ -1465,6 +1482,7 @@ impl Feed<'_> {
     /// FBRST: TE1, whether VU1's T bits end its programs and interrupt.
     pub fn t_enable(&mut self, on: bool) {
         self.vu.t_enabled = on;
+        self.q.t_bits = on;
         if self.q.backend.is_some() {
             self.q.begin();
             self.q.ops.tag(op::TE);
@@ -1480,7 +1498,7 @@ impl Feed<'_> {
             self.q.ops.tag(op::RESET);
             self.q.end();
         } else {
-            self.vu.reset();
+            self.q.here(self.vu).reset();
         }
     }
 }
@@ -1506,7 +1524,7 @@ impl VuSink for Feed<'_> {
     fn data(&mut self) -> Option<&mut [u8]> {
         if self.q.backend.is_none() {
             self.q.begin();
-            Some(&mut self.vu.data)
+            self.vu.after_t.is_none().then_some(&mut self.vu.data)
         } else {
             None
         }
@@ -1948,6 +1966,64 @@ mod tests {
                 q.vif1(&mut vif, &mut vu, &words);
                 q.run(&mut vu, &mut gif, &mut gs, Why::TBit);
                 assert_eq!(q.t_stopped, te, "mode {mode}, TE1 {te}");
+            }
+        }
+    }
+
+    /// VU1 stopped by a T bit is still running to VIF1 (VU User's Manual,
+    /// 1.3.3): what the list gives it then waits until the EE starts it
+    /// again, wherever VU1 runs, its state taken to another queue meanwhile.
+    /// The Sims counts the objects drawn where its list had VU1 stop: with
+    /// VU1 already on to the next ones, it lost some and stopped.
+    #[test]
+    fn vif1_waits_for_a_stopped_vu1() {
+        const NOP: (u32, u32) = (0x8000_033C, 0x0000_02FF);
+        // At 0: a T bit, then the end; at 24 bytes, another program's end.
+        let mut words = vec![code(0x4A, 5, 0)];
+        for upper in [1 << 27, 1 << 30, 0, 1 << 30, 0] {
+            words.extend([NOP.0, NOP.1 | upper]);
+        }
+        // Data, MSCAL 0, other data over it, MSCAL 3 with its ITOP.
+        words.extend([code(0x01, 0, 0x0404), code(0x6C, 1, 0), 1, 1, 1, 1, code(0x14, 0, 0)]);
+        words.extend([code(0x6C, 1, 0), 2, 2, 2, 2, code(0x04, 0, 7), code(0x14, 0, 3)]);
+        let local = |split| {
+            let mut engine = Vu1Engine::default();
+            engine.set_split(split);
+            Local {
+                engine,
+                records: Vec::new(),
+                data: Data::default(),
+                split,
+                sent: 0,
+                given: 0,
+            }
+        };
+        for mode in 0..3 {
+            for (te, moved) in [(false, false), (true, false), (true, true)] {
+                let (mut vu, mut gif, mut gs, mut vif) = (Vu::new(1), Gif::default(), Gs::default(), Vif::new(1));
+                let mut q = Vu1Queue::default();
+                if mode > 0 {
+                    q.set_backend(Some(Box::new(local(mode == 2))), &vu, &gif, &vif);
+                }
+                q.feed(&mut vu).t_enable(te);
+                q.vif1(&mut vif, &mut vu, &words);
+                q.run(&mut vu, &mut gif, &mut gs, Why::VuMemory);
+                let at = format!("mode {mode}, TE1 {te}, moved {moved}");
+                assert_eq!((vu.data[0], vu.itop), if te { (1, 0) } else { (2, 7) }, "{at}");
+                assert_eq!(vu.after_t.is_some(), te, "{at}");
+                if moved {
+                    // To the other place (a state saved, and loaded there).
+                    q = Vu1Queue::default();
+                    if mode == 0 {
+                        q.set_backend(Some(Box::new(local(false))), &vu, &gif, &vif);
+                    }
+                }
+                if te {
+                    q.feed(&mut vu).start_at(1);
+                    q.run(&mut vu, &mut gif, &mut gs, Why::VuMemory);
+                    assert_eq!((vu.data[0], vu.itop), (2, 7), "{at}");
+                    assert!(vu.after_t.is_none(), "{at}");
+                }
             }
         }
     }

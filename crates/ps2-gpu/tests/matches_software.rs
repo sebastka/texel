@@ -548,9 +548,12 @@ fn mipmapped_texture(gs: &mut Gs, mmin: u64) {
 
 #[test]
 fn mipmapped_triangles() {
-    for mmin in 2..=5 {
+    // Repeated whole, or a region of it (UMSK 7, UFIX 8; VMSK 3, VFIX 4).
+    let region = 3 | 3 << 2 | 7 << 4 | 8 << 14 | 3 << 24 | 4 << 34;
+    for (mmin, clamp) in (2..=5).flat_map(|mmin| [(mmin, 0), (mmin, region)]) {
         let mut gs = gs();
         mipmapped_texture(&mut gs, mmin);
+        gs.write_reg(reg::CLAMP_1, clamp);
         // STQ, its Q falling from 1 to 1/8 and less: every level.
         gs.write_reg(reg::PRIM, 3 | (1 << 4));
         for (x, y, s, t, q) in [
