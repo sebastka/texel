@@ -50,8 +50,12 @@ pub struct Cartridge {
     pub key: String,
 }
 
-/// A second console, linked to the first.
+/// Another console, linked to the first.
 pub struct Second {
+    /// Its own, while the game runs: the room's, in one.
+    pub id: u32,
+    /// In a room: the member who brought it.
+    pub by: u8,
     pub cartridge: Cartridge,
     /// As `Settings::colours`.
     pub colours: Colours,
@@ -146,8 +150,9 @@ pub enum Event {
     /// The picture's width over its height, as on the console: a
     /// television's (4:3) until told.
     Ratio(f32),
-    /// A second console is linked, or no more, or why it cannot be.
-    Linked { on: bool, error: Option<String> },
+    /// The consoles linked now (`Second::id`), from the second on; or why
+    /// one cannot be.
+    Linked { ids: Vec<u32>, error: Option<String> },
     /// Each second: the frames run in it, and the picture's own size.
     Speed { fps: f32, full: f32, size: (u32, u32) },
     /// The game wrote to a memory card: its image.
@@ -184,7 +189,8 @@ enum Do {
     Disc(Disc, Reply<()>),
     Analog(usize),
     Light(u8),
-    Link(Option<Box<Second>>),
+    Link(Box<Second>),
+    Unlink(u32),
     Room(netplay::Room, Arc<dyn Fn(netplay::Out) + Send + Sync>),
     Net(netplay::In),
     Stop,
@@ -340,12 +346,17 @@ impl Line {
         let _ = self.0.send(Do::Room(room, Arc::new(out)));
     }
 
-    /// A second console linked to this one, or none any more:
-    /// `Event::Linked` tells. In a room: one of its members brought it. The
-    /// host links it once it has its cartridge and what that saved; the
-    /// others need the cartridge for the host's state.
-    pub fn link(&self, second: Option<Second>) {
-        let _ = self.0.send(Do::Link(second.map(Box::new)));
+    /// One more console linked to this one: `Event::Linked` tells. In a
+    /// room: one of its members brought it. The host links it once it has
+    /// its cartridge and what that saved; the others need the cartridge for
+    /// the host's state.
+    pub fn link(&self, second: Second) {
+        let _ = self.0.send(Do::Link(Box::new(second)));
+    }
+
+    /// No more.
+    pub fn unlink(&self, id: u32) {
+        let _ = self.0.send(Do::Unlink(id));
     }
 
     /// What came from the room.

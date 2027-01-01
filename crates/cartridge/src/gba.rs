@@ -1,8 +1,8 @@
 //! The Game Boy Advance.
 
-use crate::{Core, Look, Result, Senses, Start, pad};
+use crate::{Core, Look, PORTS, Result, Senses, Start, pad};
 use texel_gba::codes::{self, Code};
-use texel_gba::link::Link;
+use texel_gba::link::{Link, MOST};
 use texel_gba::{CLOCK, FRAME, HEIGHT, System, WIDTH, button};
 
 const BUTTONS: [(u16, u16); 12] = [
@@ -29,7 +29,7 @@ fn buttons(pressed: u16) -> u16 {
 
 enum Consoles {
     One(Box<System>),
-    Two(Box<Link>),
+    Linked(Box<Link>),
     /// (Between the two.)
     None,
 }
@@ -52,7 +52,7 @@ impl Gba {
     fn all(&self) -> &[System] {
         match &self.consoles {
             Consoles::One(s) => std::slice::from_ref(s),
-            Consoles::Two(l) => &l.consoles,
+            Consoles::Linked(l) => l.consoles(),
             Consoles::None => &[],
         }
     }
@@ -60,7 +60,7 @@ impl Gba {
     fn all_mut(&mut self) -> &mut [System] {
         match &mut self.consoles {
             Consoles::One(s) => std::slice::from_mut(s),
-            Consoles::Two(l) => &mut l.consoles,
+            Consoles::Linked(l) => l.consoles_mut(),
             Consoles::None => &mut [],
         }
     }
@@ -78,7 +78,7 @@ impl Core for Gba {
     fn run_frame(&mut self) {
         match &mut self.consoles {
             Consoles::One(s) => s.run_frame(),
-            Consoles::Two(l) => l.run_frame(),
+            Consoles::Linked(l) => l.run_frame(),
             Consoles::None => {}
         }
     }
@@ -95,16 +95,12 @@ impl Core for Gba {
         self.all_mut()[k].take_audio()
     }
 
-    fn press(&mut self, pads: [u16; 2]) {
-        let [first, second] = pads.map(buttons);
+    fn press(&mut self, pads: [u16; PORTS]) {
+        let held = pads.map(buttons);
         match self.all_mut() {
-            [a, b] => {
-                a.set_buttons(first);
-                b.set_buttons(second);
-            }
             // (A handheld, which both hold.)
-            [one] => one.set_buttons(first | second),
-            _ => {}
+            [one] => one.set_buttons(held[0] | held[1]),
+            all => all.iter_mut().zip(held).for_each(|(s, held)| s.set_buttons(held)),
         }
     }
 
@@ -122,7 +118,7 @@ impl Core for Gba {
             tilt: one.has_tilt(),
             gyro: one.has_gyro(),
             light: one.has_light(),
-            link: true,
+            links: (MOST - 1) as u8,
             bare: true,
             codes: true,
             ..Senses::default()
@@ -152,26 +148,30 @@ impl Core for Gba {
     }
 
     fn plug(&mut self, rom: &[u8], _look: Look) -> Result<()> {
-        let second = if rom.is_empty() {
+        let other = if rom.is_empty() {
             System::empty()
         } else {
             System::new(rom, None)
         };
-        let mut second = second.map_err(|e| e.to_string())?;
-        second.set_clock(self.time);
+        let mut other = other.map_err(|e| e.to_string())?;
+        other.set_clock(self.time);
         self.consoles = match std::mem::replace(&mut self.consoles, Consoles::None) {
-            Consoles::One(first) => Consoles::Two(Box::new(Link::new([*first, second]))),
-            other => other,
+            Consoles::One(first) => Consoles::Linked(Box::new(Link::new(*first, other))),
+            Consoles::Linked(mut link) => {
+                link.add(other);
+                Consoles::Linked(link)
+            }
+            Consoles::None => Consoles::None,
         };
         Ok(())
     }
 
-    fn unplug(&mut self) {
+    fn unplug(&mut self, k: usize) {
         self.consoles = match std::mem::replace(&mut self.consoles, Consoles::None) {
-            Consoles::Two(two) => {
-                let [first, _] = two.consoles;
-                Consoles::One(Box::new(first))
-            }
+            Consoles::Linked(link) => match link.remove(k) {
+                Ok(link) => Consoles::Linked(Box::new(link)),
+                Err(first) => Consoles::One(first),
+            },
             other => other,
         };
     }
@@ -220,7 +220,7 @@ impl Core for Gba {
 
     fn save_state(&self) -> Vec<u8> {
         match &self.consoles {
-            Consoles::Two(l) => l.save_state(),
+            Consoles::Linked(l) => l.save_state(),
             Consoles::One(s) => s.save_state(),
             Consoles::None => Vec::new(),
         }
@@ -229,7 +229,7 @@ impl Core for Gba {
     fn load_state(&mut self, data: &[u8]) -> Result<()> {
         match &mut self.consoles {
             Consoles::One(s) => s.load_state(data),
-            Consoles::Two(l) => l.load_state(data),
+            Consoles::Linked(l) => l.load_state(data),
             Consoles::None => Ok(()),
         }
         .map_err(|e| e.to_string())

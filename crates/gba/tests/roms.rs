@@ -287,10 +287,10 @@ const TALK: [u32; 21] = [
     0xE3A0_1A02, // mov r1, #0x2000
     0xE381_1003, // orr r1, r1, #3
     0xE1C0_12B8, // strh r1, [r0, #0x28]
-    0xE1D0_32B0, // 2: ldrh r3, [r0, #0x20]
-    0xE1D0_42B2, // ldrh r4, [r0, #0x22]
-    0xE1C5_30B0, // strh r3, [r5]
-    0xE1C5_40B2, // strh r4, [r5, #2]
+    0xE590_3020, // 2: ldr r3, [r0, #0x20]
+    0xE590_4024, // ldr r4, [r0, #0x24]
+    0xE585_3000, // str r3, [r5]
+    0xE585_4004, // str r4, [r5, #4]
     0xE1D0_13B0, // ldrh r1, [r0, #0x30]
     0xE1C0_12BA, // strh r1, [r0, #0x2A]
     0xE1D0_22B8, // ldrh r2, [r0, #0x28]
@@ -477,37 +477,37 @@ fn states() {
 }
 
 /// What the program left at 02000000h.
-fn heard(s: &System) -> [u16; 2] {
-    [0, 2].map(|i| u16::from_le_bytes([s.debug_read(0x0200_0000 + i), s.debug_read(0x0200_0001 + i)]))
+fn heard(s: &System) -> [u16; 4] {
+    [0, 2, 4, 6].map(|i| u16::from_le_bytes([s.debug_read(0x0200_0000 + i), s.debug_read(0x0200_0001 + i)]))
 }
 
 #[test]
 fn linked() {
-    let mut link = Link::new([console(&TALK, "TEST", ""), console(&TALK, "TEST", "")]);
-    link.consoles[0].set_buttons(button::A);
-    link.consoles[1].set_buttons(button::L | button::UP);
+    let mut link = Link::new(console(&TALK, "TEST", ""), console(&TALK, "TEST", ""));
+    link.consoles_mut()[0].set_buttons(button::A);
+    link.consoles_mut()[1].set_buttons(button::L | button::UP);
     (0..10).for_each(|_| link.run_frame());
-    let all = [0x3FF & !button::A, 0x3FF & !(button::L | button::UP)];
-    assert_eq!(link.consoles.each_ref().map(heard), [all; 2]);
+    let all = [0x3FF & !button::A, 0x3FF & !(button::L | button::UP), 0xFFFF, 0xFFFF];
+    assert_eq!(link.consoles().iter().map(heard).collect::<Vec<_>>(), [all; 2]);
 
     let state = link.save_state();
-    let mut other = Link::new([console(&TALK, "TEST", ""), console(&TALK, "TEST", "")]);
+    let mut other = Link::new(console(&TALK, "TEST", ""), console(&TALK, "TEST", ""));
     other.load_state(&state).unwrap();
     for l in [&mut link, &mut other] {
-        l.consoles[1].set_buttons(button::B);
+        l.consoles_mut()[1].set_buttons(button::B);
         (0..10).for_each(|_| l.run_frame());
     }
-    assert_eq!(heard(&link.consoles[0])[1], 0x3FF & !button::B);
+    assert_eq!(heard(&link.consoles()[0])[1], 0x3FF & !button::B);
     assert!(link.save_state() == other.save_state());
     for bad in [&[][..], &state[..11], &state[..state.len() / 2]] {
         assert!(other.load_state(bad).is_err());
     }
     assert!(link.save_state() == other.save_state());
     // One is turned off and on.
-    link.consoles[1].reset();
-    link.consoles[1].set_buttons(button::R);
+    link.consoles_mut()[1].reset();
+    link.consoles_mut()[1].set_buttons(button::R);
     (0..10).for_each(|_| link.run_frame());
-    assert_eq!(heard(&link.consoles[0])[1], 0x3FF & !button::R);
+    assert_eq!(heard(&link.consoles()[0])[1], 0x3FF & !button::R);
 
     // Nobody at the other end.
     let mut alone = console(&TALK, "TEST", "");
@@ -515,36 +515,85 @@ fn linked() {
     assert_ne!(heard(&alone), all);
 }
 
-/// A console without a cartridge gets its program from the other, which has
-/// one: by the protocol of the console's BIOS, and by its call.
+#[test]
+fn four_linked() {
+    let new = || {
+        let mut link = Link::new(console(&TALK, "TEST", ""), console(&TALK, "TEST", ""));
+        assert!(link.add(console(&TALK, "TEST", "")) && link.add(console(&TALK, "TEST", "")));
+        assert!(!link.add(console(&TALK, "TEST", "")));
+        link
+    };
+    let all = |l: &Link| l.consoles().iter().map(heard).collect::<Vec<_>>();
+    let mut link = new();
+    let held = [button::A, button::B, button::L, button::R];
+    for (c, held) in link.consoles_mut().iter_mut().zip(held) {
+        c.set_buttons(held);
+    }
+    (0..10).for_each(|_| link.run_frame());
+    assert_eq!(all(&link), [held.map(|b| 0x3FF & !b); 4]);
+
+    let mut other = new();
+    other.load_state(&link.save_state()).unwrap();
+    for l in [&mut link, &mut other] {
+        l.consoles_mut()[3].set_buttons(button::UP);
+        (0..10).for_each(|_| l.run_frame());
+    }
+    assert_eq!(heard(&link.consoles()[0])[3], 0x3FF & !button::UP);
+    assert!(link.save_state() == other.save_state());
+
+    // The second goes: those after it move up.
+    let mut link = link.remove(1).unwrap_or_else(|_| panic!("three are left"));
+    (0..10).for_each(|_| link.run_frame());
+    let left = [button::A, button::L, button::UP].map(|b| 0x3FF & !b);
+    assert_eq!(all(&link), [[left[0], left[1], left[2], 0xFFFF]; 3]);
+    assert!(link.load_state(&other.save_state()).is_err());
+    let link = link.remove(2).unwrap_or_else(|_| panic!("two are left"));
+    assert!(link.remove(1).is_err());
+}
+
+/// Consoles without a cartridge get their program from the one that has one:
+/// by the protocol of the console's BIOS, and by its call.
 #[test]
 fn sent_over_the_cable() {
     let program = include_bytes!("send.bin");
-    for (kind, told) in [(1, 0x0103), (0, 0x0102)] {
+    for (kind, others, told) in [(1, 1, 0x0103), (0, 1, 0x0102), (1, 3, 0x0103), (1, 2, 0x0103)] {
         let mut rom = vec![0; 0x2000];
         rom[..4].copy_from_slice(&0xEA00_002Eu32.to_le_bytes());
         rom[0xB2] = 0x96;
         rom[0xC0..][..program.len()].copy_from_slice(program);
-        rom[0xC0 + program.len() - 4] = kind;
-        let new = || Link::new([System::new(&rom, None).unwrap(), System::empty().unwrap()]);
+        let end = 0xC0 + program.len();
+        rom[end - 4] = kind;
+        rom[end - 8] = (2 << others) - 2;
+        let new = || {
+            let mut link = Link::new(System::new(&rom, None).unwrap(), System::empty().unwrap());
+            for _ in 1..others {
+                assert!(link.add(System::empty().unwrap()));
+            }
+            link
+        };
         let mut link = new();
-        assert!(!link.consoles[1].has_battery());
+        assert!(!link.consoles()[1].has_battery());
         let word = |l: &Link, k: usize, at: u32| {
-            u32::from_le_bytes([0, 1, 2, 3].map(|i| l.consoles[k].debug_read(0x0200_0000 + at + i)))
+            u32::from_le_bytes([0, 1, 2, 3].map(|i| l.consoles()[k].debug_read(0x0200_0000 + at + i)))
         };
         // In the middle of it, another takes over.
         let mut frames = 0;
         while word(&link, 1, 0xD8) == 0 {
             link.run_frame();
             frames += 1;
-            assert!(frames < 200, "nothing came ({kind})");
+            assert!(frames < 300, "nothing came ({kind}, {others})");
         }
         let mut other = new();
         other.load_state(&link.save_state()).unwrap();
         (0..60).for_each(|_| other.run_frame());
-        assert_eq!([0, 1].map(|k| word(&other, k, 0)), [0x100, told], "{kind}");
-        assert_eq!(word(&other, 1, 0x10), 0x5A00_0010);
-        assert_eq!(word(&other, 1, 0x8D4), 0x8D4 * 0x0001_0101);
+        assert_eq!(word(&other, 0, 0), 0x100, "{kind}, {others}");
+        for k in 1..=others {
+            // (Which one it is, in the byte above.)
+            let who = (k as u32 - 1) << 8;
+            assert_eq!(word(&other, k, 0), told + who, "{kind}, {others}");
+            assert_eq!(word(&other, k, 0x10), 0x5A00_0010);
+            assert_eq!(word(&other, k, 0x8D4), 0x8D4 * 0x0001_0101);
+        }
     }
 }
 

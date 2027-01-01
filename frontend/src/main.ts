@@ -13,7 +13,7 @@ import { TRAITS } from "./consoles";
 import { PLATFORMS, brandMenu, brandOf, isCartridgeConsole, isCartridges, isDiscConsole, isPlatform, isPlayed, platformName, type Brand } from "./platforms";
 import { accessories, type Choice } from "./accessories";
 import { codesPanel } from "./codes";
-import type { CodeSet, SecondCartridge, Shades } from "./protocol";
+import type { CodeSet, OtherConsole, Shades } from "./protocol";
 import {
   NO_INTRO_EXPLAINED,
   REDUMP_EXPLAINED,
@@ -121,7 +121,7 @@ let roomNet: NetStatus | null = null;
 let playerEpoch: number | null = null;
 /** Titles of the rooms' games, for guests without the library. */
 const titles = new Map<string, string>();
-/** The player's cartridge page, told of the room's second console. */
+/** The player's cartridge page, told of the consoles linked in the room. */
 let onRoomLink: (() => void) | null = null;
 /** The player page's locks, to update with the room. */
 let onRoomChange: (() => void) | null = null;
@@ -3006,70 +3006,89 @@ function renderCartridge(id: string, platform: CartridgeConsole, roomGame = fals
   states.panel.style.setProperty("--ratio", String(TRAITS[platform].ratio));
   const rewind = rewindButton();
   const inRoom = () => !!room && room.state === "open" && playerEpoch !== null;
-  /** The second console's cartridge, when this player brought it from this
-   * computer as a visitor. */
-  let secondKept: string | null = null;
-  let linked = false;
+  /** The consoles linked here (not the room's), by id: their cartridges
+   * (empty: none). */
+  const here = new Map<number, string>();
+  let lastId = 0;
+  /** Cartridges of this computer's, by the console's id: a visitor's saves
+   * are kept with them. */
+  const keptHere = new Map<number, string>();
+  /** The ids of those linked now, from the second console on, and how many
+   * can be. */
+  let linked: number[] = [];
+  let most = 1;
   let twoPads = shades === "super" || TRAITS[platform].twoPads;
   const lock = () => {
-    const busy = linked || inRoom();
-    // (States of two consoles are not kept.)
+    const busy = linked.length > 0 || inRoom();
+    // (States of several consoles are not kept.)
     states.button.disabled = busy;
     if (busy) states.panel.hidden = true;
     rewind.disabled = inRoom();
     reset.disabled = inRoom() && room!.members.size > 1;
-    extras.printer.lock(linked || inRoom());
+    extras.printer.lock(busy);
     extras.codes.lock(inRoom());
     extras.gun.lock(inRoom());
     extras.sun.lock(inRoom());
   };
+  const titleOf = (game: string) => {
+    const t = titles.get(game) ?? games.find((g) => g.id === game)?.title;
+    return t ? shownTitle(t) : null;
+  };
   const showLink = () => {
-    const there = room?.game?.link ?? null;
-    if (inRoom() && there) {
-      const mine = there.by === room!.me;
-      const who = mine ? "Your console" : `${room!.members.get(there.by)?.name ?? "A player"}'s console`;
-      const what = there.local?.title ?? titles.get(there.game) ?? games.find((g) => g.id === there.game)?.title ?? null;
+    const bare = ", without a cartridge: choose the game's single-cartridge mode, and it is sent over the cable";
+    /** Which one it is, once linked. */
+    const nth = (id: number) => (linked.length > 1 && linked.includes(id) ? ` (player ${linked.indexOf(id) + 2})` : "");
+    if (inRoom()) {
+      const r = room!;
+      const there = r.game?.links ?? [];
+      const none = there.length === 0;
+      const mine = there.some((l) => l.by === r.me);
       extras.link.show({
-        state: "linked",
-        text: `${who} is linked${there.game ? (what ? `, with ${shownTitle(what)}` : "") : ", without a cartridge: choose the game's single-cartridge mode, and it is sent over the cable"}.`,
-        may: mine || room!.isHost,
+        text: !none
+          ? "Each plays on their own console, which they see and hear."
+          : r.isHost
+            ? "A player of the room can link their console to yours, from their own page."
+            : "Link your own console to the host's, with a cartridge of yours and what you saved in it: you then play on it.",
+        consoles: there.map((l) => {
+          const who = l.by === r.me ? "Your console" : `${r.members.get(l.by)?.name ?? "A player"}'s console`;
+          const what = l.local?.title ? shownTitle(l.local.title) : titleOf(l.game);
+          return { id: l.id, text: `${who}${nth(l.id)}${l.game ? (what ? `, with ${what}` : "") : bare}.`, may: l.by === r.me || r.isHost };
+        }),
+        more: !r.isHost && !mine && there.length < most,
       });
-    } else if (linked) extras.link.show({ state: "linked", text: "Two consoles side by side: this one is played by player 1, the other by player 2 (see Players).", may: true });
-    else if (inRoom())
+    } else
       extras.link.show({
-        state: "none",
-        where: room!.isHost
-          ? "A player of the room can link their console to yours, from their own page."
-          : "Link your own console to the host's, with a cartridge of yours and what you saved in it: you then play on it, with controller 2.",
-        may: !room!.isHost,
-      });
-    else
-      extras.link.show({
-        state: "none",
-        where: "A second console beside this one, for two players here, or to trade with yourself. To play with someone elsewhere, open a room.",
-        may: true,
+        text: here.size
+          ? "This console is played by player 1, each other one by the next player (see Players)."
+          : `${most > 1 ? "Up to three other consoles" : "A second console"} beside this one, for several players here, or to trade with yourself. To play with someone elsewhere, open a room.`,
+        consoles: [...here].map(([id, game], k) => ({ id, text: `Player ${k + 2}${game ? `: ${titleOf(game) ?? "a cartridge"}` : bare}.`, may: true })),
+        more: here.size < most,
       });
     lock();
   };
-  const secondOf = async (wanted: string, mine: boolean): Promise<SecondCartridge> => {
-    if (!wanted) {
-      secondKept = null;
-      return { shades, rom: new Uint8Array(), gameId: null, size: 0, mine, saveId: null, save: null, kept: false };
-    }
+  /** Another console with this cartridge (empty: none), `by` a member in a
+   * room; `mine`: this player's, with what was saved in it. */
+  const consoleWith = async (console: number, by: number, wanted: string, mine: boolean): Promise<OtherConsole> => {
+    const none = { id: console, by, shades, rom: null, gameId: null, size: 0, mine, saveId: null, save: null, kept: false };
+    if (!wanted) return { ...none, rom: new Uint8Array() };
     const hash = wanted.startsWith("local-") ? wanted.slice(6) : null;
     // The host's own game again: a guest with an account of their own has
     // another save of it. (Else the same save twice: kept once.)
     const another = () => inRoom() && !room!.isHost && !!me && ![...room!.members.values()].some((m) => m.id !== room!.me && m.registered && m.name === me!.name);
-    const kept = mine && (wanted !== id || another());
+    const twice = [...here].some(([other, game]) => other < console && game === wanted);
+    const kept = mine && !twice && (wanted !== id || another());
     if (!hash) {
-      const size = (await api.game(wanted)).files[0]?.size;
+      const d = await api.game(wanted);
+      titles.set(wanted, d.title);
+      const size = d.files[0]?.size;
       if (!size) throw new Error("This cartridge's file was not found.");
-      return { shades, rom: null, gameId: wanted, size, mine, saveId: kept ? wanted : null, save: null, kept };
+      return { ...none, gameId: wanted, size, saveId: kept ? wanted : null, kept };
     }
     const r = await local.get("roms", hash);
     if (!r) throw new Error("This cartridge is not on this computer: add its file on the Games page.");
-    secondKept = kept && !me ? hash : null;
-    return { shades, rom: await romBytes(hash), gameId: null, size: r.size, mine, saveId: kept && me ? hash : null, save: mine && !me ? r.save : null, kept };
+    titles.set(wanted, r.title);
+    if (kept && !me) keptHere.set(console, hash);
+    return { ...none, rom: await romBytes(hash), size: r.size, saveId: kept && me ? hash : null, save: mine && !me ? r.save : null, kept };
   };
   const extras = accessories({
     game: own ?? id,
@@ -3078,14 +3097,35 @@ function renderCartridge(id: string, platform: CartridgeConsole, roomGame = fals
       return linkable(platform, g);
     },
     link: (wanted) => {
+      extras.link.say(null);
       if (!inRoom()) {
-        void secondOf(wanted, true).then((s) => player?.setSecond(s), (e: unknown) => extras.link.say(e instanceof Error ? e.message : String(e)));
+        const console = ++lastId;
+        here.set(console, wanted);
+        void consoleWith(console, 0, wanted, true).then(
+          (c) => {
+            // (Not unplugged meanwhile, nor in a room now.)
+            if (!here.has(console)) return;
+            player?.link(c);
+            showLink();
+          },
+          (e: unknown) => {
+            here.delete(console);
+            showLink();
+            extras.link.say(e instanceof Error ? e.message : String(e));
+          },
+        );
+        showLink();
         return;
       }
       if (!wanted.startsWith("local-")) room!.link({ game: wanted, local: null });
       else void local.get("roms", wanted.slice(6)).then((r) => r && room?.link({ game: r.hash, local: cartridgeIdentity(r) }));
     },
-    unlink: () => (inRoom() ? room!.link(null) : player?.setSecond(null)),
+    unlink: (console) => {
+      if (inRoom()) return room!.unlink(console);
+      here.delete(console);
+      player?.unlink(console);
+      showLink();
+    },
     codes: CODES[platform],
     setLight: (light) => player?.setLight(light),
     plugGun: (on) => player?.plugGun(on),
@@ -3093,20 +3133,32 @@ function renderCartridge(id: string, platform: CartridgeConsole, roomGame = fals
     seen: (view) => player?.setSeen(view),
     setCodes: (codes) => player?.setCodes({ codes, overclock: 100, ramMiB: 2, wide: false, noGteWidescreen: false }),
   });
-  /** The room's second console, on this member's machine. */
-  const takeLink = () => {
-    const there = room?.game?.link ?? null;
-    if (there?.game && !there.local && !titles.has(there.game))
-      void api.game(there.game).then((d) => (titles.set(there.game, d.title), showLink()), () => undefined);
-    showLink();
-    if (!there) {
-      player?.setSecond(null);
-      return;
+  /** The room's linked consoles, on this member's machine: those given to
+   * it. */
+  const given = new Set<number>();
+  let givenIn: Room | null = null;
+  const takeLinks = () => {
+    here.clear();
+    if (givenIn !== room) given.clear();
+    givenIn = room;
+    const there = room?.game?.links ?? [];
+    for (const id of given) {
+      if (there.some((l) => l.id === id)) continue;
+      given.delete(id);
+      player?.unlink(id);
     }
-    void secondOf(there.local ? `local-${there.game}` : there.game, there.by === room?.me).then(
-      (s) => player?.setSecond(s),
-      (e: unknown) => extras.link.say(e instanceof Error ? e.message : String(e)),
-    );
+    for (const l of there) {
+      if (given.has(l.id)) continue;
+      given.add(l.id);
+      void consoleWith(l.id, l.by, l.local ? `local-${l.game}` : l.game, l.by === room?.me).then(
+        (c) => {
+          if (given.has(l.id)) player?.link(c);
+          showLink();
+        },
+        (e: unknown) => extras.link.say(e instanceof Error ? e.message : String(e)),
+      );
+    }
+    showLink();
   };
   const tilts = h("span", { hidden: true }, "The cartridge feels how the console is held: tilt it with a gamepad's left stick, or with W, A, S and D. ");
   const page = playerPage({
@@ -3118,17 +3170,21 @@ function renderCartridge(id: string, platform: CartridgeConsole, roomGame = fals
     actions: [...(guest ? [] : [rewind]), reset, states.button, extras.button],
     picture: [...(platform === "gb" && (shades === "greens" || shades === "greys") ? [colours] : []), smoothToggle()],
     panels: [states.panel, extras.panel],
-    alone: () => !linked && !twoPads,
+    alone: () => !linked.length && !twoPads,
     on: {
       onStateSaved: () => {
         if (!states.panel.hidden) void states.render();
       },
       onSenses: (senses) => {
         extras.has(senses);
+        most = senses.includes("four") ? 3 : 1;
+        showLink();
         tilts.hidden = !senses.includes("tilt") && !senses.includes("gyro");
       },
-      onLinked: (on, error) => {
-        linked = on;
+      onLinked: (ids, error) => {
+        linked = ids;
+        // (One that could not be linked, or those a room did away with.)
+        if (error !== null || inRoom()) for (const id of here.keys()) if (!ids.includes(id)) here.delete(id);
         showLink();
         extras.link.say(error);
       },
@@ -3139,8 +3195,8 @@ function renderCartridge(id: string, platform: CartridgeConsole, roomGame = fals
       onCodesRefused: (refused) => extras.codes.refused(refused),
       onLocalState: (slot, state, shot) =>
         local.put("states", { key: `${own}/${slot}`, disc: own!, slot, state, shot, bios: "", savedAt: Date.now() }),
-      onCartridgeWritten: (data, second) => {
-        const to = second ? secondKept : own;
+      onCartridgeWritten: (data, of) => {
+        const to = of ? keptHere.get(of) : own;
         if (to) void local.update("roms", to, (r) => ((r.save = data), (r.savedAt = Date.now())));
       },
     },
@@ -3152,7 +3208,7 @@ function renderCartridge(id: string, platform: CartridgeConsole, roomGame = fals
     ],
   });
   page.onLock(showLink);
-  onRoomLink = takeLink;
+  onRoomLink = takeLinks;
   const p = page.player;
   p.single = !twoPads;
   const begin = async () => {
@@ -3169,7 +3225,7 @@ function renderCartridge(id: string, platform: CartridgeConsole, roomGame = fals
     if (guest && room) {
       attach(room);
       await p.startCartridge(platform, g, start, room.snapshot());
-      if (room?.game?.link) takeLink();
+      if (room?.game?.links?.length) takeLinks();
       return;
     }
     await p.startCartridge(platform, g, start);

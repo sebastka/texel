@@ -1,11 +1,11 @@
-// What plugs into a cartridge's console, in the player: a second console on
+// What plugs into a cartridge's console, in the player: other consoles on
 // the link cable, the printer, a camera, a light gun, and cheat codes. A button of the
 // player's bar opens the panel.
 
 import { h } from "./dom";
 import type { EnabledCode } from "./protocol";
 
-/** A cartridge the second console may have. */
+/** A cartridge another console may have. */
 export interface Choice {
   id: string;
   title: string;
@@ -18,7 +18,8 @@ export interface AccessoriesParts {
   cartridges: () => Promise<Choice[]>;
   /** Empty: a console without one. */
   link: (id: string) => void;
-  unlink: () => void;
+  /** One of `LinkState.consoles`. */
+  unlink: (id: number) => void;
   plugPrinter: (on: boolean) => void;
   seen: (view: Uint8Array<ArrayBuffer>) => void;
   setCodes: (codes: EnabledCode[]) => void;
@@ -29,11 +30,14 @@ export interface AccessoriesParts {
 }
 
 /** The link cable, as the page knows it. */
-export type LinkState =
-  /** None; `where`: what linking one does here. */
-  | { state: "none"; where: string; may: boolean }
-  /** Linked, or about to be: whose, and with what. */
-  | { state: "linked"; text: string; may: boolean };
+export interface LinkState {
+  text: string;
+  /** Those linked, or about to be: whose, and with what; whether this player
+   * may take them away. */
+  consoles: { id: number; text: string; may: boolean }[];
+  /** This player may link one more. */
+  more: boolean;
+}
 
 // --- Codes -----------------------------------------------------------------
 
@@ -390,7 +394,7 @@ function printerSection(plug: (on: boolean) => void) {
       paper = longer;
       draw();
     },
-    /** The cable has one end: no printer with a second console. */
+    /** The cable has one end: no printer with other consoles. */
     lock(on: boolean) {
       button.disabled = on;
       if (!on || !plugged) return;
@@ -406,7 +410,7 @@ function linkSection(parts: AccessoriesParts) {
   const text = h("p.muted.small");
   const error = h("p.error.small", { hidden: true, role: "alert" });
   const titles = h("datalist", { id: "link-cartridges" });
-  const input = h("input", { list: "link-cartridges", placeholder: "A cartridge for it", "aria-label": "The second console's cartridge" }) as HTMLInputElement;
+  const input = h("input", { list: "link-cartridges", placeholder: "A cartridge for it", "aria-label": "The other console's cartridge" }) as HTMLInputElement;
   let choices: Choice[] | null = null;
   const wanted = async () => {
     if (choices) return choices;
@@ -454,20 +458,29 @@ function linkSection(parts: AccessoriesParts) {
     " for games that several can play from one cartridge: choose “Single-Pak”, or what the game calls it, and it is sent over the cable.",
   );
   let mayBeBare = false;
-  const unplug = h("button.ghost.small-button", { onclick: () => parts.unlink() }, "Unplug the cable");
+  const list = h("ul.linked-consoles", { hidden: true });
   return {
-    element: h("section.accessory", {}, h("h3", {}, "Link cable"), text, form, bare, unplug, error),
-    /** Whether the second console can be without a cartridge. */
+    element: h("section.accessory", {}, h("h3", {}, "Link cable"), text, list, form, bare, error),
+    /** Whether other consoles can be without a cartridge. */
     setBare(on: boolean) {
       mayBeBare = on;
       bare.hidden = form.hidden || !on;
     },
     show(now: LinkState) {
-      text.textContent = now.state === "none" ? now.where : now.text;
-      form.hidden = now.state !== "none" || !now.may;
+      text.textContent = now.text;
+      form.hidden = !now.more;
       bare.hidden = form.hidden || !mayBeBare;
-      unplug.hidden = now.state !== "linked" || !now.may;
-      if (now.state === "linked") say(null);
+      list.hidden = !now.consoles.length;
+      list.replaceChildren(
+        ...now.consoles.map((c) =>
+          h(
+            "li",
+            {},
+            h("span", {}, c.text),
+            c.may ? h("button.ghost.small-button", { "aria-label": `Unplug: ${c.text}`, onclick: () => parts.unlink(c.id) }, "Unplug") : null,
+          ),
+        ),
+      );
     },
     say,
   };

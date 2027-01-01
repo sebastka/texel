@@ -256,38 +256,65 @@ impl Sio {
         }
     }
 
-    /// What the other console's port shows between transfers.
-    pub fn see(&mut self, other: &Self) {
-        self.together = other.lets_go();
-        self.held = other.cnt & 8 != 0;
+    /// What the others' ports show this one, the `me`th, between transfers.
+    pub fn see(&mut self, all: &[Self], me: usize) {
+        self.together = all.iter().enumerate().all(|(j, other)| j == me || other.lets_go());
+        self.held = before(all.len(), me).is_some_and(|j| all[j].cnt & 8 != 0);
     }
 
-    /// The other console starts a transfer, and gets what this one sends, if
-    /// it takes part.
-    pub fn join(&mut self, other: &mut Self) -> bool {
-        let mode = self.mode();
-        if mode != other.mode() {
-            return false;
-        }
-        match mode {
-            Mode::Multiplayer => {
-                let id = self.place.map_or(1, |p| usize::from(p.id & 3));
-                other.incoming[id] = self.send;
-                self.incoming = other.incoming;
-                self.data = [0xFFFF; 4];
-            }
+    /// Whether this one takes part in a transfer that `other` starts.
+    pub fn joins(&self, other: &Self) -> bool {
+        match self.mode() {
+            Mode::Multiplayer => other.mode() == Mode::Multiplayer,
             // (It waits for the other's clock.)
-            Mode::Normal { long } if self.cnt & (START | 1) == START => {
-                let out = |s: &Self| if long { s.data } else { [s.send; 4] };
-                (self.incoming, other.incoming) = (out(other), out(self));
-            }
-            _ => return false,
+            mode @ Mode::Normal { .. } => mode == other.mode() && self.cnt & (START | 1) == START,
+            _ => false,
+        }
+    }
+
+    /// What all get in a multiplayer transfer: what each who takes part
+    /// sends.
+    pub fn sent(all: &[Self], from: usize, joins: &[usize]) -> [u16; 4] {
+        let mut sent = all[from].incoming;
+        for &j in joins {
+            sent[j & 3] = all[j].send;
+        }
+        sent
+    }
+
+    /// What the `me`th gets in a normal transfer: each sends to the next.
+    pub fn passed(all: &[Self], me: usize) -> [u16; 4] {
+        let Some(from) = before(all.len(), me).map(|j| &all[j]) else {
+            return [0; 4];
+        };
+        match from.mode() {
+            Mode::Normal { long: true } => from.data,
+            Mode::Normal { .. } => [from.send; 4],
+            _ => [if from.cnt & 8 != 0 { 0xFFFF } else { 0 }; 4],
+        }
+    }
+
+    /// The transfer this one started will bring this.
+    pub fn bring(&mut self, all: [u16; 4]) {
+        self.incoming = all;
+    }
+
+    /// Another's transfer starts, which will bring this.
+    pub fn join(&mut self, all: [u16; 4]) {
+        self.incoming = all;
+        if self.mode() == Mode::Multiplayer {
+            self.data = [0xFFFF; 4];
         }
         self.cnt |= START;
-        true
     }
 
     pub fn is_whole(&self) -> bool {
         self.place.is_none_or(|p| p.id < 4 && p.consoles <= 4)
     }
+}
+
+/// Whose output the `me`th's input is wired to: the one before's. Two
+/// consoles hear each other; of more, the first hears nobody.
+fn before(count: usize, me: usize) -> Option<usize> {
+    if count == 2 { Some(1 - me) } else { me.checked_sub(1) }
 }

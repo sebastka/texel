@@ -2850,6 +2850,7 @@ main.page .error,
   resize: vertical;
 }
 
+.linked-consoles,
 .accessory-codes {
   list-style: none;
   margin: 0;
@@ -2859,6 +2860,7 @@ main.page .error,
   gap: 6px;
 }
 
+.linked-consoles li,
 .accessory-codes li {
   display: flex;
   flex-wrap: wrap;

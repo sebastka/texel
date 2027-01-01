@@ -8,8 +8,9 @@
 //! - `dump:FILE`: the large memory, `sound:FILE`: the sound since the start.
 //!
 //! `BIOS`: a console's own to run it with. `CODES`: cheat codes. `SAVE`:
-//! what the cartridge keeps, a `.sav`. `LINK`: a second console
-//! with the same ROM (`LINK=empty`: without one) and a cable; `1:A` and `2:A` are for one of them only.
+//! what the cartridge keeps, a `.sav`. `LINK`: a second console with the same
+//! ROM and a cable (`3`, `4`: as many consoles; `empty`, `empty4`: the others
+//! without a cartridge); `1:A` and `2:A` are for one of them only.
 
 use std::io::Read;
 
@@ -35,7 +36,7 @@ impl Consoles {
     fn all(&mut self) -> &mut [System] {
         match self {
             Self::One(s) => std::slice::from_mut(s),
-            Self::Two(l) => &mut l.consoles,
+            Self::Two(l) => l.consoles_mut(),
         }
     }
 
@@ -102,9 +103,20 @@ fn main() {
         s
     };
     let mut all = if std::env::var_os("LINK").is_some() {
-        let empty = std::env::var("LINK").is_ok_and(|v| v == "empty");
-        let second = if empty { System::empty().unwrap() } else { console() };
-        Consoles::Two(Box::new(Link::new([console(), second])))
+        let how = std::env::var("LINK").unwrap_or_default();
+        let other = || {
+            if how.starts_with("empty") {
+                System::empty().unwrap()
+            } else {
+                console()
+            }
+        };
+        let mut link = Link::new(console(), other());
+        let count = how.chars().last().and_then(|c| c.to_digit(10)).unwrap_or(2);
+        for _ in 2..count {
+            assert!(link.add(other()), "four at most");
+        }
+        Consoles::Two(Box::new(link))
     } else {
         Consoles::One(Box::new(console()))
     };

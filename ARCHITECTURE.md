@@ -59,7 +59,7 @@ The emulators run entirely in the browser, or in the desktop app: the server ser
 | `crates/gb` | The Game Boy and Game Boy Color emulator: CPU, picture dot by dot, sound, cartridges and their clock (D303); the colours old games have on a Game Boy Color (D305); the Super Game Boy, the printer, cheat codes (D310), two consoles linked (D311) |
 | `crates/gba` | The Game Boy Advance emulator, with a start-up program of its own in place of the console's BIOS (D313), and its cheat codes (D317) |
 | `crates/nes` | The NES and Famicom emulator, and the boards of their cartridges (D314) |
-| `crates/cartridge` | What surrounds a console played from cartridges, for the browser and the desktop app: saves, clock, rewind, rooms' states, a second console linked (D311) |
+| `crates/cartridge` | What surrounds a console played from cartridges, for the browser and the desktop app: saves, clock, rewind, rooms' states, the consoles linked (D311, D321) |
 | `crates/disc` | Disc layouts (CUE/BIN, ISO), discs made up around PlayStation programs (D261), raw sectors, ISO 9660, `SYSTEM.CNF`, SBI files, DuckStation's build hash |
 | `crates/images` | Compressed disc images: CHD, PBP, zips (with their seek indexes), for the server and the browser (D194) |
 | `crates/cards` | Memory card images: their saves listed, copied, deleted, for the server and the browser (D122, D194) |
@@ -181,12 +181,12 @@ One Rust library (`crates/desktop-ffi`) does everything but the interface, which
 
 ## The cartridge consoles' cores
 
-`crates/gb`, `crates/gba` and `crates/nes` each are a whole console, interpreted, with the chips their cartridges hold. They run at many times full speed, so there is no compiler and nothing to draw on the GPU. What is the same around them is `crates/cartridge`, for the website (`crates/web-cartridge`) and the desktop app alike: the save and the clock, rewind, fast-forward, cheat codes, a room's states, and a second console on the cable. Linked consoles run side by side in one machine, and each member of a room runs them all, so that only buttons travel (D311).
+`crates/gb`, `crates/gba` and `crates/nes` each are a whole console, interpreted, with the chips their cartridges hold. They run at many times full speed, so there is no compiler and nothing to draw on the GPU. What is the same around them is `crates/cartridge`, for the website (`crates/web-cartridge`) and the desktop app alike: the save and the clock, rewind, fast-forward, cheat codes, a room's states, and the other consoles on the cable. Linked consoles run side by side in one machine, and each member of a room runs them all, so that only buttons travel (D311).
 
 | Console | What is there | What is missing |
 |---|---|---|
 | Game Boy, Game Boy Color | Picture dot by dot, four sound channels, the licensed cartridges' chips and clocks, the camera and the printer, Super Game Boy frames and colours, the link cable and infrared (D303 to D311) | The chips of some unlicensed cartridges |
-| Game Boy Advance | The whole console, its own start-up program instead of Nintendo's BIOS, every kind of save, clocks, the tilt, turn, light and rumble cartridges, the link cable between two (D313), also with one cartridge for both (D320) | A few cycles' exactness where the processor and a copy want the bus at once; the wireless adapter, the e-Reader, three or four consoles on a cable |
+| Game Boy Advance | The whole console, its own start-up program instead of Nintendo's BIOS, every kind of save, clocks, the tilt, turn, light and rumble cartridges, the link cable between up to four (D313, D321), also with one cartridge for all (D320) | A few cycles' exactness where the processor and a copy want the bus at once; the wireless adapter, the e-Reader |
 | NES, Famicom | Every board of licensed releases and the commonest others, both regions' speeds, two controllers, the light gun (D314) | Keyboards and other peripherals; ROMs without their header |
 
 Determinism matters throughout: save states, netplay and the compilers' checks (a compiled and an interpreted machine must reach the same state) need a run to go the same way each time. VU1's worker syncs at points that depend on the EE's side only, so a machine with the worker and one without go the same way (D57).

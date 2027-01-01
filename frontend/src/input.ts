@@ -4,7 +4,7 @@
 import { Button } from "./buttons";
 import { mappingFor, pressed, stick, CONTROLS } from "./gamepad";
 import type { Mouse } from "./mouse";
-import type { Axes } from "./protocol";
+import { type Axes, PORTS } from "./protocol";
 import { Seats } from "./seats";
 
 export { Button };
@@ -140,15 +140,15 @@ export class Input {
   }
 
   /** The keyboard's port, which the mouse plays on too. */
-  get keyboard(): 0 | 1 {
+  get keyboard(): number {
     return this.together ? 0 : this.seats.keyboard;
   }
 
   /** The gamepads playing, with their ports. */
-  private playing(): [Gamepad, 0 | 1][] {
+  private playing(): [Gamepad, number][] {
     const pads = this.gamepads();
     if (this.together) return pads.slice(0, 1).map((p) => [p, 0]);
-    return pads.flatMap((p): [Gamepad, 0 | 1][] => {
+    return pads.flatMap((p): [Gamepad, number][] => {
       const seat = this.seats.of(p.index);
       return seat === null ? [] : [[p, seat]];
     });
@@ -159,22 +159,19 @@ export class Input {
    * digital mode, the left stick also drives the d-pad, as there is nothing
    * else to read it. `pads`: false leaves the gamepads out.
    */
-  poll(analog: [boolean, boolean], pads = true): { buttons: [number, number]; axes: [Axes, Axes]; home: [boolean, boolean] } {
-    const buttons: [number, number] = [0, 0];
-    const sticks: [Axes, Axes] = [
-      [0, 0, 0, 0],
-      [0, 0, 0, 0],
-    ];
+  poll(analog: readonly boolean[], pads = true): { buttons: number[]; axes: Axes[]; home: boolean[] } {
+    const buttons = Array.from({ length: PORTS }, () => 0);
+    const sticks = Array.from({ length: PORTS }, (): Axes => [0, 0, 0, 0]);
     const own = this.keyboard;
-    for (const code of this.keys) buttons[own] |= KEYS[code] ?? 0;
+    for (const code of this.keys) buttons[own]! |= KEYS[code] ?? 0;
     const { down, stick: right } = this.mouse.take();
-    for (const b of down) buttons[own] |= MOUSE_BUTTONS[b] ?? 0;
+    for (const b of down) buttons[own]! |= MOUSE_BUTTONS[b] ?? 0;
     const [up, left, back, forth] = STICK_KEYS.map((k) => Number(this.keys.has(k))) as [number, number, number, number];
     const [x, y] = [forth - left, back - up];
     // As far to the corners as to the sides: a stick moves in a circle.
     const far = Math.max(1, Math.hypot(x, y));
     sticks[own] = [x / far, y / far, ...right];
-    const home: [boolean, boolean] = [false, false];
+    const home = buttons.map(() => false);
     for (const [pad, i] of pads ? this.playing() : []) {
       // The pad's layout: set up by the user, else the browser's standard one.
       const { mapping } = mappingFor(pad);
@@ -182,13 +179,13 @@ export class Input {
       for (const c of CONTROLS) {
         if (c.bit !== null && pressed(pad, mapping.buttons[c.name])) mask |= c.bit;
       }
-      home[i] ||= pressed(pad, mapping.buttons.analog);
+      home[i]! ||= pressed(pad, mapping.buttons.analog);
       (["lx", "ly", "rx", "ry"] as const).forEach((n, k) => {
         // The keyboard's or the pad's, whichever is pushed further.
         const v = stick(pad, mapping.sticks[n]);
-        if (Math.abs(v) > Math.abs(sticks[i][k]!)) sticks[i][k] = v;
+        if (Math.abs(v) > Math.abs(sticks[i]![k]!)) sticks[i]![k] = v;
       });
-      buttons[i] |= mask;
+      buttons[i]! |= mask;
     }
     sticks.forEach(([lx, ly], i) => {
       if (analog[i]) return;
@@ -197,7 +194,7 @@ export class Input {
       if (ly < -0.5) buttons[i]! |= Button.Up;
       if (ly > 0.5) buttons[i]! |= Button.Down;
     });
-    return { buttons, axes: sticks.map((s) => s.map(byte)) as [Axes, Axes], home };
+    return { buttons, axes: sticks.map((s) => s.map(byte) as Axes), home };
   }
 
   /** Drives the motors (0-1 each) of a port's gamepads, when they have any. */

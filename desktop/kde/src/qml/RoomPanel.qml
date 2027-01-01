@@ -137,20 +137,24 @@ ColumnLayout {
                 text: !row.inGame ? i18n("not in the game") : typeof row.member.rtt === "number" ? i18nc("milliseconds", "%1 ms", Math.round(row.member.rtt)) : ""
             }
             Repeater {
-                model: 2
+                // (One for each console linked; two otherwise.)
+                model: Math.max(2, 1 + (panel.room.linked ?? []).length)
                 delegate: Controls.Button {
                     required property int index
-                    readonly property var ports: panel.room.ports ?? [[], []]
+                    readonly property var ports: panel.room.ports ?? [[], [], [], []]
                     readonly property bool holds: ports[index].includes(row.member.id)
                     text: index + 1
-                    icon.name: "input-gamepad-symbolic"
+                    // (Four leave no room for it beside the names.)
+                    readonly property bool narrow: (panel.room.linked ?? []).length > 1
+                    icon.name: narrow ? "" : "input-gamepad-symbolic"
+                    Layout.preferredWidth: narrow ? Kirigami.Units.gridUnit * 2 : implicitWidth
                     // (Shown as it is, not as pressed: the session decides.
                     // A guest sees who holds what, without a say in it.)
                     down: pressed || holds
                     visible: panel.host || holds
                     enabled: panel.host ? row.inGame : true
                     focusPolicy: panel.host ? Qt.StrongFocus : Qt.NoFocus
-                    Accessible.name: i18nc("%1: 1 or 2, %2: a name", "Controller %1 for %2", index + 1, row.member.name ?? "")
+                    Accessible.name: i18nc("%1: 1 to 4, %2: a name", "Controller %1 for %2", index + 1, row.member.name ?? "")
                     Accessible.checkable: true
                     Accessible.checked: holds
                     Controls.ToolTip.text: holds || !panel.host ? i18n("Holds controller %1", index + 1) : i18n("Give them controller %1", index + 1)
@@ -172,8 +176,8 @@ ColumnLayout {
             onActivated: i => Backend.call("view", {view: halves[i]})
         }
         Controls.CheckBox {
-            text: i18nc("@option:check", "Rollback (not on PlayStation 2)")
-            enabled: panel.host
+            text: panel.room.rollbackHeld ? i18nc("@option:check", "Rollback (not while three consoles or more are linked)") : i18nc("@option:check", "Rollback (not on PlayStation 2)")
+            enabled: panel.host && !panel.room.rollbackHeld
             checked: !!panel.room.rollback
             onToggled: Backend.call("roomSettings", {rollback: checked})
             Controls.ToolTip.text: i18n("Your own buttons answer at once; what the others did is corrected as it comes. It takes a faster computer.")

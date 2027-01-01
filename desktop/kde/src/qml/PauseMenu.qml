@@ -17,6 +17,8 @@ FocusScope {
     /// keyboard's player.
     property var controllers: []
     property int keyboard: 0
+    /// Two, or one for each console linked.
+    readonly property var players: Array.from({length: Math.max(2, 1 + player.consoles.length)}, (_, i) => i18n("Player %1", i + 1))
 
     function refreshPlayers(): void {
         const now = Backend.call("controllers") ?? [];
@@ -358,7 +360,7 @@ FocusScope {
                         Controls.ComboBox {
                             Kirigami.FormData.label: i18nc("@label:listbox", "Keyboard and mouse:")
                             visible: !menu.together
-                            model: [i18n("Player 1"), i18n("Player 2")]
+                            model: menu.players
                             currentIndex: menu.keyboard
                             onActivated: i => menu.give(null, i)
                         }
@@ -368,7 +370,7 @@ FocusScope {
                             delegate: Controls.ComboBox {
                                 required property var modelData
                                 Kirigami.FormData.label: i18nc("@label:listbox %1: a controller's name", "%1:", modelData.name)
-                                model: [i18n("Player 1"), i18n("Player 2")]
+                                model: menu.players
                                 currentIndex: modelData.port ?? -1
                                 displayText: currentIndex < 0 ? i18nc("@item:inlistbox A controller", "Not playing") : currentText
                                 onActivated: i => menu.give(modelData.id, i)

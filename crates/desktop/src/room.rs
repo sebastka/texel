@@ -55,15 +55,16 @@ pub(crate) struct RoomGame {
     /// A disc each member has a copy of, not the library's.
     #[serde(default)]
     pub local: Option<Identity>,
-    /// A member's cartridge, on a second console linked to the host's. (Not
-    /// the host's to say: `Room::link_console`.)
+    /// The members' consoles linked to the host's. (Not the host's to say:
+    /// `Room::link_console`.)
     #[serde(default, skip_serializing)]
-    pub link: Option<Linked>,
+    pub links: Vec<Linked>,
 }
 
 /// As `RoomGame::game` and `RoomGame::local`, and who brought it.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 pub(crate) struct Linked {
+    pub id: u32,
     pub by: u8,
     pub game: String,
     #[serde(default)]
@@ -73,6 +74,7 @@ pub(crate) struct Linked {
 /// The same, for the interface.
 #[derive(Clone, Debug, Serialize)]
 pub struct LinkedConsole {
+    pub id: u32,
     pub by: u8,
     /// None: not known yet.
     pub title: Option<String>,
@@ -201,6 +203,8 @@ pub struct RoomStatus {
     pub ports: Ports,
     pub view: Option<Half>,
     pub rollback: bool,
+    /// Too many consoles are linked for it: off until fewer are.
+    pub rollback_held: bool,
     pub datagrams: bool,
     pub datagrams_available: bool,
     /// How this member's are.
@@ -211,8 +215,8 @@ pub struct RoomStatus {
     pub chat: VecDeque<Said>,
     /// What it plays.
     pub title: Option<String>,
-    /// A cartridge's game: a member's console linked to the host's.
-    pub second: Option<LinkedConsole>,
+    /// A cartridge's game: the members' consoles linked to the host's.
+    pub linked: Vec<LinkedConsole>,
     /// How the game goes, once this member runs it.
     pub game: Option<Status>,
 }
@@ -233,6 +237,8 @@ struct Inner {
     rtts: VecDeque<f64>,
     /// The running game's session, and the epoch it joined.
     relay: Option<(Line, u32)>,
+    /// The linked consoles it was given, or is about to be.
+    given: Vec<u32>,
     /// Where the server takes this member's datagrams.
     offer: Option<(u16, String)>,
     /// The STUN and TURN servers it gave.
@@ -251,6 +257,13 @@ pub(crate) struct Room {
     link: Arc<Link>,
     app: std::sync::Weak<App>,
     runtime: tokio::runtime::Handle,
+}
+
+/// The host holds the first controller.
+fn host_alone(host: u8) -> Ports {
+    let mut ports = Ports::default();
+    ports[0].push(host);
+    ports
 }
 
 fn now_ms() -> u64 {
@@ -313,13 +326,22 @@ impl Inner {
         });
     }
 
-    fn show_link(&mut self) {
-        let there = self.playing.as_ref().and_then(|p| p.link.as_ref());
-        self.status.second = there.map(|l| LinkedConsole {
-            by: l.by,
-            title: l.local.as_ref().and_then(|l| l.title.clone()),
-            bare: l.game.is_empty(),
+    fn links(&self) -> &[Linked] {
+        self.playing.as_ref().map_or(&[], |p| &p.links)
+    }
+
+    fn show_links(&mut self) {
+        let there = self.links().iter().map(|l| {
+            let known = self.status.linked.iter().find(|k| k.id == l.id);
+            let title = l.local.as_ref().and_then(|l| l.title.clone());
+            LinkedConsole {
+                id: l.id,
+                by: l.by,
+                title: title.or_else(|| known.and_then(|k| k.title.clone())),
+                bare: l.game.is_empty(),
+            }
         });
+        self.status.linked = there.collect();
     }
 
     /// The running game is the room's as it is now.
@@ -449,6 +471,7 @@ impl Room {
         // (The messages from here on are the session's.)
         let mut inner = lock(&self.inner);
         inner.relay = Some((line.clone(), inner.epoch));
+        inner.given.clear();
         inner.status.game = None;
         self.join(&inner, &line);
     }
@@ -521,8 +544,8 @@ impl Room {
         self.send(&v);
     }
 
-    /// A second console with this member's cartridge, linked to the host's;
-    /// None: none any more.
+    /// This member's console, with its cartridge, linked to the host's
+    /// instead of the one it linked; None: none any more.
     pub fn link_console(&self, game: Option<&RoomGame>) {
         self.send(&json!({
             "type": "link",
@@ -531,52 +554,62 @@ impl Room {
         }));
     }
 
-    /// Gives the running game the second console the room has now, if any,
+    /// Takes a linked console away: the host may anyone's, others theirs.
+    pub fn unlink_console(&self, id: u32) {
+        self.send(&json!({"type": "link", "game": null, "id": id}));
+    }
+
+    /// Gives the running game the consoles the room has linked now, each
     /// once its cartridge is here.
-    pub fn take_link(self: &Arc<Self>) {
-        let (line, there, me) = {
-            let inner = lock(&self.inner);
-            let line = inner.relay.as_ref().map(|r| r.0.clone());
-            let there = inner.playing.as_ref().and_then(|p| p.link.clone());
-            (line, there, inner.status.me)
+    pub fn take_links(self: &Arc<Self>) {
+        let (Some(app), mut inner) = (self.app.upgrade(), lock(&self.inner)) else {
+            return;
         };
-        // (At once: what its member sends the host comes after this.)
-        if let Some(line) = &line {
-            line.link(None);
+        let Some(line) = inner.relay.as_ref().map(|r| r.0.clone()) else {
+            return;
+        };
+        let there = inner.links().to_vec();
+        // (At once: what a member sends the host comes after this.)
+        let (stay, gone): (Vec<u32>, Vec<u32>) = inner.given.iter().partition(|id| there.iter().any(|l| l.id == **id));
+        gone.iter().for_each(|id| line.unlink(*id));
+        let new: Vec<Linked> = there.into_iter().filter(|l| !stay.contains(&l.id)).collect();
+        inner.given = stay.into_iter().chain(new.iter().map(|l| l.id)).collect();
+        let me = inner.status.me;
+        drop(inner);
+        gone.into_iter().for_each(|id| app.unplugged(id));
+        for l in new {
+            let (room, app, line) = (self.clone(), app.clone(), line.clone());
+            self.runtime
+                .spawn_blocking(move || room.take_link(&app, &line, &l, l.by == me));
         }
-        let Some(app) = self.app.upgrade() else { return };
-        app.seconds(None);
-        let Some(there) = there else { return };
-        let room = self.clone();
-        self.runtime.spawn_blocking(move || {
-            let still = |inner: &Inner| inner.playing.as_ref().and_then(|p| p.link.as_ref()) == Some(&there);
-            let mine = there.by == me;
-            let with = |e: crate::Entry| {
-                if let Some(l) = lock(&room.inner).status.second.as_mut().filter(|l| l.by == there.by) {
-                    l.title = Some(e.title.clone());
-                }
-                line.as_ref().map(|_| app.second(&e, mine)).transpose()
-            };
-            let found = if there.game.is_empty() {
-                Ok(line.as_ref().map(|_| App::bare(mine)))
-            } else {
-                app.room_entry(&there.game, there.local.as_ref()).and_then(with)
-            };
-            let mut inner = lock(&room.inner);
-            if !still(&inner) {
-                return;
-            }
-            match (found, line) {
-                (Ok(Some(second)), Some(line)) => {
-                    app.seconds(Some(&second));
-                    line.link(Some(second));
-                }
-                (Ok(_), _) => {}
-                (Err(e), _) => inner.notice(format!("The second console cannot be linked here: {e:#}")),
-            }
+    }
+
+    fn take_link(&self, app: &Arc<App>, line: &Line, l: &Linked, mine: bool) {
+        let found = if l.game.is_empty() {
+            Ok((None, app.bare(l.id)))
+        } else {
+            app.room_entry(&l.game, l.local.as_ref())
+                .and_then(|e| Ok((Some(e.title.clone()), app.second(&e, l.id, mine)?)))
+        };
+        let mut inner = lock(&self.inner);
+        // (Gone meanwhile; or the game is.)
+        if !inner.given.contains(&l.id) {
             drop(inner);
-            app.tell(Event::Room);
-        });
+            app.unplugged(l.id);
+            return;
+        }
+        match found {
+            Ok((title, mut second)) => {
+                if let Some(there) = inner.status.linked.iter_mut().find(|k| k.id == l.id) {
+                    there.title = title.or(there.title.take());
+                }
+                (second.by, second.mine) = (l.by, mine);
+                line.link(second);
+            }
+            Err(e) => inner.notice(format!("A console of the room cannot be linked here: {e:#}")),
+        }
+        drop(inner);
+        app.tell(Event::Room);
     }
 
     /// Host: who holds the controllers.
@@ -654,16 +687,17 @@ impl Room {
                 s.me = id("you").unwrap_or(0);
                 s.host = id("host").unwrap_or(0);
                 s.rollback = on("rollback");
+                s.rollback_held = on("rollbackHeld");
                 s.datagrams = on("datagramsOn");
                 s.datagrams_available = on("datagramsAvailable");
                 s.direct = on("directOn");
                 s.direct_available = on("directAvailable");
                 s.members = serde_json::from_value(msg["members"].clone()).unwrap_or_default();
                 s.chat = serde_json::from_value(msg["chat"].clone()).unwrap_or_default();
-                s.ports = [vec![s.host], Vec::new()];
+                s.ports = host_alone(s.host);
                 inner.epoch = msg["epoch"].as_u64().unwrap_or(0) as u32;
                 inner.playing = game();
-                inner.show_link();
+                inner.show_links();
                 if let Some(key) = msg["diagnostics"].as_str() {
                     after.recorded = Some(key.to_owned());
                     inner.notice(
@@ -710,7 +744,14 @@ impl Room {
                 let was = inner.epoch;
                 let mut said = Vec::new();
                 let word = |on: bool| if on { "on" } else { "off" };
-                if on("rollback") != inner.status.rollback {
+                let held = on("rollbackHeld");
+                if held != inner.status.rollback_held && on("rollback") != inner.status.rollback {
+                    inner.notice(if held {
+                        "Three consoles or more are linked: the game waits for every input, without rollback.".into()
+                    } else {
+                        "Fewer consoles are linked: rollback is on again.".into()
+                    });
+                } else if on("rollback") != inner.status.rollback {
                     said.push(format!("rollback {}", word(on("rollback"))));
                 }
                 if on("datagrams") != inner.status.datagrams {
@@ -722,6 +763,7 @@ impl Room {
                 inner.status.direct = on("direct");
                 after.peers = true;
                 inner.status.rollback = on("rollback");
+                inner.status.rollback_held = held;
                 inner.status.datagrams = on("datagrams");
                 inner.epoch = msg["epoch"].as_u64().map_or(was, |e| e as u32);
                 if !said.is_empty() {
@@ -748,11 +790,11 @@ impl Room {
                 }
             }
             "link" => {
-                let there = serde_json::from_value(msg["link"].clone()).ok();
+                let there = serde_json::from_value(msg["links"].clone()).unwrap_or_default();
                 if let Some(p) = &mut inner.playing {
-                    p.link = there;
+                    p.links = there;
                 }
-                inner.show_link();
+                inner.show_links();
                 after.link = true;
             }
             // Setting up a direct connection: not the game's.
@@ -823,8 +865,13 @@ impl Room {
                     "game" => {
                         inner.epoch = msg["epoch"].as_u64().unwrap_or(0) as u32;
                         inner.playing = game();
+                        // (Servers before D321 do not say.)
+                        if let Some(rollback) = msg["rollback"].as_bool() {
+                            inner.status.rollback = rollback;
+                            inner.status.rollback_held = on("rollbackHeld");
+                        }
                         inner.status.title = None;
-                        inner.show_link();
+                        inner.show_links();
                         after.game = Some(inner.playing.is_some());
                     }
                     "view" if from == Some(inner.status.host) => {
@@ -1007,7 +1054,7 @@ impl Room {
                         }
                     }
                     if after.link {
-                        self.take_link();
+                        self.take_links();
                     }
                     if let (Some(on), Some(app)) = (after.game, self.app.upgrade()) {
                         app.room_game(self, on).await;
@@ -1303,12 +1350,12 @@ mod tests {
         let theirs = json!({"type": "game", "game": "rom-0a1b2c3d-8000", "bios": "", "codes": null, "epoch": 1,
             "local": {"console": "gb", "title": "Red", "serial": null, "size": 32768, "hash": "rom-0a1b2c3d-8000",
                 "biosName": null},
-            "link": {"by": 2, "game": "g2", "local": null}});
+            "links": [{"id": 1, "by": 2, "game": "g2", "local": null}, {"id": 4, "by": 3, "game": ""}]});
         let game: RoomGame = serde_json::from_value(theirs.clone()).unwrap();
-        let link = game.link.clone().unwrap();
-        assert_eq!((link.by, link.game.as_str(), link.local), (2, "g2", None));
+        let links: Vec<_> = game.links.iter().map(|l| (l.id, l.by, l.game.as_str())).collect();
+        assert_eq!(links, [(1, 2, "g2"), (4, 3, "")]);
         let ours = serde_json::to_value(&game).unwrap();
-        assert!(ours.get("link").is_none());
+        assert!(ours.get("links").is_none());
         assert_eq!(ours["local"], theirs["local"]);
     }
 

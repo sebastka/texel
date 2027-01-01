@@ -454,7 +454,7 @@ impl App {
             events,
         )?;
         room.attach(playing.player.line());
-        room.take_link();
+        room.take_links();
         Ok(playing)
     }
 
@@ -563,6 +563,12 @@ impl App {
                     player::Event::Started { renderer, .. } => app.record_started(renderer),
                     player::Event::Speed { fps, size, .. } => app.record_speed(*fps, *size),
                     player::Event::Failed(why) => app.record_log("error", "game", why),
+                    // (One that could not be linked is not in use.)
+                    player::Event::Linked { ids, error: Some(_) } if app.room().is_none() => {
+                        if let Some(r) = &mut *lock(&app.running) {
+                            r.others.retain(|o| ids.contains(&o.0));
+                        }
+                    }
                     _ => {}
                 }
                 events(e);
@@ -574,7 +580,8 @@ impl App {
             disc: s.disc.clone().unwrap_or_default(),
             bios: s.bios.clone(),
             cartridge: key,
-            second: None,
+            others: Vec::new(),
+            last: 0,
             codes: (Codes::default(), false),
             shared: None,
         });
@@ -609,7 +616,7 @@ impl App {
                 bios: bios.to_owned(),
                 codes: None,
                 local: None,
-                link: None,
+                links: Vec::new(),
             });
         }
         let game = known
@@ -637,7 +644,7 @@ impl App {
                 hash,
                 bios_name: name,
             }),
-            link: None,
+            links: Vec::new(),
         })
     }
 
@@ -654,8 +661,8 @@ impl App {
             let game = self.as_room_cartridge(&entry, &key);
             let mut running = lock(&self.running);
             if let Some(r) = running.as_mut().filter(|r| r.cartridge.as_ref() == Some(&key)) {
-                // (A second console of this computer's goes.)
-                (r.shared, r.second) = (Some(game.clone()), None);
+                // (Consoles linked on this computer go.)
+                (r.shared, r.others) = (Some(game.clone()), Vec::new());
                 room.load(&game);
             }
             return;
@@ -682,11 +689,10 @@ impl App {
         }
     }
 
-    /// The second console's cartridge, whose save is this player's: not
-    /// touched while it is played.
-    pub(crate) fn seconds(&self, second: Option<&player::Second>) {
+    /// A linked console is gone: its cartridge's save is not in use.
+    pub(crate) fn unplugged(&self, id: u32) {
         if let Some(r) = &mut *lock(&self.running) {
-            r.second = second.map(|s| s.cartridge.key.clone()).filter(|k| !k.is_empty());
+            r.others.retain(|o| o.0 != id);
         }
     }
 
@@ -731,11 +737,22 @@ pub(crate) struct Running {
     bios: String,
     /// What its cartridge's save is kept under.
     pub(crate) cartridge: Option<String>,
-    /// The same of a second console's, if it is this player's.
-    pub(crate) second: Option<String>,
+    /// The same of the other consoles linked that are this player's, by
+    /// their ids.
+    pub(crate) others: Vec<(u32, String)>,
+    /// The last id given to one, outside rooms.
+    pub(crate) last: u32,
     codes: (Codes, bool),
     /// As the room was told of it.
     shared: Option<RoomGame>,
+}
+
+impl Running {
+    /// Whether a console here has the cartridge whose save is kept so.
+    pub(crate) fn plays(&self, key: &str) -> bool {
+        let others = self.others.iter().map(|o| &o.1);
+        self.cartridge.iter().chain(others).any(|k| k == key)
+    }
 }
 
 impl Drop for Playing {
@@ -755,33 +772,45 @@ impl Playing {
         self.app.room().is_some_and(|r| r.in_game())
     }
 
-    /// Links a second console with this cartridge (empty: one without), or
-    /// takes it away (None).
-    /// In a room: beside the host's, for everyone. Blocking: a moment.
-    pub fn link(&self, id: Option<&str>) -> anyhow::Result<()> {
+    /// Links one more console, with this cartridge (empty: one without): its
+    /// id. In a room: beside the host's, for everyone, instead of this
+    /// player's (0: the room gives its id). Blocking: a moment.
+    pub fn link(&self, id: &str) -> anyhow::Result<u32> {
         let app = &self.app;
-        let entry = |id: &str| app.entry(id).context("the game is no longer in the library");
+        let entry = || app.entry(id).context("the game is no longer in the library");
         if let Some(room) = app.room().filter(|r| r.in_game()) {
-            let game = match id {
-                Some("") => Some(RoomGame::default()),
-                Some(id) => {
-                    let e = entry(id)?;
-                    let key = app.key_of_cartridge(&e)?;
-                    Some(app.as_room_cartridge(&e, &key))
-                }
-                None => None,
+            let game = if id.is_empty() {
+                RoomGame::default()
+            } else {
+                let e = entry()?;
+                let key = app.key_of_cartridge(&e)?;
+                app.as_room_cartridge(&e, &key)
             };
-            room.link_console(game.as_ref());
-            return Ok(());
+            room.link_console(Some(&game));
+            return Ok(0);
         }
-        let second = match id {
-            Some("") => Some(App::bare(true)),
-            Some(id) => Some(app.second(&entry(id)?, true)?),
-            None => None,
+        let console = {
+            let mut running = lock(&app.running);
+            let r = running.as_mut().context("no game is running")?;
+            r.last += 1;
+            r.last
         };
-        app.seconds(second.as_ref());
+        let second = if id.is_empty() {
+            app.bare(console)
+        } else {
+            app.second(&entry()?, console, true)?
+        };
         self.player.line().link(second);
-        Ok(())
+        Ok(console)
+    }
+
+    /// Takes a linked console away: this player's, or any as the host.
+    pub fn unlink(&self, console: u32) {
+        if let Some(room) = self.app.room().filter(|r| r.in_game()) {
+            return room.unlink_console(console);
+        }
+        self.player.line().unlink(console);
+        self.app.unplugged(console);
     }
 
     /// Saves a state in a slot, here or on the server; `done` is told, from

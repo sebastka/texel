@@ -58,11 +58,14 @@ export interface Machine {
   setGun?(x: number, y: number, trigger: boolean): void;
   plugPrinter?(on: boolean): void;
   takePrint?(): Uint8Array | undefined;
-  /** The second console: its cartridge at hand, linked with what it saved,
-   * gone; which one is seen and heard (2: both). */
-  prepare?(rom: Uint8Array, look: string): void;
-  plug?(save: Uint8Array): void;
-  unplug?(): void;
+  /** Other consoles, each by an id of its own: its cartridge at hand (or
+   * no more), linked with what it saved, gone; the ids of those linked, from
+   * the second console on; which one is seen and heard (4: all). */
+  prepare?(id: number, rom: Uint8Array, look: string): void;
+  forget?(id: number): void;
+  plug?(id: number, save: Uint8Array): void;
+  unplug?(id: number): void;
+  linked?(): Uint32Array;
   show?(which: number): void;
   /** In a room: nothing of this computer's own counts. */
   setTogether?(on: boolean): void;

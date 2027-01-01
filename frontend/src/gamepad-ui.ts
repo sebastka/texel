@@ -17,7 +17,7 @@ export interface PlayersOf {
   readonly input: Input;
   /** Game input stops while a gamepad is being set up. */
   inputSuspended: boolean;
-  readonly analogModes: readonly [boolean, boolean];
+  readonly analogModes: readonly boolean[];
   pressAnalog(port: number): void;
   seatsChanged(): void;
 }
@@ -33,7 +33,7 @@ function device(name: string, note: string, ...actions: HTMLButtonElement[]): HT
 
 /**
  * The Players button of the player's toolbar, and its panel: what each of
- * the two players here plays with, to change it, and to set up a gamepad's
+ * the players here plays with (two, or one for each console linked), to change it, and to set up a gamepad's
  * layout. `analog`: the console's controllers have an Analog button worth
  * showing (PlayStation). `one`: the console has one player, with all there
  * is here.
@@ -94,20 +94,20 @@ export function playersPanel(playing: () => PlayersOf | null, analog: boolean, a
       return;
     }
 
-    const give = (key: string, name: string, to: 0 | 1, run: () => void) =>
+    const give = (key: string, name: string, to: number, run: () => void) =>
       action(`${key}-${to}`, `Give to player ${to + 1}`, `${name} plays as player ${to + 1}`, run);
     const padLine = (pad: Gamepad) => {
       const seat = seats.of(pad.index);
-      const others = ([0, 1] as const).filter((to) => to !== seat);
+      const others = seats.all().filter((to) => to !== seat);
       const gives = others.map((to) => give(`pad-${pad.index}`, padName(pad), to, () => seats.give(pad.index, to)));
       return device(padName(pad), layout(pad), setup(pad), ...gives);
     };
-    const boxes = ([0, 1] as const).map((seat) => {
+    const boxes = seats.all().map((seat) => {
       const box = node("section", "player-box");
       const list = node("ul", "player-devices");
       if (seats.keyboard === seat) {
-        const to = seat === 0 ? 1 : 0;
-        list.append(device(mouse, "", give("keyboard", mouse, to, () => (seats.keyboard = to))));
+        const others = seats.all().filter((to) => to !== seat);
+        list.append(device(mouse, "", ...others.map((to) => give("keyboard", mouse, to, () => (seats.keyboard = to)))));
       }
       list.append(...pads.filter((pad) => seats.of(pad.index) === seat).map(padLine));
       if (!list.childElementCount) list.append(node("li", "muted", "Nothing to play with yet: connect a gamepad and press a button on it."));
@@ -133,9 +133,15 @@ export function playersPanel(playing: () => PlayersOf | null, analog: boolean, a
     }
     const foot = node("div", "players-foot");
     foot.append(
-      node("p", "muted", "For two players on this screen. Each game starts with the keyboard and the first gamepad for player 1, the second gamepad for player 2."),
-      action("swap", "Swap the players", "Each player gets the other's devices", () => seats.swap()),
+      node(
+        "p",
+        "muted",
+        seats.players === 2
+          ? "For two players on this screen. Each game starts with the keyboard and the first gamepad for player 1, the second gamepad for player 2."
+          : `For ${seats.players} players on this screen, each with their own console: the next gamepads play the next ones.`,
+      ),
     );
+    if (seats.players === 2) foot.append(action("swap", "Swap the players", "Each player gets the other's devices", () => seats.swap()));
     panel.append(foot);
   };
 
@@ -150,13 +156,14 @@ export function playersPanel(playing: () => PlayersOf | null, analog: boolean, a
       ? "The browser does not know a gamepad's layout, so its buttons may be wrong. Click to set it up."
       : one
         ? "What plays: the keyboard, and the gamepads with their buttons."
-        : "Two players on this screen: who plays with the keyboard, and with which gamepad.";
+        : "The players on this screen: who plays with the keyboard, and with which gamepad.";
     button.setAttribute("aria-expanded", String(!panel.hidden));
     if (panel.hidden || !p) return;
     const now = JSON.stringify([
       one,
       p.input.together,
       p.input.seats.keyboard,
+      p.input.seats.players,
       p.analogModes,
       pads.map((pad) => [pad.index, pad.id, p.input.seats.of(pad.index), mappingFor(pad).known, mappingFor(pad).custom]),
     ]);

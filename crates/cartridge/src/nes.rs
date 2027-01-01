@@ -1,6 +1,6 @@
 //! The NES, and the Famicom.
 
-use crate::{Core, Gun, Result, Senses, Start, pad};
+use crate::{Core, Gun, PORTS, Result, Senses, Start, pad};
 use texel_nes::codes::{self, Code};
 use texel_nes::{Error, HEIGHT, OVERSCAN, Region, System, WIDTH, Zapper, button};
 
@@ -75,8 +75,8 @@ impl Core for Nes {
         self.system.take_audio()
     }
 
-    fn press(&mut self, pads: [u16; 2]) {
-        for (port, pressed) in pads.into_iter().enumerate() {
+    fn press(&mut self, pads: [u16; PORTS]) {
+        for (port, &pressed) in pads[..2].iter().enumerate() {
             self.system.set_buttons(port, buttons(pressed));
         }
     }

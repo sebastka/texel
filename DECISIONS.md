@@ -2953,3 +2953,15 @@ Hundreds of Game Boy Advance games let friends without the cartridge play: their
 - Played so far from one cartridge: Super Mario Advance (Mario Bros.) and ChuChu Rocket, up to play on both consoles; Mario Kart Super Circuit up to the choice of a track, Kirby: Nightmare in Dream Land up to the choice of a level.
 
 Measured for three or four consoles: in a room every member runs them all. Two take 2.6 ms of a frame's 16.7 in Chromium's engine and 3.2 in Firefox's, on a fast desktop; four, as two pairs side by side, 5.3 and 6.4, in menus (one console alone takes twice as long in a race as in a menu). Correcting a guess of three frames would then take longer than a frame.
+
+## D321: three and four Game Boy Advances on a cable (2027-01-01)
+
+A Game Boy Advance's cable joins up to four consoles, and so does ours now: alone (each console played by a player of this computer, two rows of pictures), in rooms (each member links their own console, and sees and hears it), and in the desktop application. Any of them may be without a cartridge, for the games that send themselves. The Game Boy and Game Boy Color stay at two, which is all their cable takes.
+
+- **No rollback from three consoles on.** Every member of a room runs all the consoles. In a Mario Kart race, four take 9.1 ms of a frame's 16.7 in Chromium's engine and 10.0 in Firefox's on a fast desktop (two: 2.7), which leaves no time to run frames again. The room then waits for every input, with a delay that follows the connections, and says so. The host's own choice comes back once fewer are linked.
+- **A console goes by a number of its own** in the room, not by its place: one in the middle can go while another comes, and those after it move up with their players. The order inside the machine is the only one that counts.
+- **Each who links a console holds its controller**, and no other; the third and fourth controllers exist only while consoles are linked. Inputs carry who holds them only when someone does, so rooms of two controllers send what they sent before.
+- **The host may unplug anyone's console**, a member their own. When the host leaves, the next one goes on with the consoles that are there.
+- **A change now also reaches members who are still loading the game.** They kept the state from before it, and were put right two seconds later, when the machines were compared. Seen as rooms go in and out of rollback just when a console is linked; the browser also dropped a change made while an earlier state was being packed.
+- **A change of game says whether rollback is on** again, and a browser that gets a state before the cartridge of a console just linked waits for it (up to ten seconds), as the desktop application did, rather than say that the game could not be loaded.
+- Tried: a battle of Mario Kart Super Circuit with four browsers in a room, the start of its race from one cartridge with four, and the desktop application in rooms with browsers, as the host and as a guest.

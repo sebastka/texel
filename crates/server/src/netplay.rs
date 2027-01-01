@@ -89,12 +89,14 @@ struct Playing {
     /// A disc each member supplies (not the library's `game`): its
     /// identity (console, title, serial, size, hash), as the host sent it.
     local: Option<Value>,
-    /// The cartridge of a second console, linked to the host's.
-    link: Option<Linked>,
+    /// The consoles linked to the host's, one a member.
+    links: Vec<Linked>,
 }
 
-/// A member's cartridge, on a room's second console.
+/// A member's console, linked to the host's.
 struct Linked {
+    /// Of its own in the room.
+    id: u32,
     /// Who brought it: it leaves with them.
     by: u8,
     /// As `Playing::game` and `Playing::local`; empty: none, the first
@@ -106,29 +108,56 @@ struct Linked {
 impl Linked {
     /// As every member is told.
     fn told(&self) -> Value {
-        json!({ "by": self.by, "game": self.game, "local": self.local })
+        json!({ "id": self.id, "by": self.by, "game": self.game, "local": self.local })
     }
 }
 
+/// Consoles linked from which on a room has no rollback: each more of them
+/// would run again and again.
+const TOO_MANY_TO_GO_BACK: usize = 2;
+
 impl Playing {
-    /// Whether a second console needs no cartridge: some of this one's games
-    /// are sent over the cable.
-    fn sends_games(&self, lib: &crate::library::Library) -> bool {
+    /// A Game Boy Advance, which three others can be linked to, and they
+    /// need no cartridge: some of its games are sent over the cable. (Any
+    /// other Game Boy, one.)
+    fn is_advance(&self, lib: &crate::library::Library) -> bool {
         match &self.local {
             Some(l) => l["console"] == Platform::Gba.key(),
             None => lib.game(&self.game).is_some_and(|g| g.console == Platform::Gba),
         }
     }
 
+    /// Whether as many are linked as can be, not counting `from`'s.
+    fn is_full(&self, lib: &crate::library::Library, from: u8) -> bool {
+        let most = if self.is_advance(lib) { 3 } else { 1 };
+        self.links.iter().filter(|l| l.by != from).count() >= most
+    }
+
+    /// A member's console goes (or the one `of` that id), and another comes:
+    /// its id, its game, and the identity of a local one.
+    fn change(&mut self, by: u8, of: Option<u64>, new: Option<(u32, String, Option<Value>)>) {
+        self.links.retain(|l| match of {
+            Some(id) => u64::from(l.id) != id,
+            None => l.by != by,
+        });
+        if let Some((id, game, local)) = new {
+            self.links.push(Linked { id, by, game, local });
+        }
+    }
+
+    /// The links, as every member is told.
+    fn told(&self) -> Value {
+        self.links.iter().map(Linked::told).collect()
+    }
+
     /// Whether the room's code lets its members read `game` or `bios`:
     /// a library game's both; a local disc's BIOS only when the host who
     /// loaded it has an account (`bios_granted`).
     fn grants(&self, game: Option<&str>, bios: Option<&str>, bios_granted: bool) -> bool {
-        // The second cartridge, of the library: as the first.
-        if let (Some(g), None, Some(l)) = (game, bios, &self.link)
-            && l.local.is_none()
+        // Another console's cartridge, of the library: as the first.
+        if let (Some(g), None) = (game, bios)
             && !g.is_empty()
-            && l.game == g
+            && self.links.iter().any(|l| l.local.is_none() && l.game == g)
         {
             return true;
         }
@@ -181,6 +210,8 @@ struct Room {
     bios_granted: bool,
     /// Its session, when it is recorded (see `diagnostics`).
     recorded: Option<String>,
+    /// The last id of a linked console.
+    linked: u32,
 }
 
 struct Member {
@@ -249,6 +280,69 @@ impl Room {
         )
     }
 
+    /// Too many consoles are linked for rollback, which the host's choice
+    /// waits for.
+    fn held_back(&self) -> bool {
+        self.playing
+            .as_ref()
+            .is_some_and(|p| p.links.len() >= TOO_MANY_TO_GO_BACK)
+    }
+
+    /// Whether members go back, now.
+    fn goes_back(&self) -> bool {
+        self.rollback && !self.held_back()
+    }
+
+    /// The settings, as every member is told.
+    fn settings(&self) -> Value {
+        json!({
+            "type": "settings",
+            "rollback": self.goes_back(),
+            "rollbackHeld": self.held_back(),
+            "datagrams": self.datagrams,
+            "direct": self.direct,
+            "epoch": self.epoch,
+        })
+    }
+
+    /// The game, as every member is told when it changes; with rollback as it
+    /// is then: the consoles that held it back are gone.
+    fn game(&self) -> Value {
+        let playing = self.playing.as_ref();
+        json!({
+            "type": "game",
+            "game": playing.map(|p| &p.game),
+            "bios": playing.map(|p| &p.bios),
+            "codes": playing.map(|p| &p.codes),
+            "local": playing.and_then(|p| p.local.as_ref()),
+            "epoch": self.epoch,
+            "rollback": self.goes_back(),
+            "rollbackHeld": self.held_back(),
+        })
+    }
+
+    /// Changes the links, and tells everyone: the settings first when that
+    /// turns rollback off or on (a new epoch: what is sent about the new
+    /// link is then of it). `change` is given an id for a new one.
+    fn link(&mut self, change: impl FnOnce(&mut Playing, u32)) -> Vec<u8> {
+        let (went_back, was_held) = (self.goes_back(), self.held_back());
+        let Some(playing) = &mut self.playing else {
+            return Vec::new();
+        };
+        self.linked += 1;
+        change(playing, self.linked);
+        let told = json!({ "type": "link", "links": playing.told() });
+        let mut slow = Vec::new();
+        if self.held_back() != was_held {
+            if self.goes_back() != went_back {
+                self.epoch += 1;
+            }
+            slow = self.broadcast(None, &text(&self.settings()));
+        }
+        slow.extend(self.broadcast(None, &text(&told)));
+        slow
+    }
+
     /// Who takes over from the host: the first other member with an
     /// account; else, in a room open to visitors that plays no library
     /// game, the first other member.
@@ -297,6 +391,7 @@ impl Rooms {
             address: None,
             bios_granted: false,
             recorded: None,
+            linked: 0,
         };
         self.lock().insert(code.to_owned(), room);
         tokens
@@ -671,6 +766,7 @@ pub async fn host(
                 address: if registered { None } else { client },
                 bios_granted: false,
                 recorded,
+                linked: 0,
             };
             let ice = ice_servers(&state, &code, OPENER, &room);
             let _ = room.send(
@@ -712,11 +808,12 @@ fn welcome(code: &str, you: u8, room: &Room, datagrams: Option<u16>, ice: Value,
         "bios": room.playing.as_ref().map(|p| &p.bios),
         "codes": room.playing.as_ref().map(|p| &p.codes),
         "local": room.playing.as_ref().and_then(|p| p.local.as_ref()),
-        "link": room.playing.as_ref().and_then(|p| p.link.as_ref()).map(Linked::told),
+        "links": room.playing.as_ref().map_or_else(|| json!([]), Playing::told),
         "epoch": room.epoch,
         "members": room.roster(),
         "chat": room.chat,
-        "rollback": room.rollback,
+        "rollback": room.goes_back(),
+        "rollbackHeld": room.held_back(),
         "visitors": room.visitors,
         "datagrams": datagrams,
         "datagramsOn": room.datagrams,
@@ -873,10 +970,12 @@ fn leave(state: &AppState, code: &str, id: u8, why: &str) {
     let Some(room) = rooms.get_mut(code) else { return };
     let Some(gone) = room.members.remove(&id) else { return };
     // Their console goes with them.
-    if let Some(p) = &mut room.playing
-        && p.link.take_if(|l| l.by == id).is_some()
+    if room
+        .playing
+        .as_ref()
+        .is_some_and(|p| p.links.iter().any(|l| l.by == id))
     {
-        room.broadcast(None, &text(&json!({ "type": "link", "link": null })));
+        room.link(|p, _| p.links.retain(|l| l.by != id));
     }
     let record = |kind: &str, member: (u8, &str), data: Value| {
         state
@@ -964,7 +1063,7 @@ async fn load(state: &AppState, code: &str, from: u8, msg: &serde_json::Map<Stri
             Ok(Loadable::Local { identity, .. }) => Some(identity),
             _ => None,
         },
-        link: None,
+        links: Vec::new(),
     });
     // A local disc's library BIOS is granted when its host has an account.
     room.bios_granted = registered;
@@ -979,17 +1078,13 @@ async fn load(state: &AppState, code: &str, from: u8, msg: &serde_json::Map<Stri
         "game-changed",
         json!({ "game": game, "epoch": room.epoch }),
     );
-    let bios = room.playing.as_ref().map(|p| p.bios.as_str());
-    let codes = room.playing.as_ref().map(|p| &p.codes);
-    let local = room.playing.as_ref().and_then(|p| p.local.as_ref());
-    let change =
-        json!({ "type": "game", "game": game, "bios": bios, "codes": codes, "local": local, "epoch": room.epoch });
-    room.broadcast(None, &text(&change))
+    room.broadcast(None, &text(&room.game()))
 }
 
-/// A member puts its cartridge in a second console, linked to the host's
-/// (`game`, as in `load`; empty: a console without one), or the host or that
-/// member takes it away (`game` null): everyone hears of it.
+/// A member links its console to the host's, with its cartridge (`game`, as
+/// in `load`; empty: without one), instead of the one it linked; or takes it
+/// away (`game` null), as the host may do with anyone's (`id`): everyone
+/// hears of it.
 async fn link(state: &AppState, code: &str, from: u8, msg: &serde_json::Map<String, Value>) -> Vec<u8> {
     let request = msg.get("game").and_then(Value::as_str).map(|game| LoadRequest {
         game: game.to_owned(),
@@ -1011,10 +1106,10 @@ async fn link(state: &AppState, code: &str, from: u8, msg: &serde_json::Map<Stri
     let refusal = match (&room.playing, &checked) {
         (None, _) => Some("No game is running to link a console to."),
         (Some(p), _) if !p.bios.is_empty() => Some("This console has no link cable here."),
-        (Some(p), _) if p.link.as_ref().is_some_and(|l| l.by != from) && from != host => {
-            Some("Another player's console is linked already.")
+        (Some(p), _) if request.is_some() && p.is_full(&lib, from) => {
+            Some("No more consoles can be linked to the host's.")
         }
-        (Some(p), _) if bare && !p.sends_games(&lib) => Some("This console plays no game without a cartridge."),
+        (Some(p), _) if bare && !p.is_advance(&lib) => Some("This console plays no game without a cartridge."),
         (_, Some(Err(why))) => Some(*why),
         // (The host's own game they may read already.)
         (Some(p), Some(Ok(Loadable::Library)))
@@ -1028,19 +1123,12 @@ async fn link(state: &AppState, code: &str, from: u8, msg: &serde_json::Map<Stri
         let msg = text(&json!({ "type": "error", "text": why }));
         return room.send(from, msg).err().map(|()| vec![from]).unwrap_or_default();
     }
-    let Some(playing) = &mut room.playing else {
-        return Vec::new();
+    let of = msg.get("id").and_then(Value::as_u64).filter(|_| from == host);
+    let local = match checked {
+        Some(Ok(Loadable::Local { identity, .. })) => Some(identity),
+        _ => None,
     };
-    playing.link = request.map(|r| Linked {
-        by: from,
-        game: r.game,
-        local: match checked {
-            Some(Ok(Loadable::Local { identity, .. })) => Some(identity),
-            _ => None,
-        },
-    });
-    let told = playing.link.as_ref().map(Linked::told);
-    room.broadcast(None, &text(&json!({ "type": "link", "link": told })))
+    room.link(|p, id| p.change(from, of, request.map(|r| (id, r.game, local))))
 }
 
 /// Routes one message from member `from`. Returns members to drop (their
@@ -1144,23 +1232,15 @@ fn settings(room: &mut Room, from: u8, msg: &serde_json::Map<String, Value>, por
     let rollback = msg.get("rollback").and_then(Value::as_bool).unwrap_or(room.rollback);
     let datagrams = msg.get("datagrams").and_then(Value::as_bool).unwrap_or(room.datagrams) && port.is_some();
     let direct = msg.get("direct").and_then(Value::as_bool).unwrap_or(room.direct) && room.direct_offered;
-    if rollback != room.rollback && room.playing.is_some() {
-        room.epoch += 1;
-    }
+    let went_back = room.goes_back();
     let datagrams_changed = datagrams != room.datagrams;
     room.rollback = rollback;
+    if room.goes_back() != went_back && room.playing.is_some() {
+        room.epoch += 1;
+    }
     room.datagrams = datagrams;
     room.direct = direct;
-    let mut slow = room.broadcast(
-        None,
-        &text(&json!({
-            "type": "settings",
-            "rollback": rollback,
-            "datagrams": datagrams,
-            "direct": direct,
-            "epoch": room.epoch,
-        })),
-    );
+    let mut slow = room.broadcast(None, &text(&room.settings()));
     if let Some(port) = port.filter(|_| datagrams && datagrams_changed) {
         for (id, m) in &room.members {
             let offer = text(&json!({ "type": "datagrams", "session": datagram_session(port, m) }));
@@ -1322,6 +1402,7 @@ mod tests {
             address: None,
             bios_granted: false,
             recorded: None,
+            linked: 0,
         }
     }
 
@@ -1408,7 +1489,7 @@ mod tests {
             bios: "bios".to_owned(),
             codes: Value::Null,
             local: local.then(|| json!({ "hash": HASH })),
-            link: None,
+            links: Vec::new(),
         }
     }
 
@@ -1457,31 +1538,80 @@ mod tests {
         assert!(!local.grants(None, Some("other"), true));
         // A second console's cartridge, next to the first.
         let mut two = playing(false);
-        two.link = Some(Linked {
-            by: 1,
-            game: "blue".to_owned(),
-            local: None,
-        });
+        two.change(1, None, Some((1, "blue".to_owned(), None)));
         assert!(two.grants(Some("game"), None, false));
         assert!(two.grants(Some("blue"), None, false));
-        two.link = Some(Linked {
-            by: 1,
-            game: "rom-0123abcd-8000".to_owned(),
-            local: Some(Value::Null),
-        });
+        two.change(2, None, Some((2, "rom-0123abcd-8000".to_owned(), Some(Value::Null))));
         assert!(!two.grants(Some("rom-0123abcd-8000"), None, false));
         // None in it.
-        two.link = Some(Linked {
-            by: 1,
-            game: String::new(),
-            local: None,
-        });
+        two.change(3, None, Some((3, String::new(), None)));
         assert!(!two.grants(Some(""), None, false));
+        assert!(two.grants(Some("blue"), None, false));
+        two.change(1, None, None);
+        assert!(!two.grants(Some("blue"), None, false));
     }
 
-    /// Only a Game Boy Advance sends its games to one without a cartridge.
+    /// One console a member; three linked have no rollback, whatever the
+    /// host chose, until one goes.
     #[test]
-    fn who_sends_games() {
+    fn linked_consoles() {
+        let (tx, mut rx) = mpsc::channel(20);
+        let host = Member::new("Host".into(), true, tx);
+        let mut r = room(BTreeMap::from([(OPENER, host)]), false);
+        r.rollback = true;
+        assert!(r.link(|_, _| ()).is_empty() && rx.try_recv().is_err());
+        r.playing = Some(playing(false));
+        let mut told = || match rx.try_recv() {
+            Ok(Message::Text(t)) => serde_json::from_str::<Value>(&t).unwrap(),
+            _ => Value::Null,
+        };
+        let bare = |id| Some((id, String::new(), None));
+        r.link(|p, id| p.change(1, None, bare(id)));
+        let first = told();
+        assert_eq!(
+            first["links"][0],
+            json!({ "id": 1, "by": 1, "game": "", "local": null })
+        );
+        // Another instead.
+        r.link(|p, id| p.change(1, None, bare(id)));
+        assert_eq!(
+            told()["links"],
+            json!([{ "id": 2, "by": 1, "game": "", "local": null }])
+        );
+        assert_eq!((r.goes_back(), r.epoch), (true, 0));
+        r.link(|p, id| p.change(2, None, bare(id)));
+        let settings = told();
+        assert_eq!(
+            (
+                &settings["type"],
+                &settings["rollback"],
+                &settings["rollbackHeld"],
+                &settings["epoch"]
+            ),
+            (&json!("settings"), &json!(false), &json!(true), &json!(1))
+        );
+        assert_eq!(told()["links"].as_array().map(Vec::len), Some(2));
+        // The host's choice waits, without a new epoch.
+        super::settings(&mut r, OPENER, &serde_json::Map::new(), None);
+        assert_eq!((told()["rollback"].as_bool(), r.epoch), (Some(false), 1));
+        // Another game, or none: their consoles are gone.
+        let game = r.playing.replace(playing(false));
+        let told_game = r.game();
+        assert_eq!(
+            (&told_game["rollback"], &told_game["rollbackHeld"]),
+            (&json!(true), &json!(false))
+        );
+        r.playing = game;
+        // The host takes one away.
+        r.link(|p, _| p.change(OPENER, Some(2), None));
+        assert_eq!((told()["rollback"].as_bool(), r.epoch), (Some(true), 2));
+        assert_eq!(told()["links"][0]["by"], 2);
+    }
+
+    /// Only a Game Boy Advance sends its games to one without a cartridge, and
+    /// has more than one linked.
+    #[test]
+    fn advances() {
         let lib = crate::library::Library {
             bios: Vec::new(),
             firmware: Vec::new(),
@@ -1490,9 +1620,13 @@ mod tests {
         let mut p = playing(true);
         for (console, may) in [("gba", true), ("gbc", false)] {
             p.local = Some(json!({ "console": console }));
-            assert_eq!(p.sends_games(&lib), may);
+            assert_eq!(p.is_advance(&lib), may);
+            p.change(1, None, Some((1, String::new(), None)));
+            // (Another instead of their own.)
+            assert!(!p.is_full(&lib, 1));
+            assert_eq!(p.is_full(&lib, 2), !may);
         }
-        assert!(!playing(false).sends_games(&lib));
+        assert!(!playing(false).is_advance(&lib));
     }
 
     #[test]

@@ -2,7 +2,7 @@
 //! with the interface the worker asks of any console
 //! (`frontend/src/machine.ts`), and of one in a room (`netplay.ts`).
 
-use texel_cartridge::{Gun, Kind, Look, Machine, Shown, Start};
+use texel_cartridge::{Gun, Kind, Look, Machine, PORTS, Shown, Start};
 use wasm_bindgen::prelude::*;
 
 fn error(why: String) -> JsError {
@@ -57,7 +57,8 @@ impl CartridgeEmulator {
     }
 
     /// What the cartridge and its console have: "tilt", "camera",
-    /// "printer", "link", "codes", "gyro", "light", "zapper", by spaces.
+    /// "printer", "link" (and "four": three others can be), "codes", "gyro",
+    /// "light", "zapper", "bare" (those need no cartridge), by spaces.
     #[wasm_bindgen(getter)]
     pub fn senses(&self) -> String {
         let s = self.machine.core().senses();
@@ -65,7 +66,8 @@ impl CartridgeEmulator {
             (s.tilt, "tilt"),
             (s.camera, "camera"),
             (s.printer, "printer"),
-            (s.link, "link"),
+            (s.links > 0, "link"),
+            (s.links > 1, "four"),
             (s.codes, "codes"),
             (s.gyro, "gyro"),
             (s.light, "light"),
@@ -211,32 +213,37 @@ impl CartridgeEmulator {
         self.machine.core_mut().reset();
     }
 
-    // A second console.
+    // Other consoles.
 
-    /// Keeps the second console's cartridge at hand (empty: it has none): for
-    /// `plug`, or for a state that has it.
-    pub fn prepare(&mut self, rom: Vec<u8>, look: &str) {
-        self.machine.prepare(rom, Look::from_name(look));
+    /// Keeps another console's cartridge at hand (empty: it has none), under
+    /// an `id` of its own: for `plug`, or for a state that has it.
+    pub fn prepare(&mut self, id: u32, rom: Vec<u8>, look: &str) {
+        self.machine.prepare(id, rom, Look::from_name(look));
     }
 
-    /// Links the second console prepared, with its cartridge's memory.
-    pub fn plug(&mut self, save: &[u8]) -> Result<(), JsError> {
-        self.machine.plug(save).map_err(error)
+    /// It is not needed any more, but where it is linked.
+    pub fn forget(&mut self, id: u32) {
+        self.machine.forget(id);
     }
 
-    pub fn unplug(&mut self) {
-        self.machine.unplug();
+    /// Links the console prepared as `id`, with its cartridge's memory.
+    pub fn plug(&mut self, id: u32, save: &[u8]) -> Result<(), JsError> {
+        self.machine.plug(id, save).map_err(error)
     }
 
-    #[wasm_bindgen(getter, js_name = isLinked)]
-    pub fn is_linked(&self) -> bool {
-        self.machine.is_linked()
+    pub fn unplug(&mut self, id: u32) {
+        self.machine.unplug(id);
     }
 
-    /// The console seen and heard; 2: both, side by side.
+    /// The ids of those linked, from the second console on.
+    pub fn linked(&self) -> Vec<u32> {
+        self.machine.linked()
+    }
+
+    /// The console seen and heard; past the last: all of them.
     pub fn show(&mut self, which: usize) {
         self.machine
-            .show(if which < 2 { Shown::One(which) } else { Shown::Both });
+            .show(if which < PORTS { Shown::One(which) } else { Shown::All });
     }
 
     // States.

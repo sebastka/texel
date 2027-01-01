@@ -128,7 +128,7 @@ enum Request {
     },
     /// Host: who holds the controllers.
     Ports {
-        ports: [Vec<u8>; 2],
+        ports: [Vec<u8>; 4],
     },
     /// Host: the screen is split, controller 1's half; or not.
     View {
@@ -298,11 +298,17 @@ enum Request {
         #[serde(default)]
         search: String,
     },
-    /// A second console with this cartridge, linked to the one that runs;
-    /// none: no more ("linked" tells; the room, when in one).
+    /// One more console with this cartridge (empty: none), linked to those
+    /// that run: answers its id ("linked" tells when; in a room, the room).
     Link {
-        id: Option<String>,
+        id: String,
     },
+    /// Takes a linked console away.
+    Unlink {
+        console: u32,
+    },
+    /// How many play here.
+    Players,
     /// The sun on the cartridge's sensor, 0 to 255.
     Light {
         level: u8,
@@ -591,9 +597,11 @@ impl Texel {
                 serde_json::to_value(app.linkable(&id, &search)).map_err(|e| e.to_string())
             }
             Request::Link { id } => match &*lock(&self.playing) {
-                Some(p) => done(p.link(id.as_deref())),
+                Some(p) => p.link(&id).map(|n| json!(n)).map_err(|e| format!("{e:#}")),
                 None => Err("no game is running".into()),
             },
+            Request::Unlink { console } => self.with(|p| p.unlink(console)),
+            Request::Players => Ok(json!(pads::players())),
             Request::Light { level } => self.with(|p| p.player.light(level)),
             Request::Gun { on } => self.with(|p| p.player.aim(on.then(player::Aim::default))),
             Request::Disc { id } => {
@@ -661,7 +669,7 @@ impl Texel {
                     json!({"event": "started", "renderer": renderer, "senses": senses_of(senses)})
                 }
                 player::Event::Ratio(ratio) => json!({"event": "ratio", "ratio": ratio}),
-                player::Event::Linked { on, error } => json!({"event": "linked", "on": on, "error": error}),
+                player::Event::Linked { ids, error } => json!({"event": "linked", "consoles": ids, "error": error}),
                 player::Event::Speed { fps, full, size } => {
                     json!({"event": "speed", "fps": fps, "full": full, "width": size.0, "height": size.1})
                 }
@@ -691,7 +699,8 @@ fn senses_of(s: player::Senses) -> Vec<&'static str> {
         (s.light, "light"),
         (s.zapper, "zapper"),
         (s.bare, "bare"),
-        (s.link, "link"),
+        (s.links > 0, "link"),
+        (s.links > 1, "four"),
     ];
     all.into_iter().filter_map(|(has, name)| has.then_some(name)).collect()
 }

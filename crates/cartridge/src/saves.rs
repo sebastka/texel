@@ -14,6 +14,13 @@ pub struct Saves {
 }
 
 impl Saves {
+    /// It was written to, to be sent at a later call.
+    pub fn note(&mut self, written: bool) {
+        if written {
+            self.waiting.get_or_insert(0);
+        }
+    }
+
     /// Whether to send it. `written`: since the last call.
     pub fn due(&mut self, written: bool, now: bool) -> bool {
         let calls = match self.waiting {

@@ -16,6 +16,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -23,8 +24,10 @@ use serde_json::{Value, json};
 
 use crate::pads::Pad;
 
+/// Controllers at most: one for each console linked; two otherwise.
+pub const PORTS: usize = texel_cartridge::PORTS;
 /// Who holds each controller: members' ids.
-pub type Ports = [Vec<u8>; 2];
+pub type Ports = [Vec<u8>; PORTS];
 
 const EVERYONE: u8 = 255;
 
@@ -43,6 +46,8 @@ const BUNDLE: usize = 8;
 const SOUND_RATE: u32 = 16_000;
 /// The channels of an input whose sound was left out (datagrams).
 const LEFT_OUT: u8 = 0xff;
+/// Before them, when someone holds the third or fourth controller: who does.
+const MORE_PORTS: u8 = 0xfe;
 
 const CHECK_EVERY: u32 = 120;
 /// Frames whose inputs are kept, to run them again on another's state.
@@ -242,11 +247,20 @@ impl<'a> Reader<'a> {
             analog: self.u8()? == 1,
             ..Packet::default()
         };
-        for ids in &mut p.ports {
+        let mut ids = || {
             let n = self.u8()?;
-            *ids = self.bytes(n.into())?.to_vec();
+            Some(self.bytes(n.into())?.to_vec())
+        };
+        p.ports = [ids()?, ids()?, Vec::new(), Vec::new()];
+        let mut channels = self.u8()?;
+        if channels == MORE_PORTS {
+            for ids in &mut p.ports[2..] {
+                let n = self.u8()?;
+                *ids = self.bytes(n.into())?.to_vec();
+            }
+            channels = self.u8()?;
         }
-        match self.u8()? {
+        match channels {
             LEFT_OUT => p.partial = true,
             c @ (1 | 2) => {
                 let n = self.u16()?;
@@ -264,9 +278,18 @@ fn write_packet(w: &mut Vec<u8>, frame: u32, p: &Packet, sound: bool) {
     w.extend(p.pad.buttons.to_be_bytes());
     w.extend(p.pad.axes);
     w.push(p.analog.into());
-    for ids in &p.ports {
+    let (two, more) = p.ports.split_at(2);
+    let mut write = |ids: &Vec<u8>| {
         w.push(ids.len() as u8);
         w.extend(ids);
+    };
+    two.iter().for_each(&mut write);
+    if more.iter().any(|ids| !ids.is_empty()) {
+        w.push(MORE_PORTS);
+        for ids in more {
+            w.push(ids.len() as u8);
+            w.extend(ids);
+        }
     }
     match &p.sound {
         None => w.push(0),
@@ -346,6 +369,8 @@ pub struct Session {
     /// was last sent it.
     askers: BTreeSet<u8>,
     sent_at: HashMap<u8, Instant>,
+    /// The state being packed for each member: the next one goes after it.
+    packing: HashMap<u8, JoinHandle<()>>,
     started: bool,
     frame: u32,
     next_send: u32,
@@ -385,8 +410,9 @@ pub struct Session {
     sent: VecDeque<(u32, Packet)>,
     adapted: Instant,
     hello_at: Instant,
-    /// Host: what a member's cartridge has saved, until it is linked.
-    cartridge: Option<Vec<u8>>,
+    /// Host: what members' cartridges have saved, by their consoles' ids,
+    /// until they are linked.
+    cartridges: HashMap<u32, Vec<u8>>,
     /// A state did not load, for want of a cartridge.
     lacking: bool,
     /// What this member holds now.
@@ -407,6 +433,7 @@ impl Session {
             out,
             askers: BTreeSet::new(),
             sent_at: HashMap::new(),
+            packing: HashMap::new(),
             started: false,
             frame: 0,
             next_send: 0,
@@ -451,7 +478,7 @@ impl Session {
             sent: VecDeque::new(),
             adapted: now,
             hello_at: now,
-            cartridge: None,
+            cartridges: HashMap::new(),
             lacking: false,
             input: Pad::default(),
         };
@@ -463,7 +490,7 @@ impl Session {
         s
     }
 
-    fn is_host(&self) -> bool {
+    pub fn is_host(&self) -> bool {
         self.me == self.host
     }
 
@@ -478,17 +505,55 @@ impl Session {
         !self.started && (self.stage == Stage::Syncing || !self.is_host())
     }
 
+    /// The room's game is over, or the room.
+    pub fn ended(&self) -> bool {
+        self.stage == Stage::Ended
+    }
+
+    /// Changes with the game and with the host.
+    pub fn epoch(&self) -> u32 {
+        self.epoch
+    }
+
     /// The controllers this member holds.
-    pub fn mine(&self) -> [bool; 2] {
-        [0, 1].map(|p| self.started && self.ports[p].contains(&self.me))
+    pub fn mine(&self) -> [bool; PORTS] {
+        [0, 1, 2, 3].map(|p| self.started && self.ports[p].contains(&self.me))
+    }
+
+    /// Whether the two controllers every console has are held.
+    fn all_held(&self) -> bool {
+        self.wanted[..2].iter().all(|ids| !ids.is_empty())
+    }
+
+    /// Host: the `k`th console is a member's, linked now: that member plays
+    /// on it, and nowhere else. (The host keeps what it has.)
+    pub fn linked(&mut self, k: usize, by: u8) {
+        if by == self.host {
+            return;
+        }
+        self.let_go(by);
+        if let Some(ids) = self.wanted.get_mut(k) {
+            *ids = vec![by];
+        }
+        self.assigned = self.all_held();
+    }
+
+    /// Host: the `k`th console went, and those after it moved up, with their
+    /// players. (The last one's keeps its controller: a room has two.)
+    pub fn unlinked(&mut self, k: usize, left: usize) {
+        if left > 0 && k < PORTS {
+            self.wanted[k..].rotate_left(1);
+            self.wanted[PORTS - 1].clear();
+        }
+        self.wanted[2.max(left + 1)..].iter_mut().for_each(Vec::clear);
     }
 
     /// The other player's half, when the screen is split.
     pub fn hidden(&self) -> Option<Half> {
         let half = self.view.filter(|_| self.started)?;
         match self.mine() {
-            [true, false] => Some(half.other()),
-            [false, true] => Some(half),
+            [true, false, ..] => Some(half.other()),
+            [false, true, ..] => Some(half),
             _ => None,
         }
     }
@@ -607,7 +672,7 @@ impl Session {
         self.resync_asked = None;
         self.askers.clear();
         self.sent_at.clear();
-        self.cartridge = None;
+        self.cartridges.clear();
         for (id, m) in &mut self.members {
             m.playing = *id == self.host;
         }
@@ -708,7 +773,7 @@ impl Session {
                         ids.retain(|x| members.contains_key(x));
                         ids
                     });
-                    self.assigned = self.wanted.iter().all(|ids| !ids.is_empty());
+                    self.assigned = self.all_held();
                     if self.wanted.iter().all(Vec::is_empty) {
                         self.wanted[0] = vec![self.me];
                     }
@@ -772,7 +837,7 @@ impl Session {
                     && let Some(free) = [1, 0].into_iter().find(|p| self.wanted[*p].is_empty())
                 {
                     self.wanted[free] = vec![from];
-                    self.assigned = self.wanted.iter().all(|ids| !ids.is_empty());
+                    self.assigned = self.all_held();
                 }
             }
             ("view", Some(from)) if from == self.host => {
@@ -836,6 +901,7 @@ impl Session {
         w.extend(players);
         // Packed while the game goes on.
         let (out, current, epoch) = (self.out.clone(), self.current.clone(), self.epoch);
+        let before = self.packing.remove(&to);
         let work = move || {
             let [a, b] = &cards;
             for part in [&state, a, b] {
@@ -848,12 +914,16 @@ impl Session {
                     Err(e) => return tracing::error!(error = %e, "packing a state for the room"),
                 }
             }
+            if let Some(before) = before {
+                _ = before.join();
+            }
             if current.load(Ordering::Relaxed) == epoch {
                 out(Out::Binary(w));
             }
         };
-        if let Err(e) = std::thread::Builder::new().name("room state".into()).spawn(work) {
-            tracing::error!(error = %e, "a state for the room");
+        match std::thread::Builder::new().name("room state".into()).spawn(work) {
+            Ok(thread) => _ = self.packing.insert(to, thread),
+            Err(e) => tracing::error!(error = %e, "a state for the room"),
         }
     }
 
@@ -898,9 +968,10 @@ impl Session {
             }
             SNAPSHOT => return self.load(r, machine),
             CARTRIDGE if self.is_host() => {
+                let Some(id) = r.u32() else { return Ok(()) };
                 // (Empty: it saved nothing.)
                 match gunzip(r.0) {
-                    Ok(save) => self.cartridge = Some(save),
+                    Ok(save) => _ = self.cartridges.insert(id, save),
                     Err(e) => tracing::warn!(error = %e, "a member's cartridge came damaged"),
                 }
             }
@@ -1180,15 +1251,17 @@ impl Session {
         Ok(())
     }
 
-    /// What this member's cartridge has saved, for the host to link it.
-    pub fn bring(&mut self, save: Vec<u8>) {
+    /// What the cartridge of this member's console has saved, for the host to
+    /// link it.
+    pub fn bring(&mut self, id: u32, save: Vec<u8>) {
         if self.is_host() {
-            self.cartridge = Some(save);
+            self.cartridges.insert(id, save);
             return;
         }
         match gzip(&save) {
             Ok(z) => {
                 let mut w = header(self.host, CARTRIDGE, self.epoch);
+                w.extend(id.to_be_bytes());
                 w.extend(z);
                 self.send(Out::Binary(w));
             }
@@ -1196,9 +1269,9 @@ impl Session {
         }
     }
 
-    /// Host: what a member brought, once.
-    pub fn brought(&mut self) -> Option<Vec<u8>> {
-        self.cartridge.take()
+    /// Host: what a member brought for its console, once.
+    pub fn brought(&mut self, id: u32) -> Option<Vec<u8>> {
+        self.cartridges.remove(&id)
     }
 
     /// The member's cartridge is here now: a state that needed it is asked
@@ -1214,8 +1287,8 @@ impl Session {
         }
     }
 
-    /// Host: changes the machine otherwise than by the controllers (a second
-    /// console linked), and gives everyone the result. With rollback, at the
+    /// Host: changes the machine otherwise than by the controllers (a console
+    /// linked), and gives everyone the result. With rollback, at the
     /// last frame every input of which is known: nobody goes back before it.
     pub fn change<M: Machine>(&mut self, machine: &mut M, what: impl FnOnce(&mut M)) {
         if !self.started || !self.is_host() {
@@ -1224,7 +1297,7 @@ impl Session {
         let from = self.frontier;
         if self.rollback && from < self.frame && self.frame - from < RING {
             if let Err(e) = machine.back(slot(from)) {
-                tracing::error!(error = e, "a second console could not be linked");
+                tracing::error!(error = e, "the consoles linked could not be changed");
                 return;
             }
             what(machine);
@@ -1236,7 +1309,8 @@ impl Session {
         let others: Vec<u8> = self
             .members
             .iter()
-            .filter(|(id, m)| **id != self.me && m.playing)
+            // (Also those sent a state that do not run it yet: it is older.)
+            .filter(|(id, m)| **id != self.me && (m.playing || self.sent_at.contains_key(id)))
             .map(|(id, _)| *id)
             .collect();
         for id in others {
@@ -1466,12 +1540,12 @@ fn frame_ms(machine: &impl Machine) -> f64 {
 /// left, the second's on the right; who holds both sings its own two.
 fn sung(set: &BTreeMap<u8, Packet>, ports: &Ports) -> Option<Vec<i16>> {
     let mut sides: [Vec<Vec<i16>>; 2] = Default::default();
-    for (side, ids) in ports.iter().enumerate() {
+    for (side, ids) in ports[..2].iter().enumerate() {
         for id in ids {
             let Some((channels, samples)) = set.get(id).and_then(|p| p.sound.as_ref()) else {
                 continue;
             };
-            let both = ports.iter().all(|p| p.contains(id));
+            let both = ports[..2].iter().all(|p| p.contains(id));
             sides[side].push(if *channels == 1 {
                 samples.clone()
             } else {

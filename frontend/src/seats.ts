@@ -1,10 +1,11 @@
-// Which of the console's two players each input device here plays as: the
+// Which of the players here (two, or one for each console linked) each input device here plays as: the
 // keyboard (with the mouse), and each gamepad.
 
 import { padName } from "./gamepad";
+import { PORTS } from "./protocol";
 
-/** The first player's controller, the second's, or none. */
-export type Seat = 0 | 1 | null;
+/** A player's controller (the first's: 0), or none. */
+export type Seat = number | null;
 
 /** What is asked of a gamepad here. */
 type Pad = Pick<Gamepad, "id" | "index">;
@@ -17,7 +18,9 @@ type Pad = Pick<Gamepad, "id" | "index">;
  */
 export class Seats {
   /** The keyboard's and the mouse's. */
-  keyboard: 0 | 1 = 0;
+  keyboard = 0;
+  /** How many play here. */
+  players = 2;
   /** By `Gamepad.index`. */
   private readonly pads = new Map<number, { id: string; seat: Seat }>();
   /** Those of gamepads that dropped out, the latest last. */
@@ -45,10 +48,32 @@ export class Seats {
   }
 
   private seatFor(id: string): Seat {
-    const free = ([0, 1] as const).filter((s) => ![...this.pads.values()].some((p) => p.seat === s));
+    const free = this.all().filter((s) => this.isFree(s));
     const back = this.left.findLastIndex((l) => l.id === id);
     const had = back >= 0 ? this.left.splice(back, 1)[0]!.seat : null;
     return had !== null && free.includes(had) ? had : (free[0] ?? null);
+  }
+
+  /** The players' seats. */
+  all(): number[] {
+    return Array.from({ length: this.players }, (_, s) => s);
+  }
+
+  private isFree(seat: number): boolean {
+    return ![...this.pads.values()].some((p) => p.seat === seat);
+  }
+
+  /** As many players from now on (two at least): those who came play with
+   * the gamepads that had no player, those who are gone leave theirs. */
+  setPlayers(count: number) {
+    const players = Math.min(PORTS, Math.max(2, count));
+    if (players === this.players) return;
+    this.players = players;
+    if (this.keyboard >= players) this.keyboard = 0;
+    for (const p of this.pads.values()) {
+      if (p.seat !== null && p.seat >= players) p.seat = null;
+      p.seat ??= this.all().find((s) => s > 1 && this.isFree(s)) ?? null;
+    }
   }
 
   of(index: number): Seat {
@@ -61,9 +86,9 @@ export class Seats {
     if (pad) pad.seat = seat;
   }
 
-  /** Each player gets the other's devices. */
+  /** Two players: each gets the other's devices. */
   swap() {
-    const other = (s: 0 | 1) => (s === 0 ? 1 : 0);
+    const other = (s: number) => (s === 0 ? 1 : s === 1 ? 0 : s);
     this.keyboard = other(this.keyboard);
     for (const p of [...this.pads.values(), ...this.left]) if (p.seat !== null) p.seat = other(p.seat);
   }

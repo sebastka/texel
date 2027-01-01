@@ -1,13 +1,15 @@
 //! Consoles played from cartridges, for whatever shows them (the browser's
 //! module, the desktop app): one interface whichever the console, with what
 //! surrounds a game: its saves and its clock, going back in time, the states
-//! rooms go back to, and a second console linked to the first.
+//! rooms go back to, and others linked to the first console.
 
 mod gb;
 mod gba;
 mod nes;
 mod past;
 mod saves;
+
+use std::sync::Arc;
 
 use past::Past;
 use saves::{Saves, WorldTime};
@@ -80,9 +82,9 @@ pub struct Senses {
     pub camera: bool,
     /// A printer can be plugged in.
     pub printer: bool,
-    /// A second console can be linked.
-    pub link: bool,
-    /// It can be one without a cartridge: the first sends it a game.
+    /// So many others can be linked.
+    pub links: u8,
+    /// They can be without a cartridge: the first sends them a game.
     pub bare: bool,
     /// Takes cheat codes.
     pub codes: bool,
@@ -118,9 +120,12 @@ pub mod pad {
     pub const SQUARE: u16 = 1 << 15;
 }
 
+/// Controllers at most: one for each console linked.
+pub const PORTS: usize = 4;
+
 pub type Result<T> = std::result::Result<T, String>;
 
-/// A console, or two linked (`k`: which one). Given the same, it does the
+/// A console, or several linked (`k`: which one). Given the same, it does the
 /// same, on any computer.
 pub trait Core {
     /// How many.
@@ -140,7 +145,7 @@ pub trait Core {
     /// Its sound since last asked: 44.1 kHz, left and right.
     fn take_audio(&mut self, k: usize) -> Vec<i16>;
     /// The buttons held on each controller (`pad`).
-    fn press(&mut self, pads: [u16; 2]);
+    fn press(&mut self, pads: [u16; PORTS]);
     fn reset(&mut self);
     fn rumble(&self, _k: usize) -> bool {
         false
@@ -172,12 +177,12 @@ pub trait Core {
     /// The codes from now on, each checked before.
     fn set_codes(&mut self, _codes: &[&str]) {}
 
-    /// Links a second console, with this cartridge (empty: none).
+    /// Links one more console, with this cartridge (empty: none).
     fn plug(&mut self, _rom: &[u8], _look: Look) -> Result<()> {
         Err("this console cannot be linked to another".to_owned())
     }
-    /// Takes the second away.
-    fn unplug(&mut self) {}
+    /// Takes one away, not the first: those after it move up.
+    fn unplug(&mut self, _k: usize) {}
 
     fn has_battery(&self, k: usize) -> bool;
     /// What the cartridge keeps, its clock at `now` (Unix, seconds).
@@ -232,19 +237,21 @@ pub fn is_for_color(rom: &[u8]) -> Result<bool> {
     Ok(texel_gb::Header::read(rom).map_err(|e| e.to_string())?.cgb)
 }
 
-/// Before the state of two linked consoles.
-const TWO: &[u8; 8] = b"TXLINK\0\x01";
+/// Before the state of linked consoles: then how many beside the first, and
+/// which (`prepare`'s ids).
+const LINKED: &[u8; 8] = b"TXLINK\0\x02";
 
 /// Which console the player sees and hears.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shown {
     One(usize),
-    /// Both, side by side; the first is heard.
-    Both,
+    /// Two side by side, more in two rows; the first is heard.
+    All,
 }
 
-/// The second console's cartridge, ready to be linked.
-struct Second {
+/// Another console's cartridge, ready to be linked.
+struct Other {
+    id: u32,
     rom: Vec<u8>,
     look: Look,
 }
@@ -252,11 +259,14 @@ struct Second {
 /// A game being played.
 pub struct Machine {
     core: Box<dyn Core>,
-    held: [u16; 2],
+    held: [u16; PORTS],
     time: WorldTime,
-    saves: [Saves; 2],
+    /// Of each console.
+    saves: Vec<Saves>,
     past: Past,
-    second: Option<Second>,
+    /// At hand, and those linked now.
+    others: Vec<Arc<Other>>,
+    linked: Vec<Arc<Other>>,
     shown: Shown,
     /// In a room: nothing of this computer's own counts.
     together: bool,
@@ -271,11 +281,12 @@ impl Machine {
         core.set_time(((now / 1000.0) as u64).saturating_add_signed(i64::from(start.zone)));
         Ok(Self {
             core,
-            held: [0; 2],
+            held: [0; PORTS],
             time: WorldTime::new(now),
-            saves: Default::default(),
+            saves: vec![Saves::default()],
             past: Past::default(),
-            second: None,
+            others: Vec::new(),
+            linked: Vec::new(),
             shown: Shown::One(0),
             together: false,
             kept: Vec::new(),
@@ -327,37 +338,42 @@ impl Machine {
     pub fn size(&self) -> (usize, usize) {
         match self.shown() {
             Shown::One(k) => self.core.size(k),
-            Shown::Both => {
-                let [(w, h), (w2, h2)] = [self.core.size(0), self.core.size(1)];
-                (w + w2, h.max(h2))
+            Shown::All => {
+                let (w, h) = self.place();
+                (2 * w, h * self.core.count().div_ceil(2))
             }
         }
     }
 
+    /// Each one's place, with all shown.
+    fn place(&self) -> (usize, usize) {
+        (0..self.core.count())
+            .map(|k| self.core.size(k))
+            .fold((0, 0), |(w, h), (w2, h2)| (w.max(w2), h.max(h2)))
+    }
+
     fn shown(&self) -> Shown {
-        if self.core.count() == 1 {
-            Shown::One(0)
-        } else {
-            self.shown
+        match self.shown {
+            _ if self.core.count() == 1 => Shown::One(0),
+            Shown::One(k) if k >= self.core.count() => Shown::All,
+            shown => shown,
         }
     }
 
     pub fn frame(&self) -> Vec<u8> {
-        let k = match self.shown() {
-            Shown::One(k) => return self.core.frame(k),
-            Shown::Both => 0,
-        };
-        let (width, height) = self.size();
+        if let Shown::One(k) = self.shown() {
+            return self.core.frame(k);
+        }
+        let ((width, height), (wide, tall)) = (self.size(), self.place());
         let mut out = [0, 0, 0, 0xFF].repeat(width * height);
-        let mut left = 0;
-        for k in [k, k + 1] {
+        for k in 0..self.core.count() {
             let (w, h) = self.core.size(k);
-            let top = (height - h) / 2;
+            let left = k % 2 * wide + (wide - w) / 2;
+            let top = k / 2 * tall + (tall - h) / 2;
             for (y, line) in self.core.frame(k).chunks_exact(4 * w).enumerate() {
                 let at = 4 * ((top + y) * width + left);
                 out[at..at + 4 * w].copy_from_slice(line);
             }
-            left += w;
         }
         out
     }
@@ -365,7 +381,7 @@ impl Machine {
     pub fn take_audio(&mut self) -> Vec<i16> {
         let heard = match self.shown() {
             Shown::One(k) => k,
-            Shown::Both => 0,
+            Shown::All => 0,
         };
         let mut sound = Vec::new();
         for k in 0..self.core.count() {
@@ -389,37 +405,89 @@ impl Machine {
         }
     }
 
-    // The second console.
+    // Other consoles.
 
-    /// Keeps the cartridge of a second console at hand (empty: it has none):
-    /// for `plug`, or for a state that has it.
-    pub fn prepare(&mut self, rom: Vec<u8>, look: Look) {
-        self.second = Some(Second { rom, look });
+    /// Keeps another console's cartridge at hand (empty: it has none), under
+    /// an `id` of its own: for `plug`, or for a state that has it.
+    pub fn prepare(&mut self, id: u32, rom: Vec<u8>, look: Look) {
+        self.forget(id);
+        self.others.push(Arc::new(Other { id, rom, look }));
     }
 
-    /// Links the second console prepared, with what its cartridge has kept.
-    pub fn plug(&mut self, save: &[u8]) -> Result<()> {
-        let Some(second) = &self.second else {
-            return Err("no second cartridge".to_owned());
+    /// It is not needed any more, but where it is linked.
+    pub fn forget(&mut self, id: u32) {
+        self.others.retain(|o| o.id != id);
+    }
+
+    /// Links the console prepared as `id`, with what its cartridge has kept.
+    pub fn plug(&mut self, id: u32, save: &[u8]) -> Result<()> {
+        let Some(other) = self.others.iter().find(|o| o.id == id).cloned() else {
+            return Err("this cartridge is not here".to_owned());
         };
-        self.core.unplug();
-        self.core.plug(&second.rom, second.look)?;
+        if self.linked.iter().any(|o| o.id == id) {
+            return Err("this console is linked already".to_owned());
+        }
+        self.add(other)?;
+        let k = self.linked.len();
         if !save.is_empty()
-            && let Err(e) = self.core.set_battery(1, save, self.time.seconds())
+            && let Err(e) = self.core.set_battery(k, save, self.time.seconds())
         {
-            self.core.unplug();
+            self.cut(k);
             return Err(e);
         }
-        self.saves[1] = Saves::default();
         self.past = Past::default();
         self.core.press(self.held);
         Ok(())
     }
 
-    pub fn unplug(&mut self) {
-        self.core.unplug();
+    fn add(&mut self, other: Arc<Other>) -> Result<()> {
+        if self.linked.len() >= self.core.senses().links.into() {
+            return Err("no more consoles can be linked to this one".to_owned());
+        }
+        self.core.plug(&other.rom, other.look)?;
+        self.linked.push(other);
+        self.saves.push(Saves::default());
+        Ok(())
+    }
+
+    /// Takes the `k`th away.
+    fn cut(&mut self, k: usize) {
+        self.core.unplug(k);
+        self.linked.remove(k - 1);
+        self.saves.remove(k);
+    }
+
+    /// Takes the one linked as `id` away: those after it move up.
+    pub fn unplug(&mut self, id: u32) {
+        let Some(k) = self.linked.iter().position(|o| o.id == id) else {
+            return;
+        };
+        self.cut(k + 1);
         self.past = Past::default();
         self.core.press(self.held);
+    }
+
+    /// The ids of those linked, from the second console on.
+    pub fn linked(&self) -> Vec<u32> {
+        self.linked.iter().map(|o| o.id).collect()
+    }
+
+    /// Links these, and no others: those there already stay as they are.
+    fn relink(&mut self, others: Vec<Arc<Other>>) -> Result<()> {
+        let same = |a: &[Arc<Other>], b: &[Arc<Other>]| a.iter().zip(b).take_while(|(a, b)| Arc::ptr_eq(a, b)).count();
+        // (One in between that left.)
+        for k in (1..=self.linked.len()).rev() {
+            if !others.iter().any(|o| Arc::ptr_eq(o, &self.linked[k - 1])) {
+                self.cut(k);
+            }
+        }
+        for k in (1 + same(&self.linked, &others)..=self.linked.len()).rev() {
+            self.cut(k);
+        }
+        for other in others.into_iter().skip(self.linked.len()) {
+            self.add(other)?;
+        }
+        Ok(())
     }
 
     pub fn is_linked(&self) -> bool {
@@ -449,41 +517,50 @@ impl Machine {
 
     /// The consoles', then the world's time their clocks show.
     pub fn save_state(&self) -> Vec<u8> {
-        let mut state = if self.is_linked() { TWO.to_vec() } else { Vec::new() };
+        let mut state = Vec::new();
+        if self.is_linked() {
+            state.extend(LINKED);
+            state.push(self.linked.len() as u8);
+            state.extend(self.linked.iter().flat_map(|o| o.id.to_le_bytes()));
+        }
         state.extend(self.core.save_state());
         state.extend(self.time.shown().to_le_bytes());
         state
     }
 
+    /// The ids in a state, and the consoles'.
+    fn split(state: &[u8]) -> Option<(Vec<u32>, &[u8])> {
+        let Some(rest) = state.strip_prefix(LINKED) else {
+            return Some((Vec::new(), state));
+        };
+        let (count, rest) = rest.split_first()?;
+        let (ids, rest) = rest.split_at_checked(4 * usize::from(*count))?;
+        let ids = ids.as_chunks().0.iter().map(|id| u32::from_le_bytes(*id)).collect();
+        Some((ids, rest))
+    }
+
     pub fn load_state(&mut self, data: &[u8]) -> Result<()> {
         let (state, time) = data.split_last_chunk::<8>().unwrap_or((data, &[0; 8]));
-        if let Some(two) = state.strip_prefix(TWO) {
-            let was = self.is_linked();
-            if !was {
-                let Some(second) = &self.second else {
-                    return Err("this state is of two linked consoles".to_owned());
-                };
-                self.core.plug(&second.rom, second.look)?;
-            }
-            if let Err(e) = self.core.load_state(two) {
-                if !was {
-                    self.core.unplug();
-                }
-                return Err(e);
-            }
-        } else if self.is_linked() {
-            // (Put back if it does not load.)
-            let before = self.core.save_state();
-            self.core.unplug();
-            if let Err(e) = self.core.load_state(state) {
-                if let Some(second) = &self.second {
-                    self.core.plug(&second.rom, second.look)?;
-                    self.core.load_state(&before)?;
-                }
-                return Err(e);
-            }
-        } else {
+        let (ids, state) = Self::split(state).ok_or("a damaged state")?;
+        if ids == self.linked() {
             self.core.load_state(state)?;
+        } else {
+            let find = |id: &u32| self.linked.iter().chain(&self.others).find(|o| o.id == *id).cloned();
+            let Some(others) = ids.iter().map(find).collect::<Option<Vec<_>>>() else {
+                return Err("this state is of other linked consoles".to_owned());
+            };
+            for k in 1..self.core.count() {
+                let written = self.core.take_written(k);
+                self.saves[k].note(written);
+            }
+            // (Put back if it does not load.)
+            let (before, were) = (self.core.save_state(), self.linked.clone());
+            if let Err(e) = self.relink(others).and_then(|()| self.core.load_state(state)) {
+                self.relink(were)?;
+                self.core.load_state(&before)?;
+                return Err(e);
+            }
+            self.core.press(self.held);
         }
         // The clock catches up with the time gone by since, at the next
         // frame.
@@ -517,7 +594,7 @@ impl Machine {
     /// `checksum` of the one kept there.
     pub fn kept_checksum(&self, slot: usize) -> Option<u32> {
         let state = self.kept.get(slot)?.as_ref()?;
-        let state = state.strip_prefix(TWO).unwrap_or(state);
+        let (_, state) = Self::split(state)?;
         Some(checksum(&state[..state.len() - 8]))
     }
 
@@ -575,12 +652,12 @@ mod tests {
     fn two_linked() {
         let mut a = machine();
         assert_eq!(a.size(), (160, 144));
-        assert!(a.plug(&[]).is_err());
+        assert!(a.plug(1, &[]).is_err());
         a.run_frame(1e12);
         let alone = a.save_state();
-        a.prepare(clock_rom(), Look::Greys);
-        a.plug(&[7; 0x2000]).unwrap();
-        a.show(Shown::Both);
+        a.prepare(1, clock_rom(), Look::Greys);
+        a.plug(1, &[7; 0x2000]).unwrap();
+        a.show(Shown::All);
         assert_eq!(a.size(), (320, 144));
         assert_eq!(a.frame().len(), 4 * 320 * 144);
         a.run_frame(1e12);
@@ -589,7 +666,7 @@ mod tests {
         let both = a.save_state();
         let mut b = machine();
         assert!(b.load_state(&both).is_err());
-        b.prepare(clock_rom(), Look::Greys);
+        b.prepare(1, clock_rom(), Look::Greys);
         b.load_state(&both).unwrap();
         assert!(b.is_linked());
         for m in [&mut a, &mut b] {
@@ -604,7 +681,7 @@ mod tests {
         a.load_state(&alone).unwrap();
         assert!(!a.is_linked());
         assert_eq!(a.save_state(), alone);
-        b.unplug();
+        b.unplug(1);
         assert_eq!(b.size(), (160, 144));
     }
 
@@ -653,21 +730,21 @@ mod tests {
     fn one_without_a_cartridge() {
         let new = || {
             let mut m = Machine::new(Kind::Gba, &gba_rom(), &Start::default(), 1e12).unwrap();
-            m.prepare(Vec::new(), Look::default());
+            m.prepare(1, Vec::new(), Look::default());
             m
         };
         let (mut a, mut b) = (new(), new());
-        a.plug(&[]).unwrap();
+        a.plug(1, &[]).unwrap();
         a.run_frame(1e12);
         assert!(a.take_save(1, true).is_none());
         b.load_state(&a.save_state()).unwrap();
         assert_eq!(a.checksum(), b.checksum());
-        a.unplug();
+        a.unplug(1);
         assert!(!a.is_linked());
         // A Game Boy waits for nobody.
         let mut gb = machine();
-        gb.prepare(Vec::new(), Look::Greys);
-        assert!(gb.plug(&[]).is_err() && !gb.is_linked());
+        gb.prepare(1, Vec::new(), Look::Greys);
+        assert!(gb.plug(1, &[]).is_err() && !gb.is_linked());
     }
 
     #[test]
@@ -676,9 +753,9 @@ mod tests {
         let (mut a, mut b) = (new(), new());
         a.run_frame(1e12);
         assert_eq!(a.size(), (240, 160));
-        a.prepare(gba_rom(), Look::default());
-        a.plug(&[7; 0x8000]).unwrap();
-        b.prepare(gba_rom(), Look::default());
+        a.prepare(1, gba_rom(), Look::default());
+        a.plug(1, &[7; 0x8000]).unwrap();
+        b.prepare(1, gba_rom(), Look::default());
         b.load_state(&a.save_state()).unwrap();
         for m in [&mut a, &mut b] {
             m.set_together(true);
@@ -687,6 +764,52 @@ mod tests {
         }
         assert_eq!(a.checksum(), b.checksum());
         assert!(b.core_mut().battery(1, 0).starts_with(&[7; 32]));
+    }
+
+    #[test]
+    fn four_advances_linked() {
+        let new = || Machine::new(Kind::Gba, &gba_rom(), &Start::default(), 1e12).unwrap();
+        let saved = |m: &mut Machine, k: usize| m.core_mut().battery(k, 0)[0];
+        let (mut a, mut b) = (new(), new());
+        a.show(Shown::All);
+        for id in 1..=4 {
+            a.prepare(id, if id == 2 { Vec::new() } else { gba_rom() }, Look::default());
+            b.prepare(id, if id == 2 { Vec::new() } else { gba_rom() }, Look::default());
+        }
+        for (id, size) in [(1, (480, 160)), (2, (480, 320)), (3, (480, 320))] {
+            let save = vec![id as u8; if id == 2 { 0 } else { 0x8000 }];
+            a.plug(id, &save).unwrap();
+            assert_eq!(a.size(), size);
+            assert_eq!(a.frame().len(), 4 * size.0 * size.1);
+        }
+        assert!(a.plug(4, &[]).is_err() && a.plug(3, &[]).is_err());
+        a.run_frame(1e12);
+        b.load_state(&a.save_state()).unwrap();
+        assert_eq!(b.linked(), [1, 2, 3]);
+        assert_eq!((saved(&mut b, 1), saved(&mut b, 3)), (1, 3));
+        // The first of them goes, and another comes: the rest move up.
+        a.unplug(1);
+        b.forget(1);
+        let without = a.save_state();
+        a.plug(4, &[4; 0x8000]).unwrap();
+        for state in [without, a.save_state()] {
+            b.load_state(&state).unwrap();
+        }
+        assert_eq!(b.linked(), [2, 3, 4]);
+        assert_eq!((saved(&mut b, 2), saved(&mut b, 3)), (3, 4));
+        for m in [&mut a, &mut b] {
+            m.set_together(true);
+            m.press(3, pad::CIRCLE);
+            m.run_frame(1e12);
+        }
+        assert_eq!(a.checksum(), b.checksum());
+        // One it does not know: as it was.
+        a.prepare(9, gba_rom(), Look::default());
+        a.unplug(3);
+        a.plug(9, &[]).unwrap();
+        let was = b.save_state();
+        assert!(b.load_state(&a.save_state()).is_err());
+        assert!(b.save_state() == was);
     }
 
     #[test]

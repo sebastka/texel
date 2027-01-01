@@ -10,6 +10,10 @@ use std::time::{Duration, Instant};
 use sdl3_sys::everything::*;
 
 use crate::lock;
+use crate::netplay::PORTS;
+
+/// Players here, but for consoles linked.
+const TWO: usize = 2;
 
 /// What is held on a controller: the buttons as the console's controller
 /// has them (1: pressed), its sticks (left x and y, right x and y; 128: at
@@ -268,9 +272,10 @@ pub enum Heard {
 
 type Listener = Box<dyn Fn(Heard) + Send>;
 
-#[derive(Default)]
 struct State {
     plugged: Vec<Plugged>,
+    /// Players here: two, or one for each console linked.
+    players: usize,
     /// The kinds and players of those that dropped out, the latest last.
     left: Vec<(String, usize)>,
     /// The port the keyboard and the mouse play on.
@@ -279,11 +284,27 @@ struct State {
     together: bool,
     mappings: HashMap<String, Mapping>,
     /// What the ports' controllers are to rumble: weak and strong motor.
-    rumble: [(u8, u8); 2],
+    rumble: [(u8, u8); PORTS],
     /// Someone plays: read often.
     playing: usize,
     /// The game has the controllers; else menus do.
     in_game: bool,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            plugged: Vec::new(),
+            players: TWO,
+            left: Vec::new(),
+            keyboard: 0,
+            together: false,
+            mappings: HashMap::new(),
+            rumble: Default::default(),
+            playing: 0,
+            in_game: false,
+        }
+    }
 }
 
 impl State {
@@ -299,9 +320,9 @@ impl State {
     /// without. The others keep theirs.
     fn seat_for(&mut self, kind: &str) -> Option<usize> {
         let free = |port: &usize| self.plugged.iter().all(|p| p.seat != Some(*port));
-        let first = (0..2).find(free);
+        let first = (0..self.players).find(free);
         let back = self.left.iter().rposition(|(k, _)| k == kind);
-        let had = back.map(|i| self.left[i].1).filter(free);
+        let had = back.map(|i| self.left[i].1).filter(|p| *p < self.players && free(p));
         if let Some(i) = back {
             self.left.remove(i);
         }
@@ -312,10 +333,29 @@ impl State {
     /// player's, the second controller the second's.
     fn usual_seats(&mut self) {
         self.keyboard = 0;
+        self.players = TWO;
         self.together = false;
         self.left.clear();
         for (i, p) in self.plugged.iter_mut().enumerate() {
-            p.seat = (i < 2).then_some(i);
+            p.seat = (i < TWO).then_some(i);
+        }
+    }
+
+    /// As many players from now on: those who came play with the controllers
+    /// that had no player, those who are gone leave theirs.
+    fn set_players(&mut self, players: usize) {
+        let players = players.clamp(TWO, PORTS);
+        if players == self.players {
+            return;
+        }
+        self.players = players;
+        if self.keyboard >= players {
+            self.keyboard = 0;
+        }
+        for i in 0..self.plugged.len() {
+            let seat = self.plugged[i].seat.filter(|&s| s < players);
+            let free = |port: &usize| self.plugged.iter().all(|p| p.seat != Some(*port));
+            self.plugged[i].seat = seat.or_else(|| (TWO..players).find(free));
         }
     }
 }
@@ -349,19 +389,28 @@ pub fn plugged() -> Vec<Controller> {
 pub fn give(id: u32, port: usize) {
     with(|s| {
         if let Some(p) = s.plugged.iter_mut().find(|p| p.id.0 == id) {
-            p.seat = Some(port.min(1));
+            p.seat = Some(port.min(s.players - 1));
         }
     });
 }
 
 /// Gives the keyboard and the mouse to a player, for this game.
 pub fn give_keyboard(port: usize) {
-    with(|s| s.keyboard = port.min(1));
+    with(|s| s.keyboard = port.min(s.players - 1));
 }
 
 /// The port the keyboard and the mouse play on.
 pub fn keyboard() -> usize {
     with(|s| if s.together { 0 } else { s.keyboard })
+}
+
+/// The players here: two, or one for each console linked.
+pub fn players() -> usize {
+    with(|s| if s.together { 1 } else { s.players })
+}
+
+pub(crate) fn set_players(players: usize) {
+    with(|s| s.set_players(players));
 }
 
 /// In a room: one player here, whose controller is the first one.
@@ -538,7 +587,7 @@ fn watch(started: &mpsc::Sender<()>) {
             tracing::warn!(error = sdl_error(), "no controllers");
             return;
         }
-        let mut rumbling = [(0, 0); 2];
+        let mut rumbling = [(0, 0); PORTS];
         let mut rumbled = Instant::now();
         loop {
             // Nobody reads the events: the controllers are, below.
@@ -624,7 +673,7 @@ fn watch(started: &mpsc::Sender<()>) {
             if again {
                 rumbled = Instant::now();
             }
-            for port in 0..2 {
+            for port in 0..PORTS {
                 let want = s.rumble[port];
                 let asked = want != rumbling[port] || (again && want != (0, 0));
                 for i in (0..s.plugged.len()).filter(|&i| asked && s.port(i) == Some(port)) {
@@ -711,6 +760,15 @@ mod tests {
         s.left = vec![("a".into(), 0), ("b".into(), 1)];
         assert_eq!(come(&mut s, 5, "b"), Some(1));
         assert_eq!(come(&mut s, 6, "a"), Some(0));
+        // Four consoles linked: those without a player play too.
+        s.plugged.push(plugged(7, "c", None));
+        s.set_players(4);
+        assert_eq!(s.port(2), Some(2));
+        assert_eq!(come(&mut s, 8, "c"), Some(3));
+        s.keyboard = 3;
+        s.set_players(2);
+        assert_eq!([s.port(0), s.port(2), s.port(3)], [Some(1), None, None]);
+        assert_eq!(s.keyboard, 0);
         // In a room, the first plays, alone.
         s.together = true;
         assert_eq!([s.port(0), s.port(1)], [Some(0), None]);

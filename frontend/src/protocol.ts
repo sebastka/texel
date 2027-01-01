@@ -70,8 +70,15 @@ export interface CartridgeStart {
   name: string;
 }
 
-/** The cartridge of a second console, linked to the first. */
-export interface SecondCartridge {
+/** Controllers at most: one for each console linked; two otherwise. */
+export const PORTS = 4;
+
+/** Another console, linked to the first, and its cartridge. */
+export interface OtherConsole {
+  /** Its own, while the game runs: the room's, in one. */
+  id: number;
+  /** In a room: the member who brought it. */
+  by: number;
   shades: Shades;
   /** Its bytes, or the library's game to fetch them of. */
   rom: Uint8Array | null;
@@ -137,8 +144,12 @@ export interface CodeSet {
 /** A memory card per slot: the user's card ids (null: none of theirs). */
 export type Slots = [number | null, number | null];
 
-/** Owners of each controller: member ids (several share a controller). */
-export type Ports = [number[], number[]];
+/** Owners of each controller: member ids (several share a controller); the
+ * third and fourth are of consoles linked. */
+export type Ports = [number[], number[], number[], number[]];
+
+/** The host holds the first controller. */
+export const hostAlone = (host: number): Ports => [[host], [], [], []];
 
 export type Half = "top" | "bottom" | "left" | "right";
 /** Split screen: the half controller 1 sees (controller 2 sees the other);
@@ -207,9 +218,9 @@ export interface ChatLine {
 
 export type ToWorker =
   | StartMessage
-  | { type: "buttons"; ports: [number, number] }
+  | { type: "buttons"; ports: number[] }
   /** Sticks of each port: left X, left Y, right X, right Y (0-255). */
-  | { type: "axes"; ports: [Axes, Axes] }
+  | { type: "axes"; ports: Axes[] }
   | { type: "analog-button"; port: number }
   | { type: "pause"; paused: boolean }
   /** The player goes: the worker saves the memory cards, then `stopped`. */
@@ -238,8 +249,9 @@ export type ToWorker =
   | { type: "rewind"; on: boolean }
   /** The first Game Boy's shades, greens or greys. */
   | { type: "look"; look: Shades }
-  /** A second console is linked (or no more). */
-  | { type: "second"; second: SecondCartridge | null }
+  /** One more console is linked; that one no more. */
+  | { type: "link"; console: OtherConsole }
+  | { type: "unlink"; id: number }
   /** What the cartridge's camera sees: 128 by 112, black to white. */
   | { type: "seen"; view: Uint8Array }
   | { type: "light"; light: number }
@@ -290,16 +302,16 @@ export type FromWorker =
   | { type: "saved"; slot: number }
   /** The cartridge's memory is on the server. */
   | { type: "cartridge-saved" }
-  /** What the game saved in a cartridge the page keeps; `second`: the
-   * linked console's. */
-  | { type: "cartridge-written"; data: Uint8Array; second: boolean }
+  /** What the game saved in a cartridge the page keeps; `of`: the linked
+   * console's id (0: the first one's). */
+  | { type: "cartridge-written"; data: Uint8Array; of: number }
   /** What the cartridge and its console have (see `senses` in
    * crates/web-cartridge). */
   | { type: "senses"; senses: string[] }
   /** The picture's size, as it changes (a cartridge's console). */
   | { type: "size"; width: number; height: number }
-  /** A second console is linked now, or not; or could not be (`error`). */
-  | { type: "linked"; on: boolean; error?: string }
+  /** The consoles linked now, from the second on; or why one cannot be. */
+  | { type: "linked"; ids: number[]; error?: string }
   /** Paper came out of the printer: 160 dots a line, 0 (white) to 3. */
   | { type: "print"; lines: Uint8Array }
   | { type: "swapped"; gameId: string }

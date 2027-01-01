@@ -11,7 +11,7 @@
 import type { CartridgeConsole, DiscConsole } from "./api";
 import { record, recordRoom, TOLD } from "./diagnostics";
 import { type PeerStatus, Peers } from "./peers";
-import { type ChatLine, type CodeSet, type Ports, type RoomSnapshot, type SplitView, sharedNow } from "./protocol";
+import { type ChatLine, type CodeSet, type Ports, type RoomSnapshot, type SplitView, hostAlone, sharedNow } from "./protocol";
 
 export interface RoomMember {
   id: number;
@@ -31,12 +31,13 @@ export interface RoomGame {
    * hash), rather than the library's; `bios` then a server's id or
    * `local:<hash>`, each member's own. */
   local?: LocalIdentity | null;
-  /** The cartridge of a second console, linked to the host's. */
-  link?: LinkedCartridge | null;
+  /** The members' consoles linked to the host's. */
+  links?: LinkedConsole[];
 }
 
-/** A member's cartridge, on the second console. */
-export interface LinkedCartridge {
+/** A member's console, and its cartridge. */
+export interface LinkedConsole {
+  id: number;
   /** Whose: it goes with them. */
   by: number;
   /** Empty: it has none. */
@@ -64,7 +65,7 @@ function gameOf(msg: Record<string, unknown>): RoomGame | null {
     bios: String(msg.bios),
     codes: (msg.codes as CodeSet | null) ?? null,
     local: (msg.local as LocalIdentity | null) ?? null,
-    link: (msg.link as LinkedCartridge | null) ?? null,
+    links: (msg.links as LinkedConsole[] | undefined) ?? [],
   };
 }
 
@@ -76,7 +77,7 @@ export interface RoomEvents {
   welcome: () => void;
   /** The host started a game, or stopped it (null). */
   game: (game: RoomGame | null) => void;
-  /** A member linked a second console, or it is gone (`RoomGame.link`). */
+  /** A member linked a console, or one is gone (`RoomGame.links`). */
   link: () => void;
   /** Another member hosts now (this one, maybe). */
   host: () => void;
@@ -127,12 +128,14 @@ export class Room {
   game: RoomGame | null = null;
   readonly members = new Map<number, RoomMember>();
   /** Who has the controllers, as the host set them (or the game ran them). */
-  ports: Ports = [[0], []];
+  ports: Ports = hostAlone(0);
   assigned = false;
   view: SplitView = null;
   /** Members run ahead and go back on a late input (see netplay.ts): the
    * host's setting. */
   rollback = false;
+  /** Too many consoles are linked for it: off until fewer are. */
+  rollbackHeld = false;
   /** Inputs go as datagrams too (the host's setting), and whether the
    * server listens for them at all. */
   datagramsOn = false;
@@ -246,10 +249,14 @@ export class Room {
     this.sendText({ type: "load", game: game?.game ?? null, bios: game?.bios ?? null, codes: game?.codes ?? null, local: game?.local ?? null });
   }
 
-  /** Links a second console with this member's cartridge; null: takes the
-   * one there away. */
-  link(cartridge: { game: string; local: LocalIdentity | null } | null) {
-    this.sendText({ type: "link", game: cartridge?.game ?? null, local: cartridge?.local ?? null });
+  /** Links this member's console, with its cartridge, to the host's. */
+  link(cartridge: { game: string; local: LocalIdentity | null }) {
+    this.sendText({ type: "link", ...cartridge });
+  }
+
+  /** Takes a linked console away: the host may anyone's, others theirs. */
+  unlink(id: number) {
+    this.sendText({ type: "link", game: null, id });
   }
 
   /** This member left the game (not the room): nobody waits for it. */
@@ -501,6 +508,7 @@ export class Room {
         this.host = Number(msg.host);
         this.epoch = Number(msg.epoch);
         this.rollback = msg.rollback === true;
+        this.rollbackHeld = msg.rollbackHeld === true;
         this.datagramsOn = msg.datagramsOn === true;
         this.datagramsAvailable = msg.datagramsAvailable === true;
         this.directOn = msg.directOn === true;
@@ -510,7 +518,7 @@ export class Room {
         const dg = msg.datagrams as { port: number; path: string } | null;
         if (dg && this.datagrams === "off") this.offerDatagrams(dg);
         this.game = gameOf(msg);
-        this.ports = [[this.host], []];
+        this.ports = hostAlone(this.host);
         for (const m of msg.members as { id: number; name: string; registered: boolean }[]) {
           this.members.set(m.id, { ...m, rtt: null });
         }
@@ -550,17 +558,22 @@ export class Room {
         const rollback = msg.rollback === true;
         const datagrams = msg.datagrams === true;
         const direct = msg.direct === true;
+        const held = msg.rollbackHeld === true;
+        const waits = held !== this.rollbackHeld && rollback !== this.rollback;
         const said = [
-          rollback !== this.rollback ? `rollback ${rollback ? "on" : "off"}` : null,
+          rollback !== this.rollback && !waits ? `rollback ${rollback ? "on" : "off"}` : null,
           datagrams !== this.datagramsOn ? `datagrams ${datagrams ? "on" : "off"}` : null,
           direct !== this.directOn ? `direct connections ${direct ? "on" : "off"}` : null,
         ].filter(Boolean);
         this.rollback = rollback;
+        this.rollbackHeld = held;
         this.datagramsOn = datagrams;
         this.directOn = direct;
         this.syncPeers();
         this.epoch = Number(msg.epoch);
         if (!datagrams) this.closeDatagrams();
+        if (waits)
+          this.notice(held ? "Three consoles or more are linked: the game waits for every input, without rollback." : "Fewer consoles are linked: rollback is on again.");
         if (said.length) this.notice(`${this.hostName} turned ${said.join(" and ")}.`);
         this.on.settings(previous, this.epoch !== previous);
         this.on.change();
@@ -606,17 +619,19 @@ export class Room {
       case "host":
         this.host = Number(msg.id);
         this.epoch = Number(msg.epoch);
-        if (this.isHost && this.ports.every((ids) => !ids.length)) this.ports = [[this.host], []];
+        if (this.isHost && this.ports.every((ids) => !ids.length)) this.ports = hostAlone(this.host);
         this.notice(this.isHost ? "You are now the host." : `${this.name(this.host)} is now the host.`);
         this.on.host();
         break;
       case "game":
         this.epoch = Number(msg.epoch);
         this.game = gameOf(msg);
+        this.rollback = msg.rollback === true;
+        this.rollbackHeld = msg.rollbackHeld === true;
         this.on.game(this.game);
         break;
       case "link":
-        if (this.game) this.game.link = (msg.link as LinkedCartridge | null) ?? null;
+        if (this.game) this.game.links = (msg.links as LinkedConsole[] | undefined) ?? [];
         this.on.link();
         break;
       case "view":

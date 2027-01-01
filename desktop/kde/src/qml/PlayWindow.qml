@@ -43,10 +43,13 @@ Kirigami.AbstractApplicationWindow {
     property real ratio: 4 / 3
     readonly property bool cartridge: !!info.game?.cartridge || senses.length > 0
     /// What its cartridge and console have: "tilt", "gyro", "light",
-    /// "zapper", "link".
+    /// "zapper", "link" ("four": three others can be), "bare".
     property var senses: []
-    /// A second console is linked.
-    property bool linked: false
+    /// The consoles linked, by their ids, from the second on; and, but in a
+    /// room, what is in them: `{id, title}`, an empty title for none.
+    property var consoles: []
+    property var others: []
+    readonly property bool linked: consoles.length > 0
     /// The light gun is plugged in; the sun on the cartridge's sensor.
     property bool gun: false
     property int sun: 0
@@ -262,9 +265,12 @@ Kirigami.AbstractApplicationWindow {
                 root.ratio = data.ratio;
                 break;
             case "linked":
-                root.linked = data.on;
+                root.consoles = data.consoles;
+                if (root.together || data.error) {
+                    root.others = root.others.filter(o => data.consoles.includes(o.id));
+                }
                 if (data.error) {
-                    root.say(i18n("The second console could not be linked: %1", data.error));
+                    root.say(i18n("The console could not be linked: %1", data.error));
                 }
                 break;
             case "speed":

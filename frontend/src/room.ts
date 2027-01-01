@@ -174,7 +174,7 @@ export function roomBar(a: BarActions): RoomBar {
     "Rollback",
     "PlayStation games: everyone runs ahead with the others' last inputs and goes back when one differs, hiding the " +
       "input delay. Off: each frame waits for every input. Changed during a game, its session starts again: the others " +
-      "take your state.",
+      "take your state. Off while three consoles or more are linked.",
     "rollback",
   );
   const datagramsToggle = toggle("Datagrams", DATAGRAMS_TITLE, "datagrams");
@@ -219,8 +219,10 @@ export function roomBar(a: BarActions): RoomBar {
     h(
       "span.chips",
       {},
-      ...[0, 1].map((port) => {
-        const on = ports[port]!.includes(id);
+      ...ports.map((ids, port) => {
+        const on = ids.includes(id);
+        // (One for each console linked; two otherwise.)
+        if (!on && port > Math.max(1, room.game?.links?.length ?? 0)) return null;
         const label = `Controller ${port + 1}`;
         if (!room.isHost) return on ? h("span.chip.on", { title: label }, `🎮 ${port + 1}`) : null;
         // In a game, only to those running it (the others would hold it up).
@@ -370,6 +372,7 @@ export function roomBar(a: BarActions): RoomBar {
     viewSelect.hidden = !room.isHost;
     viewText.hidden = room.isHost;
     rollbackToggle.input.checked = room.rollback;
+    rollbackToggle.input.disabled = room.rollbackHeld;
     datagramsToggle.input.checked = room.datagramsOn;
     datagramsToggle.input.disabled = !room.datagramsAvailable;
     datagramsToggle.label.title = room.datagramsAvailable ? DATAGRAMS_TITLE : `${DATAGRAMS_TITLE} The server does not listen for them.`;
@@ -379,7 +382,7 @@ export function roomBar(a: BarActions): RoomBar {
     rollbackToggle.label.hidden = datagramsToggle.label.hidden = directToggle.label.hidden = !room.isHost;
     settingsText.hidden = room.isHost;
     settingsText.textContent =
-      `rollback ${room.rollback ? "on" : "off"}, datagrams ${room.datagramsOn ? "on" : "off"}, ` +
+      `rollback ${room.rollback ? "on" : room.rollbackHeld ? "off while three consoles or more are linked" : "off"}, datagrams ${room.datagramsOn ? "on" : "off"}, ` +
       `direct ${room.directOn ? "on" : "off"}.`;
     viewText.textContent = !view
       ? "everyone sees the whole screen."

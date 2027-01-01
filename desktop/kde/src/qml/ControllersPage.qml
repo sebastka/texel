@@ -167,8 +167,8 @@ FormCard.FormCardPage {
             FormCard.FormCard {
                 maximumWidth: page.wide
                 FormCard.FormTextDelegate {
-                    text: controller.modelData.port === null ? i18n("Not playing: both players have a controller") : i18n("Plays as player %1", controller.modelData.port + 1)
-                    description: i18n("The game's menu, in its settings, gives it to the other player")
+                    text: controller.modelData.port === null ? i18n("Not playing: every player has a controller") : i18n("Plays as player %1", controller.modelData.port + 1)
+                    description: i18n("The game's menu, in its settings, gives it to another player")
                 }
                 FormCard.FormButtonDelegate {
                     id: buttons

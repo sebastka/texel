@@ -14,7 +14,7 @@ use texel_ps2::Ps2;
 use texel_ps2::gs::Rendering;
 
 use crate::mouse::Mouse;
-use crate::netplay::{self, Half, Session, Step};
+use crate::netplay::{self, Half, PORTS, Session, Step};
 use crate::pads::{self, Pad};
 use crate::sound::Sound;
 use crate::video::{Draw, GsState, Handle, Look};
@@ -41,15 +41,31 @@ struct Cartridge {
     machine: cartridge::Machine,
     kind: cartridge::Kind,
     senses: cartridge::Senses,
-    /// What the consoles' saves are kept under (`Cartridge::key`).
-    keys: [String; 2],
-    /// In a room: a member's cartridge is at hand, to be linked by the host.
-    at_hand: bool,
-    /// What its saves will be kept under, once it is the one linked; whether
-    /// the one before was seen gone.
-    next: Option<(String, bool)>,
+    /// What the save is kept under (`Cartridge::key`).
+    key: String,
+    /// The others to be linked: in a room, its members', whose cartridges
+    /// are here. The machine has some of them already.
+    others: Vec<Beside>,
+    /// The ids of those linked, as last told.
+    told: Vec<u32>,
     /// The light gun is plugged in.
     gun: bool,
+}
+
+/// Another console.
+struct Beside {
+    id: u32,
+    /// In a room: who brought it, and whether it is this player's.
+    by: u8,
+    mine: bool,
+    /// What its saves are kept under here; empty: not kept.
+    key: String,
+    /// What its cartridge had saved.
+    save: Vec<u8>,
+    /// The epoch of the room in which the host was sent that.
+    brought: Option<u32>,
+    /// It could not be linked.
+    failed: bool,
 }
 
 /// What a player's hands do besides a controller, as the application hears
@@ -79,9 +95,9 @@ impl Cartridge {
             senses: machine.core().senses(),
             machine,
             kind,
-            keys: [given.key, String::new()],
-            at_hand: false,
-            next: None,
+            key: given.key,
+            others: Vec::new(),
+            told: Vec::new(),
             gun: false,
         })
     }
@@ -91,55 +107,74 @@ impl Cartridge {
         (self.senses.tilt || self.senses.gyro) && (port == 0 || self.machine.is_linked())
     }
 
-    /// A room's second console comes with the host's states: its saves are
-    /// kept from then on, and never another's in their place.
-    fn arrived(&mut self) {
-        let linked = self.machine.is_linked();
-        if let Some((key, alone)) = &mut self.next {
-            if !linked {
-                *alone = true;
-            } else if *alone {
-                self.keys[1] = std::mem::take(key);
-                self.next = None;
-            }
-        }
-    }
-
     /// What the games wrote to their cartridges, once they are done writing,
     /// or `now`.
     fn saves(&mut self, events: &(dyn Fn(Event) + Send + Sync), now: bool) {
-        for (k, key) in self.keys.iter().enumerate().filter(|(_, key)| !key.is_empty()) {
-            if let Some(save) = self.machine.take_save(k, now) {
-                events(Event::Cartridge { key: key.clone(), save });
+        let linked = self.machine.linked();
+        let others = linked.iter().map(|id| self.others.iter().find(|o| o.id == *id));
+        let keys = others.map(|o| o.map_or("", |o| &o.key));
+        for (k, key) in std::iter::once(&*self.key).chain(keys).enumerate() {
+            if !key.is_empty()
+                && let Some(save) = self.machine.take_save(k, now)
+            {
+                events(Event::Cartridge { key: key.into(), save });
             }
         }
     }
 
-    /// Without the second console, its save kept.
-    fn unlink(&mut self, events: &(dyn Fn(Event) + Send + Sync)) {
-        self.saves(events, true);
-        self.keys[1].clear();
-        (self.at_hand, self.next) = (false, None);
-        if self.machine.is_linked() {
-            self.machine.unplug();
-            events(Event::Linked { on: false, error: None });
+    /// Tells which consoles are linked, when that changed.
+    fn tell(&mut self, events: &(dyn Fn(Event) + Send + Sync), error: Option<String>) {
+        let ids = self.machine.linked();
+        if ids != self.told || error.is_some() {
+            self.told.clone_from(&ids);
+            events(Event::Linked { ids, error });
         }
     }
 
-    /// A second console beside this one, or none.
-    fn link(&mut self, second: Option<Box<Second>>, events: &(dyn Fn(Event) + Send + Sync)) {
-        self.unlink(events);
-        let Some(s) = second else { return };
-        self.machine.prepare(s.cartridge.rom, s.colours);
-        let plugged = self.machine.plug(&s.cartridge.save.unwrap_or_default());
+    /// One more at hand: in a room, linked once its save is here too
+    /// (`Seat::links`); else at once.
+    fn link(&mut self, s: Second, in_room: bool, events: &(dyn Fn(Event) + Send + Sync)) {
+        let save = s.cartridge.save.unwrap_or_default();
+        self.machine.prepare(s.id, s.cartridge.rom, s.colours);
+        let plugged = if in_room {
+            Ok(())
+        } else {
+            self.machine.plug(s.id, &save)
+        };
         if plugged.is_ok() {
-            self.keys[1] = s.cartridge.key;
-            self.machine.show(Shown::Both);
+            self.others.push(Beside {
+                id: s.id,
+                by: s.by,
+                mine: s.mine,
+                key: s.cartridge.key,
+                save,
+                brought: None,
+                failed: false,
+            });
+        } else {
+            self.machine.forget(s.id);
         }
-        events(Event::Linked {
-            on: plugged.is_ok(),
-            error: plugged.err(),
-        });
+        self.tell(events, plugged.err());
+    }
+
+    /// Without that one, its save kept. (In a room, the host takes it from
+    /// the machine, and the others get its state.)
+    fn unlink(&mut self, id: u32, in_room: bool, events: &(dyn Fn(Event) + Send + Sync)) {
+        self.saves(events, true);
+        self.others.retain(|o| o.id != id);
+        self.machine.forget(id);
+        if !in_room {
+            self.machine.unplug(id);
+        }
+        self.tell(events, None);
+    }
+
+    /// Alone.
+    fn unlink_all(&mut self, events: &(dyn Fn(Event) + Send + Sync)) {
+        let ids: Vec<u32> = self.others.iter().map(|o| o.id).chain(self.machine.linked()).collect();
+        for id in ids {
+            self.unlink(id, false, events);
+        }
     }
 
     /// The light gun where it is aimed, on the picture shaped `shape`.
@@ -154,7 +189,7 @@ impl Cartridge {
     }
 
     /// The buttons that go back in time: those its controller does not have.
-    /// (Not with two consoles.)
+    /// (Not with others linked.)
     fn back(&self) -> u16 {
         const L1_L2: u16 = 1 << 10 | 1 << 8;
         const L2: u16 = 1 << 8;
@@ -340,6 +375,8 @@ impl Machine {
 
     fn hold(&mut self, port: usize, pad: Pad) {
         match self {
+            // (They have two controllers.)
+            Self::Ps1(_) | Self::Ps2(_) if port > 1 => {}
             Self::Ps1(s) => {
                 s.set_buttons(port, pad.buttons);
                 s.set_axes(port, pad.axes);
@@ -359,6 +396,7 @@ impl Machine {
 
     fn rumble(&self, port: usize) -> (u8, u8) {
         match self {
+            Self::Ps1(_) | Self::Ps2(_) if port > 1 => (0, 0),
             Self::Ps1(s) => s.rumble(port),
             Self::Ps2(p) => p.bus.iop.sio2.pads.get(port).map_or((0, 0), |p| p.rumble),
             Self::Cartridge(c) => (0, if c.machine.core().rumble(port) { 0xC0 } else { 0 }),
@@ -367,6 +405,7 @@ impl Machine {
 
     fn analog(&self, port: usize) -> bool {
         match self {
+            Self::Ps1(_) | Self::Ps2(_) if port > 1 => false,
             Self::Ps1(s) => s.is_analog(port),
             Self::Ps2(p) => p.bus.iop.sio2.pads.get(port).is_some_and(|p| p.analog),
             // (Else its left stick plays as the directions.)
@@ -374,7 +413,7 @@ impl Machine {
         }
     }
 
-    /// Two consoles of cartridges.
+    /// Several consoles of cartridges.
     fn is_linked(&self) -> bool {
         matches!(self, Self::Cartridge(c) if c.machine.is_linked())
     }
@@ -568,8 +607,8 @@ impl Machine {
     /// In a room, or alone (again).
     fn in_room(&mut self, on: bool, video: &Handle, events: &(dyn Fn(Event) + Send + Sync)) -> Result<(), String> {
         if let Self::Cartridge(c) = self {
-            // (The room's second console comes and goes with the room.)
-            c.unlink(events);
+            // (The room's other consoles come and go with the room.)
+            c.unlink_all(events);
             c.aim(None, Shape::Own);
             c.machine.set_together(on);
             return Ok(());
@@ -723,26 +762,57 @@ impl netplay::Machine for Seat<'_> {
 }
 
 impl Seat<'_> {
-    /// Host: a member's console linked, with what its cartridge has saved
-    /// (None: taken away).
-    fn second(&mut self, save: Option<&[u8]>, events: &(dyn Fn(Event) + Send + Sync)) {
+    /// In a room, each member says what its cartridge has saved, and the host
+    /// links and takes away what the room did. `c`: the machine's cartridge.
+    fn links(&mut self, s: &mut Session, events: &(dyn Fn(Event) + Send + Sync)) {
         let Machine::Cartridge(c) = &mut *self.machine else {
             return;
         };
-        let done = save.map(|s| c.machine.plug(s));
-        if done.is_none() {
-            c.machine.unplug();
+        let linked = c.machine.linked();
+        let epoch = s.epoch();
+        for o in c.others.iter_mut().filter(|o| o.mine && !linked.contains(&o.id)) {
+            if o.brought != Some(epoch) {
+                o.brought = Some(epoch);
+                s.bring(o.id, o.save.clone());
+            }
         }
-        c.arrived();
-        let on = c.machine.is_linked();
-        events(Event::Linked {
-            on,
-            error: done.and_then(Result::err),
-        });
+        if !s.is_host() || !s.started() {
+            return c.tell(events, None);
+        }
+        let wanted: Vec<(u32, u8, bool)> = c.others.iter().map(|o| (o.id, o.by, o.failed)).collect();
+        for id in linked.iter().filter(|id| wanted.iter().all(|w| w.0 != **id)) {
+            s.change(self, |m| m.with(|c| c.machine.unplug(*id)));
+            let Machine::Cartridge(c) = &mut *self.machine else {
+                return;
+            };
+            let k = linked.iter().position(|l| l == id).map_or(1, |k| k + 1);
+            s.unlinked(k, c.machine.linked().len());
+        }
+        let mut error = None;
+        for (id, by, _) in wanted.into_iter().filter(|w| !w.2 && !linked.contains(&w.0)) {
+            let Some(save) = s.brought(id) else { continue };
+            let mut done = Ok(());
+            s.change(self, |m| m.with(|c| done = c.machine.plug(id, &save)));
+            self.with(|c| {
+                if done.is_ok() {
+                    s.linked(c.machine.linked().len(), by);
+                } else if let Some(o) = c.others.iter_mut().find(|o| o.id == id) {
+                    o.failed = true;
+                }
+            });
+            error = error.or(done.err());
+        }
+        self.with(|c| c.tell(events, error));
+    }
+
+    fn with(&mut self, f: impl FnOnce(&mut Cartridge)) {
+        if let Machine::Cartridge(c) = &mut *self.machine {
+            f(c);
+        }
     }
 }
 
-const LINKED: &str = "not while two consoles are linked";
+const LINKED: &str = "not while consoles are linked";
 
 /// A room plays a cartridge without codes: each member would need them.
 fn without_codes(s: &Settings) -> Settings {
@@ -859,7 +929,7 @@ pub fn run(
                 // The others would wait too.
                 Do::Pause(_) | Do::Reset | Do::Load(..) | Do::Disc(..) if in_step => {}
                 Do::Room(room, out) => {
-                    if session.is_none() {
+                    if session.as_ref().is_none_or(Session::ended) {
                         machine.in_room(true, video, events)?;
                         if let Machine::Cartridge(_) = machine {
                             machine.set(None, &without_codes(&settings));
@@ -886,16 +956,13 @@ pub fn run(
                             },
                         )?;
                     }
-                    if let Machine::Cartridge(c) = &mut machine {
-                        c.arrived();
-                    }
                 }
                 Do::Pause(on) => {
                     paused = on;
                     if let Some(s) = &mut sound {
                         s.pause(on);
                     }
-                    for port in 0..2 {
+                    for port in 0..PORTS {
                         pads::rumble(port, 0, 0);
                     }
                     if on {
@@ -916,37 +983,16 @@ pub fn run(
                 // (The others would not know.)
                 Do::Light(_) => {}
                 Do::Link(second) => {
-                    let Machine::Cartridge(c) = &mut machine else {
-                        continue;
-                    };
-                    let Some(s) = &mut session else {
-                        c.link(second, events);
-                        continue;
-                    };
-                    c.saves(events, true);
-                    c.keys[1].clear();
-                    (c.at_hand, c.next) = (false, None);
-                    if let Some(second) = second {
-                        c.machine.prepare(second.cartridge.rom, second.colours);
-                        c.next = Some((second.cartridge.key, false));
-                        c.arrived();
-                        c.at_hand = true;
-                        if second.mine {
-                            s.bring(second.cartridge.save.unwrap_or_default());
+                    if let Machine::Cartridge(c) = &mut machine {
+                        c.link(*second, session.is_some(), events);
+                        if let Some(s) = &mut session {
+                            s.no_longer_lacks();
                         }
-                        s.no_longer_lacks();
-                    } else {
-                        let _ = s.brought();
-                        s.change(
-                            &mut Seat {
-                                machine: &mut machine,
-                                video,
-                                sound: &mut samples,
-                                show: false,
-                                rewinds: &mut rewinds,
-                            },
-                            |m| m.second(None, events),
-                        );
+                    }
+                }
+                Do::Unlink(id) => {
+                    if let Machine::Cartridge(c) = &mut machine {
+                        c.unlink(id, session.is_some(), events);
                     }
                 }
                 Do::Set(new) if session.is_some() && matches!(machine, Machine::Cartridge(_)) => {
@@ -1023,29 +1069,14 @@ pub fn run(
                 events(Event::Room(now.clone()));
                 status = Some(now);
             }
-            if let Machine::Cartridge(c) = &mut machine {
-                // Who plays on one console sees and hears that one.
-                c.machine.show(match s.mine() {
-                    [true, false] => Shown::One(0),
-                    [false, true] => Shown::One(1),
-                    _ => Shown::Both,
-                });
-                if c.at_hand
-                    && s.started()
-                    && let Some(save) = s.brought()
-                {
-                    s.change(
-                        &mut Seat {
-                            machine: &mut machine,
-                            video,
-                            sound: &mut samples,
-                            show: false,
-                            rewinds: &mut rewinds,
-                        },
-                        |m| m.second(Some(&save), events),
-                    );
-                }
+            Seat {
+                machine: &mut machine,
+                video,
+                sound: &mut samples,
+                show: false,
+                rewinds: &mut rewinds,
             }
+            .links(s, events);
             if s.hidden() != hidden {
                 hidden = s.hidden();
                 look(&settings, hidden);
@@ -1068,7 +1099,20 @@ pub fn run(
             }
         }
         if let Machine::Cartridge(c) = &mut machine {
-            if session.is_none() {
+            let count = 1 + c.machine.linked().len();
+            if let Some(s) = &session {
+                // Who plays on one console sees and hears that one.
+                let mine = s.mine();
+                let mut mine = (0..count).filter(|k| mine.get(*k) == Some(&true));
+                c.machine.show(match (mine.next(), mine.next()) {
+                    (Some(k), None) => Shown::One(k),
+                    _ => Shown::All,
+                });
+            } else {
+                c.machine.show(Shown::All);
+                if pads::players() != count.max(2) {
+                    pads::set_players(count);
+                }
                 c.aim(*lock(&hands.aim), settings.shape);
             }
             if c.ratio() != ratio {
@@ -1114,7 +1158,7 @@ pub fn run(
         };
         // (The others would not go back.)
         let back = if session.is_some() { 0 } else { machine.back() };
-        if (0..2).any(|p| held(p, &machine, p).buttons & back != 0) {
+        if back != 0 && (0..2).any(|p| held(p, &machine, p).buttons & back != 0) {
             if let Machine::Cartridge(c) = &mut machine
                 && c.machine.rewind()
             {
@@ -1127,7 +1171,7 @@ pub fn run(
         let step = if let Some(s) = &mut session {
             // One player a computer: the first controller here, whichever it
             // is there.
-            s.input = held(0, &machine, usize::from(s.mine()[1] && !s.mine()[0]));
+            s.input = held(0, &machine, s.mine().iter().position(|m| *m).unwrap_or(0));
             s.step(&mut Seat {
                 machine: &mut machine,
                 video,
@@ -1136,7 +1180,7 @@ pub fn run(
                 rewinds: &mut rewinds,
             })
         } else {
-            for port in 0..2 {
+            for port in 0..pads::players() {
                 let pad = held(port, &machine, port);
                 machine.hold(port, pad);
             }
@@ -1152,13 +1196,13 @@ pub fn run(
         }
         if let Some(s) = &session {
             let mine = s.mine();
-            let (small, large) = (0..2)
+            let (small, large) = (0..PORTS)
                 .filter(|p| mine[*p])
                 .map(|p| machine.rumble(p))
                 .fold((0, 0), |a, b| (a.0.max(b.0), a.1.max(b.1)));
             pads::rumble(0, small, large);
         } else {
-            for port in 0..2 {
+            for port in 0..PORTS {
                 let (small, large) = machine.rumble(port);
                 pads::rumble(port, small, large);
             }

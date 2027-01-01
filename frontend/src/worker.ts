@@ -18,7 +18,7 @@ import { type Painter, painter as makePainter, placed } from "./paint";
 import { SOUND_RATE, Session } from "./netplay";
 import { cardUrl } from "./api";
 import { ServerDisc, START } from "./disc-reader";
-import { type Axes, type CodeSet, type DiscFile, type FromWorker, HIDDEN_CODES, type Ports, type RoomSnapshot, type SecondCartridge, type Slots, type StartMessage, type ToWorker } from "./protocol";
+import { type Axes, type CodeSet, type DiscFile, type FromWorker, HIDDEN_CODES, type OtherConsole, PORTS, type Ports, type RoomSnapshot, type Slots, type StartMessage, type ToWorker } from "./protocol";
 
 const scope = self as unknown as DedicatedWorkerGlobalScope;
 const post = (msg: FromWorker) => scope.postMessage(msg);
@@ -160,35 +160,42 @@ let statsAt = 0;
 /** Netplay session (the room's game), if any. */
 let net: Session | null = null;
 /** Local controllers, applied before each frame (or sent, in netplay). */
-const local: { buttons: [number, number]; axes: [Axes, Axes] } = {
-  buttons: [0, 0],
-  axes: [
-    [128, 128, 128, 128],
-    [128, 128, 128, 128],
-  ],
+const local: { buttons: number[]; axes: Axes[] } = {
+  buttons: Array.from({ length: PORTS }, () => 0),
+  axes: Array.from({ length: PORTS }, () => [128, 128, 128, 128]),
 };
 
 /** In step with a room (or waiting to be): no fast-forward then. */
 const inStep = () => net !== null && (net.lockstep || net.waiting);
 
+/** A session ends for another to begin. */
+let again = false;
+
 /** Runs the game in step with the room (see netplay.ts). */
 function joinRoom(room: RoomSnapshot) {
+  // Consoles linked here are not the room's.
+  if (!net || net.ended) unlinkAll();
+  brought.clear();
+  // (Its next session, of the same game: not left.)
+  again = net !== null && !net.ended;
   net?.close();
+  again = false;
   net = new Session(room, {
     // (Rooms play the consoles whose modules have what the session asks.)
     emu: () => emu as RoomMachine | null,
     runFrame,
     spent: (ms) => (spentMs += ms),
     status: (status) => {
+      if (again) return;
       post({ type: "net", status });
       if (status.state === "ended") leftRoom();
-      else showMine(status.ports, status.me);
+      else {
+        holders = { ports: status.ports, me: status.me };
+        showMine();
+      }
     },
-    ready: () => secondReady,
-    onCartridge: (save) => {
-      secondSave = save;
-      void linkInRoom();
-    },
+    ready: async () => void (await Promise.all([...others.values()].map((o) => o.ready))),
+    onCartridge: (id, save) => brought.set(id, save),
     send: (data) => scope.postMessage({ type: "net-out", data } satisfies FromWorker, typeof data === "string" ? [] : [data.buffer]),
     sendDatagram: (data) => scope.postMessage({ type: "net-out", data, datagram: true } satisfies FromWorker, [data.buffer]),
     // The PS2's states at once (see its gzip), the PlayStation's streamed.
@@ -212,79 +219,143 @@ function joinRoom(room: RoomSnapshot) {
   // Rollback keeps the machine every frame: VRAM drawn here, where it is
   // read (the core fetches it before then).
   updateDeferral();
-  net.input = { buttons: local.buttons[0], axes: local.axes[0] };
+  net.input = { buttons: local.buttons[0]!, axes: local.axes[0]! };
   for (const data of netQueue) net.receive(data);
   netQueue = [];
 }
 
-/** The cartridge of a second console, linked to the first or about to be;
- * once it is at hand in the module; and, in a room, what its member says it
- * has saved. */
-let second: SecondCartridge | null = null;
-let secondReady: Promise<void> = Promise.resolve();
-let secondSave: Uint8Array | null = null;
-/** Linked by this player, alone at this computer: no room's. */
-let linkedHere = false;
+/** Another console, linked to the first or about to be. */
+interface Other {
+  console: OtherConsole;
+  /** Its cartridge is at hand in the module (or could not be got). */
+  ready: Promise<void>;
+  here: boolean;
+  /** This player's: what its cartridge had saved. */
+  save: Uint8Array;
+  /** The epoch of the room in which the host was sent that. */
+  brought: number | null;
+  /** It could not be linked. */
+  failed: boolean;
+}
 
-async function setSecond(next: SecondCartridge | null) {
+/** By their ids. */
+const others = new Map<number, Other>();
+/** Host: what members say their consoles' cartridges have saved. */
+const brought = new Map<number, Uint8Array>();
+/** The ids of those linked, as last told. */
+let linkedTold = "";
+
+const linkedNow = (): number[] => [...(emu?.linked?.() ?? [])];
+
+/** Tells the page which consoles are linked, when that changed. */
+function tellLinked(error?: string) {
+  const ids = linkedNow();
+  const now = ids.join();
+  if (now === linkedTold && error === undefined) return;
+  linkedTold = now;
+  if (net && !net.ended) showMine();
+  else emu?.show?.(PORTS);
+  post({ type: "linked", ids, error });
+}
+
+/** One more console: in a room, linked once its save is here too (see
+ * `linkInRoom`); else at once. */
+async function link(console: OtherConsole) {
   const e = emu;
-  if (!e?.prepare || !e.plug || !e.unplug) return;
-  await uploadSecond(e, true);
-  second = next;
-  secondSave = null;
-  if (!next) {
-    linkedHere = false;
-    if (!net || net.ended) e.unplug();
-    else net.change((m) => m.unplug?.());
-    post({ type: "linked", on: false });
-    return;
+  if (!e?.prepare || !e.plug) return;
+  const here = () => others.get(console.id) === other;
+  const load = async () => {
+    const rom = console.rom ?? (await fetchBytes(fileUrl(console.gameId!), `bytes=0-${console.size - 1}`));
+    if (!rom) throw new Error("its cartridge's file was not found");
+    if (console.mine) other.save = console.save ?? (console.saveId ? await fetchBytes(saveUrl(console.saveId)) : null) ?? new Uint8Array();
+    if (here()) e.prepare!(console.id, rom, console.shades);
+  };
+  const other: Other = { console, ready: Promise.resolve(), here: false, save: new Uint8Array(), brought: null, failed: false };
+  others.set(console.id, other);
+  const loading = load();
+  other.ready = loading.catch(() => undefined);
+  try {
+    await loading;
+    if (!here()) return;
+    other.here = true;
+    if (net && !net.ended) return;
+    e.plug(console.id, other.save);
+  } catch (err) {
+    if (here()) others.delete(console.id);
+    e.forget?.(console.id);
+    throw err;
   }
-  const loading = (async () => {
-    const rom = next.rom ?? (await fetchBytes(fileUrl(next.gameId!), `bytes=0-${next.size - 1}`));
-    if (!rom) throw new Error("the second cartridge's file was not found");
-    if (second === next) e.prepare!(rom, next.shades);
-  })();
-  secondReady = loading.catch(() => undefined);
-  await loading;
-  const save = next.mine ? (next.save ?? (next.saveId ? await fetchBytes(saveUrl(next.saveId)) : null)) : null;
-  if (second !== next) return;
-  if (net && !net.ended) {
-    if (next.mine) await net.sendCartridge(save ?? new Uint8Array());
-    else await linkInRoom();
-    return;
-  }
-  e.plug(save ?? new Uint8Array());
-  linkedHere = true;
-  e.show?.(2);
-  post({ type: "linked", on: true });
+  tellLinked();
 }
 
-/** Host: links a member's console once its cartridge is at hand, and what
- * it saved has come. */
-async function linkInRoom() {
-  await secondReady;
-  if (!net?.isHost || !second || !secondSave) return;
-  const save = secondSave;
-  secondSave = null;
-  net.change((m) => m.plug?.(save));
-  post({ type: "linked", on: true });
+/** That one no more, its save kept. (In a room, the host takes it from the
+ * machine, and the others get its state.) */
+function unlink(id: number) {
+  const e = emu;
+  if (!e?.unplug) return;
+  keepOthers(e, true);
+  if (unsavedCartridges.size) void saveMemoryCards();
+  others.delete(id);
+  brought.delete(id);
+  e.forget?.(id);
+  if (!net || net.ended) e.unplug(id);
+  tellLinked();
 }
+
+/** Alone. */
+function unlinkAll() {
+  for (const id of new Set([...others.keys(), ...linkedNow()])) unlink(id);
+}
+
+/** In a room, each member says what its cartridge has saved, and the host
+ * links and takes away what the room did. */
+function linkInRoom(room: Session) {
+  if (!emu?.linked || (!others.size && !linkedTold)) return;
+  const linked = linkedNow();
+  for (const [id, o] of others) {
+    if (!o.console.mine || !o.here || linked.includes(id) || o.brought === room.now) continue;
+    o.brought = room.now;
+    void room.sendCartridge(id, o.save);
+  }
+  let error: string | undefined;
+  if (room.isHost && room.lockstep) {
+    for (const id of linked.filter((l) => !others.has(l))) {
+      const k = linkedNow().indexOf(id) + 1;
+      room.change((m) => m.unplug!(id));
+      room.unlinked(k, linkedNow().length);
+    }
+    for (const [id, o] of others) {
+      const save = brought.get(id);
+      if (!save || !o.here || o.failed || linked.includes(id)) continue;
+      brought.delete(id);
+      try {
+        room.change((m) => m.plug!(id, save));
+        room.linked(linkedNow().length, o.console.by);
+      } catch (err) {
+        o.failed = true;
+        error = err instanceof Error ? err.message : String(err);
+      }
+    }
+  }
+  tellLinked(error);
+}
+
+/** Who holds the room's controllers, as last told. */
+let holders: { ports: Ports; me: number } | null = null;
 
 /** In a room, each sees and hears the console they play on; who holds none
- * (or both), the two. */
-function showMine(ports: Ports, me: number) {
-  const mine = [0, 1].filter((port) => ports[port]!.includes(me));
-  emu?.show?.(mine.length === 1 ? mine[0]! : 2);
+ * (or several), all. */
+function showMine() {
+  const count = 1 + linkedNow().length;
+  const mine = holders ? [0, 1, 2, 3].filter((port) => port < count && holders!.ports[port]!.includes(holders!.me)) : [];
+  emu?.show?.(mine.length === 1 ? mine[0]! : PORTS);
 }
 
 /** The room is left: a host plays on, alone. */
 function leftRoom() {
   emu?.setTogether?.(false);
-  if (emu?.unplug && !linkedHere) {
-    second = null;
-    emu.unplug();
-    post({ type: "linked", on: false });
-  }
+  holders = null;
+  unlinkAll();
 }
 
 /** The running game's disc, on the server. */
@@ -849,6 +920,7 @@ function tick() {
 /** Runs the next frame, unless netplay waits for the other side's input. */
 function advance(): boolean {
   if (held) return false;
+  if (net && !net.ended) linkInRoom(net);
   // The GS worker, or the graphics card, behind: its frames shown first (it
   // would pile up work, and the picture lag behind the controllers). In a
   // room too: the others wait for this member as for one slow to emulate.
@@ -860,7 +932,7 @@ function advance(): boolean {
     return true;
   }
   if (net?.waiting) return false;
-  for (const port of [0, 1]) {
+  for (let port = 0; port < ports(); port++) {
     const a = local.axes[port]!;
     emu?.setButtons(port, local.buttons[port]!);
     emu?.setAxes?.(port, a[0], a[1], a[2], a[3]);
@@ -869,12 +941,15 @@ function advance(): boolean {
   return true;
 }
 
+/** The controllers there are: one for each console linked; two otherwise. */
+const ports = () => (linkedTold ? PORTS : 2);
+
 /** Last reported controller state, per port. */
-const padState = ["", ""];
+const padState = Array.from({ length: PORTS }, () => "");
 
 function reportPads() {
   if (!emu) return;
-  for (const port of [0, 1]) {
+  for (let port = 0; port < ports(); port++) {
     const analog = emu.isAnalog?.(port) ?? false;
     const rumble = emu.rumble?.(port) ?? 0;
     const key = `${analog}:${rumble}`;
@@ -1190,38 +1265,56 @@ function saveMemoryCards(now = false): Promise<void> {
 }
 
 const saveUrl = (id: string) => `/api/games/${encodeURIComponent(id)}/save`;
-/** The cartridges' memories whose upload failed, to send again. */
-const unsavedCartridges: (Uint8Array | null)[] = [null, null];
+
+/** Where a cartridge's memory is kept: under a game on the server, or by the
+ * page (`of`: the linked console's id, 0 for the first). */
+interface Keeper {
+  of: number;
+  byPage: boolean;
+  id: string | null;
+}
+
+/** Those to send, and to send again: the last one of each. */
+const unsavedCartridges = new Map<string, { keeper: Keeper; data: Uint8Array }>();
+
+function keepCartridge(e: Machine, now: boolean, which: number, keeper: Keeper) {
+  const data = e.takeSave?.(now, which);
+  if (data) unsavedCartridges.set(keeper.byPage ? `#${keeper.of}` : keeper.id!, { keeper, data });
+}
+
+/** The linked consoles' cartridges that are this player's. */
+function keepOthers(e: Machine, now: boolean) {
+  linkedNow().forEach((id, k) => {
+    const o = others.get(id)?.console;
+    if (o?.mine && o.kept) keepCartridge(e, now, k + 1, { of: id, byPage: !o.saveId, id: o.saveId });
+  });
+}
 
 async function uploadCartridge(e: Machine, now: boolean) {
-  if (ownCards) await keepCartridge(e, now, 0, pageKeeps, gameId);
-  await uploadSecond(e, now);
-}
-
-/** The linked console's cartridge, if it is this player's. */
-async function uploadSecond(e: Machine, now: boolean) {
-  if (second?.mine && second.kept) await keepCartridge(e, now, 1, !second.saveId, second.saveId);
-}
-
-async function keepCartridge(e: Machine, now: boolean, which: 0 | 1, byPage: boolean, id: string | null) {
-  const data = e.takeSave?.(now, which) ?? unsavedCartridges[which];
-  if (!data) return;
-  if (byPage) {
-    scope.postMessage({ type: "cartridge-written", data, second: which === 1 } satisfies FromWorker, [data.buffer]);
+  if (ownCards && (pageKeeps || gameId)) keepCartridge(e, now, 0, { of: 0, byPage: pageKeeps, id: gameId });
+  keepOthers(e, now);
+  for (const [key, kept] of [...unsavedCartridges]) {
+    const { keeper, data } = kept;
+    if (keeper.byPage) {
+      unsavedCartridges.delete(key);
+      scope.postMessage({ type: "cartridge-written", data, of: keeper.of } satisfies FromWorker, [data.buffer]);
+      post({ type: "cartridge-saved" });
+      continue;
+    }
+    let failed: string | null = null;
+    try {
+      const resp = await fetch(saveUrl(keeper.id!), { method: "PUT", body: data as Uint8Array<ArrayBuffer> });
+      if (!resp.ok) failed = `HTTP ${resp.status}`;
+    } catch (err) {
+      failed = String(err);
+    }
+    if (failed) {
+      post({ type: "error", message: `saving the cartridge: ${failed} (tried again soon)` });
+      continue;
+    }
+    if (unsavedCartridges.get(key) === kept) unsavedCartridges.delete(key);
     post({ type: "cartridge-saved" });
-    return;
   }
-  if (!id) return;
-  let failed: string | null = null;
-  try {
-    const resp = await fetch(saveUrl(id), { method: "PUT", body: data as Uint8Array<ArrayBuffer> });
-    if (!resp.ok) failed = `HTTP ${resp.status}`;
-  } catch (err) {
-    failed = String(err);
-  }
-  unsavedCartridges[which] = failed ? data : null;
-  if (failed) post({ type: "error", message: `saving the cartridge: ${failed} (tried again soon)` });
-  else post({ type: "cartridge-saved" });
 }
 
 async function uploadCards(now: boolean) {
@@ -1266,11 +1359,11 @@ scope.onmessage = (e: MessageEvent<ToWorker>) => {
       break;
     case "buttons":
       local.buttons = msg.ports;
-      if (net) net.input = { ...net.input, buttons: msg.ports[0] };
+      if (net) net.input = { ...net.input, buttons: msg.ports[0]! };
       break;
     case "axes":
       local.axes = msg.ports;
-      if (net) net.input = { ...net.input, axes: msg.ports[0] };
+      if (net) net.input = { ...net.input, axes: msg.ports[0]! };
       break;
     case "analog-button":
       if (net?.lockstep || net?.waiting) net.pressAnalog();
@@ -1342,11 +1435,11 @@ scope.onmessage = (e: MessageEvent<ToWorker>) => {
       emu?.setLook?.(msg.look);
       draw();
       break;
-    case "second":
-      setSecond(msg.second).catch((err: unknown) => {
-        second = null;
-        post({ type: "linked", on: false, error: err instanceof Error ? err.message : String(err) });
-      });
+    case "link":
+      link(msg.console).catch((err: unknown) => tellLinked(err instanceof Error ? err.message : String(err)));
+      break;
+    case "unlink":
+      unlink(msg.id);
       break;
     case "seen":
       emu?.setView?.(msg.view);

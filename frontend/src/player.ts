@@ -11,7 +11,8 @@ import { Input } from "./input";
 import type { Seat } from "./seats";
 import type { DiscFiles } from "./local-disc";
 import { Mouse } from "./mouse";
-import type { CartridgeStart, CodeSet, FromWorker, LocalStart, NetStatus, Ports, RoomSnapshot, SecondCartridge, Shades, Slots, SplitView, StartMessage, ToWorker } from "./protocol";
+import { PORTS } from "./protocol";
+import type { CartridgeStart, CodeSet, FromWorker, LocalStart, NetStatus, OtherConsole, Ports, RoomSnapshot, Shades, Slots, SplitView, StartMessage, ToWorker } from "./protocol";
 import { keepScreenOn } from "./wake";
 
 export interface Callbacks {
@@ -40,12 +41,12 @@ export interface Callbacks {
   /** A disc from the player's computer: a memory card the game wrote. */
   onCardWritten?: (slot: number, data: Uint8Array) => void;
   /** A cartridge from the player's computer: what the game saved in it. */
-  onCartridgeWritten?: (data: Uint8Array, second: boolean) => void;
+  onCartridgeWritten?: (data: Uint8Array, of: number) => void;
   /** What the cartridge and its console have (see `senses` in
    * crates/web-cartridge). */
   onSenses?: (senses: string[]) => void;
-  /** A second console is linked now, or not; or could not be. */
-  onLinked?: (on: boolean, error: string | null) => void;
+  /** The consoles linked now, from the second on; or why one cannot be. */
+  onLinked?: (ids: number[], error: string | null) => void;
   /** Paper came out of the printer (160 dots a line, 0 to 3). */
   onPrint?: (lines: Uint8Array) => void;
 }
@@ -125,21 +126,18 @@ export class Player {
   inputSuspended = false;
   private lastAxes = "";
   private analogShown = false;
-  private homeHeld: [boolean, boolean] = [false, false];
-  private analog: [boolean, boolean] = [false, false];
+  private homeHeld = Array.from({ length: PORTS }, () => false);
+  private analog = Array.from({ length: PORTS }, () => false);
   /** The port played on from here: in a room, not always the first. */
   private mine = 0;
   /** One player, with all there is here. */
   single = false;
   /** In a room: the ports held here (they rumble). */
-  private holds: [boolean, boolean] = [false, false];
+  private holds: boolean[] = [];
   /** Over the picture while the mouse is to be captured. */
   private readonly mouseOver = h("div.mouse-over", { hidden: true }, "Click the picture to play with the mouse. Escape lets it go.");
   /** Rumble, re-sent periodically: gamepad effects have a duration. */
-  private rumble: [[number, number], [number, number]] = [
-    [0, 0],
-    [0, 0],
-  ];
+  private rumble: [number, number][] = Array.from({ length: PORTS }, () => [0, 0]);
   private rumbleAt = 0;
   private paused = false;
   /** Over the picture while paused: how to resume, and a click does. */
@@ -263,9 +261,13 @@ export class Player {
     this.send({ type: "look", look });
   }
 
-  /** Links a second console with this cartridge; null: no more. */
-  setSecond(second: SecondCartridge | null) {
-    this.send({ type: "second", second });
+  /** Links one more console; takes that one away. */
+  link(console: OtherConsole) {
+    this.send({ type: "link", console });
+  }
+
+  unlink(id: number) {
+    this.send({ type: "unlink", id });
   }
 
   /** What the cartridge's camera sees (128 by 112, black to white). */
@@ -578,7 +580,7 @@ export class Player {
         this.cb.onStatus(`Memory card ${msg.slot + 1} saved`);
         break;
       case "cartridge-written":
-        this.cb.onCartridgeWritten?.(msg.data, msg.second);
+        this.cb.onCartridgeWritten?.(msg.data, msg.of);
         break;
       case "senses":
         this.cb.onSenses?.(msg.senses);
@@ -587,8 +589,9 @@ export class Player {
         this.screen.style.setProperty("--ratio", `${msg.width} / ${msg.height}`);
         break;
       case "linked":
-        this.single = !msg.on;
-        this.cb.onLinked?.(msg.on, msg.error ?? null);
+        this.single = !msg.ids.length;
+        this.input.seats.setPlayers(msg.ids.length + 1);
+        this.cb.onLinked?.(msg.ids, msg.error ?? null);
         break;
       case "print":
         this.cb.onPrint?.(msg.lines);
@@ -602,7 +605,7 @@ export class Player {
       case "net":
         recordNet(msg.status);
         this.input.together = msg.status.state !== "ended";
-        this.holds = msg.status.ports.map((p) => p.includes(msg.status.me)) as [boolean, boolean];
+        this.holds = msg.status.ports.map((p) => p.includes(msg.status.me));
         this.mine = Math.max(0, this.holds.indexOf(true));
         this.showAnalog();
         this.cb.onNet?.(msg.status);
@@ -636,16 +639,13 @@ export class Player {
   private pollInput = () => {
     this.pollResume();
     // In a room, what plays here is polled as port 1: the one held there.
-    const modes: [boolean, boolean] = this.input.together ? [this.analog[this.mine]!, false] : this.analog;
+    const modes = this.input.together ? [this.analog[this.mine]!] : this.analog;
     const polled = this.input.poll(modes, !this.padsUntilReleased);
     const { buttons, axes, home } = this.inputSuspended
       ? {
-          buttons: [0, 0] as [number, number],
-          axes: [
-            [128, 128, 128, 128],
-            [128, 128, 128, 128],
-          ] as typeof polled.axes,
-          home: [false, false] as [boolean, boolean],
+          buttons: polled.buttons.map(() => 0),
+          axes: polled.axes.map((): typeof polled.axes[number] => [128, 128, 128, 128]),
+          home: polled.home.map(() => false),
         }
       : polled;
     const key = buttons.join(",");
@@ -686,7 +686,7 @@ export class Player {
     this.padNote.textContent = this.input.together || this.single
       ? `${pad} ${here ? "connected" : "disconnected"}`
       : here
-        ? `${pad} connected: ${player || "it does not play yet, as both players have a gamepad. Click Players to give it to one"}`
+        ? `${pad} connected: ${player || "it does not play yet, as every player has a gamepad. Click Players to give it to one"}`
         : `${pad} disconnected${player ? `: it was ${player}'s` : ""}`;
     this.padNote.classList.add("shown");
     clearTimeout(this.padNoteTimer);
@@ -700,7 +700,7 @@ export class Player {
   }
 
   /** Whether each port's controller has its sticks on. */
-  get analogModes(): readonly [boolean, boolean] {
+  get analogModes(): readonly boolean[] {
     return this.analog;
   }
 

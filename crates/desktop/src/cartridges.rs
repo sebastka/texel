@@ -536,9 +536,7 @@ impl App {
     fn unused(&self, key: &str) -> anyhow::Result<()> {
         let running = lock(&self.running);
         ensure!(
-            running
-                .as_ref()
-                .is_none_or(|r| [&r.cartridge, &r.second].into_iter().all(|k| k.as_deref() != Some(key))),
+            running.as_ref().is_none_or(|r| !r.plays(key)),
             "the game is being played"
         );
         Ok(())
@@ -658,29 +656,43 @@ impl App {
             .collect()
     }
 
-    /// A second console with this cartridge, of this player's: saved, unless
-    /// the first one is the same.
-    pub(crate) fn second(self: &Arc<Self>, e: &Entry, mine: bool) -> anyhow::Result<player::Second> {
+    /// Another console with this cartridge, linked as `id`; `mine`: this
+    /// player's, saved, unless another console here has the same.
+    pub(crate) fn second(self: &Arc<Self>, e: &Entry, id: u32, mine: bool) -> anyhow::Result<player::Second> {
         let mut cartridge = self.blank(e)?;
-        let first = lock(&self.running).as_ref().and_then(|r| r.cartridge.clone());
-        if mine && first.as_ref() != Some(&cartridge.key) {
-            cartridge.save = self.cartridge_save(&cartridge.key)?;
+        let keeps = mine && {
+            let mut running = lock(&self.running);
+            let free = running.as_ref().is_none_or(|r| !r.plays(&cartridge.key));
+            if let Some(r) = running.as_mut().filter(|_| free) {
+                r.others.push((id, cartridge.key.clone()));
+            }
+            free
+        };
+        if keeps {
+            cartridge.save = self
+                .cartridge_save(&cartridge.key)
+                .inspect_err(|_| self.unplugged(id))?;
         } else {
             cartridge.key.clear();
         }
         Ok(player::Second {
+            id,
+            by: 0,
             cartridge,
             colours: self.colours(e.console),
             mine,
         })
     }
 
-    /// A second console without a cartridge, which the first sends a game.
-    pub(crate) fn bare(mine: bool) -> player::Second {
+    /// One without a cartridge, which the first sends a game.
+    #[allow(clippy::unused_self)]
+    pub(crate) fn bare(&self, id: u32) -> player::Second {
         player::Second {
+            id,
+            by: 0,
             cartridge: player::Cartridge::default(),
             colours: player::Colours::default(),
-            mine,
+            mine: true,
         }
     }
 
@@ -704,7 +716,7 @@ impl App {
             bios: String::new(),
             codes: None,
             local,
-            link: None,
+            links: Vec::new(),
         }
     }
 
@@ -998,12 +1010,12 @@ mod tests {
         // One's own is saved, another's is not.
         let key = a.key_of_cartridge(&blue).unwrap();
         a.keep_save(&key, b"mine").unwrap();
-        let own = a.second(&blue, true).unwrap().cartridge;
+        let own = a.second(&blue, 1, true).unwrap().cartridge;
         assert_eq!(
             (own.key.as_str(), own.save.as_deref()),
             (key.as_str(), Some(&b"mine"[..]))
         );
-        let theirs = a.second(&blue, false).unwrap().cartridge;
+        let theirs = a.second(&blue, 2, false).unwrap().cartridge;
         assert_eq!((theirs.key.as_str(), theirs.save), ("", None));
 
         // Without a server that has it, each member needs a copy.

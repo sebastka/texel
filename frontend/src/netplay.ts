@@ -47,7 +47,7 @@
 // goes on, and the others get its state.
 
 import type { RoomMachine as Emulator } from "./machine";
-import { type Axes, type Half, type Member, type NetStatus, type Ports, type RoomSnapshot, type SplitView, sharedNow } from "./protocol";
+import { PORTS, hostAlone, type Axes, type Half, type Member, type NetStatus, type Ports, type RoomSnapshot, type SplitView, sharedNow } from "./protocol";
 
 const OPPOSITE: Record<Half, Half> = { top: "bottom", bottom: "top", left: "right", right: "left" };
 
@@ -67,6 +67,9 @@ const BUNDLE = 8;
 export const SOUND_RATE = 16_000;
 /** A packet's sound channels when its datagram copy left them out. */
 const SOUND_LEFT_OUT = 0xff;
+/** Before them, when someone holds the third or fourth controller: who
+ * does. */
+const MORE_PORTS = 0xfe;
 
 const CHECK_EVERY = 120;
 /** Frames of input kept, to replay after loading another member's state. */
@@ -93,6 +96,8 @@ const IDLE_EVERY = 4;
  * (the host may still be starting the game), and the host sends it at most
  * this often to one member. */
 const HELLO_EVERY = 4000;
+/** A state waits this long for the cartridges of the consoles in it, in ms. */
+const LACKS_MOST = 10_000;
 
 interface Packet {
   buttons: number;
@@ -193,9 +198,15 @@ function writePacket(w: Writer, frame: number, p: Packet, sound = true) {
   w.u32(frame).u16(p.buttons);
   p.axes.forEach((a) => w.u8(a));
   w.u8(p.analog ? 1 : 0);
-  for (const ids of p.ports) {
+  const owned = (ids: number[]) => {
     w.u8(ids.length);
     ids.forEach((id) => w.u8(id));
+  };
+  p.ports.slice(0, 2).forEach(owned);
+  const more = p.ports.slice(2);
+  if (more.some((ids) => ids.length)) {
+    w.u8(MORE_PORTS);
+    more.forEach(owned);
   }
   if (!p.sound) w.u8(0);
   else if (!sound) w.u8(SOUND_LEFT_OUT);
@@ -211,8 +222,14 @@ function readPacket(r: Reader): [number, Packet] {
   const buttons = r.u16();
   const axes: Axes = [r.u8(), r.u8(), r.u8(), r.u8()];
   const analog = r.u8() === 1;
-  const ports = [0, 1].map(() => Array.from({ length: r.u8() }, () => r.u8())) as Ports;
-  const channels = r.u8();
+  const owners = () => Array.from({ length: r.u8() }, () => r.u8());
+  const ports: Ports = [owners(), owners(), [], []];
+  let channels = r.u8();
+  if (channels === MORE_PORTS) {
+    ports[2] = owners();
+    ports[3] = owners();
+    channels = r.u8();
+  }
   const p: Packet = { buttons, axes, analog, ports };
   if (channels === SOUND_LEFT_OUT) p.partial = true;
   else if (channels === 1 || channels === 2) {
@@ -224,7 +241,7 @@ function readPacket(r: Reader): [number, Packet] {
 }
 
 const median = (xs: number[]) => (xs.length ? [...xs].sort((a, b) => a - b)[xs.length >> 1]! : null);
-const owners = (ports: Ports) => [...new Set([...ports[0], ...ports[1]])];
+const owners = (ports: Ports) => [...new Set(ports.flat())];
 
 export interface SessionHooks {
   emu: () => Emulator | null;
@@ -244,11 +261,11 @@ export interface SessionHooks {
   /** This member's microphones (SingStar), `frames` frames of them at
    * SOUND_RATE, interleaved left and right; null without any. */
   takeSound?: (frames: number) => Int16Array | null;
-  /** Resolves once the second console's cartridge, if there is one, is at
+  /** Resolves once the linked consoles' cartridges, if there are any, are at
    * hand: for a state that has both. */
   ready?: () => Promise<void>;
-  /** Host: what a member's cartridge has saved. */
-  onCartridge?: (save: Uint8Array) => void;
+  /** Host: what a member's console, by its id, has saved in its cartridge. */
+  onCartridge?: (id: number, save: Uint8Array) => void;
 }
 
 interface MemberState {
@@ -271,6 +288,10 @@ export class Session {
   private readonly sentAt = new Map<number, number>();
   /** Members a state is being made for (a PS2's takes a while). */
   private readonly sending = new Set<number>();
+  private readonly sendAgain = new Set<number>();
+  /** The host's states, loaded as they came; how many did. */
+  private states = 0;
+  private loads: Promise<void> = Promise.resolve();
   private started = false;
   private frame = 0;
   private nextSend = 0;
@@ -419,14 +440,44 @@ export class Session {
     this.setState("ended", note ?? "");
   }
 
-  /** Sends the host what this member's cartridge has saved. */
-  async sendCartridge(save: Uint8Array) {
+  /** Sends the host what the cartridge of this member's console has saved. */
+  async sendCartridge(id: number, save: Uint8Array) {
+    if (this.isHost) return this.hooks.onCartridge?.(id, save);
     const epoch = this.epoch;
     const gz = await this.hooks.gzip(save);
-    if (epoch === this.epoch) this.sendBinary(this.host, new Writer().u8(CARTRIDGE).u8(epoch & 0xff).bytes(gz).done());
+    if (epoch === this.epoch) this.sendBinary(this.host, new Writer().u8(CARTRIDGE).u8(epoch & 0xff).u32(id).bytes(gz).done());
   }
 
-  /** Host: changes the machine otherwise than by the controllers (a second
+  /** Changes with the game and with the host. */
+  get now(): number {
+    return this.epoch;
+  }
+
+  /** Whether the two controllers every console has are held. */
+  private allHeld(): boolean {
+    return this.wantedPorts.slice(0, 2).every((ids) => ids.length > 0);
+  }
+
+  /** Host: the `k`th console is a member's, linked now: that member plays on
+   * it, and nowhere else. (The host keeps what it has.) */
+  linked(k: number, by: number) {
+    if (by === this.host) return;
+    this.letGo(by);
+    this.wantedPorts = this.wantedPorts.map((ids, p) => (p === k ? [by] : ids)) as Ports;
+    this.autoAssigned = this.allHeld();
+    this.report();
+  }
+
+  /** Host: the `k`th console went, and those after it moved up, with their
+   * players. (The last one's keeps its controller: a room has two.) */
+  unlinked(k: number, left: number) {
+    const ports = [...this.wantedPorts];
+    if (left > 0) ports.push(...ports.splice(k, 1).map(() => []));
+    this.wantedPorts = ports.map((ids, p) => (p > Math.max(1, left) ? [] : ids)) as Ports;
+    this.report();
+  }
+
+  /** Host: changes the machine otherwise than by the controllers (a
    * console linked), and gives everyone the result. At the last frame all
    * inputs of which are known, in a rollback room: nobody goes back before
    * it. */
@@ -443,7 +494,8 @@ export class Session {
         this.rerun(emu, from, false);
       }
     } else what(emu);
-    for (const [id, m] of this.members) if (id !== this.me && m.playing) void this.sendSnapshot(id);
+    // (Also those sent a state that do not run it yet: it is older.)
+    for (const [id, m] of this.members) if (id !== this.me && (m.playing || this.sentAt.has(id))) void this.sendSnapshot(id, true);
   }
 
   private sendText(msg: object) {
@@ -597,8 +649,8 @@ export class Session {
         else if (wasRunning) {
           // The controllers stay with who has them (who left let go of theirs).
           this.wantedPorts = this.ports.map((ids) => ids.filter((x) => this.members.has(x))) as Ports;
-          this.autoAssigned = this.wantedPorts.every((ids) => ids.length > 0);
-          if (this.wantedPorts.every((ids) => !ids.length)) this.wantedPorts = [[this.me], []];
+          this.autoAssigned = this.allHeld();
+          if (this.wantedPorts.every((ids) => !ids.length)) this.wantedPorts = hostAlone(this.me);
           this.begin(this.frame);
         } else {
           // Not in step yet: nothing to go on from. The page stops the game.
@@ -661,7 +713,7 @@ export class Session {
           const held = this.wantedPorts.some((ids) => ids.includes(from));
           if (this.isHost && !this.autoAssigned && !held && free !== undefined) {
             this.wantedPorts = this.wantedPorts.map((ids, p) => (p === free ? [from] : ids)) as Ports;
-            this.autoAssigned = this.wantedPorts.every((ids) => ids.length > 0);
+            this.autoAssigned = this.allHeld();
           }
           this.report();
         }
@@ -690,16 +742,22 @@ export class Session {
   }
 
   /** Sends the machine's state, between two frames, with the inputs known
-   * for the frames ahead. */
-  private async sendSnapshot(to: number) {
+   * for the frames ahead. `changed`: one being sent is not enough, another
+   * follows it. */
+  private async sendSnapshot(to: number, changed = false) {
     const emu = this.hooks.emu();
-    if (!emu || !this.started || this.sending.has(to)) return;
+    if (!emu || !this.started) return;
+    if (this.sending.has(to)) {
+      if (changed) this.sendAgain.add(to);
+      return;
+    }
     this.sentAt.set(to, performance.now());
     this.sending.add(to);
     try {
       await this.snapshotTo(to, emu);
     } finally {
       this.sending.delete(to);
+      if (this.sendAgain.delete(to) && this.members.has(to)) void this.sendSnapshot(to);
     }
   }
 
@@ -773,11 +831,20 @@ export class Session {
         this.check(frame, from, sum);
         break;
       }
-      case SNAPSHOT:
-        await this.load(r);
+      case SNAPSHOT: {
+        const epoch = this.epoch;
+        // (One after the other: the last one sent is the one to keep.)
+        const newest = ++this.states;
+        this.loads = this.loads.then(() => (epoch === this.epoch ? this.load(r, newest) : undefined)).catch(() => undefined);
+        await this.loads;
         break;
+      }
       case CARTRIDGE:
-        if (this.isHost) this.hooks.onCartridge?.(await this.hooks.gzip(r.bytes(r.left).slice(), true));
+        if (this.isHost) {
+          const id = r.u32();
+          const save = r.left ? await this.hooks.gzip(r.bytes(r.left).slice(), true) : new Uint8Array();
+          this.hooks.onCartridge?.(id, save);
+        }
         break;
     }
   }
@@ -929,7 +996,7 @@ export class Session {
   }
 
   /** Loads another member's state: to start, or to resynchronise. */
-  private async load(r: Reader) {
+  private async load(r: Reader, newest: number) {
     const frame = r.u32();
     const count = r.u16();
     const pending: [number, number, Packet][] = [];
@@ -954,12 +1021,21 @@ export class Session {
     cards.forEach((c, slot) => {
       if (c.length) emu.insertMemoryCard?.(slot, c);
     });
-    try {
-      emu.loadState(state);
-    } catch (e) {
-      // (Another member's cartridge, not on this computer yet: asked again.)
-      this.flash(`The host's game could not be loaded: ${e instanceof Error ? e.message : String(e)}`);
-      return;
+    for (const since = performance.now(); ; ) {
+      try {
+        emu.loadState(state);
+        break;
+      } catch (e) {
+        // Of a console linked just now, whose cartridge this computer is
+        // still to hear of or to get: a little later, or the next state.
+        if (!emu.linked || performance.now() - since > LACKS_MOST) {
+          this.flash(`The host's game could not be loaded: ${e instanceof Error ? e.message : String(e)}`);
+          return;
+        }
+        await new Promise((done) => setTimeout(done, 50));
+        await this.hooks.ready?.();
+        if (epoch !== this.epoch || this.ended || newest !== this.states) return;
+      }
     }
     for (const [id, f, p] of pending) this.store(id, f, p);
     for (const [id, m] of this.members) m.playing = id === this.me || players.includes(id);
@@ -1064,7 +1140,7 @@ export class Session {
    * game. One still getting the state would hold it, in its own machine,
    * for frames the others ran without it, and drift apart. */
   private givenPorts(): Ports {
-    if (!this.isHost) return [[], []];
+    if (!this.isHost) return [[], [], [], []];
     return this.wantedPorts.map((ids) => ids.filter((id) => this.members.get(id)?.playing === true)) as Ports;
   }
 
@@ -1115,7 +1191,7 @@ export class Session {
   /** The microphones' samples for a frame, from its inputs (see above):
    * none when nobody owning a controller sent any. */
   private sing(emu: Emulator, set: Map<number, Packet>, ports: Ports) {
-    const sides = ports.map((ids, side) => {
+    const sides = ports.slice(0, 2).map((ids, side) => {
       const parts = ids.flatMap((id) => {
         const sound = set.get(id)?.sound;
         if (!sound) return [];
@@ -1193,7 +1269,8 @@ export class Session {
       this.ports = ports;
       this.report();
     }
-    ports.forEach((ids, port) => {
+    // (The third and fourth: of consoles linked.)
+    ports.slice(0, emu.linked ? PORTS : 2).forEach((ids, port) => {
       const from = ids.map((id) => set.get(id)).filter((p): p is Packet => p !== undefined);
       const buttons = from.reduce((m, p) => m | p.buttons, 0);
       // Shared controller: each stick axis follows whoever pushes it furthest.

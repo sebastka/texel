@@ -12,11 +12,14 @@ Controls.ScrollView {
 
     required property PlayWindow player
     property bool active: false
-    /// Linked, as the room has it.
-    readonly property var theirs: player.together ? Backend.room.second ?? null : null
-    readonly property bool linked: player.together ? !!theirs : player.linked
-    readonly property bool mine: !player.together || theirs?.by === Backend.room.me
+    /// Those linked: as the room has them, or here.
+    readonly property var theirs: player.together ? Backend.room.linked ?? [] : player.others
+    readonly property bool linked: theirs.length > 0
+    readonly property bool mine: theirs.some(l => l.by === Backend.room.me)
     readonly property bool host: Backend.room.me === Backend.room.host
+    readonly property int most: has("four") ? 3 : 1
+    /// This player may link one more.
+    readonly property bool more: has("link") && theirs.length < most && (!player.together || !host && !mine)
     property var choices: []
     property bool linking: false
 
@@ -28,30 +31,42 @@ Controls.ScrollView {
     function find(): void {
         choices = Backend.call("linkable", {id: player.playedId, search: search.text}) ?? [];
     }
-    function plug(id: var): void {
+    function plug(id: string, title: string): void {
         linking = true;
         const together = player.together;
-        Backend.ask("link", id === null ? {} : {id: id}, (ok, error) => {
+        Backend.ask("link", {id: id}, (ok, error) => {
             root.linking = false;
             if (error) {
                 root.player.say(error);
-            } else if (id !== null && !together) {
-                root.player.closeMenu();
+            } else if (!together) {
+                root.player.others = root.player.others.concat([{id: ok, title: title}]);
+                // (Open for the next one, when there may be more.)
+                if (!root.more) {
+                    root.player.closeMenu();
+                }
             }
         });
     }
+    function unplug(id: int): void {
+        Backend.call("unlink", {console: id});
+        player.others = player.others.filter(o => o.id !== id);
+    }
     function told(): string {
         if (!player.together) {
-            return linked ? i18n("Two consoles side by side: player 1 plays on the left one, player 2 on the right one. Who is which is chosen in the settings.") : i18n("A second console beside this one, for two players here, or to trade with yourself. To play with someone elsewhere, open a room.");
+            return linked ? i18n("This console is player 1's, each other one the next player's. Who is which is chosen in the settings.") : most > 1 ? i18n("Up to three other consoles beside this one, for several players here, or to trade with yourself. To play with someone elsewhere, open a room.") : i18n("A second console beside this one, for two players here, or to trade with yourself. To play with someone elsewhere, open a room.");
         }
         if (linked) {
-            const who = mine ? i18n("Your console is linked") : i18nc("%1: a name", "%1's console is linked", (Backend.room.members ?? []).find(m => m.id === theirs.by)?.name ?? "?");
-            if (theirs.bare) {
-                return i18nc("%1: Your console is linked", "%1, without a cartridge: choose the game's single-cartridge mode, and it is sent over the cable.", who);
-            }
-            return theirs.title ? i18nc("%1: Your console is linked; %2: a game", "%1, with %2.", who, theirs.title) : who + ".";
+            return i18n("Each plays on their own console, which they see and hear.");
         }
-        return host ? i18n("A player of the room can link their console to yours, from here on their own computer.") : i18n("Link your own console to the host's, with a cartridge of yours and what you saved in it: you then play on it, with controller 2.");
+        return host ? i18n("A player of the room can link their console to yours, from here on their own computer.") : i18n("Link your own console to the host's, with a cartridge of yours and what you saved in it: you then play on it.");
+    }
+    function named(console: var): string {
+        // (Known once it is linked, in a room.)
+        const place = player.together ? player.consoles.indexOf(console.id) : player.others.findIndex(o => o.id === console.id);
+        const number = place < 0 ? "" : i18n("Player %1", place + 2);
+        const who = !player.together ? "" : console.by === Backend.room.me ? i18n("your console") : (Backend.room.members ?? []).find(m => m.id === console.by)?.name ?? "?";
+        const bare = player.together ? console.bare : !console.title;
+        return [number, who, bare ? i18n("no cartridge: choose the game's single-cartridge mode, and it is sent over the cable") : console.title].filter(Boolean).join(" · ");
     }
 
     onActiveChanged: {
@@ -122,17 +137,30 @@ Controls.ScrollView {
             textFormat: Text.PlainText
             text: root.told()
         }
-        Controls.Button {
-            visible: root.has("link") && root.linked && (root.mine || root.host)
-            enabled: !root.linking
-            text: i18nc("@action:button", "Unplug the Cable")
-            icon.name: "network-disconnect-symbolic"
-            onClicked: root.plug(null)
+        Repeater {
+            model: root.has("link") ? root.theirs : []
+            delegate: RowLayout {
+                id: other
+                required property var modelData
+                Layout.fillWidth: true
+                Controls.Label {
+                    Layout.fillWidth: true
+                    wrapMode: Text.Wrap
+                    textFormat: Text.PlainText
+                    text: root.named(other.modelData)
+                }
+                Controls.Button {
+                    visible: !root.player.together || root.host || other.modelData.by === Backend.room.me
+                    text: i18nc("@action:button", "Unplug")
+                    icon.name: "network-disconnect-symbolic"
+                    onClicked: root.unplug(other.modelData.id)
+                }
+            }
         }
         Kirigami.SearchField {
             id: search
             Layout.fillWidth: true
-            visible: root.has("link") && !root.linked && (!root.player.together || !root.host)
+            visible: root.more
             placeholderText: i18nc("@info:placeholder", "A cartridge for it")
             onTextChanged: root.find()
         }
@@ -142,7 +170,7 @@ Controls.ScrollView {
             enabled: !root.linking
             icon.name: "network-connect-symbolic"
             text: i18nc("@action:button a second console with nothing in it", "No cartridge (for the game's Single-Pak mode)")
-            onClicked: root.plug("")
+            onClicked: root.plug("", "")
         }
         Repeater {
             model: search.visible ? root.choices : []
@@ -152,7 +180,7 @@ Controls.ScrollView {
                 enabled: !root.linking
                 icon.name: "network-connect-symbolic"
                 text: modelData.same ? i18nc("%1: a game", "%1 (the same game)", modelData.title) : [modelData.title].concat(modelData.tags.map(t => "(" + t + ")")).join(" ")
-                onClicked: root.plug(modelData.id)
+                onClicked: root.plug(modelData.id, modelData.title)
             }
         }
     }

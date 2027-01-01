@@ -1,6 +1,6 @@
 //! The Game Boys.
 
-use crate::{Core, Look, Result, Senses, Start, pad};
+use crate::{Core, Look, PORTS, Result, Senses, Start, pad};
 use texel_gb::codes::{self, Code};
 use texel_gb::link::Link;
 use texel_gb::{CLOCK, FRAME, GREENS, GREYS, Header, Model, System, button};
@@ -109,8 +109,8 @@ impl Core for Gb {
         self.all_mut()[k].take_audio()
     }
 
-    fn press(&mut self, pads: [u16; 2]) {
-        let [first, second] = pads.map(buttons);
+    fn press(&mut self, pads: [u16; PORTS]) {
+        let [first, second, ..] = pads.map(buttons);
         match self.all_mut() {
             [a, b] => {
                 a.set_buttons(first);
@@ -138,7 +138,7 @@ impl Core for Gb {
             tilt: one.has_tilt(),
             camera: one.has_camera(),
             printer: true,
-            link: true,
+            links: 1,
             codes: true,
             ..Senses::default()
         }
@@ -189,7 +189,7 @@ impl Core for Gb {
         Ok(())
     }
 
-    fn unplug(&mut self) {
+    fn unplug(&mut self, _k: usize) {
         self.consoles = match std::mem::replace(&mut self.consoles, Consoles::None) {
             Consoles::Two(two) => {
                 let [first, _] = two.consoles;
