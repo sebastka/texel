@@ -5,7 +5,7 @@ import { applyTheme, cachedTheme, modeToggle, themeOf } from "./theme";
 import { renderAccount, renderLink, renderRegister, renderSignIn } from "./account";
 import { accountMenu } from "./account-menu";
 import { parseAdminTab, renderAdmin } from "./admin";
-import { api, gameRegion, image, type Bios, type CartridgeCounts, type CartridgeConsole, type CartridgeKind, type Cartridges, type CartridgeTitle, type Console, type DiscConsole, type Firmware, type Game, type GameDetail, type GameListItem, type Platform, type SaveState, type User } from "./api";
+import { api, gameRegion, image, type Bios, type CartridgeCounts, type CartridgeConsole, type CartridgeKind, type Cartridges, type CartridgeTitle, type Console, type Details, type DiscConsole, type Firmware, type Game, type GameDetail, type GameListItem, type Platform, type SaveState, type User } from "./api";
 import { BIOS_PAGES } from "./bios-pages";
 import { renderSaves } from "./cards";
 import { gameSave, localRomSave } from "./cartridge-save";
@@ -779,6 +779,8 @@ function catalogOf(c: Console, serial: string): Promise<CatalogDetails | null> {
   if (!found) {
     found = api.catalogDetails(c, serial).catch(() => null);
     catalogCache.set(key, found);
+    // Not all there yet: asked again next time.
+    void found.then((entry) => entry?.detailsPending && catalogCache.delete(key));
   }
   return found;
 }
@@ -1349,7 +1351,71 @@ const noDescription = (g: GameDetail) =>
     : "No description found for this game.";
 
 /** Seconds before asking again for details still being looked up. */
-const ASK_AGAIN = [3, 6, 12];
+const ASK_AGAIN = [1, 2, 3, 6, 12];
+
+/** The parts of a game's page that say what others know of it: on the page
+ * from the start, and replaced once looked up. */
+interface About {
+  tagline: HTMLElement;
+  description: HTMLElement;
+  facts: HTMLElement;
+}
+
+/** `none`: what to say without a description. */
+function about(d: Details | null, none: string, facts: (Node | null)[]): About {
+  return {
+    tagline: h("p.tagline", { hidden: !d?.tagline }, d?.tagline ? `${d.tagline[0]?.toUpperCase()}${d.tagline.slice(1)}` : ""),
+    description: d?.summary
+      ? h(
+          "div.description",
+          {},
+          ...d.summary.split(/\n+/).map((p) => h("p", {}, p)),
+          h("p.source", {}, "From ", d.wikipediaUrl && d.summarySource === "Wikipedia" ? external(d.wikipediaUrl, "Wikipedia") : (d.summarySource ?? "?"), d.summarySource === "Wikipedia" ? " (CC BY-SA)" : ""),
+        )
+      : h("p.muted", {}, none),
+    facts: h("dl.facts", {}, ...facts),
+  };
+}
+
+const LOOKING = "Looking for a description…";
+
+/** What others say of a game, among its facts. */
+const detailFacts = (d: Details | null) => [
+  fact("Released", formatDate(d?.releaseDate)),
+  fact("Genre", d?.genres),
+  fact("Modes", d?.modes),
+  fact("Developer", d?.developers),
+  fact("Publisher", d?.publishers),
+  fact("Rating", d?.rating ? `${d.rating.toFixed(0)}/100 (IGDB)` : null),
+];
+
+/** Pages about the game. */
+const detailSources = (d: Details | null) => [
+  d?.wikipediaUrl ? external(d.wikipediaUrl, "Wikipedia") : null,
+  d?.igdbUrl ? external(d.igdbUrl, "IGDB") : null,
+];
+
+function sourcesFact(sources: (HTMLAnchorElement | null)[]) {
+  const all = sources.filter((x) => x !== null);
+  return fact("Sources", all.length ? h("span.links", {}, ...all.flatMap((a, i) => (i ? [" · ", a] : [a]))) : null);
+}
+
+/** Asks again until the details are there, and puts them in their place,
+ * if the page is still the one shown. */
+async function fillIn<T extends { detailsPending: boolean }>(shown: About, ask: () => Promise<T | null>, draw: (now: T) => About) {
+  for (const seconds of ASK_AGAIN) {
+    await new Promise((done) => setTimeout(done, seconds * 1000));
+    if (!document.body.contains(shown.description)) return;
+    const now = await ask().catch(() => null);
+    if (!now || now.detailsPending) continue;
+    const drawn = draw(now);
+    shown.tagline.replaceWith(drawn.tagline);
+    shown.description.replaceWith(drawn.description);
+    shown.facts.replaceWith(drawn.facts);
+    return;
+  }
+  shown.description.textContent = "No description found for this game yet.";
+}
 
 async function renderGame(id: string) {
   if (id.startsWith("local-")) return renderLocalGame(id.slice(6));
@@ -1368,26 +1434,46 @@ async function renderGame(id: string) {
   // Redump lists what was sold: it has nothing to say of the others.
   const byHobbyist = g.netYaroze && !g.name;
 
-  const d = g.details;
   const tags = parseTags(g.tags);
   const size = g.files.reduce((a, f) => a + f.size, 0);
-  const sources = [
-    d?.wikipediaUrl ? external(d.wikipediaUrl, "Wikipedia") : null,
-    d?.igdbUrl ? external(d.igdbUrl, "IGDB") : null,
-    byHobbyist || cartridge ? null : external(`http://redump.org/discs/quicksearch/${encodeURIComponent((isDiscConsole(g.console) && g.serial) || g.title)}/`, "Redump"),
-    // From the game's YAML file.
-    ...Object.entries(g.links).map(([name, url]) => external(url, name)),
-  ].filter((x): x is HTMLAnchorElement => x !== null);
-
-  const pending = g.detailsPending ? h("p.muted", {}, "Looking for a description…") : null;
-  const description = d?.summary
-    ? h(
-        "div.description",
-        {},
-        ...d.summary.split(/\n+/).map((p) => h("p", {}, p)),
-        h("p.source", {}, "From ", d.wikipediaUrl && d.summarySource === "Wikipedia" ? external(d.wikipediaUrl, "Wikipedia") : (d.summarySource ?? "?"), d.summarySource === "Wikipedia" ? " (CC BY-SA)" : ""),
-      )
-    : pending ?? h("p.muted", {}, byHobbyist ? "Made with the Net Yaroze, Sony's PlayStation kit for hobbyists (1997)." : noDescription(g));
+  const draw = (g: GameDetail) =>
+    about(
+      g.details,
+      g.detailsPending ? LOOKING : byHobbyist ? "Made with the Net Yaroze, Sony's PlayStation kit for hobbyists (1997)." : noDescription(g),
+      [
+        fact("Author", g.author),
+        ...detailFacts(g.details),
+        fact("Languages", tags.languages),
+        fact("Region", gameRegion(g) ? regionName(gameRegion(g)!) : null),
+        fact(
+          "Discs",
+          g.discs.length
+            ? h(
+                "span.links",
+                {},
+                ...[
+                  ...g.discs.map((d) => ({ number: d.number, el: d.id === g.id ? h("strong", {}, `Disc ${d.number}`) : h("a.external", { href: `#/game/${d.id}` }, `Disc ${d.number}`) })),
+                  ...g.missingDiscs.map((n) => ({ number: n, el: h("span.muted", { title: "Not in the library" }, `Disc ${n} (missing)`) })),
+                ]
+                  .sort((a, b) => a.number - b.number)
+                  .flatMap(({ el }, i) => (i ? [" · ", el] : [el])),
+              )
+            : null,
+        ),
+        fact("Serial", g.serial),
+        fact(isDiscConsole(g.console) ? "Volume" : "Name on the disc", g.volumeId),
+        fact("Versions", g.versions.length > 1 ? versionsList(g) : null),
+        fact(cartridge ? "No-Intro name" : "Redump name", g.name),
+        fact("Image", `${g.files.length} file${g.files.length > 1 ? "s" : ""}, ${formatSize(size)} · ${g.path}`),
+        sourcesFact([
+          ...detailSources(g.details),
+          byHobbyist || cartridge ? null : external(`http://redump.org/discs/quicksearch/${encodeURIComponent((isDiscConsole(g.console) && g.serial) || g.title)}/`, "Redump"),
+          // From the game's YAML file.
+          ...Object.entries(g.links).map(([name, url]) => external(url, name)),
+        ]),
+      ],
+    );
+  const shown = draw(g);
   const overridesError = g.overridesError
     ? h("p.warn-text", {}, `The game's YAML file is not used: ${g.overridesError}`)
     : null;
@@ -1408,7 +1494,7 @@ async function renderGame(id: string) {
         {},
         h("h1", {}, shownTitle(g.title)),
         g.serial ? h("div.serial", {}, g.serial) : null,
-        d?.tagline ? h("p.tagline", {}, `${d.tagline[0]?.toUpperCase()}${d.tagline.slice(1)}`) : null,
+        shown.tagline,
         h(
           "div.tags",
           {},
@@ -1416,42 +1502,9 @@ async function renderGame(id: string) {
           ...tags.other.map((t) => h("span.tag", { title: t.note ?? "" }, t.tag)),
           byHobbyist ? h("span.tag.region", {}, "Net Yaroze") : verifyBadge(g),
         ),
-        description,
+        shown.description,
         overridesError,
-        h(
-          "dl.facts",
-          {},
-          fact("Author", g.author),
-          fact("Released", formatDate(d?.releaseDate)),
-          fact("Genre", d?.genres),
-          fact("Modes", d?.modes),
-          fact("Developer", d?.developers),
-          fact("Publisher", d?.publishers),
-          fact("Rating", d?.rating ? `${d.rating.toFixed(0)}/100 (IGDB)` : null),
-          fact("Languages", tags.languages),
-          fact("Region", gameRegion(g) ? regionName(gameRegion(g)!) : null),
-          fact(
-            "Discs",
-            g.discs.length
-              ? h(
-                  "span.links",
-                  {},
-                  ...[
-                    ...g.discs.map((d) => ({ number: d.number, el: d.id === g.id ? h("strong", {}, `Disc ${d.number}`) : h("a.external", { href: `#/game/${d.id}` }, `Disc ${d.number}`) })),
-                    ...g.missingDiscs.map((n) => ({ number: n, el: h("span.muted", { title: "Not in the library" }, `Disc ${n} (missing)`) })),
-                  ]
-                    .sort((a, b) => a.number - b.number)
-                    .flatMap(({ el }, i) => (i ? [" · ", el] : [el])),
-                )
-              : null,
-          ),
-          fact("Serial", g.serial),
-          fact(isDiscConsole(g.console) ? "Volume" : "Name on the disc", g.volumeId),
-          fact("Versions", g.versions.length > 1 ? versionsList(g) : null),
-          fact(cartridge ? "No-Intro name" : "Redump name", g.name),
-          fact("Image", `${g.files.length} file${g.files.length > 1 ? "s" : ""}, ${formatSize(size)} · ${g.path}`),
-          fact("Sources", sources.length ? h("span.links", {}, ...sources.flatMap((a, i) => (i ? [" · ", a] : [a]))) : null),
-        ),
+        shown.facts,
         isPlayable(g)
           ? playSection(g)
           : isCartridgeConsole(g.console) && g.files.length && !g.error
@@ -1461,21 +1514,7 @@ async function renderGame(id: string) {
       ),
     ),
   );
-  if (pending) {
-    // The page is drawn again with them, if it is still the one shown.
-    for (const seconds of ASK_AGAIN) {
-      await new Promise((done) => setTimeout(done, seconds * 1000));
-      if (!document.body.contains(pending)) return;
-      const now = await api.game(id).catch(() => null);
-      if (!now || now.detailsPending) continue;
-      if (document.body.contains(pending)) {
-        if (now.details?.summary) void renderGame(id);
-        else pending.textContent = noDescription(now);
-      }
-      return;
-    }
-    pending.textContent = "No description found for this game yet.";
-  }
+  if (g.detailsPending) void fillIn(shown, () => api.game(id), draw);
 }
 
 /** A cartridge's versions: regions, revisions, re-releases. */
@@ -1504,27 +1543,34 @@ async function renderLocalGame(hash: string) {
   }
   show(d.console);
   yarozeShown = false;
-  const g = localItem(d, d.serial ? await catalogOf(d.console, d.serial) : null);
-  const det = g.details;
+  const entry = d.serial ? await catalogOf(d.console, d.serial) : null;
+  const g = localItem(d, entry);
   const tags = parseTags(g.tags);
   const error = h("p.error", { hidden: true, role: "alert" });
   const fail = (e: unknown) => {
     error.textContent = e instanceof Error ? e.message : String(e);
     error.hidden = false;
   };
-  const sources = [
-    det?.wikipediaUrl ? external(det.wikipediaUrl, "Wikipedia") : null,
-    det?.igdbUrl ? external(det.igdbUrl, "IGDB") : null,
-    external(`http://redump.org/discs/quicksearch/${encodeURIComponent((isDiscConsole(g.console) && g.serial) || g.title)}/`, "Redump"),
-  ].filter((x): x is HTMLAnchorElement => x !== null);
-  const description = det?.summary
-    ? h(
-        "div.description",
-        {},
-        ...det.summary.split(/\n+/).map((p) => h("p", {}, p)),
-        h("p.source", {}, "From ", det.wikipediaUrl && det.summarySource === "Wikipedia" ? external(det.wikipediaUrl, "Wikipedia") : (det.summarySource ?? "?"), det.summarySource === "Wikipedia" ? " (CC BY-SA)" : ""),
-      )
-    : h("p.muted", {}, d.serial ? "No description found for this game." : "No serial on this disc: the catalog does not know it.");
+  const where = d.archive ? d.archive.file : d.names.length > 1 ? `${d.names.length} files` : (d.names[0] ?? "");
+  const draw = (now: CatalogDetails | null) =>
+    about(
+      now?.details ?? null,
+      now?.detailsPending ? LOOKING : d.serial ? "No description found for this game." : "No serial on this disc: the catalog does not know it.",
+      [
+        ...detailFacts(now?.details ?? null),
+        fact("Languages", tags.languages),
+        fact("Region", gameRegion(g) ? regionName(gameRegion(g)!) : null),
+        fact("Serial", g.serial),
+        fact("Volume", d.volumeId),
+        fact("Redump name", g.name),
+        fact("Image", `${where}, ${sizeText(d.size)}${d.sbi ? ", with LibCrypt data" : ""} · on this computer`),
+        sourcesFact([
+          ...detailSources(now?.details ?? null),
+          external(`http://redump.org/discs/quicksearch/${encodeURIComponent((isDiscConsole(g.console) && g.serial) || g.title)}/`, "Redump"),
+        ]),
+      ],
+    );
+  const shown = draw(entry);
 
   // How it plays.
   const saveId = localSaveId(d);
@@ -1565,7 +1611,6 @@ async function renderLocalGame(hash: string) {
     "Forget",
   );
   const moved = me ? await browserStates(d, saveId, fail) : null;
-  const where = d.archive ? d.archive.file : d.names.length > 1 ? `${d.names.length} files` : (d.names[0] ?? "");
 
   app.replaceChildren(
     header("games"),
@@ -1583,7 +1628,7 @@ async function renderLocalGame(hash: string) {
         {},
         h("h1", {}, shownTitle(g.title)),
         g.serial ? h("div.serial", {}, g.serial) : null,
-        det?.tagline ? h("p.tagline", {}, `${det.tagline[0]?.toUpperCase()}${det.tagline.slice(1)}`) : null,
+        shown.tagline,
         h(
           "div.tags",
           {},
@@ -1591,24 +1636,8 @@ async function renderLocalGame(hash: string) {
           ...tags.other.map((t) => h("span.tag", { title: t.note ?? "" }, t.tag)),
           localBadge(g.console),
         ),
-        description,
-        h(
-          "dl.facts",
-          {},
-          fact("Released", formatDate(det?.releaseDate)),
-          fact("Genre", det?.genres),
-          fact("Modes", det?.modes),
-          fact("Developer", det?.developers),
-          fact("Publisher", det?.publishers),
-          fact("Rating", det?.rating ? `${det.rating.toFixed(0)}/100 (IGDB)` : null),
-          fact("Languages", tags.languages),
-          fact("Region", gameRegion(g) ? regionName(gameRegion(g)!) : null),
-          fact("Serial", g.serial),
-          fact("Volume", d.volumeId),
-          fact("Redump name", g.name),
-          fact("Image", `${where}, ${sizeText(d.size)}${d.sbi ? ", with LibCrypt data" : ""} · on this computer`),
-          fact("Sources", sources.length ? h("span.links", {}, ...sources.flatMap((a, i) => (i ? [" · ", a] : [a]))) : null),
-        ),
+        shown.description,
+        shown.facts,
         h(
           "section.panel",
           {},
@@ -1631,6 +1660,7 @@ async function renderLocalGame(hash: string) {
       ),
     ),
   );
+  if (entry?.detailsPending) void fillIn(shown, () => catalogOf(d.console, d.serial!), draw);
 }
 
 /** A user's save states of a disc kept in this browser (from before they
@@ -1713,13 +1743,28 @@ async function renderLocalRom(hash: string) {
   }
   show(r.console);
   yarozeShown = false;
-  const g = localRomItem(r, r.known ? await catalogOf(r.console, r.hash) : null);
+  const entry = r.known ? await catalogOf(r.console, r.hash) : null;
+  const g = localRomItem(r, entry);
   const saved = me ? { savedAt: (await api.lastUsed(r.hash).catch(() => null))?.savedAt ?? null } : null;
-  const det = g.details;
   const tags = parseTags(g.tags);
-  const sources = [det?.wikipediaUrl ? external(det.wikipediaUrl, "Wikipedia") : null, det?.igdbUrl ? external(det.igdbUrl, "IGDB") : null].filter(
-    (x): x is HTMLAnchorElement => x !== null,
-  );
+  const draw = (now: CatalogDetails | null) =>
+    about(
+      now?.details ?? null,
+      now?.detailsPending
+        ? LOOKING
+        : r.known
+          ? "No description found for this game."
+          : "No-Intro's catalogue does not know this file: homebrew, a changed copy, or a bad one.",
+      [
+        ...detailFacts(now?.details ?? null),
+        fact("Languages", tags.languages),
+        fact("Region", gameRegion(g) ? regionName(gameRegion(g)!) : null),
+        fact("No-Intro name", g.name),
+        fact("File", `${r.file}, ${formatSize(r.size)} · on this computer`),
+        sourcesFact(detailSources(now?.details ?? null)),
+      ],
+    );
+  const shown = draw(entry);
   const forget = h(
     "button.ghost.small-button",
     {
@@ -1748,7 +1793,7 @@ async function renderLocalRom(hash: string) {
         "div.game-main",
         {},
         h("h1", {}, shownTitle(g.title)),
-        det?.tagline ? h("p.tagline", {}, `${det.tagline[0]?.toUpperCase()}${det.tagline.slice(1)}`) : null,
+        shown.tagline,
         h(
           "div.tags",
           {},
@@ -1756,29 +1801,8 @@ async function renderLocalRom(hash: string) {
           ...tags.other.map((t) => h("span.tag", { title: t.note ?? "" }, t.tag)),
           localBadge(r.console),
         ),
-        det?.summary
-          ? h(
-              "div.description",
-              {},
-              ...det.summary.split(/\n+/).map((p) => h("p", {}, p)),
-              h("p.source", {}, "From ", det.wikipediaUrl && det.summarySource === "Wikipedia" ? external(det.wikipediaUrl, "Wikipedia") : (det.summarySource ?? "?"), det.summarySource === "Wikipedia" ? " (CC BY-SA)" : ""),
-            )
-          : h("p.muted", {}, r.known ? "No description found for this game." : "No-Intro's catalogue does not know this file: homebrew, a changed copy, or a bad one."),
-        h(
-          "dl.facts",
-          {},
-          fact("Released", formatDate(det?.releaseDate)),
-          fact("Genre", det?.genres),
-          fact("Modes", det?.modes),
-          fact("Developer", det?.developers),
-          fact("Publisher", det?.publishers),
-          fact("Rating", det?.rating ? `${det.rating.toFixed(0)}/100 (IGDB)` : null),
-          fact("Languages", tags.languages),
-          fact("Region", gameRegion(g) ? regionName(gameRegion(g)!) : null),
-          fact("No-Intro name", g.name),
-          fact("File", `${r.file}, ${formatSize(r.size)} · on this computer`),
-          fact("Sources", sources.length ? h("span.links", {}, ...sources.flatMap((a, i) => (i ? [" · ", a] : [a]))) : null),
-        ),
+        shown.description,
+        shown.facts,
         cartridgePlaySection(
           g.id,
           r.console,
@@ -1789,6 +1813,7 @@ async function renderLocalRom(hash: string) {
       ),
     ),
   );
+  if (entry?.detailsPending) void fillIn(shown, () => catalogOf(r.console, r.hash), draw);
 }
 
 /** The Play section of a cartridge's page. */

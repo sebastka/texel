@@ -432,13 +432,15 @@ async fn catalog_details(
     viewer: Viewer,
     Client(client): Client,
     Path((console, serial)): Path<(String, String)>,
+    Query(q): Query<DetailsQuery>,
 ) -> Response {
     let (console, name) = match catalog_name(&state, &viewer, client, &console, &serial).await {
         Ok(found) => found,
         Err(r) => return r,
     };
     let (title, tags) = crate::state::split_name(&name);
-    let details = details::details(&state.catalog(), state.igdb.as_ref(), console, &title, &tags, None).await;
+    let identity = (title.as_str(), tags.as_slice());
+    let (details, pending) = find_details(&state, console, identity, None, q.wait).await;
     // A cartridge's lists, for what was not found.
     let facts = match rom_key(&serial) {
         Some((crc, _)) => state.dats.read().await.get(console).facts(crc),
@@ -448,7 +450,7 @@ async fn catalog_details(
         (Some(d), Some(f)) => Some(d.or(f)),
         (d, f) => d.or(f),
     };
-    Json(serde_json::json!({ "name": name, "title": title, "tags": tags, "details": details })).into_response()
+    Json(serde_json::json!({ "name": name, "title": title, "tags": tags, "details": details, "detailsPending": pending })).into_response()
 }
 
 /// A serial's cover (or other picture), as a library game's: for discs
@@ -868,10 +870,94 @@ struct GameDetailJson {
     details_refused: bool,
 }
 
-/// How long a game's page waits for its details.
+/// How long an answer waits for a game's details, when asked to.
 const DETAILS_WAIT: std::time::Duration = std::time::Duration::from_millis(1500);
 
-async fn game_detail(State(state): AppStateRef, viewer: Viewer, Path(id): Path<String>) -> Response {
+#[derive(serde::Deserialize)]
+struct DetailsQuery {
+    /// `false`: what is known now, and the rest when asked again. Desktop
+    /// applications ask once.
+    #[serde(default = "yes")]
+    wait: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// A lookup under way, until dropped.
+struct Looking((Platform, String));
+
+static LOOKING: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<(Platform, String)>>> =
+    std::sync::LazyLock::new(Default::default);
+
+impl Looking {
+    /// None when somebody else is at it.
+    fn up(what: (Platform, String)) -> Option<Self> {
+        let mut all = LOOKING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        // (Made only then: dropped, it would end the other.)
+        all.insert(what.clone()).then(|| Self(what))
+    }
+}
+
+impl Drop for Looking {
+    fn drop(&mut self) {
+        let mut all = LOOKING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        all.remove(&self.0);
+    }
+}
+
+/// A game's details, and whether they are still being looked up. What was
+/// kept is shown however old it is: others are asked (Wikipedia may take its
+/// time, or refuse) after the answer, for the next time. Only a game nobody
+/// looked up yet is worth a wait, or asking again.
+async fn find_details(
+    state: &std::sync::Arc<AppState>,
+    console: impl Into<Platform>,
+    (title, tags): (&str, &[String]),
+    overrides: Option<&texel_library::overrides::Overrides>,
+    wait: bool,
+) -> (Option<details::Details>, bool) {
+    let (catalog, console) = (state.catalog(), console.into());
+    let mut lookup = None;
+    if details::wanted(&catalog, console, title, overrides)
+        && let Some(looking) = Looking::up((console, title.to_owned()))
+    {
+        let (catalog, state) = (catalog.clone(), state.clone());
+        let (title, tags, overrides) = (title.to_owned(), tags.to_vec(), overrides.cloned());
+        lookup = Some(tokio::spawn(async move {
+            let _looking = looking;
+            // One after the other, however fast pages are opened: Wikimedia
+            // refuses bursts.
+            let _turn = TURN.lock().await;
+            let igdb = state.igdb.as_ref();
+            details::details(&catalog, igdb, console, &title, &tags, overrides.as_ref()).await
+        }));
+    }
+    let mut known = details::known(&catalog, console, title, overrides).await;
+    if wait
+        && !known.looked_up
+        && let Some(lookup) = lookup
+        && tokio::time::timeout(DETAILS_WAIT, lookup).await.is_ok()
+    {
+        known = details::known(&catalog, console, title, overrides).await;
+    }
+    if known.looked_up || !details::wanted(&catalog, console, title, overrides) {
+        // (Again: the lookup may have ended since.)
+        let details = details::known(&catalog, console, title, overrides).await.details;
+        return (details, false);
+    }
+    (known.details, true)
+}
+
+async fn game_detail(
+    State(state): AppStateRef,
+    viewer: Viewer,
+    Path(id): Path<String>,
+    Query(q): Query<DetailsQuery>,
+) -> Response {
     if !viewer.may_read(&state, Some(&id), None) {
         return forbidden();
     }
@@ -885,33 +971,12 @@ async fn game_detail(State(state): AppStateRef, viewer: Viewer, Path(id): Path<S
     } else {
         (Vec::new(), None, None)
     };
-    let mut details_pending = false;
-    let catalog = state.catalog();
     // (A homebrew game's title finds others'.)
-    let details = if !g.looked_up(game.identity.name.as_deref()) || kind == Some(Kind::Homebrew) {
-        None
+    let (details, details_pending) = if !g.looked_up(game.identity.name.as_deref()) || kind == Some(Kind::Homebrew) {
+        (None, false)
     } else {
-        // Wikipedia may take its time or refuse, and nobody looks cartridges
-        // up beforehand, as discs are: the page does not wait for it long.
-        let (catalog, state, g, identity) = (catalog.clone(), state.clone(), g.clone(), game.identity.clone());
-        let lookup = tokio::spawn(async move {
-            let (igdb, overrides) = (state.igdb.as_ref(), g.overrides.as_ref());
-            details::details(&catalog, igdb, g.console, &identity.title, &identity.tags, overrides).await
-        });
-        match tokio::time::timeout(DETAILS_WAIT, lookup).await {
-            Ok(found) => found.ok().flatten(),
-            Err(_) => {
-                details_pending = true;
-                None
-            }
-        }
-    };
-    let details = match details {
-        // What was kept from before, meanwhile.
-        None if details_pending => {
-            details::cached(&catalog, g.console, &game.identity.title, g.overrides.as_ref()).await
-        }
-        found => found,
+        let identity = (game.identity.title.as_str(), game.identity.tags.as_slice());
+        find_details(&state, g.console, identity, g.overrides.as_ref(), q.wait).await
     };
     let details_refused = details::failed_recently(&game.identity.title);
     let details = match (details, facts) {
@@ -2251,6 +2316,18 @@ mod card_size_tests {
     #[test]
     fn ps2_card_size_matches() {
         assert_eq!(super::PS2_MEMCARD_SIZE, texel_ps2::memcard::SIZE);
+    }
+
+    #[test]
+    fn looked_up_once() {
+        let what = || (texel_library::platform::Platform::Gba, "A Game Of This Test".to_owned());
+        let first = super::Looking::up(what());
+        assert!(first.is_some());
+        // Refused, without ending the first.
+        assert!(super::Looking::up(what()).is_none());
+        assert!(super::Looking::up(what()).is_none());
+        drop(first);
+        assert!(super::Looking::up(what()).is_some());
     }
 
     #[test]

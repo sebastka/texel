@@ -449,7 +449,9 @@ export const api = {
     json<CatalogEntry>(`/api/catalog/${console}/${encodeURIComponent(serial)}`),
   /** A serial's Redump name, tags and details (a disc from the computer). */
   catalogDetails: (console: Console, serial: string) =>
-    json<CatalogEntry & { details: Details | null }>(`/api/catalog/${console}/${encodeURIComponent(serial)}/details`),
+    json<CatalogEntry & { details: Details | null; detailsPending: boolean }>(
+      `/api/catalog/${console}/${encodeURIComponent(serial)}/details?wait=false`,
+    ),
   /** The BIOS and memory cards a game, or a disc from the computer
    * (`serial-<serial>`, `disc-<hash>`), was last played with. */
   lastUsed: (id: string) =>
@@ -540,7 +542,8 @@ export const api = {
   games: () => json<GameListItem[]>("/api/games?all=true"),
   cartridgeCounts: () => json<CartridgeCounts[]>("/api/cartridges"),
   cartridges: (console: Cartridges) => json<CartridgeTitle[]>(`/api/cartridges/${console}`),
-  game: (id: string) => json<GameDetail>(`/api/games/${encodeURIComponent(id)}`),
+  /** Answers at once, with what is known of it (see `detailsPending`). */
+  game: (id: string) => json<GameDetail>(`/api/games/${encodeURIComponent(id)}?wait=false`),
   /** A PlayStation game's cheat and patch codes (DuckStation's database). */
   codes: (id: string) => json<GameCodes>(`/api/games/${encodeURIComponent(id)}/codes`),
   room: (code: string) =>

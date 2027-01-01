@@ -2931,3 +2931,13 @@ The page was slow with a few thousand games. Rows were already added 150 at a ti
 - **Only the rows near the screen are on the page**, 40 at a time; the others are room as high as they were measured, so that the scroll bar stands for the whole list and nothing jumps. The columns have fixed widths, as a table otherwise measures every row again at each change.
 - **The list is sorted once**, not at each letter typed, and what each game is searched by is worked out then too. The filters' choices follow once the typing stops.
 - Left as they were: the lists themselves (1 to 2.3 MB, 90 to 210 KB compressed, in some 20 ms), and the Net Yaroze tab, whose pictures are shown large.
+
+## D319: a game's page does not wait for its description (2027-01-01)
+
+Descriptions were kept on the server all along, 30 days (a day for "nothing found"). But a page waited up to 1.5 s for one whenever there was none recent: the first time a cartridge was opened (only discs are looked up beforehand), and again once what was kept had grown old. Pages of games from the player's computer waited for the whole lookup, however long.
+
+- **The server answers at once** with what it has, however old, and looks things up afterwards, for the next time: some 15 ms, where a first visit took 1 to 1.4 s. Only a game nobody looked up yet says its description is on its way; the page asks again and puts it in place, without drawing the rest again.
+- **Lookups take turns**, and a game is looked up once however often its page asks: Wikimedia refuses bursts, after a handful of games.
+- What IGDB says while Wikipedia refuses is remembered until the next try, as nothing waits for it any more.
+- The desktop application asks once: for it (without `?wait=false`), the server still waits up to 1.5 s for a game nobody looked up.
+- Cartridges are still not looked up beforehand: thousands of games, at several requests each.

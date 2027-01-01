@@ -426,8 +426,16 @@ fn search_titles(title: &str) -> Vec<&str> {
 /// Titles whose last lookup failed (Wikimedia rate limits), and when: they
 /// are not looked up again before `RETRY_AFTER`, whoever asks (game pages
 /// or the background prefetch), so that retries do not prolong the limit.
-static FAILED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, Instant>>> =
+static FAILED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, Failed>>> =
     std::sync::LazyLock::new(Default::default);
+
+struct Failed {
+    at: Instant,
+    /// What was found all the same, and for which file of the cache (it is
+    /// not kept there).
+    found: Option<(PathBuf, Details)>,
+}
+
 pub const RETRY_AFTER: Duration = Duration::from_secs(15 * 60);
 pub const REFUSED: Duration = Duration::from_secs(60);
 
@@ -435,15 +443,51 @@ pub const REFUSED: Duration = Duration::from_secs(60);
 /// would be too: `REFUSED` is a good wait before another.
 pub fn failed_recently(title: &str) -> bool {
     let failed = FAILED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    failed.get(title).is_some_and(|at| at.elapsed() < RETRY_AFTER)
+    failed.get(title).is_some_and(|f| f.at.elapsed() < RETRY_AFTER)
 }
 
-fn set_failed(title: &str, failed: bool) {
+/// `found`: the part that was, if any.
+fn set_failed(title: &str, failed: bool, found: Option<(PathBuf, Details)>) {
     let mut map = FAILED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if failed {
-        map.insert(title.to_owned(), Instant::now());
+        let at = Instant::now();
+        map.insert(title.to_owned(), Failed { at, found });
     } else {
         map.remove(title);
+    }
+}
+
+/// What the last lookup, refused in part, found.
+fn found_in_part(title: &str, path: &std::path::Path) -> Option<Details> {
+    let failed = FAILED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (of, details) = failed.get(title)?.found.as_ref()?;
+    (of == path).then(|| details.clone())
+}
+
+/// What is known without waiting for anyone.
+pub struct Known {
+    pub details: Option<Details>,
+    /// Whether it says all there is: false when nobody looked yet.
+    pub looked_up: bool,
+}
+
+/// Details already in the cache, however old, "nothing found" included; or
+/// the part the last lookup found.
+pub async fn known(
+    catalog: &Catalog,
+    console: impl Into<Platform>,
+    title: &str,
+    overrides: Option<&Overrides>,
+) -> Known {
+    known_at(&details_path(catalog, console.into(), title, overrides), title).await
+}
+
+async fn known_at(path: &std::path::Path, title: &str) -> Known {
+    let kept = tokio::fs::read(path).await.ok();
+    let kept = kept.and_then(|b| serde_json::from_slice::<Option<Details>>(&b).ok());
+    Known {
+        looked_up: kept.is_some(),
+        details: kept.flatten().or_else(|| found_in_part(title, path)),
     }
 }
 
@@ -459,7 +503,7 @@ pub async fn details(
     let console = console.into();
     let path = details_path(catalog, console, title, overrides);
     if details_fresh(&path) || !catalog.online || failed_recently(title) {
-        return cached(catalog, console, title, overrides).await;
+        return known(catalog, console, title, overrides).await.details;
     }
     let platform = names_of(console);
     let searches = search_titles(title);
@@ -497,15 +541,17 @@ pub async fn details(
     let igdb = igdb.ok().flatten();
     let Ok(wiki) = wiki else {
         // Rate-limited, or offline: retried later, nothing kept meanwhile.
-        set_failed(title, true);
-        return without_wikipedia(cached(catalog, console, title, overrides).await, igdb);
+        let found = without_wikipedia(cached(catalog, console, title, overrides).await, igdb);
+        set_failed(title, true, found.clone().map(|d| (path, d)));
+        return found;
     };
     let details = match (wiki, igdb) {
         (Some(w), Some(i)) => Some(w.merge(i)),
         (w, i) => w.or(i),
     };
     let partial = details.as_ref().is_some_and(|d| d.partial);
-    set_failed(title, partial);
+    let part = details.clone().filter(|_| partial).map(|d| (path.clone(), d));
+    set_failed(title, partial, part);
     if partial {
         // Keep what the cache has (if anything) for when this fails again.
         return details;
@@ -1152,6 +1198,34 @@ mod wikipedia {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn known_without_asking() {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let known = |path: &std::path::Path| rt.block_on(known_at(path, "A Game Of This Test"));
+        let path = std::env::temp_dir().join(format!("texel-known-{}.json", std::process::id()));
+        let of = |name: &str| Details {
+            summary: Some(name.to_owned()),
+            ..Details::default()
+        };
+        // Nobody looked yet; then, refused in part.
+        let k = known(&path);
+        assert!(!k.looked_up && k.details.is_none());
+        set_failed("A Game Of This Test", true, Some((path.clone(), of("part"))));
+        let k = known(&path);
+        assert!(!k.looked_up);
+        assert_eq!(k.details.unwrap().summary.as_deref(), Some("part"));
+        // (Another console's game of that title is not it.)
+        assert!(known(&path.with_extension("other")).details.is_none());
+        set_failed("A Game Of This Test", false, None);
+        // Looked for, and not found; then found.
+        std::fs::write(&path, "null").unwrap();
+        let k = known(&path);
+        assert!(k.looked_up && k.details.is_none());
+        std::fs::write(&path, serde_json::to_vec(&Some(of("all"))).unwrap()).unwrap();
+        assert_eq!(known(&path).details.unwrap().summary.as_deref(), Some("all"));
+        std::fs::remove_file(&path).unwrap();
+    }
 
     #[test]
     fn editions_are_left_out_of_searches() {
