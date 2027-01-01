@@ -1000,6 +1000,11 @@ impl Vif {
             self.addr + self.written
         };
         let masked = (self.code >> 24) & 0x10 != 0;
+        // V4-5 takes no MODE ("except when the input data is in V4-5
+        // format", the EE User's Manual 6.3.7). 007: From Russia with Love
+        // sends normals and a flag so, between vectors the row is added to.
+        // (Here alone: the bulk paths leave V4-5 to this one.)
+        let mode = if self.format().1 == 5 { 0 } else { self.mode };
         if let Some((from, to)) = self.watch
             && (from..=to).contains(&(dest & 0x3FF))
             && self.watched.len() < 4000
@@ -1007,7 +1012,7 @@ impl Vif {
             self.watched
                 .push(format!("  write {:#05x} data {data:x?}", dest & 0x3FF));
         }
-        if !masked && self.mode == 0 {
+        if !masked && mode == 0 {
             // The lanes given, as they are.
             vu.write_lanes(dest, data);
             self.written += 1;
@@ -1025,7 +1030,7 @@ impl Vif {
                 0
             };
             let value = match (m, data[k]) {
-                (0, Some(v)) => Some(match self.mode {
+                (0, Some(v)) => Some(match mode {
                     1 => v.wrapping_add(self.row[k]),
                     2 => {
                         self.row[k] = self.row[k].wrapping_add(v);
@@ -1519,6 +1524,24 @@ mod tests {
         // The VIF takes commands again.
         feed(&mut vif, &mut vu, &[0x0500_0001]);
         assert_eq!(vif.mode, 1);
+    }
+
+    #[test]
+    fn unpack_v4_5_takes_no_mode() {
+        for mode in 0..4 {
+            let mut vif = Vif::new(1);
+            let mut vu = Vu::new(1);
+            // STROW; STMOD; STCYCL 1,1; UNPACK V4-5, 2 vectors at 10.
+            feed(&mut vif, &mut vu, &[0x3000_0000, 1000, 2000, 3000, 4000]);
+            feed(&mut vif, &mut vu, &[0x0500_0000 | mode, 0x0100_0101]);
+            feed(&mut vif, &mut vu, &[0x6F02_000A, 0x7C1F_83E0]);
+            assert_eq!(vu.read_q(10), [0, 0xF8, 0, 0x80], "mode {mode}");
+            assert_eq!(vu.read_q(11), [0xF8, 0, 0xF8, 0], "mode {mode}");
+            assert_eq!(vif.row, [1000, 2000, 3000, 4000], "mode {mode}");
+            // Its mask it does take: STMASK, x from the row.
+            feed(&mut vif, &mut vu, &[0x2000_0000, 1, 0x7F01_000C, 0x83E0]);
+            assert_eq!(vu.read_q(12), [1000, 0xF8, 0, 0x80], "mode {mode}");
+        }
     }
 
     #[test]

@@ -750,8 +750,14 @@ impl Gs {
 
     // --- The CLUT buffer -------------------------------------------------------
 
-    /// Loads the CLUT buffer as TEX0's CLD field asks.
+    /// Loads the CLUT buffer as TEX0's CLD field asks, for a format with a
+    /// CLUT. Others load nothing and leave CBP0 and CBP1 alone, whatever CLD
+    /// says: 007: Agent Under Fire sets it for its 32-bit light maps too,
+    /// whose pixels then replaced 16 colours of the walls' CLUT.
     fn load_clut(&mut self, tex0: u64) {
+        if !matches!(bits(field(tex0, 20, 6)), 4 | 8) {
+            return;
+        }
         let cbp = field(tex0, 37, 14);
         let cld = field(tex0, 61, 3);
         let load = match cld {
@@ -1370,6 +1376,30 @@ mod tests {
 
     /// TEX1's MMAG = linear: a 2×1 texture (black, white) stretched over 4
     /// pixels blends the two between their centers; nearest, it does not.
+    #[test]
+    fn a_texture_without_a_clut_loads_none() {
+        let mut gs = Gs::default();
+        for i in 0..256 {
+            gs.mem.write(psm::CT32, 64, 1, i & 15, i >> 4, 0x8000_0000 | i);
+            gs.mem.write(psm::CT32, 128, 1, i & 15, i >> 4, 0xDEAD_BEEF);
+        }
+        let tex0 = |format: u32, cbp: u64, cld: u64| u64::from(format) << 20 | cbp << 37 | cld << 61;
+        gs.write_reg(reg::TEX0_1, tex0(psm::T8, 64, 2));
+        let loaded = gs.clut;
+        assert_eq!(loaded[1], 0x8000_0001);
+        for cld in 1..=5 {
+            gs.write_reg(reg::TEX0_2, tex0(psm::CT32, 128, cld));
+            gs.write_reg(reg::TEX0_2, tex0(psm::CT16, 128, cld));
+        }
+        assert_eq!(gs.clut, loaded);
+        // CBP0 is the first's still: the same again is not loaded.
+        gs.mem.write(psm::CT32, 64, 1, 1, 0, 5);
+        gs.write_reg(reg::TEX0_1, tex0(psm::T8, 64, 4));
+        assert_eq!(gs.clut, loaded);
+        gs.write_reg(reg::TEX0_1, tex0(psm::T4, 128, 4));
+        assert_eq!(gs.clut[1], 0xDEAD_BEEF);
+    }
+
     #[test]
     fn bilinear_filtering_when_magnifying() {
         for (tex1, third) in [(1 | 1 << 5, 0x7F_7F7F), (1, 0xFF_FFFF)] {
