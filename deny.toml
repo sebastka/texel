@@ -23,6 +23,9 @@ allow = [
     "Unicode-3.0",
     "Zlib",
 ]
+# The Independent JPEG Group's: free to use, for a line in the documentation
+# of what is distributed (README.md, "License").
+exceptions = [{ crate = "jpeg-encoder", allow = ["IJG"] }]
 # The workspace crates are private (MIT, never published): not checked.
 private = { ignore = true }
 

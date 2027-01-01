@@ -294,3 +294,5 @@ Texel's emulators are written from the consoles' documentation and from tests ag
 Texel is under the [MIT License](LICENSE). It downloads but does not include the open-source BIOSes (OpenBIOS and OpenPS2BIOS, MIT as well); BIOS images and games dumped from consoles and discs are not covered: they remain their publishers'.
 
 The web app includes the Share Tech Mono font (Graphite theme), under the [SIL Open Font License 1.1](https://openfontlicense.org).
+
+This software is based in part on the work of the Independent JPEG Group (the small covers in lists, through the [jpeg-encoder](https://crates.io/crates/jpeg-encoder) library).
