@@ -277,6 +277,22 @@ Every entry is also a line of the server's log, with the target `texel::diagnost
 
 A `RUST_LOG` that names targets must let `texel::diagnostics=info` through.
 
+## Assistants
+
+An AI assistant that speaks MCP (the Model Context Protocol) can look things up in Texel: what the library has and whether its dumps are known ones, folders that could not be opened, which games were played, and the recorded diagnostics. To help with a library, or to find out why a game misbehaves.
+
+It is off by default. An administrator turns it on (Admin, Settings tab, "Assistants") and creates an access token there, with a name and an end, shown once. Then, for Claude Code:
+
+```sh
+claude mcp add --transport http texel https://texel.example.com/mcp --header "Authorization: Bearer texel_…"
+```
+
+Other assistants: an MCP server over HTTP at `/mcp`, with the token as its bearer token.
+
+- **Read only.** Nothing is changed, and no game, BIOS or save is handed out. The token opens nothing else of Texel.
+- **Nobody is named.** Players are numbered within a session; e-mail addresses, network addresses and room codes are left out. A name a player writes in a report is removed when it is that of someone in the session, and cannot be recognised otherwise.
+- **Whoever has the token** reads the list of games and the diagnostics until it ends or is revoked: keep it as a password. What players write in reports reaches the assistant, marked as theirs.
+
 ## Documentation
 
 - [ARCHITECTURE.md](ARCHITECTURE.md): how the server, the web app and the emulators are built, what each emulator does and lacks, and the tools to work on them.

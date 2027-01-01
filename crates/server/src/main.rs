@@ -1,6 +1,7 @@
 //! Texel server: the web app, the BIOS and game library, memory cards, and
 //! game metadata from Redump, libretro and (optionally) IGDB.
 
+mod access;
 mod activity;
 mod api;
 mod auth;
@@ -8,6 +9,7 @@ mod db;
 mod diagnostics;
 mod ice;
 mod limits;
+mod mcp;
 mod netplay;
 mod previews;
 mod reads;

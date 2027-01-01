@@ -43,6 +43,10 @@ pub struct AppState {
     pub visitor_limits: crate::limits::VisitorLimits,
     /// Netplay's direct connections: STUN and TURN servers (see `ice`).
     pub ice: crate::ice::Ice,
+    /// What assistants may ask for (see `mcp`).
+    pub mcp: crate::mcp::Limits,
+    /// When the server started.
+    pub started: std::time::SystemTime,
     /// The administrators' settings (see `settings`).
     pub settings: RwLock<crate::settings::Settings>,
     /// The UDP port browsers open netplay's datagram sessions at, once the
@@ -109,6 +113,8 @@ impl AppState {
             zip_indexes: tokio::sync::Notify::new(),
             rooms: crate::netplay::Rooms::default(),
             visitor_limits,
+            mcp: crate::mcp::Limits::default(),
+            started: std::time::SystemTime::now(),
             ice,
             diagnostics: crate::diagnostics::Diagnostics::new(settings.diagnostics),
             settings: RwLock::new(settings),

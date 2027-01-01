@@ -72,6 +72,13 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/admin/users/{id}/reset", post(auth::reset_user))
         .route("/admin/invites", get(auth::list_invites).post(auth::create_invite))
         .route("/admin/invites/{id}", axum::routing::delete(auth::delete_invite))
+        .route(
+            "/admin/tokens",
+            get(crate::access::list)
+                .post(crate::access::create)
+                .layer(DefaultBodyLimit::max(4096)),
+        )
+        .route("/admin/tokens/{id}", axum::routing::delete(crate::access::delete))
         .route("/admin/settings", get(crate::settings::get).put(crate::settings::put))
         .route("/admin/folders", get(unopened_folders))
         .route("/admin/activity", get(crate::activity::list))
@@ -195,6 +202,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .nest("/api", api)
         .route("/auth/oidc/login", get(auth::oidc_login))
         .route("/auth/oidc/callback", get(auth::oidc_callback))
+        .route("/mcp", post(crate::mcp::serve).layer(DefaultBodyLimit::max(64 << 10)))
         .route("/healthz", get(|| async { "ok" }))
         .route("/readyz", get(readyz))
         .fallback_service(spa)
@@ -222,7 +230,8 @@ pub fn router(state: Arc<AppState>) -> Router {
 /// its own.
 async fn cache_control(req: Request, next: axum::middleware::Next) -> Response {
     let path = req.uri().path();
-    let web = !path.starts_with("/api/") && !path.starts_with("/auth/") && !matches!(path, "/healthz" | "/readyz");
+    let web =
+        !path.starts_with("/api/") && !path.starts_with("/auth/") && !matches!(path, "/healthz" | "/readyz" | "/mcp");
     let asset = path.starts_with("/assets/");
     let mut resp = next.run(req).await;
     if !web || resp.headers().contains_key(header::CACHE_CONTROL) {
@@ -271,7 +280,7 @@ async fn readyz(State(state): AppStateRef) -> Response {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct BiosJson {
+pub struct BiosJson {
     id: String,
     console: Platform,
     file: String,
@@ -328,7 +337,7 @@ async fn list_open_bios(State(state): AppStateRef, viewer: Viewer, Client(client
     Json(bios_json(&state, lib.bios.iter().filter(|b| open_source(b))).await).into_response()
 }
 
-async fn bios_json<'a>(state: &AppState, list: impl Iterator<Item = &'a crate::library::Bios>) -> Vec<BiosJson> {
+pub async fn bios_json<'a>(state: &AppState, list: impl Iterator<Item = &'a crate::library::Bios>) -> Vec<BiosJson> {
     let mut out = Vec::new();
     for b in list {
         let (model, dat_loaded) = state.bios_model(b.console, &b.sha1).await;
@@ -542,7 +551,7 @@ async fn catalog_sbi(
 /// Firmware other than BIOSes, checked against Redump.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct FirmwareJson {
+pub struct FirmwareJson {
     id: String,
     console: Platform,
     /// "dvd", "arcade", "mechacon" or "gamecube-drive".
@@ -563,9 +572,16 @@ async fn list_firmware(
     Query(q): Query<ListQuery>,
 ) -> Json<Vec<FirmwareJson>> {
     let lib = state.library.read().await.clone();
-    let mut out = Vec::with_capacity(lib.firmware.len());
     // (Asked without `all`, by older desktop apps: the PS2's alone.)
-    for f in lib.firmware.iter().filter(|f| q.lists(f.kind.console())) {
+    Json(firmware_json(&state, lib.firmware.iter().filter(|f| q.lists(f.kind.console()))).await)
+}
+
+pub async fn firmware_json<'a>(
+    state: &AppState,
+    list: impl Iterator<Item = &'a texel_library::scan::Firmware>,
+) -> Vec<FirmwareJson> {
+    let mut out = Vec::new();
+    for f in list {
         let console = f.kind.console();
         let (model, dat_loaded) = state.bios_model(console, &f.sha1).await;
         out.push(FirmwareJson {
@@ -580,7 +596,7 @@ async fn list_firmware(
             model: model.map(|(m, _)| m),
         });
     }
-    Json(out)
+    out
 }
 
 async fn serve_path(path: std::path::PathBuf, req: Request, content_type: &'static str) -> Response {
@@ -659,27 +675,27 @@ async fn bios_data(
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct GameJson {
-    id: String,
-    console: Platform,
-    path: String,
-    serial: Option<String>,
+pub struct GameJson {
+    pub id: String,
+    pub console: Platform,
+    pub path: String,
+    pub serial: Option<String>,
     #[serde(flatten)]
-    identity: Identity,
-    error: Option<String>,
+    pub identity: Identity,
+    pub error: Option<String>,
     /// Every disc of a multi-disc game in the library, this one included;
     /// empty otherwise.
-    discs: Vec<crate::state::DiscRef>,
+    pub discs: Vec<crate::state::DiscRef>,
     /// The numbers of its other discs that Redump lists, not in the
     /// library.
-    missing_discs: Vec<u32>,
+    pub missing_discs: Vec<u32>,
     /// Listed apart.
-    net_yaroze: bool,
+    pub net_yaroze: bool,
     /// Its image keeps the disc's content, not its bytes: not verified.
-    converted: bool,
+    pub converted: bool,
 }
 
-async fn game_json(state: &AppState, g: &Game, groups: &HashMap<String, DiscGroup>) -> GameJson {
+pub async fn game_json(state: &AppState, g: &Game, groups: &HashMap<String, DiscGroup>) -> GameJson {
     GameJson {
         id: g.id.clone(),
         console: g.console,
@@ -1795,8 +1811,11 @@ async fn last_used(State(state): AppStateRef, CurrentUser(user, _): CurrentUser,
 /// configuration names: not every library has the default ones.
 async fn unopened_folders(State(state): AppStateRef, _: Admin) -> Response {
     let lib = state.library.read().await.clone();
-    let named: Vec<_> = lib.unopened.iter().filter(|u| !crate::is_default_dir(&u.dir)).collect();
-    Json(named).into_response()
+    Json(unopened(&lib)).into_response()
+}
+
+pub fn unopened(lib: &crate::library::Library) -> Vec<&texel_library::scan::Unopened> {
+    lib.unopened.iter().filter(|u| !crate::is_default_dir(&u.dir)).collect()
 }
 
 /// Rescans the library and answers once it is done (on network storage, a

@@ -137,8 +137,8 @@ impl Db {
         Ok(())
     }
 
-    /// Drops expired sessions, abandoned sign-ins, and invitations expired
-    /// for a month.
+    /// Drops expired sessions, abandoned sign-ins, and invitations and
+    /// access tokens expired for a month.
     pub async fn clean_auth(&self) -> anyhow::Result<()> {
         sqlx::query("DELETE FROM sessions WHERE expires_at < CURRENT_TIMESTAMP(3)")
             .execute(&self.pool)
@@ -147,6 +147,9 @@ impl Db {
             .execute(&self.pool)
             .await?;
         sqlx::query("DELETE FROM invites WHERE expires_at < CURRENT_TIMESTAMP(3) - INTERVAL 30 DAY")
+            .execute(&self.pool)
+            .await?;
+        sqlx::query("DELETE FROM access_tokens WHERE expires_at < CURRENT_TIMESTAMP(3) - INTERVAL 30 DAY")
             .execute(&self.pool)
             .await?;
         Ok(())

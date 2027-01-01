@@ -91,17 +91,17 @@ fn key(a: IpAddr) -> IpAddr {
 }
 
 /// So many events per period by address, in bursts of up to as many (a
-/// token bucket each).
-pub struct Limiter {
+/// token bucket each). Or by anything else that tells clients apart.
+pub struct Limiter<K = IpAddr> {
     capacity: f64,
     per_second: f64,
-    buckets: Mutex<HashMap<IpAddr, (f64, Instant)>>,
+    buckets: Mutex<HashMap<K, (f64, Instant)>>,
 }
 
 /// Buckets kept before the full ones (idle addresses) are dropped.
 const KEPT: usize = 10_000;
 
-impl Limiter {
+impl<K: Copy + Eq + std::hash::Hash> Limiter<K> {
     /// `count` per `period`; 0: no limit.
     pub fn new(count: u32, period: Duration) -> Self {
         Self {
@@ -113,12 +113,12 @@ impl Limiter {
 
     /// Takes one from `client`'s bucket: false when it is empty. Unknown
     /// clients are not limited.
-    pub fn allow(&self, client: Option<IpAddr>) -> bool {
+    pub fn allow(&self, client: Option<K>) -> bool {
         self.allow_at(client, Instant::now())
     }
 
     /// Whether `allow` would: nothing taken.
-    pub fn would_allow(&self, client: Option<IpAddr>) -> bool {
+    pub fn would_allow(&self, client: Option<K>) -> bool {
         let Some(client) = client else { return true };
         if self.capacity == 0.0 {
             return true;
@@ -129,7 +129,7 @@ impl Limiter {
             .is_none_or(|(tokens, at)| tokens + at.elapsed().as_secs_f64() * self.per_second >= 1.0)
     }
 
-    fn allow_at(&self, client: Option<IpAddr>, now: Instant) -> bool {
+    fn allow_at(&self, client: Option<K>, now: Instant) -> bool {
         let Some(client) = client else { return true };
         if self.capacity == 0.0 {
             return true;

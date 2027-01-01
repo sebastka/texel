@@ -5,7 +5,7 @@
 // rooms ran, see admin-diagnostics.ts).
 
 import { avatar } from "./account-menu";
-import { ApiError, api, type ActivityEntry, type InviteRow, type PlayedGame, type Settings, type UnopenedFolder, type UserRow } from "./api";
+import { ApiError, api, type AccessToken, type ActivityEntry, type InviteRow, type PlayedGame, type Settings, type UnopenedFolder, type UserRow } from "./api";
 import { diagnosticsSection } from "./admin-diagnostics";
 import { h } from "./dom";
 import { shownTitle } from "./meta";
@@ -93,6 +93,30 @@ function tokenBox(token: string, what: string): HTMLElement {
   );
 }
 
+/** An access token just created: shown once, with the command that gives it
+ * to an assistant. */
+function accessTokenBox(token: string): HTMLElement {
+  const command = `claude mcp add --transport http texel ${location.origin}/mcp --header "Authorization: Bearer ${token}"`;
+  const copy = (label: string, text: string) => {
+    const b = h("button.ghost.small-button", { type: "button" }, label) as HTMLButtonElement;
+    b.onclick = () =>
+      void navigator.clipboard?.writeText(text).then(() => {
+        b.textContent = "Copied";
+      });
+    return b;
+  };
+  return h(
+    "div.token-box",
+    { role: "status" },
+    h("p", {}, "The token, shown only now: keep it as you would a password."),
+    h("p.mono.token-link", {}, token),
+    h("p.small", {}, "For Claude Code, in a terminal:"),
+    h("p.small.mono.token-link", {}, command),
+    h("p.small.muted", {}, `Other assistants: an MCP server over HTTP at ${location.origin}/mcp, with the token as its bearer token.`),
+    h("div.card-actions", {}, copy("Copy the command", command), copy("Copy the token", token)),
+  );
+}
+
 /** The administration's tabs: `#/admin/<tab>`. */
 const TABS = [
   { id: "users", name: "Users" },
@@ -120,9 +144,19 @@ export async function renderAdmin(shell: Shell, tab: AdminTab) {
   const usersBody = h("tbody");
   const note = h("input", { placeholder: "Who it is for (a note)", maxLength: 100, "aria-label": "Note" });
   const features = h("div.admin-features");
+  const assistants = h("section", { hidden: true, "aria-label": "Access tokens" });
+  const freshToken = h("div");
+  const tokensBody = h("tbody");
+  const tokenName = h("input", { placeholder: "What it is for: “Claude on my laptop”", maxLength: 100, required: true, "aria-label": "Name" });
+  const tokenDays = h(
+    "select",
+    { "aria-label": "How long it works" },
+    ...[30, 90, 365].map((d) => h("option", { value: String(d), selected: d === 90 }, d === 365 ? "For a year" : `For ${d} days`)),
+  ) as HTMLSelectElement;
 
   /** A switch per setting, saved as soon as it changes. */
   const renderFeatures = (settings: Settings) => {
+    assistants.hidden = !settings.assistants;
     const toggle = (key: keyof Settings, title: string, about: string) => {
       const box = h("input.switch", { type: "checkbox", checked: settings[key], "aria-label": title }) as HTMLInputElement;
       box.onchange = () => {
@@ -171,6 +205,13 @@ export async function renderAdmin(shell: Shell, tab: AdminTab) {
           "tried and why they failed, browsers, errors, and what players report. In the Diagnostics tab for 14 days, " +
           "and in the server's log. Players are told while they play. Never the chat nor any login; addresses are " +
           "shortened. Games started and rooms opened from now on.",
+      ),
+      toggle(
+        "assistants",
+        "Assistants: read the library and the diagnostics",
+        "An AI assistant you give an access token to (below) looks up the library's games and BIOSes, what was " +
+          "played, the recorded diagnostics and these settings, over MCP. It changes nothing, gets no game, BIOS or " +
+          "save, and is not told who anyone is: players are numbered, addresses left out. Off: no token opens anything.",
       ),
     );
   };
@@ -248,6 +289,17 @@ export async function renderAdmin(shell: Shell, tab: AdminTab) {
     );
   };
 
+  const tokenRow = (t: AccessToken) =>
+    h(
+      "tr",
+      {},
+      h("td", { "data-label": "Name" }, t.name),
+      h("td", { "data-label": "Created" }, `${when(t.createdAt)} by ${t.createdBy}`),
+      h("td", { "data-label": "Works until" }, t.expiresAt < Date.now() / 1000 ? "Expired" : when(t.expiresAt)),
+      h("td", { "data-label": "Last used" }, t.usedAt ? when(t.usedAt) : "Never"),
+      h("td", {}, confirmButton("Revoke", () => void api.deleteAccessToken(t.id).then(refresh, fail))),
+    );
+
   const userRow = (u: UserRow) =>
     h(
       "tr",
@@ -290,7 +342,8 @@ export async function renderAdmin(shell: Shell, tab: AdminTab) {
         invitesBody.replaceChildren(...invites.map(inviteRow));
         usersBody.replaceChildren(...users.map(userRow));
       } else if (tab === "settings") {
-        const [settings, unopened] = await Promise.all([api.settings(), api.unopenedFolders()]);
+        const [settings, unopened, tokens] = await Promise.all([api.settings(), api.unopenedFolders(), api.accessTokens()]);
+        tokensBody.replaceChildren(...(tokens.length ? tokens.map(tokenRow) : [h("tr", {}, h("td.muted", { colSpan: 5 }, "No token yet."))]));
         renderFeatures(settings);
         renderFolders(unopened);
       }
@@ -303,6 +356,29 @@ export async function renderAdmin(shell: Shell, tab: AdminTab) {
 
   const table = (heads: string[], body: HTMLElement) =>
     h("div.table-wrap", {}, h("table.admin-table", {}, h("thead", {}, h("tr", {}, ...heads.map((t) => h("th", {}, t)))), body));
+
+  assistants.append(
+    h("h2", {}, "Access tokens"),
+    h("p.muted", {}, "For assistants only: a token opens neither the website nor the library's files. It stops working once revoked, at its date, or with its maker's account."),
+    h(
+      "form.invite-form",
+      {
+        onsubmit: (e: Event) => {
+          e.preventDefault();
+          void api.createAccessToken(tokenName.value, Number(tokenDays.value)).then((t) => {
+            freshToken.replaceChildren(accessTokenBox(t.token));
+            tokenName.value = "";
+            void refresh();
+          }, fail);
+        },
+      },
+      tokenName,
+      tokenDays,
+      h("button.primary", { type: "submit" }, "Create a token"),
+    ),
+    freshToken,
+    table(["Name", "Created", "Works until", "Last used", ""], tokensBody),
+  );
 
   const activity = activitySection(table, fail);
   const diagnostics = diagnosticsSection(table, fail);
@@ -351,6 +427,7 @@ export async function renderAdmin(shell: Shell, tab: AdminTab) {
           "chooses them in the room bar.",
       ),
       features,
+      assistants,
     ],
     activity: [
       h(

@@ -238,6 +238,47 @@ pub async fn played(State(state): State<Arc<AppState>>, _: Admin, Query(q): Quer
     }
 }
 
+/// A game as played by everyone together.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GamePlayed {
+    pub game_id: String,
+    /// As it was last called.
+    pub title: Option<String>,
+    pub times: u64,
+    pub players: u64,
+    /// Unix milliseconds.
+    pub last: u64,
+}
+
+impl Db {
+    /// The games played in the last `days`, the latest first; not by whom.
+    pub async fn games_played(&self, days: u32) -> sqlx::Result<Vec<GamePlayed>> {
+        sqlx::query(
+            "SELECT game_id, \
+             SUBSTRING_INDEX(GROUP_CONCAT(subject ORDER BY id DESC SEPARATOR '\\n'), '\\n', 1) AS title, \
+             COUNT(*) AS times, COUNT(DISTINCT user_id) AS players, \
+             CAST(UNIX_TIMESTAMP(MAX(at)) * 1000 AS UNSIGNED) AS last \
+             FROM activity WHERE kind = 'played' AND game_id IS NOT NULL \
+             AND at > CURRENT_TIMESTAMP(3) - INTERVAL ? DAY GROUP BY game_id ORDER BY last DESC",
+        )
+        .bind(days)
+        .fetch_all(&self.pool)
+        .await?
+        .iter()
+        .map(|r| {
+            Ok(GamePlayed {
+                game_id: r.try_get("game_id")?,
+                title: r.try_get("title")?,
+                times: r.try_get::<i64, _>("times")?.unsigned_abs(),
+                players: r.try_get::<i64, _>("players")?.unsigned_abs(),
+                last: r.try_get("last")?,
+            })
+        })
+        .collect()
+    }
+}
+
 /// The page says a game started (it runs there: the server only serves its
 /// files, a little at a time).
 pub async fn game_started(

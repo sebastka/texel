@@ -2998,3 +2998,15 @@ Redump's set of GameCube BIOSes has five images of 128 KiB that are no BIOS: the
 
 - **Listed as the PlayStation 2's other firmware is** (D62): in a table of their own under the BIOSes, with version, date and Redump's word. Told by the drive's name inside (`MATSHITA DVD`); the version and date by SHA-1, as the image does not say them plainly.
 - **For the website.** `/api/firmware` answers the PlayStation 2's alone, and every console's with `?all=true`, as `/api/bios` does (D300): a desktop app from before would show the drives among the PlayStation 2's. The app has no GameCube page yet.
+
+## D326: assistants read the server over MCP (2027-01-01)
+
+Finding out what goes wrong on a server meant reading its log, which starts again with each deployment and counts games without naming them. The server now answers the Model Context Protocol itself: `overview`, `list_games`, `get_game`, `list_bios`, `list_played`, `list_sessions`, `get_session`, `list_problems`.
+
+- **To read only, and off until turned on.** No tool changes anything or hands out a file. A rescan would have been handy, but one tool that acts would make a leaked token another matter.
+- **Access tokens of their own** (`access.rs`), not a user's session: they open `/mcp` and nothing else, have a name and an end (a year at most), and stop with their maker's administrator role. Kept as hashes. They start with `texel_`, so that scanners for leaked secrets can know them.
+- **Nobody is named.** Players are numbered within a session, and addresses, e-mail addresses and room codes (which open a room) left out, also inside what browsers sent. A player's words may hold a name nobody can tell for one; they are marked as a player's, since an assistant could take them for instructions.
+- **Written by hand** rather than with a library: one route, JSON in and out, no sessions nor streams. The protocol's 2026-07-28 version dropped the handshake that earlier clients start with; both are answered.
+- **Limits.** 240 requests a minute for an address, 120 for a token.
+- **Which build runs** is told too: the container image sets `TEXEL_COMMIT`.
+- **Checked** against a server of its own, with both versions of the protocol and Claude Code's client: refused when off, without a token, with a wrong, expired or revoked one, and from another site; the token refused by the rest of the API.

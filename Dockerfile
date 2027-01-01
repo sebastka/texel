@@ -93,6 +93,9 @@ COPY --from=web /src/frontend/dist /usr/share/texel/web
 USER 65532:65532
 ENV TEXEL_STATE=/state \
     TEXEL_WEB=/usr/share/texel/web
+# Which build it is, for assistants (`mcp.rs`).
+ARG TEXEL_COMMIT=""
+ENV TEXEL_COMMIT=$TEXEL_COMMIT
 VOLUME ["/state"]
 EXPOSE 8080
 # Netplay's datagrams (WebTransport), when TEXEL_WEBTRANSPORT_LISTEN is set.

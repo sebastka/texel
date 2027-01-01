@@ -262,7 +262,7 @@ fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
         .filter(|v| !v.is_empty())
 }
 
-fn sha(s: &str) -> [u8; 32] {
+pub fn sha(s: &str) -> [u8; 32] {
     Sha256::digest(s.as_bytes()).into()
 }
 
@@ -284,7 +284,7 @@ fn random_bytes<const N: usize>() -> [u8; N] {
 }
 
 /// 32 random bytes, base64url: sessions, PKCE verifiers, states, nonces.
-fn random_token() -> String {
+pub fn random_token() -> String {
     URL_SAFE_NO_PAD.encode(random_bytes::<32>())
 }
 

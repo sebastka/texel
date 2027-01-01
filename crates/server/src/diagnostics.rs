@@ -120,7 +120,7 @@ fn random_hex<const N: usize>() -> String {
     hex::encode(bytes)
 }
 
-fn now_ms() -> u64 {
+pub fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64)
@@ -547,18 +547,18 @@ pub async fn events(State(state): State<Arc<AppState>>, Json(sent): Json<Events>
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct SessionJson {
-    id: String,
+pub struct SessionJson {
+    pub id: String,
     /// Unix milliseconds.
-    started: u64,
+    pub started: u64,
     /// Its last event.
-    ended: Option<u64>,
-    kind: String,
+    pub ended: Option<u64>,
+    pub kind: String,
     room: Option<String>,
-    subject: Option<String>,
-    players: Vec<String>,
-    problems: i64,
-    reports: i64,
+    pub subject: Option<String>,
+    pub players: Vec<String>,
+    pub problems: i64,
+    pub reports: i64,
 }
 
 #[derive(Deserialize)]
@@ -570,25 +570,82 @@ pub struct ListQuery {
 
 /// The latest sessions, newest first.
 pub async fn list(State(state): State<Arc<AppState>>, _: Admin, Query(q): Query<ListQuery>) -> Response {
+    match sessions(&state.db, q.before, q.limit.unwrap_or(50).clamp(1, 200), false).await {
+        Ok(out) => no_store(Json(out).into_response()),
+        Err(e) => failed(&e),
+    }
+}
+
+/// The sessions started before a time, newest first (`problems`: those
+/// where something went wrong).
+pub async fn sessions(db: &Db, before: Option<u64>, limit: u32, problems: bool) -> sqlx::Result<Vec<SessionJson>> {
     let sql = format!(
         "SELECT s.id, s.started_ms, s.kind, s.room, s.subject, \
          (SELECT MAX(e.at_ms) FROM diag_events e WHERE e.session_id = s.id) AS ended, \
          (SELECT GROUP_CONCAT(d.name ORDER BY d.member SEPARATOR '\\n') FROM diag_sides d WHERE d.session_id = s.id) AS players, \
          (SELECT COUNT(*) FROM diag_events e WHERE e.session_id = s.id AND e.kind IN ({PROBLEMS})) AS problems, \
          (SELECT COUNT(*) FROM diag_events e WHERE e.session_id = s.id AND e.kind = 'report') AS reports \
-         FROM diag_sessions s WHERE ? IS NULL OR s.started_ms < ? ORDER BY s.started_ms DESC LIMIT ?"
+         FROM diag_sessions s WHERE (? IS NULL OR s.started_ms < ?) AND (NOT ? OR EXISTS \
+         (SELECT 1 FROM diag_events e WHERE e.session_id = s.id AND e.kind IN ({PROBLEMS}))) \
+         ORDER BY s.started_ms DESC LIMIT ?"
     );
-    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
-        .bind(q.before)
-        .bind(q.before)
-        .bind(q.limit.unwrap_or(50).clamp(1, 200))
-        .fetch_all(&state.db.pool)
-        .await;
-    let out = rows.and_then(|rows| rows.iter().map(session_json).collect::<sqlx::Result<Vec<_>>>());
-    match out {
-        Ok(out) => no_store(Json(out).into_response()),
-        Err(e) => failed(&e),
-    }
+    sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(before)
+        .bind(before)
+        .bind(problems)
+        .bind(limit)
+        .fetch_all(&db.pool)
+        .await?
+        .iter()
+        .map(session_json)
+        .collect()
+}
+
+/// Something that went wrong, in any session.
+pub struct Problem {
+    pub session: String,
+    pub subject: Option<String>,
+    pub member: Option<u8>,
+    /// Everyone in the session.
+    pub names: Vec<(u8, String)>,
+    /// Unix milliseconds.
+    pub at: u64,
+    pub kind: String,
+    pub data: Value,
+}
+
+/// What went wrong since a time, newest first.
+pub async fn problems(db: &Db, since: u64, limit: u32) -> sqlx::Result<Vec<Problem>> {
+    let sql = format!(
+        "SELECT e.session_id, s.subject, e.member, e.at_ms, e.kind, e.data, \
+         (SELECT GROUP_CONCAT(CONCAT(d.member, ' ', d.name) SEPARATOR '\\n') FROM diag_sides d \
+         WHERE d.session_id = e.session_id) AS names \
+         FROM diag_events e JOIN diag_sessions s ON s.id = e.session_id \
+         WHERE e.kind IN ({PROBLEMS}) AND e.at_ms >= ? ORDER BY e.at_ms DESC, e.id DESC LIMIT ?"
+    );
+    sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(since)
+        .bind(limit)
+        .fetch_all(&db.pool)
+        .await?
+        .iter()
+        .map(|r| {
+            let names: Option<String> = r.try_get("names")?;
+            let name = |l: &str| {
+                l.split_once(' ')
+                    .and_then(|(m, n)| Some((m.parse().ok()?, n.to_owned())))
+            };
+            Ok(Problem {
+                session: r.try_get("session_id")?,
+                subject: r.try_get("subject")?,
+                member: r.try_get("member")?,
+                names: names.unwrap_or_default().split('\n').filter_map(name).collect(),
+                at: r.try_get("at_ms")?,
+                kind: r.try_get("kind")?,
+                data: serde_json::from_str(&r.try_get::<String, _>("data")?).unwrap_or(Value::Null),
+            })
+        })
+        .collect()
 }
 
 fn session_json(r: &sqlx::mysql::MySqlRow) -> sqlx::Result<SessionJson> {
@@ -615,7 +672,8 @@ pub async fn get(State(state): State<Arc<AppState>>, _: Admin, Path(id): Path<St
     }
 }
 
-async fn read(db: &Db, id: &str) -> sqlx::Result<Option<Value>> {
+/// A session as JSON, if there is one of this id.
+pub async fn read(db: &Db, id: &str) -> sqlx::Result<Option<Value>> {
     let Some(s) = sqlx::query("SELECT started_ms, kind, room, subject FROM diag_sessions WHERE id = ?")
         .bind(id)
         .fetch_optional(&db.pool)

@@ -306,6 +306,20 @@ export interface Settings {
   visitorsDirect: boolean;
   /** How games and rooms run is recorded (the server's diagnostics.rs). */
   diagnostics: boolean;
+  /** Assistants read the library and the diagnostics over MCP, with an
+   * access token (the server's mcp.rs). */
+  assistants: boolean;
+}
+
+/** An access token, for administrators: never the token itself. */
+export interface AccessToken {
+  id: number;
+  name: string;
+  /** Unix seconds, as below. */
+  createdAt: number;
+  createdBy: string;
+  expiresAt: number;
+  usedAt: number | null;
 }
 
 /** A directory of the library the server's last scan could not open. */
@@ -498,6 +512,9 @@ export const api = {
   unopenedFolders: () => json<UnopenedFolder[]>("/api/admin/folders"),
   saveSettings: (settings: Settings) => send<Settings>("PUT", "/api/admin/settings", settings),
   createInvite: (note: string) => send<{ id: number; token: string }>("POST", "/api/admin/invites", { note }),
+  accessTokens: () => json<AccessToken[]>("/api/admin/tokens"),
+  createAccessToken: (name: string, days: number) => send<{ id: number; token: string }>("POST", "/api/admin/tokens", { name, days }),
+  deleteAccessToken: (id: number) => send("DELETE", `/api/admin/tokens/${id}`),
   deleteInvite: (id: number) => send("DELETE", `/api/admin/invites/${id}`),
   /** The user's memory cards (of a console), with their saves. */
   /** The user's cards (`user`: another user's, for administrators, as for

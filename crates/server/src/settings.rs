@@ -31,6 +31,9 @@ pub struct Settings {
     /// How games and rooms run is recorded, in the database and the log
     /// (see `diagnostics`); players are told.
     pub diagnostics: bool,
+    /// Assistants read the library and the diagnostics over MCP, with an
+    /// access token (see `mcp`, `access`).
+    pub assistants: bool,
 }
 
 impl Settings {
