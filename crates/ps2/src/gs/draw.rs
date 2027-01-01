@@ -86,6 +86,35 @@ struct Env {
     fogcol: [u32; 3],
 }
 
+impl Env {
+    /// Whether a primitive drawing rows `y0..y1` may write its texture's
+    /// memory: by whole rows of pages, from the texture's start to its end.
+    fn may_draw_into(&self, tex: &Texture, y0: i32, y1: i32) -> bool {
+        // A page: 8 KiB (32 blocks), 64 × 32 pixels of 32 bits; twice the
+        // height at 16 bits, the width too at 8, the height again at 4.
+        let pages = |base: u32, format: u32, width: u32, y0: u32, y1: u32| {
+            let (w, h) = match format {
+                psm::T4 => (128, 128),
+                psm::T8 => (128, 64),
+                psm::CT16 | psm::CT16S | psm::Z16 | psm::Z16S => (64, 64),
+                // (8 and 4 bits at a word's top too.)
+                _ => (64, 32),
+            };
+            let row = (width * 64).div_ceil(w).max(1);
+            (base / 32 + y0 / h * row, base.div_ceil(32) + y1.div_ceil(h) * row)
+        };
+        let (t0, t1) = pages(tex.tbp, tex.psm, tex.tbw, 0, tex.h as u32);
+        let meets = |base: u32, psm: u32| {
+            let (w0, w1) = pages(base, psm, self.fbw, y0 as u32, y1 as u32);
+            // (Memory wraps at its 512 pages.)
+            [0, 512]
+                .iter()
+                .any(|o| w0 < t1 + o && t0 + o < w1 || w0 + o < t1 && t0 < w1 + o)
+        };
+        meets(self.fbp, self.fpsm) || self.zte && !self.zmsk && meets(self.zbp, self.zpsm)
+    }
+}
+
 impl Gs {
     fn env(&self) -> Env {
         let r = &self.regs;
@@ -354,6 +383,28 @@ impl Gs {
             };
             (u0, du) = span(ax, bx, ua, ub, px0);
             (v0, dv) = span(ay, by, va, vb, py0);
+        }
+        let fog = u32::from(b.fog);
+        // A texture the sprite may draw into: its texels are those from
+        // before it, as the GS's texture page buffer holds them, and as the
+        // GPU's drawing reads them (`feedback`).
+        if let Some(tex) = e.tex.as_ref().filter(|t| e.may_draw_into(t, py0, py1)) {
+            let mut texels = Vec::with_capacity(((px1 - px0) * (py1 - py0)) as usize);
+            for y in py0..py1 {
+                let v = v0 + dv * f64::from(y - py0);
+                let mut u = u0;
+                for _ in px0..px1 {
+                    texels.push(self.sample(tex, (u, v, q)));
+                    u += du;
+                }
+            }
+            let mut texels = texels.into_iter();
+            for y in py0..py1 {
+                for x in px0..px1 {
+                    self.textured_fragment(e, x, y, b.z, color, texels.next(), fog);
+                }
+            }
+            return;
         }
         let fog = u32::from(b.fog);
         for y in py0..py1 {
@@ -649,11 +700,27 @@ impl Gs {
         if x < e.sx0 || x > e.sx1 || y < e.sy0 || y > e.sy1 || x < 0 || y < 0 {
             return;
         }
+        let texel = e.tex.as_ref().map(|tex| self.sample(tex, tc));
+        self.textured_fragment(e, x, y, z, color, texel, fog);
+    }
+
+    /// A pixel within the scissor, its texel sampled.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn textured_fragment(
+        &mut self,
+        e: &Env,
+        x: i32,
+        y: i32,
+        z: u32,
+        color: [u32; 4],
+        texel: Option<[u32; 4]>,
+        fog: u32,
+    ) {
         let (x, y) = (x as u32, y as u32);
         let [mut r, mut g, mut b, mut a] = color;
         // Texture function.
-        if let Some(tex) = &e.tex {
-            let [tr, tg, tb, ta] = self.sample(tex, tc);
+        if let (Some(tex), Some([tr, tg, tb, ta])) = (&e.tex, texel) {
             let modulate = |t: u32, f: u32| ((t * f) >> 7).min(255);
             (r, g, b, a) = match tex.tfx {
                 0 => (
@@ -851,6 +918,30 @@ mod tests {
         gs.write_reg(reg::XYZ2, xyz(20, 20));
         assert_eq!(gs.mem.read(0, 0, 1, 11, 18), 0x80FF_0000);
         assert_eq!(gs.mem.read(0, 0, 1, 18, 11), 0);
+    }
+
+    /// A sprite copying a strip onto itself, mirrored, reads it as it was
+    /// before: Colin McRae Rally 2005 swaps its frame buffer's green and
+    /// alpha so, for its shadows.
+    #[test]
+    fn a_sprite_onto_itself_reads_what_was_there() {
+        let mut gs = gs();
+        for x in 0..16 {
+            gs.mem.write(0, 0, 1, x, 0, 0x8000_0000 | x);
+        }
+        // The frame as its own texture, 64 × 64, CT32, decal, nearest.
+        gs.write_reg(reg::TEX0_1, (1 << 14) | (6 << 26) | (6 << 30) | (1 << 34) | (1 << 35));
+        // A sprite, textured, by UV: x 0 to 16, u 16 to 0.
+        gs.write_reg(reg::PRIM, 6 | (1 << 4) | (1 << 8));
+        gs.write_reg(reg::RGBAQ, 0x8080_8080);
+        gs.write_reg(reg::UV, 16 * 16);
+        gs.write_reg(reg::XYZ2, 0);
+        gs.write_reg(reg::UV, 16 << 16);
+        gs.write_reg(reg::XYZ2, xyz(16, 1));
+        // Pixel x samples u = 16 - x: texel 16 (black) first, then 15...
+        let got: Vec<u32> = (0..16).map(|x| gs.mem.read(0, 0, 1, x, 0) & 0xFF).collect();
+        let expected: Vec<u32> = (0..16).map(|x| (16 - x) % 16).collect();
+        assert_eq!(got, expected);
     }
 
     /// The top-left rule: abutting quads (two triangles each, both

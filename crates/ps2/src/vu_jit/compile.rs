@@ -709,7 +709,7 @@ pub fn compile(
                 let ibit = upper & (1 << 31) != 0;
                 // A conditional branch first: the VI register the instruction
                 // before (in another block) wrote, as it was.
-                if k == 0 && !ibit && crate::vu::is_cond_branch(lower) {
+                if k == 0 && !ibit && crate::vu::is_cond_branch(lower) && !crate::vu::branch_stalls(micro, pc, lower) {
                     e.branch_cond_before(lower);
                     e.cond_early = true;
                 }
@@ -734,6 +734,7 @@ pub fn compile(
                     && (after >> 32) as u32 & (1 << 31) == 0
                     && crate::vu::is_cond_branch(after as u32)
                     && (upper & (1 << 31) != 0 || !crate::vu::branch_sees_result(w as u32))
+                    && !crate::vu::branch_stalls(micro, pc + 1, after as u32)
                 {
                     e.branch_cond(after as u32);
                     e.cond_early = true;

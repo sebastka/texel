@@ -280,6 +280,23 @@ pub fn case_without(seed: u64, nops: &[u32]) -> Vu {
             words[q as usize + 1].1 = lower_straight(&mut r);
         }
     }
+    // Sometimes an integer load two or three pairs before a branch that
+    // reads it and what the pair just before it sets (`vu::branch_stalls`).
+    if len >= 8 && r.chance(30) {
+        let q = r.below(len - 6) as usize;
+        let gap = r.below(2) as usize;
+        let taken = |w: &(u32, u32)| {
+            let (op, it) = (w.1 >> 25, (w.1 >> 16) & 15);
+            (0x20..0x30).contains(&op) || w.0 & (1 << 31) != 0 || matches!(op, 0x08 | 0x09) && it >= 6
+        };
+        if !words[q..q + 4 + gap].iter().any(taken) {
+            let (loaded, set) = (1 + r.below(2), 3 + r.below(2));
+            let lane = 8 >> r.below(4);
+            words[q].1 = (0x04 << 25) | (lane << 21) | (loaded << 16) | r.below(64);
+            words[q + 1 + gap].1 = (0x08 << 25) | (set << 16) | r.below(4);
+            words[q + 2 + gap].1 = ((0x28 + r.below(2)) << 25) | (set << 16) | (loaded << 11) | (1 + r.below(4));
+        }
+    }
     if r.chance(50) {
         // The E bit on a random pair, the pair after it random too.
         let u = upper(&mut r) & !(1 << 31);

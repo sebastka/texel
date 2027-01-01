@@ -60,6 +60,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             _ => {}
         }
     }
+    // EXACT=fpu,adds,divider: the console's exact arithmetic, whichever the
+    // game.
+    for part in std::env::var("EXACT").unwrap_or_default().split(',') {
+        match part {
+            "fpu" => ps2.ee.exact_fpu = true,
+            "adds" => (ps2.bus.vu0.exact_adds, ps2.bus.vu1.exact_adds) = (true, true),
+            "divider" => (ps2.bus.vu0.exact_divider, ps2.bus.vu1.exact_divider) = (true, true),
+            _ => {}
+        }
+    }
     // WAITS=0: none skipped; WAITS=ee, WAITS=iop: that side's alone.
     let waits = std::env::var("WAITS").unwrap_or("ee,iop".into());
     ps2.ee.waits.on = waits.contains("ee");

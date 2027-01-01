@@ -2973,3 +2973,12 @@ A path left behind when a library's folders moved made the Net Yaroze tab go awa
 - **Only folders the configuration names**: the default ones (`/library/ps2/games`) are not there for who has no such console.
 - **Cartridges' folders too**: a missing one was not even in the log.
 - An empty folder is not told: nothing says it should hold something.
+
+## D323: the Colin McRae rallies' stages (2027-01-01)
+
+Colin McRae Rally 3, 04 and 2005 (PlayStation 2) drew their menus well and their stages as huge triangles in every browser. Two faults of ours, neither of the browser nor of the graphics card.
+
+- **A branch that waits reads the new value.** A conditional branch right after the instruction that sets its register reads the old value (see Vice City Stories' spikes). Not when it has to wait for an integer load: what was set just before lands meanwhile. These games load which way to draw a mesh, set the number to compare it with, and branch at once (`ILW vi1`, `IADDIU vi2, vi0, 3`, `IBEQ vi2, vi1`). We compared with the old number, so what crosses the camera's plane was never cut. `branch_stalls` looks for a load two or three instructions before the branch, in the interpreter and the compiler alike; the random programs that compare the two now make such branches.
+- **Only these games do it**: of 77 saved scenes of other games, none has such a branch, and their pictures are the same to the pixel.
+- **A sprite that draws onto its own texture reads it as it was before**, in software too. Rally 2005 swaps its picture's green and alpha for its shadows with sprites that copy strips of 16 pixels onto themselves, mirrored. The software renderer read pixels just written: the ground was magenta, then dark blue. The graphics card's path had this already (D125). Jak II, Kingdom Hearts II and three Ratchet & Clanks, which soften their picture that way, change slightly: after a second, Jak II's GS memory differs from the card's in 11% of its words instead of 39%, Ratchet & Clank 3's in 10% instead of 40%.
+- **Why it was missed.** The saved scenes were used to compare speed, and builds with each other: a picture wrong in the same way before and after passed. Rally 2005's had been noted as odd, and left for later.

@@ -67,6 +67,34 @@ pub(crate) fn is_cond_branch(lower: u32) -> bool {
     matches!(lower >> 25, 0x28 | 0x29 | 0x2C..=0x2F)
 }
 
+/// Whether the conditional branch `lower` at `pc` stalls for an integer
+/// load (ILW, ILWR): one two or three pairs before, of a register it
+/// reads. What the pair just before it wrote has landed by the time it
+/// goes on, so it reads the new value, not the old one (`Vu::vi_before`):
+/// the Colin McRae rallies load which way to draw a mesh, set the number to
+/// compare it with, and branch at once.
+pub(crate) fn branch_stalls(micro: &[u8], pc: u32, lower: u32) -> bool {
+    let pairs = micro.len() as u32 / 8;
+    // The VI register a pair loads, or else writes.
+    let pair = |back: u32| {
+        let at = (pc.wrapping_sub(back) & (pairs - 1)) as usize * 8;
+        let word = micro[at..at + 8].try_into().map_or(0, u64::from_le_bytes);
+        let (upper, lower) = ((word >> 32) as u32, word as u32);
+        if upper & (1 << 31) != 0 {
+            return (None, None);
+        }
+        let ilwr = lower >> 25 == 0x40 && lower & 0x3C == 0x3C && (lower & 3) | ((lower >> 4) & 0x7C) == 0x3E;
+        let it = ((lower >> 16) & 15) as usize;
+        let load = (lower >> 25 == 0x04 || ilwr).then_some(it);
+        (load, vi_written(lower))
+    };
+    let (it, is) = ((lower >> 16 & 15) as usize, (lower >> 11 & 15) as usize);
+    let reads = |r: usize| r != 0 && (r == is || r == it && matches!(lower >> 25, 0x28 | 0x29));
+    let ((_, last), (two, between), (three, _)) = (pair(1), pair(2), pair(3));
+    two.is_some_and(|r| reads(r) && last != Some(r))
+        || three.is_some_and(|r| reads(r) && last != Some(r) && between != Some(r))
+}
+
 /// Whether an instruction pair's lower one is XGKICK.
 pub fn is_xgkick(word: u64) -> bool {
     let (upper, lower) = ((word >> 32) as u32, word as u32);
@@ -2049,8 +2077,10 @@ impl Vu {
             }
             0x28..=0x2F => {
                 // Those the instruction before saw (see `vi_before`).
+                // (self.pc: after the branch.)
+                let stalls = self.vi_before.reg != 0 && branch_stalls(&self.micro, self.pc.wrapping_sub(1), instr);
                 let old = |r: usize| {
-                    if r != 0 && self.vi_before.reg == r as u32 {
+                    if r != 0 && self.vi_before.reg == r as u32 && !stalls {
                         self.vi_before.value as u16
                     } else {
                         self.vi[r]
@@ -2835,5 +2865,32 @@ mod tests {
         let ilw = (0x04 << 25) | (8 << 21) | (1 << 16);
         let vu = run(&prog(ilw, false), |vu| vu.write_q(0, [1, 0, 0, 0], 0xF));
         assert_eq!((vu.vi[1], vu.vi[2]), (1, 0));
+    }
+
+    /// A branch stalling for an integer load it reads reads what the
+    /// instruction just before it set, landed meanwhile: the Colin McRae
+    /// rallies' `ILW vi1; IADDIU vi2, vi0, 3; IBEQ vi2, vi1`.
+    #[test]
+    fn a_branch_stalling_for_a_load_sees_the_new_value() {
+        // ILW.x vi1, 0(vi0), loading 3; vi3 = 7 when the branch is not taken.
+        let ilw = (0x04 << 25) | (8 << 21) | (1 << 16);
+        let iaddiu = |it: u32, imm: u32| (0x08 << 25) | (it << 16) | imm;
+        let ibeq = (0x28 << 25) | (2 << 16) | (1 << 11) | 2;
+        for gap in 0..4 {
+            let mut p = vec![(NOP, ilw)];
+            p.extend(std::iter::repeat_n((NOP, LNOP), gap));
+            p.extend([
+                (NOP, iaddiu(2, 3)),
+                (NOP, ibeq),
+                (NOP, LNOP),
+                (NOP, iaddiu(3, 7)),
+                (NOP | E, LNOP),
+                (NOP, LNOP),
+            ]);
+            let vu = run(&p, |vu| vu.write_q(0, [3, 0, 0, 0], 0xF));
+            // Loaded four cycles before, or more: no stall, vi2 still 0.
+            let expected = if gap < 2 { 0 } else { 7 };
+            assert_eq!((vu.vi[1], vu.vi[2], vu.vi[3]), (3, 3, expected), "{gap} between");
+        }
     }
 }
