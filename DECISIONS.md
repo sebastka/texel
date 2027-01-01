@@ -3010,3 +3010,11 @@ Finding out what goes wrong on a server meant reading its log, which starts agai
 - **Limits.** 240 requests a minute for an address, 120 for a token.
 - **Which build runs** is told too: the container image sets `TEXEL_COMMIT`.
 - **Checked** against a server of its own, with both versions of the protocol and Claude Code's client: refused when off, without a token, with a wrong, expired or revoked one, and from another site; the token refused by the rest of the API.
+
+## D328: covers are asked for when scrolling slows down (2027-01-01)
+
+Scrolling quickly through a long list asked for every cover on the way, hundreds within seconds. Behind a proxy that limits requests (300 a minute, say), the rest was refused, and then the whole site for that address, which looked like a crash.
+
+- **Not while scrolling fast** (`pictures.ts`): covers near the screen are asked for, six at a time, once the page moves slower than 2000 pixels a second. Scrolled slowly, they still come ahead of the screen. The browser's own lazy loading has no such rule, and asks from much further away.
+- **Refused is not missing.** After "too many requests", or a proxy's error, nothing is asked for during 5 s (or as long as the answer says), then twice as long each time, up to a minute; a cover is tried again four times. Before, its title took its place until the page was opened again.
+- **Checked** in Chromium with 600 made-up games and a limit of 300: scrolling to the end in 6 s asked for 600 covers before, half of them refused, and 53 (table) to 105 (Net Yaroze's grid) now, none refused.

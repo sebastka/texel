@@ -61,6 +61,7 @@ import type { NetStatus, Slots } from "./protocol";
 import { cardSlots, parseSlots, slotsParam } from "./card-slots";
 import { reportChip } from "./diagnostics";
 import { LongList } from "./long-list";
+import { loadPicture } from "./pictures";
 import { roomBar, saveName, savedName } from "./room";
 import { Room, wsUrl, type LocalIdentity, type RoomGame } from "./room-link";
 import {
@@ -725,9 +726,8 @@ function cover(g: Game, kind: "boxart" | "title" | "snap" = "boxart", cls = "cov
   // A disc from this computer: its serial's, from the catalog.
   if (isLocal(g) && !g.known) return fallback;
   const src = isLocal(g) ? api.catalogImage(g.console, g.known!, kind, small) : image(g.id, kind, small);
-  const img = h(`img.${cls}`, { src, alt: "", loading: "lazy", decoding: "async" });
-  // No picture: the server answers 204 (not 404), an error for an <img> too.
-  img.addEventListener("error", () => img.replaceWith(fallback));
+  const img = h(`img.${cls}`, { alt: "", decoding: "async" }) as HTMLImageElement;
+  loadPicture(img, src, () => img.replaceWith(fallback));
   return img;
 }
 
