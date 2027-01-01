@@ -1,23 +1,39 @@
 # Texel
 
-PlayStation, PlayStation 2, NES and Game Boy emulators that run in the browser, with a self-hosted game library.
+Play PlayStation, PlayStation 2, NES, Game Boy, Game Boy Color and Game Boy Advance games in the browser or in a desktop app, from a game library you host yourself.
 
 > [!NOTE]
 > This project was created with [Claude](https://www.anthropic.com/claude).
 
-Point the server at your BIOS images and disc images: it identifies and verifies them against Redump, finds their artwork and descriptions, and serves a web app where each signed-in user plays them, keeps their own memory cards and save states, and plays together with friends in rooms. The emulators run in the browser (Rust compiled to WebAssembly); the server serves the files and keeps the saves.
+Point the server at your games, disc images and cartridge ROMs alike: it identifies and verifies them, finds their artwork and descriptions, and serves a web app where each signed-in user plays them, keeps their own saves, and plays together with friends in rooms. The emulators run in the browser (Rust compiled to WebAssembly); the server serves the files and keeps the saves.
 
-- **PlayStation**: commercial games run at full speed, with FMVs, CD audio and reverb; upscaling (to 4×, on the GPU through WebGPU), precise geometry without wobbling polygons, widescreen; cheats and patches (draw distance, 60 fps) from DuckStation's database; DualShock with rumble, keyboard or gamepads.
-- **PlayStation 2**: in progress. Retail BIOSes boot, and many games reach their menus or play (Jak and Daxter, GTA San Andreas's intro, Grooverider…), some slowly; others stop early. Movies, sound, memory cards and save states work.
-- **Game Boy and Game Boy Color**: games play at full speed with sound, in the first Game Boy's greens, in greys, in the colours a Game Boy Color gives the old ones, or as on a Super Game Boy, with the game's frame. What they save in their cartridge is kept per user on the server, and can be downloaded or replaced by a file from another emulator (`.sav`); its clock follows the real time; save states; rewind, up to a minute. The link cable, between two players of a room (each with their own cartridge and save) or on one screen; Game Genie and GameShark codes; the printer and the camera.
-- **Library**: CUE/BIN, ISO, CHD, PBP, PlayStation programs (EXE: homebrew, Net Yaroze games), and zips of these, read without unpacking; games verified against Redump in the background, cartridges against No-Intro; box art, screenshots and descriptions (libretro-thumbnails, Wikipedia, Wikidata, optionally IGDB).
-- **Game Boy Advance**: games play at full speed with sound; saves (as `.sav` files too), cartridges' clocks, save states, rewind, the link cable in rooms or on one screen, CodeBreaker codes; the cartridges that feel tilting, turning or sunlight. It starts without a BIOS of yours: Texel has its own.
-- **NES and Famicom**: games play at full speed with sound, at the speed of the console of their region; saves, save states, rewind, two players (in rooms too), the light gun aimed with the mouse, Game Genie codes.
-- **Other consoles, listed only**: the PSP; Nintendo's Super Nintendo, Nintendo 64 and GameCube; Sega's SG-1000, Master System, Mega Drive, Saturn and Dreamcast. Their games and BIOSes are identified, verified and described as the PlayStations', under a brand chosen in the header. Texel does not emulate them yet.
-- **Saves**: memory cards, cartridges' saves and save states per user, in a database, with screenshots; the Saves page manages the cards (renamed, copied, their saves moved between cards) and the cartridges' saves (downloaded, replaced, deleted).
-- **Netplay**: rooms of up to 8 people with a chat; two play on the console's two controllers, the others watch, everyone runs the game in step.
+## Consoles
+
+| Console | |
+|---|---|
+| PlayStation | Played, at full speed |
+| PlayStation 2 | Played; most games at full speed on a fast computer |
+| NES, Famicom | Played, at full speed |
+| Game Boy, Game Boy Color | Played, at full speed |
+| Game Boy Advance | Played, at full speed |
+| PSP, Super Nintendo, Nintendo 64, GameCube, SG-1000, Master System, Mega Drive, Saturn, Dreamcast | Listed in the library, not played yet |
+
+The header's brands (Sony, Nintendo, Sega) lead to their consoles. Only the PlayStations take a BIOS image, and the server can download an open-source one for each; the others start without.
+
+- **PlayStation**: movies, CD audio and reverb; upscaling (to 4×, on the GPU through WebGPU), precise geometry without wobbling polygons, widescreen; cheats and patches (draw distance, 60 fps) from DuckStation's database; DualShock with rumble; homebrew and Net Yaroze programs.
+- **PlayStation 2**: the heaviest of them. A few games still fall under full speed in browsers (SSX, Colin McRae Rally 2005, Ratchet & Clank 3), and a slower computer shows it in more. Drawn on the GPU through WebGPU, or in software without it. Movies, memory cards, save states and rooms work, SingStar with its microphones too; games that need the hard disk or the EyeToy camera do not.
+- **Game Boy and Game Boy Color**: in the first Game Boy's greens, in greys, in the colours a Game Boy Color gives the old ones, or as on a Super Game Boy, with the game's frame. The printer, whose paper is a picture to download, and the camera. Game Genie and GameShark codes.
+- **Game Boy Advance**: the cartridges that feel tilting, turning or sunlight, and those with a clock or rumble. GameShark, Action Replay and CodeBreaker codes, pasted as they are published.
+- **NES and Famicom**: at the speed of the console of their region, two players, the light gun aimed with the mouse. Game Genie and Pro Action Replay codes.
+
+## Features
+
+- **Library**: CUE/BIN, ISO, CHD, PBP, PlayStation programs (EXE), cartridge ROMs, and zips of these, read without unpacking; discs verified against Redump, cartridges against No-Intro; box art, screenshots and descriptions (libretro-thumbnails, Wikipedia, Wikidata, optionally IGDB).
+- **Saves**: memory cards, cartridges' saves and save states per user, in a database, with screenshots. The Saves page manages the cards (renamed, copied, their saves moved between cards) and the cartridges' saves, which can be downloaded and replaced as `.sav` files, from another emulator for example.
+- **Rewind**, up to a minute, on the cartridge consoles; their clocks follow the real time.
+- **Playing together**: rooms of up to 8 people with a chat, everyone's console running in step. Two play on the console's two controllers, or on two Game Boys joined by the link cable, each with their own cartridge and save, to trade or fight; the others watch.
 - **On the desktop**: an app for KDE Plasma, with its own library of folders and your server's together (see [The desktop app](#the-desktop-app)).
-- **Without an account** (optional, off by default): visitors play disc images (CUE/BIN, ISO, CHD, PBP, EXE, zips) from their own computer with the open-source BIOSes or their own BIOS files, their memory cards and save states kept in their browser, and open rooms where everyone uses their own copy.
+- **Without an account** (optional, off by default): visitors play games from their own computer, discs and cartridges, their saves kept in their browser, and open rooms where everyone uses their own copy.
 
 BIOS images and games are copyrighted: bring your own, and never commit them. Only signed-in users see the library.
 
@@ -45,16 +61,18 @@ library/
 ├── ps2/
 │   ├── bios/                       # PS2 BIOS images (and DVD player, arcade and MechaCon firmware, listed only)
 │   └── games/                      # the same formats (PBP and EXE aside)
-│                                   # the others are listed only, and may be left out:
+├── nes/, gb/, gbc/, gba/           # cartridges: games/, one ROM a file, zipped or not
+│   └── games/
+│                                   # listed only, these may be left out:
+├── snes/, n64/, sg1000/, mastersystem/, megadrive/
+│   └── games/                      # one ROM a file, zipped or not
 ├── psp/games/                      # ISO, CHD, zipped or not
-├── gamecube/, saturn/, dreamcast/  # bios/ and games/ (the GameCube's: ISO, GCM, RVZ, WIA)
-└── nes/, gb/, snes/, n64/, gbc/, gba/, sg1000/, mastersystem/, megadrive/
-    └── games/                      # one ROM a file, zipped or not
+└── gamecube/, saturn/, dreamcast/  # bios/ and games/ (the GameCube's: ISO, GCM, RVZ, WIA)
 ```
 
 - **Several directories**: each variable takes several, separated by `:`, merged as if they were one (to keep games on several volumes, say). A game's saves follow it from one directory to another: they are kept by its path inside its directory.
-- **BIOS images** are identified by their content, wherever they are. A game needs a BIOS of its region; the server also downloads the open-source BIOSes (OpenBIOS for the PS1, OpenPS2BIOS for the PS2), so games start without a console's BIOS (with less compatibility). [docs/ps1-bios.md](docs/ps1-bios.md) says which PlayStation BIOS to use.
-- **Games** are identified by the serial on their disc or by their tracks, and grouped by Redump's names (multi-disc games show as one, and the player changes discs). Zipped images are read in place: a deflated one is indexed once, in the background (a few seconds per GB; the index, about 1% of its size, is kept in the state directory). Deflate64 zips are not read.
+- **BIOS images** are identified by their content, wherever they are. A PlayStation or PlayStation 2 game needs a BIOS of its region; the server also downloads the open-source BIOSes (OpenBIOS for the PS1, OpenPS2BIOS for the PS2), so games start without a console's BIOS (with less compatibility). [docs/ps1-bios.md](docs/ps1-bios.md) says which PlayStation BIOS to use.
+- **Discs** are identified by the serial on them or by their tracks, and grouped by Redump's names (multi-disc games show as one, and the player changes discs). Zipped images are read in place: a deflated one is indexed once, in the background (a few seconds per GB; the index, about 1% of its size, is kept in the state directory). Deflate64 zips are not read.
 - **Cartridges** are identified by their checksum in No-Intro's list (the copy libretro publishes), whatever their files are called. A title is listed once, its regions, revisions and re-releases on its page; prototypes and demos have a tab of their own, homebrew and pirated games another. Files No-Intro names `[BIOS]`, and the programs of the Super Nintendo's chips, go to the BIOS page. NES ROMs need their header (`.nes`).
 - **Homebrew and Net Yaroze games**: a PlayStation program (a file starting with `PS-X EXE`) is played as a disc made up around it, with any BIOS, OpenBIOS included. The magazines' cover discs with Net Yaroze games are discs like any other. A Net Yaroze game as its author built it, loaded from a PC next to Sony's library, has to be made into one program first ([Yarexe](https://github.com/gwald/Yarexe) does). Texel comes with no games: nearly all of these are still their authors', and those made into one program contain Sony's library. Put them in a directory whose name starts with Net Yaroze (`net-yaroze`, say), in a library's directory or as one: they are listed under the PlayStation's tab, in one of their own next to the official releases. Their author is read from the file's name, `Title (Author).exe`, and their pictures are taken from the games, run for a while in the background.
 - **LibCrypt**: some European PS1 discs need their subchannel data, which images do not keep: the server downloads Redump's SBI files and gives each disc its own once it is identified. An SBI file next to an image, named like it, comes first.
@@ -114,6 +132,7 @@ cd ..
 export TEXEL_DATABASE_URL=mysql://texel:change-me@127.0.0.1:13306/texel
 export TEXEL_PS1_BIOS=/path/to/ps1/bios TEXEL_PS1_GAMES=/path/to/ps1/games
 export TEXEL_PS2_BIOS=/path/to/ps2/bios TEXEL_PS2_GAMES=/path/to/ps2/games
+export TEXEL_GBA_GAMES=/path/to/gba/games   # and the other consoles': see Configuration
 cargo run --release -p texel-server -- --state ./state --web frontend/dist
 ```
 
@@ -160,7 +179,7 @@ Environment variables (or the server's options of the same names: `texel --help`
 | `TEXEL_TURN_HOURS` | `12` | How long a member's TURN login lasts, from joining |
 | `TEXEL_FETCH_METADATA` | `true` | Fetch DATs, artwork, game details, and DuckStation's cheat and patch database |
 | `TEXEL_FETCH_OPEN_BIOS` | `true` | Download the open-source BIOSes (OpenBIOS, OpenPS2BIOS) when a newer one is published (checked at start) |
-| `TEXEL_VERIFY` | `true` | Hash games in the background to verify them against Redump |
+| `TEXEL_VERIFY` | `true` | Hash games in the background to verify them against Redump and No-Intro |
 | `TEXEL_PREVIEWS` | `true` | Take pictures of Net Yaroze games in the background, by running each for a while (some 5 seconds of a processor a game, once) |
 | `TEXEL_RESCAN_MINUTES` | `30` | Rescan the library periodically (0: off) |
 | `TEXEL_IGDB_CLIENT_ID`, `TEXEL_IGDB_CLIENT_SECRET` | | [Twitch application](https://api-docs.igdb.com/#account-creation) credentials, for game details from IGDB |
@@ -178,7 +197,7 @@ Environment variables (or the server's options of the same names: `texel --help`
 
 ## Accounts
 
-Everyone signs in; each user has their own memory cards and save states. Two ways in:
+Everyone signs in; each user has their own memory cards, cartridge saves and save states. Two ways in:
 
 - **OpenID Connect** (single sign-on): set `TEXEL_OIDC_ISSUER`, `TEXEL_OIDC_CLIENT_ID` (and `TEXEL_OIDC_CLIENT_SECRET` for a confidential client) and `TEXEL_PUBLIC_URL`, and register `<TEXEL_PUBLIC_URL>/auth/oidc/callback` as the client's redirect URI (and `<TEXEL_PUBLIC_URL>/` to come back after signing out). Administrators are the users of `TEXEL_OIDC_ADMIN_GROUPS` or `TEXEL_OIDC_ADMIN_USERS`; `TEXEL_OIDC_USER_GROUPS` restricts who may sign in at all.
 - **Invitations**, for people without an account at the provider: an administrator creates one (Admin, in the account menu) and hands over its token or its link. They register with it, choosing an e-mail address, a name and a password. Tokens are used once and expire after `TEXEL_INVITE_DAYS`. A forgotten password gets a reset token from the Admin page (its Users tab). Without OpenID Connect (so without administrators), `texel --create-invite "note"` prints an invitation.
@@ -187,19 +206,20 @@ Users who are not administrators are guests: they play, keep saves, open and joi
 
 ## Playing
 
-A game's page has its Play button, with the memory cards to use (the game's last ones preselected) and the BIOS. The BIOS page starts a console without a disc, to manage the cards' saves in its own menus.
+A game's page has its Play button; a PlayStation's or PlayStation 2's, with the memory cards to use (the game's last ones preselected) and the BIOS. The BIOS page starts one of these without a disc, to manage the cards' saves in its own menus.
 
-- **Keyboard**, split like the controller: WASD for the left stick (the D-pad while Analog is off), the arrow keys for the D-pad, I △, J □, K ✕, L ○, Q/E L1/R1, 1/3 L2/R2, C/V L3/R3, Enter Start, Backspace or Right Shift Select; F5 saves a state to slot 1, F9 loads it. A paused game resumes on any key, gamepad button or click, in full screen too.
+- **Keyboard**, split like the controller: WASD for the left stick (the D-pad while Analog is off), the arrow keys for the D-pad, I △, J □, K ✕, L ○, Q/E L1/R1, 1/3 L2/R2, C/V L3/R3, Enter Start, Backspace or Right Shift Select; F5 saves a state to slot 1, F9 loads it. On the cartridge consoles, L is A and K is B, WASD and the arrows are both the D-pad, and Q held goes back in time (on the Game Boy Advance, Q and E are its L and R, and Rewind is in the toolbar). A paused game resumes on any key, gamepad button or click, in full screen too.
 - **Mouse**: with Mouse on, in the player's toolbar, click the picture and the mouse is the right stick, to look around in games that use it (on PlayStation, with Analog on); the left button is R1, the right one L1, the middle one R3. Escape lets the mouse go. Its speed is under the picture, with the controls.
-- **Gamepads** use the browser's standard layout, with both sticks; their Home button is the DualShock's Analog button. A pad the browser does not know shows "Set up gamepad" in the player's toolbar, to record its layout one control at a time.
+- **Gamepads** use the browser's standard layout, with both sticks; their Home button is the DualShock's Analog button. On the cartridge consoles, the right button is A and the one below B; L1 goes back in time, L2 on the Game Boy Advance. A pad the browser does not know shows "Set up gamepad" in the player's toolbar, to record its layout one control at a time.
 - **Two players on one screen**: a second gamepad is player 2's as soon as it is connected. Players, in the toolbar, shows who plays with what and changes it, in play too: the keyboard for one and a gamepad for the other, or the two swapped. A gamepad that drops out finds its player again when it is back. Each game starts with the usual: the keyboard, the mouse and the first gamepad for player 1. No room is needed; in a room, one person plays per computer.
-- **The player's toolbar** has save states (4 slots per disc, with screenshots), disc changes, Analog, Resolution (1× to 4×), Precise geometry, Widescreen, Smooth, Fast-forward, Download disc (the whole disc kept in the browser, for players far from the server; your account page lists the discs kept, with what they take, to remove one or all) and Fullscreen; and Codes, for a PlayStation game with cheats or patches: each opt-in, off whenever a game starts or the disc changes (a room plays with its host's).
+- **The player's toolbar** has save states (4 slots per game, with screenshots), Fast-forward and Fullscreen on every console. On the PlayStations also disc changes, Analog, Resolution (1× to 4×), Precise geometry, Widescreen, Smooth, Download disc (the whole disc kept in the browser, for players far from the server; your account page lists the discs kept, with what they take, to remove one or all); and Codes, for a PlayStation game with cheats or patches: each opt-in, off whenever a game starts or the disc changes (a room plays with its host's).
+- **Accessories**, in the toolbar of the cartridge consoles, has what goes around them: a second console on the link cable, for two players on one screen or to trade with yourself; the printer and the camera; the sun; the light gun; and cheat codes, pasted or typed, kept in the browser with their game and off whenever it starts.
 
-**Playing together**: Play together, in the header, opens a room; friends join with its code (Join) or its link, signed in or not (then the room's code only lets them load its game). The game the host starts is the room's: everyone's browser runs it in step. Two people play, on the console's two controllers, handed out by the host (several people on one controller share it); the others watch. The host may hide each player's half of the screen from the other. While others are in the room, resets, save states and disc changes are off. When the host leaves, the first member with an account takes over.
+**Playing together**: Play together, in the header, opens a room; friends join with its code (Join) or its link, signed in or not (then the room's code only lets them load its game). The game the host starts is the room's: everyone's browser runs it in step. Two people play, on the console's two controllers, handed out by the host (several people on one controller share it); the others watch. With a Game Boy, Game Boy Color or Game Boy Advance game, the second player links a console of their own instead (Accessories), with the same cartridge or another that goes with it: trades and fights then count in both their saves. The host may hide each player's half of the screen from the other. While others are in the room, resets, save states, rewind, disc changes and typed cheat codes are off. When the host leaves, the first member with an account takes over.
 
-**Discs from the computer**: Games has "Add a disc from this computer…", for users and visitors: a CUE sheet with its BIN files (and its SBI file), an ISO, a CHD, a PBP, a zip, or a PlayStation program (EXE). It stays on the computer, read as the game runs; a zip is indexed the first time it is opened. The disc is listed with the library's games, marked "On this computer", and gets the same page: its cover, screenshots, description and details, cheat and patch codes and Redump's LibCrypt data, from the server's catalog by its serial. A user's discs save to their memory cards and save states on the server, under the serial (shared with a library copy of the same game). The BIOS is the open-source one, a file of the player's own (BIOS page, "From this computer"; kept in the browser, never sent), or for users one of the library.
+**Games from the computer**, for users and visitors. On a cartridge console's page, "Add games from this computer…" takes ROMs, zipped or not; they are kept in the browser and never sent, and a user's saves of them go to their account. On the PlayStations', "Add a disc from this computer…" takes a CUE sheet with its BIN files (and its SBI file), an ISO, a CHD, a PBP, a zip, or a PlayStation program (EXE). It stays on the computer, read as the game runs; a zip is indexed the first time it is opened. The disc is listed with the library's games, marked "On this computer", and gets the same page: its cover, screenshots, description and details, cheat and patch codes and Redump's LibCrypt data, from the server's catalog by its serial. A user's discs save to their memory cards and save states on the server, under the serial (shared with a library copy of the same game). The BIOS is the open-source one, a file of the player's own (BIOS page, "From this computer"; kept in the browser, never sent), or for users one of the library.
 
-**Without an account**: with Visitors on (Admin, Settings tab; off by default), the sign-in page offers "Play without an account". Visitors get the same Games, BIOS and Saves pages, with only their own discs, BIOS files and cards: memory cards are created, imported and exported there, and their saves are listed, copied, moved and deleted; cards and save states stay in the browser. A user's Saves page lists the cards and cartridge saves left in that browser, with "Copy to my account". Visitors open rooms too: everyone chooses their copy of the disc, checked to be the same tracks (a CHD, PBP or zip of the same CUE/BIN will do).
+**Without an account**: with Visitors on (Admin, Settings tab; off by default), the sign-in page offers "Play without an account". Visitors get the same Games, BIOS and Saves pages, with only their own discs, cartridges, BIOS files and saves: memory cards are created, imported and exported there, and their saves are listed, copied, moved and deleted; cards and save states stay in the browser. A user's Saves page lists the cards and cartridge saves left in that browser, with "Copy to my account". Visitors open rooms too: everyone chooses their copy of the game, a disc's checked to be the same tracks (a CHD, PBP or zip of the same CUE/BIN will do).
 
 Each room's host chooses three netplay settings in the room bar, all on at first: **rollback**, which hides the input delay in PlayStation games (each player runs ahead on the others' last inputs and goes back a few frames when one differs; changed during a game, its session starts again, the others taking the host's state), **inputs as datagrams** (WebTransport over UDP, where the server is set up with `TEXEL_WEBTRANSPORT_*`), so that a lost packet no longer holds the game back, and **direct connections** (WebRTC data channels between players, where the server has STUN or TURN servers, `TEXEL_STUN_URLS` and `TEXEL_TURN_*`), so that inputs go straight to the other players, through a TURN relay when no direct path reaches them. Rooms opened by visitors offer direct connections, and visitors get TURN logins, only while an administrator allows it (Admin, Settings tab).
 
@@ -228,9 +248,9 @@ nix profile add "$(cat "$file.storepath")"
 
 The website's footer links to it from the computers it is made for. The app's About page names its version and commit. `edge` is master's last commit to pass CI, as for the image; a version is under its tag (`v1.2.3`). GitHub attests that this repository's CI made the files: `gh attestation verify <file> --repo sebastka/texel`. A NixOS configuration building the app reuses what was imported only with the same nixpkgs as `flake.lock`.
 
-It works by itself: choose the folders with your games and your BIOS images in Settings. The files can be what the server takes (CUE/BIN, ISO, CHD, PBP, EXE, zips). Memory cards are files, which can be imported and exported.
+It works by itself: choose the folders with your games and your BIOS images in Settings. The files can be what the server takes (CUE/BIN, ISO, CHD, PBP, EXE, cartridge ROMs, zips). Memory cards are files, which can be imported and exported.
 
-Games, BIOS images and memory cards are listed as on the website, with descriptions, filters and tabs by console. A game's page can check its discs against Redump's list, which reads them whole once; the Games page's menu can check them all.
+Games, BIOS images and memory cards are listed as on the website, with descriptions, filters and tabs by console. A game's page can check its files against Redump's or No-Intro's list, which reads them whole once; the Games page's menu can check them all.
 
 It can also sign in to a Texel server (Settings, Texel Server): your browser opens, and asks whether to let the application in. The server's games are then listed with yours, and are read as they are played, the likely next parts ahead of time, as earlier plays showed them; its memory cards and your save states there can be used from both, so a game saved in the application goes on in the browser, and the other way round. A game has the memory cards it was last played with on the website, unless you choose others.
 
@@ -257,7 +277,7 @@ A `RUST_LOG` that names targets must let `texel::diagnostics=info` through.
 
 ## Documentation
 
-- [ARCHITECTURE.md](ARCHITECTURE.md): how the server, the web app and the emulators are built, what the emulators do and lack, and the tools to work on them.
+- [ARCHITECTURE.md](ARCHITECTURE.md): how the server, the web app and the emulators are built, what each emulator does and lacks, and the tools to work on them.
 - [DECISIONS.md](DECISIONS.md): the design decisions, and why.
 - [docs/ps1-bios.md](docs/ps1-bios.md): the PlayStation's BIOS versions, which to use, and their checksums.
 

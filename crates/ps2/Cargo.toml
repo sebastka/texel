@@ -1,6 +1,6 @@
 [package]
 name = "texel-ps2"
-description = "PlayStation 2 emulation, in progress: the EE, the IOP and the SIF between them"
+description = "PlayStation 2 emulation core: EE, vector units, GS, IPU, IOP, SPU2 and peripherals"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

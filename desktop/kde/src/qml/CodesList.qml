@@ -75,7 +75,7 @@ Controls.ScrollView {
             Controls.TextField {
                 id: newCode
                 Layout.fillWidth: true
-                maximumLength: 400
+                maximumLength: 4000
                 placeholderText: root.kinds
                 onAccepted: parent.add()
             }

@@ -70,9 +70,23 @@ function codesSection(game: string, { kinds, example }: AccessoriesParts["codes"
   let locked = false;
   const list = h("ul.accessory-codes");
   const name = h("input", { placeholder: "Name (infinite lives…)", maxLength: 60, "aria-label": "The code's name" }) as HTMLInputElement;
-  const body = h("input", { placeholder: example, maxLength: 400, "aria-label": "The code", spellcheck: false }) as HTMLInputElement;
+  // (Of several lines: pasted codes come in rows.)
+  const body = h("textarea", {
+    placeholder: example,
+    maxLength: 4000,
+    rows: 1,
+    "aria-label": "The code",
+    spellcheck: false,
+    oninput: () => fit(),
+    onkeydown: (e: KeyboardEvent) => {
+      if (e.key !== "Enter" || e.shiftKey || e.isComposing) return;
+      e.preventDefault();
+      form.requestSubmit();
+    },
+  }) as HTMLTextAreaElement;
+  const fit = () => (body.rows = Math.min(8, body.value.split("\n").length));
   const apply = () => {
-    refused.clear();
+    for (const c of on) refused.delete(c.name);
     set([...on].map((c) => ({ name: c.name, body: c.body, activation: "" })));
   };
   const render = () => {
@@ -100,6 +114,7 @@ function codesSection(game: string, { kinds, example }: AccessoriesParts["codes"
               disabled: locked,
               onclick: () => {
                 codes.splice(codes.indexOf(c), 1);
+                refused.delete(c.name);
                 if (on.delete(c)) apply();
                 keepCodes(game, codes);
                 render();
@@ -127,6 +142,7 @@ function codesSection(game: string, { kinds, example }: AccessoriesParts["codes"
         on.add(code);
         keepCodes(game, codes);
         name.value = body.value = "";
+        fit();
         apply();
         render();
       },

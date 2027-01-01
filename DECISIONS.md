@@ -2871,7 +2871,7 @@ The title screen ran at 42 to 45 frames per second in Firefox, on a fast desktop
 - **`crates/gba`**: the whole console, interpreted, with the sensors and clocks that cartridges hold. All 3,559 files were played for 40 seconds each, and each went on from a save state in a second console half-way: nothing crashed, the states all matched, 3,395 files play plainly, and the others mostly wait for a cable or a second player, need hardware of their own, or are prototypes.
 - **Texel's own start-up program in place of the BIOS** (`src/bios/bios.s`, 6 KB, built by `build.sh`): games call the BIOS all the time, for divisions, copies, waits and sound. It is a program for the console's processor rather than Rust functions, so that its calls take about the console's time, and interrupts and copies can land in the middle of one. It was written without reading Nintendo's: a copy of the real one was only run, to compare what calls return and how long they take. So no BIOS image is needed.
 - **Two linked consoles do not skip their waiting loops**, or they would no longer be exactly in step. They cost more, which a desktop computer has to spare.
-- **Codes are CodeBreaker's**, not encrypted. GameShark's and Action Replay's are refused with a message: their two versions are encrypted differently, and cannot be told apart.
+- **Codes are CodeBreaker's**, not encrypted (GameShark's and Action Replay's since D317).
 - **L2 alone goes back in time on a gamepad**, as L1 is the console's own L button.
 - **Sunlight is a slider** in the Accessories panel, and the stick turns the cartridges that feel turning.
 - **Tests**: public test ROMs with licences are in the repository, updated by Renovate. 92 of 200 pass fully; most of the others look at single cycles when the processor, a copy and an interrupt want the bus at once. `failing.txt` holds what each gives, so that any change shows.
@@ -2904,3 +2904,14 @@ Tried in a virtual machine with a Plasma session, the app as packaged, and contr
 
 - **Controllers plugged in while the app runs are found.** SDL learns of them in its event loop, which the app did not run: only those there at the start played, and one that dropped out never came back. The loop now runs in the controllers' thread, which starts SDL before sound does, as SDL wants it in its first thread. Its events are thrown away: the controllers' state is read, as before.
 - **The screen stays on, and the computer awake, while a game runs**, as on the website: a controller is no activity for the system, which locked the screen in the middle of a game. `KSystemInhibitor` (KDE Frameworks 6.23) does it; the game's menu lets go.
+
+## D317: GameShark and Action Replay codes on the Game Boy Advance (2027-01-01)
+
+Most codes published for the console are for these devices: GameShark's (Action Replay's versions 1 and 2) and Action Replay's version 3, encrypted with a key each and written alike. D313 refused them, as nothing in a code says which device it is for.
+
+- **Both keys are tried, and the one whose rows mean something is right**: a known kind of row, an address that exists and is aligned, a value no longer than it may be, nothing left over. Of random rows, 1 in 14,000 reads as GameShark's and 1 in 1,300 as Action Replay's. Of some 3,500 published codes of these devices, none reads both ways, so the player is not asked which it is; GameShark's reading comes first, as the surer. Codes given already decrypted are read too.
+- **Tried on about 11,900 published codes** (5,300 of them CodeBreaker's). Those refused have blanks to fill in, are half of a code of two rows, or are encrypted CodeBreaker's. With one digit wrong, 1 code in 250 is still accepted as something else.
+- **Codes may change the ROM** ("walk through walls"): a copy of it, put back as it was when the code is turned off or its condition no longer holds. Save states are told by the ROM as it was, so they load with codes or without.
+- **Conditions** hold for the next row or two, for so many, or until an "else" or an end. They see the keys, so "hold L to..." works.
+- **What is for the device only does nothing**: master codes, which hook it into the game, and the game's identity. Refused, and saying why: codes that wait for the device's own button, write to the console's hardware, or change the encryption.
+- **The box for a code takes several lines**, as they are published; Enter adds it. A refused code keeps its reason when others are added.

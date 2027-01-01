@@ -118,6 +118,8 @@ pub struct System {
     /// Colours as the console's screen shows them.
     corrected: bool,
     codes: Vec<Code>,
+    /// What they changed in the ROM, as it was.
+    patched: codes::Patched,
 }
 
 /// FNV-1a, by words of 8 bytes: ROMs are large.
@@ -152,6 +154,7 @@ impl System {
             header,
             corrected: true,
             codes: Vec::new(),
+            patched: codes::Patched::new(),
         };
         system.start();
         Ok(system)
@@ -202,7 +205,7 @@ impl System {
 
     fn end_frame(&mut self) {
         self.bus.apu.end_frame(self.bus.now);
-        codes::apply(&self.codes, &mut self.bus);
+        codes::apply(&self.codes, &mut self.bus, &mut self.patched);
     }
 
     /// Cheat codes, from now on. (Save states do not have them.)

@@ -4,11 +4,12 @@
 //!
 //! - `!`: a picture, `OUT01.png` and so on,
 //! - `?`: the registers, `@HEX`: 32 bytes of memory,
+//! - `off`, `on`: without the codes, and with them again,
 //! - `dump:FILE`: the large memory, `sound:FILE`: the sound since the start.
 //!
-//! `BIOS`: a console's own to run it with. `CODES`: cheat codes. `LINK`: a
-//! second console with the same ROM and a cable; `1:A` and `2:A` are for one
-//! of them only.
+//! `BIOS`: a console's own to run it with. `CODES`: cheat codes. `SAVE`:
+//! what the cartridge keeps, a `.sav`. `LINK`: a second console
+//! with the same ROM and a cable; `1:A` and `2:A` are for one of them only.
 
 use std::io::Read;
 
@@ -91,11 +92,13 @@ fn main() {
     let (rom, out, script) = (args.next().unwrap(), args.next().unwrap(), args.next().unwrap());
     let bios = std::env::var("BIOS").ok().map(|file| read(&file));
     let rom = read(&rom);
+    let cheats = std::env::var("CODES").map_or_else(|_| Vec::new(), |text| codes::parse(&text).unwrap());
     let console = || {
         let mut s = System::new(&rom, bios.as_deref()).unwrap();
-        if let Ok(text) = std::env::var("CODES") {
-            s.set_codes(codes::parse(&text).unwrap());
+        if let Ok(file) = std::env::var("SAVE") {
+            s.set_battery(&read(&file)).unwrap();
         }
+        s.set_codes(cheats.clone());
         s
     };
     let mut all = if std::env::var_os("LINK").is_some() {
@@ -126,6 +129,10 @@ fn main() {
         } else if let Some(file) = what.strip_prefix("sound:") {
             let bytes: Vec<u8> = sound.drain(..).flat_map(i16::to_le_bytes).collect();
             std::fs::write(file, bytes).unwrap();
+        } else if matches!(what, "on" | "off") {
+            for s in all.all() {
+                s.set_codes(if what == "on" { cheats.clone() } else { Vec::new() });
+            }
         } else if what == "!" {
             pictures += 1;
             all.picture(&format!("{out}{pictures:02}.png"));

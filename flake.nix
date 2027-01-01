@@ -1,5 +1,5 @@
 {
-  description = "Texel, a PlayStation emulator for the browser, with a self-hosted game library";
+  description = "Texel: PlayStation, PlayStation 2, NES and Game Boy emulators for the browser, with a self-hosted game library";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";

@@ -1,6 +1,6 @@
 # Architecture
 
-How Texel is put together: the server, the web app, and the two emulation cores, then the tools to work on them. [README.md](README.md) says what Texel is and how to run it; [DECISIONS.md](DECISIONS.md) records why things are the way they are (cited below as D1, D2…).
+How Texel is put together: the server, the web app, the desktop app and the emulation cores, then the tools to work on them. [README.md](README.md) says what Texel is and how to run it; [DECISIONS.md](DECISIONS.md) records why things are the way they are (cited below as D1, D2…).
 
 ## Overview
 
@@ -8,33 +8,45 @@ How Texel is put together: the server, the web app, and the two emulation cores,
 flowchart LR
   subgraph Browser
     page[Page<br>library, player, rooms]
-    emu[Emulation worker<br>PS1 or PS2 core, WebAssembly]
-    draw[Draw worker<br>PS1 scaled drawing]
+    emu[Emulation worker<br>the console's core, WebAssembly]
+    draw[Drawing worker<br>PS1, PS2: WebGPU or software]
     vu1[VU1 worker<br>PS2]
+    warm[Compiling worker<br>PS2]
     audio[Audio worklet]
     page --- emu
     emu --- draw
     emu --- vu1
+    emu --- warm
     emu --- audio
+  end
+  subgraph Desktop[Desktop app]
+    ui[Interface<br>Qt Quick, Kirigami]
+    applib[Library, saves, rooms<br>texel_desktop]
+    native[Console's thread<br>the same cores, native]
+    ui --- applib
+    applib --- native
   end
   subgraph Server
     api[HTTP API and web app]
     lib[Library scan<br>identification, verification]
     meta[Metadata<br>DATs, artwork, details]
     rooms[Netplay rooms]
+    api --- lib
+    api --- meta
+    api --- rooms
   end
-  page -- HTTPS, WebSocket --> api
-  emu -- BIOS, disc sectors --> api
-  api --- lib
-  api --- meta
-  api --- rooms
-  lib -- read-only --> files[(Library directories)]
+  page -- HTTPS, WebSocket, WebTransport --> api
+  emu -- discs' sectors, cartridges --> api
+  applib -- the same API --> api
+  page <-. inputs between players, WebRTC .-> applib
+  lib -- read-only --> files[(Library directories<br>discs, cartridges, BIOSes)]
+  applib --> own[(The computer's own folders)]
   meta --> state[(State directory<br>caches)]
-  api --> db[(MariaDB<br>users, cards, states)]
-  meta -- internet --> sources[Redump, libretro,<br>Wikipedia, Wikidata, IGDB]
+  api --> db[(MariaDB<br>users, saves, states)]
+  meta -- internet --> sources[Redump, No-Intro, libretro,<br>Wikipedia, Wikidata, IGDB]
 ```
 
-The emulators run entirely in the browser, or in the desktop app: the server serves the web app, the BIOS images and the discs' sectors (on demand), keeps each user's memory cards and save states, and relays netplay rooms' input. It never runs a console.
+The emulators run entirely in the browser, or in the desktop app: the server serves the web app, the BIOS images, the cartridges' ROMs and the discs' sectors (on demand), keeps each user's memory cards, cartridge saves and save states, and relays netplay rooms' input. It never runs a console.
 
 ## Repository
 
@@ -42,16 +54,16 @@ The emulators run entirely in the browser, or in the desktop app: the server ser
 |---|---|
 | `crates/ps1` | The PlayStation emulator: CPU (interpreted, and compiled to WebAssembly in browsers), GTE, GPU, CD-ROM, MDEC, SPU, controllers, memory cards |
 | `crates/ps1-gpu` | The PlayStation's scaled drawing on the GPU (wgpu compute shaders), replaying what the software GPU records |
-| `crates/ps2` | The PlayStation 2 emulator, in progress: the Emotion Engine (interpreted, and compiled to WebAssembly in browsers), the vector units (likewise), the VIFs, the GIF, the Graphics Synthesizer, the IPU, and the I/O processor (on `crates/ps1`'s CPU) with its devices |
+| `crates/ps2` | The PlayStation 2 emulator: the Emotion Engine (interpreted, and compiled to WebAssembly in browsers), the vector units (likewise), the VIFs, the GIF, the Graphics Synthesizer, the IPU, and the I/O processor (on `crates/ps1`'s CPU) with its devices |
 | `crates/ps2-gpu` | The PlayStation 2's Graphics Synthesizer on the GPU (wgpu compute shaders), drawing what the software GS records |
 | `crates/gb` | The Game Boy and Game Boy Color emulator: CPU, picture dot by dot, sound, cartridges and their clock (D303); the colours old games have on a Game Boy Color (D305); the Super Game Boy, the printer, cheat codes (D310), two consoles linked (D311) |
-| `crates/gba` | The Game Boy Advance emulator, with a start-up program of its own in place of the console's BIOS (D313) |
+| `crates/gba` | The Game Boy Advance emulator, with a start-up program of its own in place of the console's BIOS (D313), and its cheat codes (D317) |
 | `crates/nes` | The NES and Famicom emulator, and the boards of their cartridges (D314) |
 | `crates/cartridge` | What surrounds a console played from cartridges, for the browser and the desktop app: saves, clock, rewind, rooms' states, a second console linked (D311) |
 | `crates/disc` | Disc layouts (CUE/BIN, ISO), discs made up around PlayStation programs (D261), raw sectors, ISO 9660, `SYSTEM.CNF`, SBI files, DuckStation's build hash |
 | `crates/images` | Compressed disc images: CHD, PBP, zips (with their seek indexes), for the server and the browser (D194) |
 | `crates/cards` | Memory card images: their saves listed, copied, deleted, for the server and the browser (D122, D194) |
-| `crates/web`, `crates/web-ps2` | The WebAssembly bindings of each emulator: two modules, the PS2's loaded only for the PS2 |
+| `crates/web`, `crates/web-ps2` | The WebAssembly bindings of each emulator: two modules, each loaded only for its console |
 | `crates/web-cartridge` | The cartridge consoles' WebAssembly module, loaded only for their games (D305, D311) |
 | `crates/web-files` | A third WebAssembly module, loaded only for compressed discs and memory cards from the player's computer (D194) |
 | `crates/web-disc` | Disc images in the browser, for both modules: sectors fetched from the server on demand, through the worker |
@@ -105,7 +117,7 @@ The emulators run entirely in the browser, or in the desktop app: the server ser
 
 The player runs a console in workers:
 
-- **Emulation worker** (`worker.ts`): the PS1 or PS2 core (WebAssembly, D1, D26), paced by its audio (D3); the disc is read from the server sector by sector (`crates/web-disc`, D2). The cores compile their CPUs' code to WebAssembly modules as it runs (D30, D49).
+- **Emulation worker** (`worker.ts`): the console's core (WebAssembly, D1, D26), paced by its audio (D3). A cartridge's ROM is loaded whole; a disc is read from the server sector by sector (`crates/web-disc`, D2). The PlayStations' cores compile their CPUs' code to WebAssembly modules as it runs (D30, D49); the cartridge consoles' are interpreters, which are fast enough.
 - **Drawing**: where the browser has WebGPU, the cores' drawing runs on the GPU (`crates/ps1-gpu`, `crates/ps2-gpu`, D28, D29, D37, D39); the PS1's scaled drawing otherwise runs in software in a draw worker (`draw-worker.ts`), on another core (D40). Pictures drawn in software are shown through WebGL 2 (`paint.ts`): the PS1's as its VRAM holds them, read from the module's memory and unpacked by a shader, the PS2's as RGBA; on a 2D canvas where there is no WebGL 2 (D64).
 - **Audio**: samples go to an audio worklet (`audio-worklet.ts`) through a ring in a `SharedArrayBuffer`.
 - **VU1 worker** (`vu1-worker.ts`, PS2): VU1 and VIF1 run beside the EE, fed through pipes in `SharedArrayBuffer`s, when the page is cross-origin isolated and the machine has four cores or more (D57).
@@ -118,9 +130,9 @@ Controllers come from the keyboard and the Gamepad API (`input.ts`, `gamepad.ts`
 One Rust library (`crates/desktop-ffi`) does everything but the interface, which is each system's own; KDE Plasma's is the first (`desktop/kde`, D254). They talk through a small C interface: requests and answers in JSON (`texel_call`), events the other way, and a window to show pictures in (`texel_show`: Wayland or X11).
 
 - **Threads.** The interface's; the console's, which also plays its sound; the drawing thread, which presents to the window with Vulkan; the compilers', in the background; and a few for downloads. Nothing waits for the interface.
-- **The cores' compilers are the browser's.** They write WebAssembly modules; `crates/native-jit` translates them with Cranelift and links them into a table. Compiled code reaches the console's memory at 32-bit addresses, as in the browser: the process's heap is a 4 GiB window reserved at the start (D253).
+- **The PlayStations' compilers are the browser's.** They write WebAssembly modules; `crates/native-jit` translates them with Cranelift and links them into a table. Compiled code reaches the console's memory at 32-bit addresses, as in the browser: the process's heap is a 4 GiB window reserved at the start (D253).
 - **The window.** A game has its own, its picture in a child window (`GameView`) the library draws in. The pause menu is drawn over a still of the picture, the child window hidden.
-- **Files**, in the XDG directories: `texel/settings.json` in the configuration, memory cards (`cards/ps1/*.mcd`, `cards/ps2/*.ps2`), save states and the server session in the data; names, covers, codes, zips' seek indexes and the server's disc blocks in the cache. Cards and states are the formats the web app has.
+- **Files**, in the XDG directories: `texel/settings.json` in the configuration, memory cards (`cards/ps1/*.mcd`, `cards/ps2/*.ps2`), cartridges' saves (D315), save states and the server session in the data; names, covers, codes, zips' seek indexes and the server's disc blocks in the cache. Cards and states are the formats the web app has.
 - **Signed in to a server** (D255), its games, BIOSes, cards and states are listed with the computer's. Its discs are read as they are played, in blocks kept in the cache (40 GB at most), the likely next ones ahead of the game (`stream.rs`): the app learns from the server what earlier plays read next, and tells it what its own do (`reads.rs`, D240, D265). A card is written here before it is sent, and kept until it is.
 - **Without the server** (`offline.rs`, D269): games downloaded whole are listed from the server's last answers, and played with the BIOS and cards kept with them. A card written meanwhile is sent later, as a new card if the server's changed too.
 - **Diagnostics** (`diagnostics.rs`, D270): the website's kinds of entries, sent only when the server says it records.
@@ -149,7 +161,7 @@ One Rust library (`crates/desktop-ffi`) does everything but the interface, which
 
 ## The PlayStation 2 core
 
-`crates/ps2` is in progress: it boots retail BIOSes to their browser, and a disc's game directly (fast boot: EELOAD starts the game's executable, D31). It runs in slices of 512 EE cycles, the IOP and the devices between them (D50). Slices in which nothing happens run in one go, with the same result (D274). Of a library of 18 games, most reach their title screens or menus in their first minute (Jak and Daxter plays), some stop earlier.
+`crates/ps2` boots retail BIOSes to their browser, and a disc's game directly (fast boot: EELOAD starts the game's executable, D31). It runs in slices of 512 EE cycles, the IOP and the devices between them (D50). Slices in which nothing happens run in one go, with the same result (D274). Most games play; compared with PCSX2 over several minutes of play, 98 discs differed in timing only.
 
 | Part | State |
 |---|---|
@@ -165,7 +177,17 @@ One Rust library (`crates/desktop-ffi`) does everything but the interface, which
 | SPU2 | Two cores of 24 voices (the PS1's SPU's), sound memory, DMA, reverb (D33) |
 | SIO2 | Controllers (DualShock 2, pressure-sensitive buttons included, D71) and memory cards (8 MiB, with ECC; formatted by the server) (D32) |
 | Save states | The whole machine, GS memory included (read back from the GPU) (D34) |
-| Missing | Pressures in between (a button is pressed fully or not), the DVD player, arcade boards, cycle-accurate timing, speed: Jak's jungle runs at about 16 frames per second (of 50) |
+| Missing | Pressures in between (a button is pressed fully or not), the DVD player, arcade boards, the hard disk, the EyeToy's camera, cycle-accurate timing. Full speed in a browser takes a fast desktop computer, and a few scenes stay under it there (SSX's race, Colin McRae Rally 2005, Ratchet & Clank 3: 43 to 51 frames a second) |
+
+## The cartridge consoles' cores
+
+`crates/gb`, `crates/gba` and `crates/nes` each are a whole console, interpreted, with the chips their cartridges hold. They run at many times full speed, so there is no compiler and nothing to draw on the GPU. What is the same around them is `crates/cartridge`, for the website (`crates/web-cartridge`) and the desktop app alike: the save and the clock, rewind, fast-forward, cheat codes, a room's states, and a second console on the cable. Linked consoles run side by side in one machine, and each member of a room runs them all, so that only buttons travel (D311).
+
+| Console | What is there | What is missing |
+|---|---|---|
+| Game Boy, Game Boy Color | Picture dot by dot, four sound channels, the licensed cartridges' chips and clocks, the camera and the printer, Super Game Boy frames and colours, the link cable and infrared (D303 to D311) | The chips of some unlicensed cartridges |
+| Game Boy Advance | The whole console, its own start-up program instead of Nintendo's BIOS, every kind of save, clocks, the tilt, turn, light and rumble cartridges, the link cable between two (D313) | A few cycles' exactness where the processor and a copy want the bus at once; the wireless adapter, the e-Reader, one cartridge for two consoles |
+| NES, Famicom | Every board of licensed releases and the commonest others, both regions' speeds, two controllers, the light gun (D314) | Keyboards and other peripherals; ROMs without their header |
 
 Determinism matters throughout: save states, netplay and the compilers' checks (a compiled and an interpreted machine must reach the same state) need a run to go the same way each time. VU1's worker syncs at points that depend on the EE's side only, so a machine with the worker and one without go the same way (D57).
 
@@ -259,6 +281,8 @@ It prints what the BIOS kernel writes to its debug port (its start-up log) and w
 The GS on the GPU (`crates/ps2-gpu`, with wgpu: Vulkan, Metal or DirectX 12 natively, WebGPU in browsers) is checked against the software GS: `cargo run --release -p texel-ps2-gpu --example compare-ps2 -- PS2-BIOS [SECONDS] [OUT_DIR]` boots a BIOS with both and prints, every second, how many GS memory words differ (`PAGES=1`: by page), writing both displayed frames (`GPU_ONLY=1`: the GPU alone, to measure it; it takes `DISC`, `MC1` and `PRESS` too). It is a rasteriser in compute shaders: a batch of primitives is one dispatch over the 64×32 tiles they touch, each 8×8 group first marks which pixels each primitive covers, then each pixel shades those that cover it, in order (D249). Its tests (`cargo test -p texel-ps2-gpu`) draw with both and compare the whole GS memory; without a GPU, they pass and say so.
 
 The Game Boys' core (`crates/gb`) is checked with public test ROMs, those of [game-boy-test-roms](https://github.com/c-sp/game-boy-test-roms) whose licences allow keeping them here (`crates/gb/tests/roms/roms.zip`): `cargo test -p texel-gb --test roms -- --nocapture`. With `TEXEL_GB_TESTS=folder`, the whole collection unpacked, Blargg's run too. For a new release, raise `version.txt` (Renovate proposes it) and run `python3 crates/gb/tests/roms/update.py`. Any result other than `failing.txt`'s fails the test. `TEXEL_GB_ONLY=part,part` runs those with such names, `TEXEL_GB_PICTURES=folder` keeps the pictures of those that fail, beside the ones expected. `cargo run --release -p texel-gb --example survey -- SECONDS FOLDER ROM...` runs games, pressing Start and A now and then, and tells which lock up, stay blank or silent.
+
+The Game Boy Advance's and the NES's are checked the same way (`cargo test -p texel-gba --test roms`, `-p texel-nes`), with ROMs kept in their `tests/roms` and a `failing.txt` each; `TEXEL_GBA_ONLY`, `TEXEL_GBA_PICTURES`, `TEXEL_NES_ONLY` and `TEXEL_NES_PICTURES` are as above, and `TEXEL_NES_TESTS=folder` adds the larger collections. Each has the `survey` example; the Game Boy Advance also has `play`, which plays a ROM by a script of buttons, with a save or cheat codes, and takes pictures: `cargo run --release -p texel-gba --example play -- GAME.zip OUT "900 START 120 A 300 !"`.
 
 The compilers and VU1's worker are checked in WebAssembly with Node.js (in `frontend`, after `pnpm run wasm`), each failing unless both machines reach the same state every second:
 

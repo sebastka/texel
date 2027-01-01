@@ -266,7 +266,8 @@ nav {
 button,
 .button,
 select,
-input {
+input,
+textarea {
   font: inherit;
   color: inherit;
   border-radius: 8px;
@@ -2799,9 +2800,14 @@ main.page .error,
   width: 100%;
 }
 
-.accessory-add input {
+.accessory-add input,
+.accessory-add textarea {
   flex: 1 1 130px;
   min-width: 0;
+}
+
+.accessory-add textarea {
+  resize: vertical;
 }
 
 .accessory-codes {
@@ -2821,7 +2827,14 @@ main.page .error,
   gap: 4px 8px;
 }
 
+.accessory-codes .error {
+  flex: 1 0 100%;
+  padding: 0;
+  text-align: left;
+}
+
 .accessory-codes code {
+  margin-left: 8px;
   font-size: 12px;
   overflow-wrap: anywhere;
 }

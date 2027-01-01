@@ -2951,7 +2951,7 @@ const cartridgeIdentity = (r: LocalRom): LocalIdentity => ({ console: r.console,
 const CODES: Record<CartridgeConsole, { kinds: string; example: string }> = {
   gb: { kinds: "Game Genie and GameShark", example: "01099FC1 or 00A-17B-C49" },
   gbc: { kinds: "Game Genie and GameShark", example: "01099FC1 or 00A-17B-C49" },
-  gba: { kinds: "CodeBreaker", example: "32001234 0063" },
+  gba: { kinds: "GameShark, Action Replay and CodeBreaker", example: "7881A409 E2026E0C" },
   nes: { kinds: "Game Genie and Pro Action Replay", example: "SXIOPO or 00075A09" },
 };
 

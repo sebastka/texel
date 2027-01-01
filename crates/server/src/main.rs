@@ -84,7 +84,7 @@ pub struct Config {
     )]
     pub psp_games: Vec<PathBuf>,
 
-    /// NES and Famicom cartridges (read-only; listed, not played): `.nes`, with their header,
+    /// NES and Famicom cartridges (read-only): `.nes`, with their header,
     /// zipped or not; and their `[BIOS]` files. Several directories: as for
     /// `--ps1-bios`.
     #[arg(
@@ -139,7 +139,7 @@ pub struct Config {
     )]
     pub gbc_games: Vec<PathBuf>,
 
-    /// Game Boy Advance cartridges (read-only; listed, not played): `.gba`,
+    /// Game Boy Advance cartridges (read-only): `.gba`,
     /// zipped or not; and their `[BIOS]` files. Several directories: as for
     /// `--ps1-bios`.
     #[arg(

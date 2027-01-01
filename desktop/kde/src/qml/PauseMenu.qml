@@ -262,7 +262,7 @@ FocusScope {
                 CodesList {
                     gameId: menu.player.gameId
                     typed: menu.player.cartridge
-                    kinds: menu.game.console === "gba" ? i18n("CodeBreaker code") : menu.game.console === "nes" ? i18n("Game Genie or Pro Action Replay code") : i18n("Game Genie or GameShark code")
+                    kinds: menu.game.console === "gba" ? i18n("GameShark, Action Replay or CodeBreaker code") : menu.game.console === "nes" ? i18n("Game Genie or Pro Action Replay code") : i18n("Game Genie or GameShark code")
                     own: menu.own
                     onChangeWanted: settings => menu.changeGame(settings)
                     active: menu.visible && menu.place === 1

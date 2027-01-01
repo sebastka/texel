@@ -206,6 +206,17 @@ impl Cart {
         &self.rom
     }
 
+    /// Writes 16 bits of the ROM, and gives back those that were there.
+    pub fn patch(&mut self, at: u32, v: u16) -> Option<u16> {
+        let place = at as usize & !1..(at as usize & !1) + 2;
+        let b = self.rom.get(place.clone())?;
+        let was = u16::from_le_bytes([b[0], b[1]]);
+        if was != v {
+            Arc::make_mut(&mut self.rom)[place].copy_from_slice(&v.to_le_bytes());
+        }
+        Some(was)
+    }
+
     /// The same ROM as `other`: a state's cartridge comes without.
     pub fn take_rom(&mut self, other: &Self, now: u64) -> bool {
         self.rom = other.rom.clone();
