@@ -1238,19 +1238,7 @@ impl Ee {
                         bus.cmsar1 = v & 0xFFFF;
                         bus.vu1q.feed(&mut bus.vu1).start_at(v & 0xFFFF);
                     }
-                    _ => {
-                        let waited = bus.vu0.busy() && !bus.vu0.running();
-                        bus.vu0.set_control(rd, v);
-                        // What a program waited for: it goes on at once, as
-                        // one started does, before the EE loads VU0's next
-                        // data. An EE that knows how long it takes may not
-                        // wait (Rayman M's skinning: a slice ending at the
-                        // wrong time mixed two vertices).
-                        if waited && bus.vu0.running() {
-                            self.beside_vu0(bus);
-                            bus.vu0.resume(VU0_SLICE, &mut bus.gif, &mut bus.gs);
-                        }
-                    }
+                    _ => self.set_vu0(rd, v, bus),
                 }
             }
             // BC2F, BC2T...: on VU0 running (a program paused; most run
@@ -1261,6 +1249,34 @@ impl Ee {
             }
             _ => self.unimplemented("COP2 ?"),
         }
+    }
+
+    /// CTC2 to VU0's control register `rd`.
+    #[inline]
+    fn set_vu0(&mut self, rd: u32, v: u32, bus: &mut Bus) {
+        let waited = bus.vu0.waits();
+        bus.vu0.set_control(rd, v);
+        // What a program waited for: it goes on at once, as one started
+        // does, before the EE loads VU0's next data. An EE that knows how
+        // long it takes may not wait (Rayman M's skinning: a slice ending
+        // at the wrong time mixed two vertices).
+        if waited && bus.vu0.running() {
+            self.beside_vu0(bus);
+            bus.vu0.resume(VU0_SLICE, &mut bus.gif, &mut bus.gs);
+        }
+    }
+
+    /// CTC2 (without its interlock bit) to a VI register beside a VU0
+    /// program that waits for the EE, as `cop2_op` runs it: thousands a
+    /// frame where VU0 does the EE's errands (Ratchet & Clank 3). False if
+    /// `i` is not one: nothing done.
+    #[inline]
+    fn wake_vu0(&mut self, i: u32, bus: &mut Bus) -> bool {
+        let wakes = i & 0xFFE0_07FF == 0x48C0_0000 && (i >> 11) & 31 < 16 && bus.vu0.waits();
+        if wakes {
+            self.set_vu0((i >> 11) & 31, self.r32((i >> 16) & 31), bus);
+        }
+        wakes
     }
 
     /// VCALLMS and VCALLMSR (`starts_vu0`), as `cop2_op` runs them, when

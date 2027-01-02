@@ -401,13 +401,18 @@ fn blocks(micro: &[u8], start: u32, entries: &[u32], wrap: u32) -> Vec<Block> {
                 break End::Stop(pc);
             }
             if upper & E_BIT != 0 {
-                // This one and the next, then the end: unless a branch is
-                // involved (the interpreter's).
-                if f != Flow::None || f2 != Flow::None {
+                // This one and the next, then the end: its PC the target of
+                // a branch in this one. (Other branches: the interpreter's.)
+                let after = match f {
+                    Flow::None => (next + 1) & wrap,
+                    Flow::Jump(t) => t,
+                    Flow::Register | Flow::Cond(_) => break End::Stop(pc),
+                };
+                if f2 != Flow::None {
                     break End::Stop(pc);
                 }
                 len += 2;
-                break End::Done((next + 1) & wrap);
+                break End::Done(after);
             }
             if f != Flow::None {
                 // The branch and its delay slot (not a branch, no E bit).
@@ -3199,10 +3204,11 @@ impl Emitter {
                     .local_get(e.vu)
                     .mem(op::I32_LOAD16_U, 1, field(offset_of!(Vu, itop)));
             }),
-            // The random numbers, XGKICK, the rest of the EFU: the
-            // interpreter's.
-            0x40..=0x43 | 0x6C => self.helper(instr, pc),
-            0x71 | 0x74..=0x7A | 0x7C..=0x7E => {
+            // The random numbers, the rest of the EFU: the interpreter's.
+            0x40..=0x43 => self.helper(instr, pc),
+            0x6C => self.xgkick(is, instr, pc),
+            0x78..=0x7A => self.efu_root(op_, fs, (instr >> 21) & 3),
+            0x71 | 0x74..=0x77 | 0x7C..=0x7E => {
                 self.helper(instr, pc);
                 self.pipe.p_landed = false;
             }
@@ -3221,17 +3227,41 @@ impl Emitter {
     /// The interpreter sends the pending XGKICK's packet (`Vu::flush_kick`),
     /// as the instruction at `pc` after the XGKICK ends.
     fn flush_kick(&mut self, pc: u32) {
-        self.helper(crate::vu::FLUSH_KICK, pc);
+        self.call_helper(crate::vu::FLUSH_KICK, pc);
+    }
+
+    /// XGKICK: its packet noted (`Vu::kick_on`), one still pending sent first.
+    fn xgkick(&mut self, is: usize, instr: u32, pc: u32) {
+        let [on, addr, at] = [
+            offset_of!(Vu, kick_on),
+            offset_of!(Vu, kick_addr),
+            offset_of!(Vu, kick_pc),
+        ]
+        .map(field);
+        self.load_vi(is);
+        self.code.local_set(T0);
+        self.load_vu_i32(on);
+        self.code.if_();
+        self.call_helper(instr, pc);
+        self.code.op(op::ELSE);
+        self.store_i32(on, |c| {
+            c.i32_const(1);
+        });
+        self.store_i32(addr, |c| {
+            c.local_get(T0);
+        });
+        self.store_i32(at, |c| {
+            c.i32_const(pc as i32);
+        });
+        self.code.op(op::END);
     }
 
     /// The same, if one is pending: a block's first instruction, after a
     /// block that may have ended with an XGKICK.
     fn flush_kick_if_pending(&mut self, pc: u32) {
-        self.flush_flags();
-        self.forget_registers();
         self.load_vu_i32(field(offset_of!(Vu, kick_on)));
         self.code.if_();
-        self.helper(crate::vu::FLUSH_KICK, pc);
+        self.flush_kick(pc);
         self.code.op(op::END);
     }
 
@@ -3240,13 +3270,20 @@ impl Emitter {
         self.flush_flags();
         // It may write a VF register.
         self.forget_registers();
-        let next = pc.wrapping_add(1) & self.wrap;
         // The cycle it runs at (P's latency counts from it).
         let now = self.pipe.now;
         let vu = self.vu;
         self.code.local_get(vu);
         self.cyc_plus(now);
         self.code.mem(op::I32_STORE, 2, field(offset_of!(Vu, cycle)));
+        self.call_helper(instr, pc);
+    }
+
+    /// The same, for an instruction that reads and writes none of what the
+    /// locals hold: no register but VI ones (memory has them), no flag, not
+    /// the cycle (XGKICK, `FLUSH_KICK`).
+    fn call_helper(&mut self, instr: u32, pc: u32) {
+        let next = pc.wrapping_add(1) & self.wrap;
         self.code.local_get(self.vu).local_get(GIF).local_get(GS);
         self.code.i32_const(instr as i32).i32_const(next as i32);
         self.code.i32_const(self.helper as i32).call_indirect(HELPER_TYPE);
@@ -3369,6 +3406,27 @@ impl Emitter {
             self.code.i32_const(self.quotient as i32).call_indirect(QUOTIENT_TYPE);
             self.code.local_set(T1);
         }
+        self.pend_p(match op_ {
+            0x70 => 11,
+            0x72 => 18,
+            _ => 24,
+        });
+    }
+
+    /// ESQRT, ERSQRT, ERCPR: the square root of a field of VF `fs`, one over
+    /// that, or one over the field, pending for P (`helpers::quotient`).
+    fn efu_root(&mut self, op_: u32, fs: usize, fsf: u32) {
+        self.land_p(true);
+        self.code.i32_const(op_ as i32);
+        self.load_vu_i32(vf(fs) + 4 * fsf);
+        self.code.i32_const(0);
+        self.code.i32_const(self.quotient as i32).call_indirect(QUOTIENT_TYPE);
+        self.code.local_set(T1);
+        self.pend_p(if op_ == 0x79 { 18 } else { 12 });
+    }
+
+    /// The EFU's result, in T1, pending for P, `latency` cycles from now.
+    fn pend_p(&mut self, latency: u32) {
         let pending = offset_of!(Vu, pending_p);
         self.store_i32(field(pending + offset_of!(PendingP, on)), |c| {
             c.i32_const(1);
@@ -3376,11 +3434,6 @@ impl Emitter {
         self.store_i32(field(pending + offset_of!(PendingP, value)), |c| {
             c.local_get(T1);
         });
-        let latency = match op_ {
-            0x70 => 11,
-            0x72 => 18,
-            _ => 24,
-        };
         self.code.local_get(self.vu);
         self.cyc_plus(self.pipe.now + latency);
         self.code

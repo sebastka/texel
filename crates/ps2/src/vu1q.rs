@@ -995,6 +995,16 @@ pub struct Vu1Queue {
     /// it was given anything, a bit each; and the one the EE reads now.
     known: u32,
     wanted: Option<u8>,
+    /// Something but the EE's own writes (`poke`) was queued since the last
+    /// sync: without, there is nothing to wait for, the bus's copy has them.
+    work: bool,
+    /// The blocks the EE read since it last gave VU1 something; those it
+    /// read the time before, asked for ahead (`ask`), and those on their way
+    /// with nothing queued behind. The Sims reads the same two after each of
+    /// its programs.
+    read: u32,
+    usual: u32,
+    coming: u32,
     /// Without a backend, VU1 runs at once, on the bus's VU1; its GIF
     /// output waits for the sync all the same, recorded by this GIF (as an
     /// engine's), which never writes this GS.
@@ -1020,6 +1030,10 @@ impl Default for Vu1Queue {
             behind: false,
             known: 0,
             wanted: None,
+            work: false,
+            read: 0,
+            usual: 0,
+            coming: 0,
             path2: Gif::default(),
             signals: Vec::new(),
             signaled: 0,
@@ -1053,7 +1067,26 @@ impl Vu1Queue {
         }
         self.stats.ops += 1;
         self.behind = true;
+        self.work = true;
         self.known = 0;
+        self.coming = 0;
+        // (Many: not a habit, but all of it copied once.)
+        if (1..=4).contains(&self.read.count_ones()) {
+            self.usual = self.read;
+        }
+        self.read = 0;
+    }
+
+    /// Asks for the blocks of VU1's memory in `blocks` not here yet, after
+    /// what is queued.
+    fn ask(&mut self, blocks: u32) {
+        let mut left = blocks & !(self.known | self.coming);
+        self.coming |= left;
+        while left != 0 {
+            self.ops.tag(op::PEEK);
+            self.ops.put(&[left.trailing_zeros() as u8]);
+            left &= left - 1;
+        }
     }
 
     /// Ends one: with a backend, a long batch goes.
@@ -1079,6 +1112,9 @@ impl Vu1Queue {
     /// Starts VU1's worker on what is queued, without waiting for it
     /// (`Bus::advance`'s late signals).
     pub fn start(&mut self) {
+        if self.backend.is_some() && self.work && !self.ops.is_empty() {
+            self.ask(self.usual);
+        }
         self.send();
     }
 
@@ -1090,10 +1126,16 @@ impl Vu1Queue {
         self.ops.is_empty() && !self.sent && !self.recorded()
     }
 
+    /// Whether a sync has nothing to wait for: nothing is queued, or only the
+    /// EE's own writes, which its copy of VU1's memory has.
+    fn idle(&self) -> bool {
+        self.is_empty() || self.backend.is_some() && !self.work
+    }
+
     /// Whether the EE has something to see at the next sync: work queued, or
     /// done early.
     pub fn pending(&self) -> bool {
-        self.held.is_some() || !self.is_empty()
+        self.held.is_some() || !self.idle()
     }
 
     /// Whether VU1 was given something the EE saw nothing of yet, the same
@@ -1212,6 +1254,8 @@ impl Vu1Queue {
         }
         self.ops.take();
         self.sent = false;
+        self.work = false;
+        self.coming = 0;
         self.signals.clear();
         self.signaled = 0;
         Some(b)
@@ -1241,7 +1285,9 @@ impl Vu1Queue {
         self.ops.tag(op::EXACT);
         self.ops
             .put(&[u8::from(vu.exact_adds) | u8::from(vu.exact_divider) << 1]);
+        self.work = true;
         self.behind = false;
+        self.coming = 0;
         self.end();
     }
 
@@ -1274,6 +1320,7 @@ impl Vu1Queue {
     /// block there.
     pub fn read_memory(&mut self, at: u32, vu: &mut Vu, gif: &mut Gif, gs: &mut Gs) {
         let n = (at as usize / BLOCK_LEN) as u8;
+        self.read |= 1 << n;
         self.wanted = (self.behind && self.known >> n & 1 == 0).then_some(n);
         self.run(vu, gif, gs, Why::VuMemory);
         self.wanted = None;
@@ -1338,7 +1385,7 @@ impl Vu1Queue {
             h.tell(gs);
             h.signals
         });
-        if held.is_none() && self.is_empty() {
+        if held.is_none() && self.idle() {
             self.run_queued(vu, gif, gs, why);
             return;
         }
@@ -1364,7 +1411,7 @@ impl Vu1Queue {
     fn run_records(&mut self, vu: &mut Vu, gif: &mut Gif, gs: &mut Gs, why: Why) -> bool {
         let report = self.backend.is_some() && self.behind && why == Why::Save;
         let wanted = self.wanted.take().filter(|_| self.backend.is_some());
-        if self.is_empty() && !report && wanted.is_none() {
+        if (self.is_empty() || why != Why::Save && self.idle()) && !report && wanted.is_none() {
             return false;
         }
         self.stats.syncs[why as usize] += 1;
@@ -1379,10 +1426,9 @@ impl Vu1Queue {
                     self.behind = false;
                 }
                 if let Some(n) = wanted {
-                    self.ops.tag(op::PEEK);
-                    self.ops.put(&[n]);
-                    self.known |= 1 << n;
+                    self.ask(1 << n | self.usual);
                 }
+                self.known |= std::mem::take(&mut self.coming);
                 self.send();
                 self.sent = false;
                 self.backend.as_mut().expect("a backend").wait()
@@ -1399,6 +1445,7 @@ impl Vu1Queue {
             self.path2.memory_unchanged,
         );
         self.path2.memory_unchanged = true;
+        self.work = false;
         self.t_stopped |= t_stop;
         self.signals.clear();
         // The buffer, for the next ones.

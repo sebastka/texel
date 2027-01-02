@@ -379,6 +379,32 @@ impl Vif {
                     self.qpos = ((usize::from(self.qpos) + nops) % 4) as u8;
                     continue;
                 }
+                // The codes that only set a register: a third of those From
+                // Russia with Love sends.
+                if matches!(words[i] >> 24, 0x01..=0x05) {
+                    self.set_register(words[i]);
+                    i += 1;
+                    self.qpos = (self.qpos + 1) % 4;
+                    continue;
+                }
+                // STMASK, STROW, STCOL with their words.
+                if let (0x20, Some(&mask)) = (words[i] >> 24, words.get(i + 1)) {
+                    (self.code, self.mask) = (words[i], mask);
+                    i += 2;
+                    self.qpos = (self.qpos + 2) % 4;
+                    continue;
+                }
+                if let (0x30 | 0x31, Some(four)) = (words[i] >> 24, words[i + 1..].first_chunk::<4>()) {
+                    self.code = words[i];
+                    *if self.code >> 24 == 0x30 {
+                        &mut self.row
+                    } else {
+                        &mut self.col
+                    } = *four;
+                    i += 5;
+                    self.qpos = (self.qpos + 1) % 4;
+                    continue;
+                }
                 let n = self.counted(words, i, vu);
                 if n > 0 {
                     i += n;
@@ -505,19 +531,16 @@ impl Vif {
         if bits == 4 {
             return 0;
         }
-        let at = if !vu.values() && self.mode != 2 {
+        let at = if !vu.values() && (self.mode != 2 || bits == 5) {
             // The vectors counted only.
             let size = if bits == 5 { 2 } else { (elements * bits / 8) as usize };
             self.unpack_skip(words.len() * 4, size)
         } else {
-            // V4-5, rare: word by word.
-            if !matches!(bits, 8 | 16 | 32) {
-                return 0;
-            }
             let signed = self.code & (1 << 14) == 0;
             match bits {
                 32 => self.unpack_run::<32>(words, elements, signed, vu),
                 16 => self.unpack_run::<16>(words, elements, signed, vu),
+                5 => self.unpack_run::<5>(words, elements, signed, vu),
                 _ => self.unpack_run::<8>(words, elements, signed, vu),
             }
         };
@@ -628,6 +651,28 @@ impl Vif {
         }
     }
 
+    /// STCYCL, OFFSET, BASE, ITOP, STMOD (codes 1 to 5).
+    fn set_register(&mut self, w: u32) {
+        self.code = w;
+        let imm = w & 0xFFFF;
+        match (w >> 24) & 0x7F {
+            // WL 0 writes 256 vectors a cycle (a filling unpack of 256 from
+            // one input, say).
+            0x01 => {
+                self.cl = imm & 0xFF;
+                self.wl = if imm >> 8 == 0 { 256 } else { imm >> 8 };
+            }
+            0x02 => {
+                self.ofst = imm & 0x3FF;
+                self.dbf = false;
+                self.tops = self.base;
+            }
+            0x03 => self.base = imm & 0x3FF,
+            0x04 => self.itops = imm & 0x3FF,
+            _ => self.mode = imm & 3,
+        }
+    }
+
     fn command(&mut self, w: u32, vu: &mut impl VuSink) {
         self.code = w;
         let cmd = (w >> 24) & 0x7F;
@@ -642,20 +687,7 @@ impl Vif {
         }
         match cmd {
             0x00 => {}
-            // WL 0 writes 256 vectors a cycle (a filling unpack of 256 from
-            // one input, say).
-            0x01 => {
-                self.cl = imm & 0xFF;
-                self.wl = if imm >> 8 == 0 { 256 } else { imm >> 8 };
-            }
-            0x02 => {
-                self.ofst = imm & 0x3FF;
-                self.dbf = false;
-                self.tops = self.base;
-            }
-            0x03 => self.base = imm & 0x3FF,
-            0x04 => self.itops = imm & 0x3FF,
-            0x05 => self.mode = imm & 3,
+            0x01..=0x05 => self.set_register(w),
             0x07 => {
                 self.mark = imm;
                 self.mrk = true;
@@ -851,15 +883,7 @@ impl Vif {
                             u32::from(data[k])
                         }
                     }
-                    _ => {
-                        let v = u32::from(u16::from_le_bytes([data[0], data[1]]));
-                        [
-                            (v & 0x1F) << 3,
-                            ((v >> 5) & 0x1F) << 3,
-                            ((v >> 10) & 0x1F) << 3,
-                            (v >> 15) << 7,
-                        ][k]
-                    }
+                    _ => v4_5(u16::from_le_bytes([data[0], data[1]]))[k],
                 }
             };
             let next = if zero_w { Some(0) } else { has_next.then(|| get(3)) };
@@ -896,7 +920,8 @@ impl Vif {
         (0..n).filter(|k| (self.written + k) % wl < self.cl).count() as u32
     }
 
-    /// `unpack_words`' vectors, of `BITS`-bit elements: the bytes used.
+    /// `unpack_words`' vectors, of `BITS`-bit elements (5: V4-5's, the last
+    /// of one): the bytes used.
     fn unpack_run<const BITS: u32>(
         &mut self,
         words: &[u32],
@@ -913,6 +938,7 @@ impl Vif {
                     let v = (words[b / 4] >> (8 * (b % 4))) as u16;
                     if signed { v as i16 as i32 as u32 } else { u32::from(v) }
                 }
+                5 => v4_5((words[at / 4] >> (8 * (at % 4))) as u16)[k],
                 _ => {
                     let b = at + k;
                     let v = (words[b / 4] >> (8 * (b % 4))) as u8;
@@ -926,7 +952,7 @@ impl Vif {
         // (MODE 2's do when written straight into VU memory).
         let masked = (self.code >> 24) & 0x10 != 0;
         // MODE 2 with VU1 elsewhere: its row summed all the same.
-        let mode_ok = self.mode <= 1 || self.mode == 2 && !masked && (vu.data().is_some() || !vu.values());
+        let mode_ok = BITS == 5 || self.mode <= 1 || self.mode == 2 && !masked && (vu.data().is_some() || !vu.values());
         if self.wl <= self.cl && mode_ok && self.watch.is_none() {
             at = match elements {
                 1 => self.unpack_fast::<1, BITS>(words, signed, size, vu),
@@ -975,13 +1001,15 @@ impl Vif {
     ) -> usize {
         let total = words.len() * 4;
         let masked = (self.code >> 24) & 0x10 != 0;
-        let add = if self.mode == 1 { self.row } else { [0; 4] };
+        // (V4-5 takes no MODE: see `write_vector`.)
+        let mode = if BITS == 5 { 0 } else { self.mode };
+        let add = if mode == 1 { self.row } else { [0; 4] };
         let wl = self.wl.max(1);
         let n = (self.vectors_left() as usize).min(total / size);
         // Only MODE 2's row wanted (VU1 elsewhere, `unpack_run`): written
         // into one quadword, over and over.
         let mut scratch = [0u8; 16];
-        let row_only = self.mode == 2 && !vu.values();
+        let row_only = mode == 2 && !vu.values();
         let data = if row_only { Some(&mut scratch[..]) } else { vu.data() };
         let Some(data) = data else {
             return 0;
@@ -997,7 +1025,7 @@ impl Vif {
         let k = if masked {
             unpack_masked::<N, BITS>(words, n, signed, (add, &self.mask_rows()), data, place, v3)
         } else {
-            unpack_plain::<N, BITS>(words, n, signed, (self.mode, &mut self.row), data, place, v3)
+            unpack_plain::<N, BITS>(words, n, signed, (mode, &mut self.row), data, place, v3)
         };
         self.written += k as u32;
         if let Pending::Unpack(left) = self.pending {
@@ -1076,7 +1104,7 @@ impl Vif {
         // V4-5 takes no MODE ("except when the input data is in V4-5
         // format", the EE User's Manual 6.3.7). 007: From Russia with Love
         // sends normals and a flag so, between vectors the row is added to.
-        // (Here alone: the bulk paths leave V4-5 to this one.)
+        // (As `unpack_fast` has it.)
         let mode = if self.format().1 == 5 { 0 } else { self.mode };
         if let Some((from, to)) = self.watch
             && (from..=to).contains(&(dest & 0x3FF))
@@ -1130,6 +1158,18 @@ impl Vif {
             self.pending = Pending::Unpack(n - 1);
         }
     }
+}
+
+/// V4-5's elements, from its 16 bits: x, y and z five each (times 8), w
+/// the last (times 128).
+fn v4_5(v: u16) -> [u32; 4] {
+    let v = u32::from(v);
+    [
+        (v & 0x1F) << 3,
+        ((v >> 5) & 0x1F) << 3,
+        ((v >> 10) & 0x1F) << 3,
+        (v >> 15) << 7,
+    ]
 }
 
 /// An unpacked vector's lanes, from its elements (`get`): a scalar fills
@@ -1272,6 +1312,10 @@ impl<'a, const BITS: u32> Input<'a, BITS> {
     /// `N` elements from byte `at` on (inside, by the caller).
     #[inline(always)]
     fn elements<const M: usize>(&self, at: usize) -> [u32; M] {
+        if BITS == 5 {
+            let v = v4_5(u16::from_le_bytes([self.bytes[at], self.bytes[at + 1]]));
+            return std::array::from_fn(|k| v[k]);
+        }
         let step = BITS as usize / 8;
         let b = &self.bytes[at..at + M * step];
         let v: [u32; M] = std::array::from_fn(|k| match BITS {

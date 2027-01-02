@@ -595,9 +595,12 @@ pub(crate) fn quotient(op: u32, s: u32, t: u32, exact: bool) -> (u32, u32) {
 /// (`sum`, as ESADD gives it) by the divider and square root unit: its
 /// square root, or one over that (±0x7FFFFFFF over 0).
 pub(crate) fn efu_root(op: u32, sum: u32) -> u32 {
-    use crate::ee::fpu::{divide, square_root};
-    let root = square_root(sum);
-    if op == 0x72 { root } else { divide(0x3F80_0000, root) }
+    use crate::ee::fpu::{inverse_root, square_root};
+    if op == 0x72 {
+        square_root(sum)
+    } else {
+        inverse_root(sum)
+    }
 }
 
 /// The EFU's operations (`op`: the lower special opcode, 0x70-0x7E) on a
@@ -611,7 +614,7 @@ pub(crate) fn efu_root(op: u32, sum: u32) -> u32 {
 /// largest. All but the series match the console exactly; those to a few
 /// units (the unit's own precision).
 fn efu(op: u32, v: [u32; 4], e: u32, exact: bool) -> Option<u32> {
-    use crate::ee::fpu::{cut, divide, from_f64, nearest, square_root, to_f64};
+    use crate::ee::fpu::{cut, divide, from_f64, inverse_root, nearest, square_root, to_f64};
     const ONE: u32 = 0x3F80_0000;
     let x = v.map(to_f64);
     let (eb, e) = (e, to_f64(e));
@@ -669,7 +672,7 @@ fn efu(op: u32, v: [u32; 4], e: u32, exact: bool) -> Option<u32> {
         0x76 => from_f64(rz(rz(x[0] + x[1]) + x[2]) + x[3]),
         // ESQRT, ERSQRT, ERCPR.
         0x78 => square_root(eb),
-        0x79 => divide(ONE, square_root(eb)),
+        0x79 => inverse_root(eb),
         0x7A => divide(ONE, eb),
         // ESIN: S1-S5 against the odd powers.
         0x7C => {
@@ -887,8 +890,10 @@ pub struct Vu {
     lag: u64,
     /// VU0, for the EE's compiled code: 1 while a program is paused and may
     /// go on, plus 2 while `lag` is not 0, plus 4 while one is `waiting`
-    /// (see `note`). At 0, a macro instruction or a move has nothing to
-    /// wait for.
+    /// (see `note`), and then `WAKES` shifted by each VI register its loop
+    /// reads: writing another, or the value one has, changes nothing for it,
+    /// unless 8 is set (`flagged`). At 0, a macro instruction or a move has
+    /// nothing to wait for.
     #[serde(skip)]
     pub(crate) apart: u32,
     /// VU0's paused program goes round a loop of branches and NOPs, which
@@ -897,6 +902,13 @@ pub struct Vu {
     /// (`look`), so the same after a save state.
     #[serde(skip)]
     waiting: bool,
+    /// The VI registers that loop reads (bit 0: VI0), when `waiting`.
+    #[serde(skip)]
+    reads: u16,
+    /// CTC2 wrote the flags of a `waiting` program since `look`, which the
+    /// next one takes into the flags' history.
+    #[serde(skip)]
+    flagged: bool,
     /// The first place a branch took the interpreter to, in `interpret_to`,
     /// where no block starts.
     #[serde(skip)]
@@ -913,9 +925,9 @@ pub struct Vu {
     #[serde(skip)]
     pub(crate) kick_on: u32,
     #[serde(skip)]
-    kick_addr: u32,
+    pub(crate) kick_addr: u32,
     #[serde(skip)]
-    kick_pc: u32,
+    pub(crate) kick_pc: u32,
     /// Instructions run, and runs stopped for running too long (no end),
     /// for diagnostics.
     pub steps: u64,
@@ -999,6 +1011,10 @@ pub struct Kick {
     pub mem: Vec<[u32; 4]>,
 }
 
+/// In `Vu::apart`, VI0's bit of those whose writes may let the waiting
+/// program go on.
+const WAKES: u32 = 1 << 16;
+
 /// Quadwords a microprogram's run may send the GIF (16 MB; VU1's memory
 /// holds 1,024): past them, its XGKICKs send nothing.
 const KICK_LIMIT: u64 = 1 << 20;
@@ -1013,19 +1029,19 @@ pub(crate) fn spins(micro: &[u8], from: u32, to: u32) -> bool {
     if from > to || to - from > 8 {
         return false;
     }
-    (from..=to).all(|pc| {
-        let at = pc as usize * 8;
-        let Some(word) = micro.get(at..at + 8) else {
-            return false;
-        };
-        let lower = u32::from_le_bytes(word[..4].try_into().unwrap());
-        let upper = u32::from_le_bytes(word[4..].try_into().unwrap());
-        // Upper NOP, no I, E, M, D or T bit.
-        let nop = upper == 0x0000_02FF;
-        // Lower NOP; B, JR, IBEQ, IBNE, IBLTZ, IBGTZ, IBLEZ, IBGEZ.
-        let quiet = lower == 0x8000_033C || matches!(lower >> 25, 0x20 | 0x24 | 0x28 | 0x29 | 0x2C..=0x2F);
-        nop && quiet
-    })
+    let words = micro.as_chunks::<8>().0;
+    (from..=to).all(|pc| words.get(pc as usize).is_some_and(|w| quiet(u64::from_le_bytes(*w))))
+}
+
+/// Whether an instruction is a branch that reads VI registers alone, or a
+/// NOP.
+#[inline]
+fn quiet(word: u64) -> bool {
+    let (lower, upper) = (word as u32, (word >> 32) as u32);
+    // Upper NOP, no I, E, M, D or T bit.
+    let nop = upper == 0x0000_02FF;
+    // Lower NOP; B, JR, IBEQ, IBNE, IBLTZ, IBGTZ, IBLEZ, IBGEZ.
+    nop && (lower == 0x8000_033C || matches!(lower >> 25, 0x20 | 0x24 | 0x28 | 0x29 | 0x2C..=0x2F))
 }
 
 impl Vu {
@@ -1066,6 +1082,8 @@ impl Vu {
             lag: 0,
             apart: 0,
             waiting: false,
+            reads: 0,
+            flagged: false,
             landed: None,
             kicked: 0,
             kick_on: 0,
@@ -1259,14 +1277,23 @@ impl Vu {
 
     /// Keeps `apart`.
     fn note(&mut self) {
-        self.apart = u32::from(self.running()) | u32::from(self.lag != 0) << 1 | u32::from(self.waiting) << 2;
+        self.apart = u32::from(self.running()) | u32::from(self.lag != 0) << 1;
+        if self.waiting {
+            self.apart |= 1 << 2 | u32::from(self.flagged) << 3 | (WAKES * u32::from(self.reads));
+        }
     }
 
     /// VU0: works out whether its paused program only waits for the EE
     /// (`waiting`): as it pauses, and when what its loop reads is written.
     pub(crate) fn look(&mut self) {
-        self.waiting = matches!(self.paused, Some((_, false))) && self.branch.is_none() && self.goes_round();
-        if self.waiting {
+        let reads = match self.paused {
+            Some((_, false)) if self.branch.is_none() => self.goes_round(),
+            _ => None,
+        };
+        self.waiting = reads.is_some();
+        self.flagged = false;
+        if let Some(reads) = reads {
+            self.reads = reads;
             // It waits for longer than its pipeline takes: Q and P land,
             // the last flags are seen.
             self.finish();
@@ -1277,30 +1304,35 @@ impl Vu {
     }
 
     /// Whether the program comes back to `pc` through branches that read VI
-    /// registers alone and NOPs (as `spins`), these registers as they are.
-    fn goes_round(&self) -> bool {
-        let (mut pc, mut branch) = (self.pc, None);
+    /// registers alone and NOPs (as `spins`), these registers as they are:
+    /// which it reads.
+    fn goes_round(&self) -> Option<u16> {
+        let (mut pc, mut branch, mut reads) = (self.pc, None, 0);
         if self.vi_before.reg != 0 {
-            return false;
+            return None;
         }
+        let micro = self.micro.as_chunks::<8>().0;
         for _ in 0..16 {
-            if !spins(&self.micro, pc, pc) {
-                return false;
+            let word = u64::from_le_bytes(*micro.get(pc as usize)?);
+            if !quiet(word) {
+                return None;
             }
-            let at = pc as usize * 8;
-            let lower = u32::from_le_bytes(self.micro[at..at + 4].try_into().unwrap_or_default());
+            let lower = word as u32;
             let next = (pc + 1) & self.wrap();
+            // (B's two fields too, and a NOP's: no matter.)
+            reads |= 1 << (lower >> 16 & 15) | 1 << (lower >> 11 & 15);
             let after = std::mem::replace(&mut branch, self.goes_to(lower, next));
             pc = after.map_or(next, |to| to & self.wrap());
             if branch.is_none() && pc == self.pc {
-                return true;
+                return Some(reads);
             }
         }
-        false
+        None
     }
 
     /// Where a branch without a link goes, if it is one and is taken; `next`:
     /// the instruction after it.
+    #[inline]
     fn goes_to(&self, lower: u32, next: u32) -> Option<u32> {
         let vi = |bit: u32| self.vi[(lower >> bit & 15) as usize];
         let (it, is) = (vi(16) as i16, vi(11) as i16);
@@ -1317,6 +1349,12 @@ impl Vu {
             _ => false,
         };
         taken.then_some(to)
+    }
+
+    /// Whether a paused program only waits for the EE.
+    #[inline]
+    pub(crate) fn waits(&self) -> bool {
+        self.waiting
     }
 
     /// VU0's paused program, from a save state.
@@ -2361,8 +2399,10 @@ impl Vu {
     pub fn set_control(&mut self, reg: u32, v: u32) {
         match reg {
             1..=15 => {
-                self.vi[reg as usize] = v as u16;
-                if self.busy() {
+                let old = std::mem::replace(&mut self.vi[reg as usize], v as u16);
+                // (Compiled code comes here only then.)
+                let wakes = self.reads >> reg & 1 != 0 && old != v as u16;
+                if self.busy() && (!self.waiting || self.flagged || wakes) {
                     self.look();
                 }
             }
@@ -2372,6 +2412,10 @@ impl Vu {
             21 => self.i = v,
             22 => self.q = v,
             _ => {}
+        }
+        if matches!(reg, 16 | 18) && self.waiting {
+            self.flagged = true;
+            self.note();
         }
     }
 }
@@ -2812,10 +2856,17 @@ mod tests {
         let steps = vu.steps;
         vu.resume(256, &mut gif, &mut gs);
         // Registers it does not read, or read as before: still waiting.
+        assert_eq!(vu.apart >> 5 & WAKES, 0);
+        assert_eq!(vu.apart >> 1 & WAKES, WAKES);
         vu.set_control(5, 1);
         vu.set_control(1, 0);
         assert!(!vu.running());
         assert_eq!(vu.steps, steps);
+        // Its flags written: its history has them at the next write.
+        vu.set_control(18, 0x123);
+        assert_eq!(vu.apart & 8, 8);
+        vu.set_control(5, 1);
+        assert_eq!((vu.apart & 8, vu.flag_history[0].clip), (0, 0x123));
         // A state loaded: worked out again.
         let mut other = Vu::new(0);
         (other.micro, other.pc, other.vi) = (vu.micro.clone(), vu.pc, vu.vi);

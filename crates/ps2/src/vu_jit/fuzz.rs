@@ -300,7 +300,12 @@ pub fn case_without(seed: u64, nops: &[u32]) -> Vu {
     if r.chance(50) {
         // The E bit on a random pair, the pair after it random too.
         let u = upper(&mut r) & !(1 << 31);
-        let l = lower_straight(&mut r);
+        // Or on a B or BAL: the program ends at its target.
+        let l = if r.chance(25) {
+            ((0x20 + r.below(2)) << 25) | (r.below(VIS) << 16) | r.below(0x800)
+        } else {
+            lower_straight(&mut r)
+        };
         words.push((u | E_BIT, l));
         let u = upper(&mut r) & !(1 << 31);
         let l = lower_straight(&mut r);

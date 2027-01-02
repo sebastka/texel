@@ -1675,10 +1675,24 @@ impl Gen {
         let apart = offset_of!(crate::bus::Bus, vu0) + offset_of!(crate::vu::Vu, apart);
         self.code.local_get(BUS).mem(op::I32_LOAD, 2, field(apart));
         if !super::super::waits_for_vu0(i) {
-            // Beside a program that only waits (4), all but the writes that
-            // may wake it: of the VI registers.
-            let wakes = rs == 0x06 && (i >> 11) & 31 < 16;
-            self.code.i32_const(if wakes { 1 | 4 } else { 1 }).op(op::I32_AND);
+            // Beside a program that only waits, all but the writes that may
+            // wake it (another value for a VI register it reads) and its
+            // flags'.
+            let rd = (i >> 11) & 31;
+            match rd {
+                1..16 if rs == 0x06 => {
+                    let (at, _) = control(rs, rd).expect("a VI register");
+                    self.code.local_get(BUS).mem(op::I32_LOAD16_U, 1, at);
+                    self.get((i >> 16) & 31);
+                    self.code.op(op::I32_WRAP_I64).i32_const(0xFFFF).op(op::I32_AND);
+                    self.code.op(op::I32_NE).i32_const(16 + rd as i32).op(op::I32_SHL);
+                    self.code.i32_const(1 | 8).op(op::I32_OR).op(op::I32_AND);
+                }
+                _ => {
+                    self.code.i32_const(if rs == 0x06 && rd == 18 { 1 | 4 } else { 1 });
+                    self.code.op(op::I32_AND);
+                }
+            }
         }
         self.code.op(op::I32_EQZ).hint(true).if_();
         let native = self.native(i);

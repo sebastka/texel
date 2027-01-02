@@ -1125,7 +1125,12 @@ pub mod helpers {
         if stretch {
             (bus.stretch.now, bus.stretch.landed) = (ee.cycles, ee.last_landed());
         }
-        if !starts || !ee.call_vu0(instr, bus) {
+        let done = if starts {
+            ee.call_vu0(instr, bus)
+        } else {
+            ee.wake_vu0(instr, bus)
+        };
+        if !done {
             ee.execute(instr, bus);
         }
         ee.may_interrupt(bus);

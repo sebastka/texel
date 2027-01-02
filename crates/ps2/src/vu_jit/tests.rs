@@ -183,11 +183,15 @@ fn loops_branches_and_subroutines() {
 #[test]
 fn rare_cases_stop_for_the_interpreter() {
     let b = |off: i32| (0x20 << 25) | (off as u32 & 0x7FF);
-    // A branch in a delay slot, an E bit on a branch: not compiled.
+    let ibne = (0x29 << 25) | (1 << 16) | 2;
+    // A branch in a delay slot, an E bit on a conditional branch: not
+    // compiled. On another, it is.
     let c = compiled(&[(NOP, LNOP), (NOP, b(2)), (NOP, b(2)), (NOP, LNOP)]);
     assert_eq!(c.words.len(), 1);
-    let c = compiled(&[(NOP | E, b(2)), (NOP, LNOP)]);
+    let c = compiled(&[(NOP | E, ibne), (NOP, LNOP)]);
     assert!(c.words.is_empty());
+    let c = compiled(&[(NOP | E, b(2)), (NOP, LNOP)]);
+    assert_eq!(c.words.len(), 2);
 }
 
 #[test]

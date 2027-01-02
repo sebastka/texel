@@ -588,6 +588,7 @@ fn word(micro: &[u8], pc: u32) -> u64 {
 }
 
 pub mod helpers {
+    use crate::ee::fpu;
     use crate::gif::Gif;
     use crate::gs::Gs;
     use crate::vu::Vu;
@@ -603,10 +604,14 @@ pub mod helpers {
     /// With the exact divider: DIV's, SQRT's or RSQRT's (`op`, 0x38-0x3A)
     /// result for Q, from fs's and ft's fields `s` and `t`
     /// (`vu::quotient`); ELENG's or ERLENG's (0x72, 0x73) for P from the sum
-    /// of squares `s` (`vu::efu_root`).
+    /// of squares `s` (`vu::efu_root`); ESQRT's, ERSQRT's or ERCPR's
+    /// (0x78-0x7A) from the field `s`.
     pub fn quotient(op: u32, s: u32, t: u32) -> u32 {
         match op {
             0x72 | 0x73 => crate::vu::efu_root(op, s),
+            0x78 => fpu::square_root(s),
+            0x79 => fpu::inverse_root(s),
+            0x7A => fpu::divide(0x3F80_0000, s),
             _ => crate::vu::quotient(op, s, t, true).0,
         }
     }

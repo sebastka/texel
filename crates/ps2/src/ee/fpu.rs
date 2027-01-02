@@ -204,12 +204,15 @@ pub fn divide(a: u32, b: u32) -> u32 {
 /// at first those of 0 / 0 and √0.
 const DIVISIONS_CACHED: usize = 1 << 16;
 const ROOTS_CACHED: usize = 1 << 12;
+const INVERSE_ROOTS_CACHED: usize = 1 << 12;
 
 thread_local! {
     static DIVISIONS: std::cell::RefCell<Box<[(u32, u32, u32)]>> =
         std::cell::RefCell::new(vec![(0, 0, 0x7FFF_FFFF); DIVISIONS_CACHED].into_boxed_slice());
     static ROOTS: std::cell::RefCell<Box<[(u32, u32)]>> =
         std::cell::RefCell::new(vec![(0, 0); ROOTS_CACHED].into_boxed_slice());
+    static INVERSE_ROOTS: std::cell::RefCell<Box<[(u32, u32)]>> =
+        std::cell::RefCell::new(vec![(0, 0x7FFF_FFFF); INVERSE_ROOTS_CACHED].into_boxed_slice());
 }
 
 /// Where `key` goes among `N` (a power of two) entries.
@@ -250,6 +253,18 @@ pub fn square_root(a: u32) -> u32 {
         let e = &mut c[slot::<ROOTS_CACHED>(a)];
         if e.0 != a {
             *e = (a, srt_square_root(a));
+        }
+        e.1
+    })
+}
+
+/// One over √|a|, each step by the unit, as VU1's EFU has it (From Russia
+/// with Love asks for 14,000 a frame).
+pub fn inverse_root(a: u32) -> u32 {
+    INVERSE_ROOTS.with_borrow_mut(|c| {
+        let e = &mut c[slot::<INVERSE_ROOTS_CACHED>(a)];
+        if e.0 != a {
+            *e = (a, srt_divide(0x3F80_0000, srt_square_root(a)));
         }
         e.1
     })

@@ -3096,3 +3096,33 @@ Our own emulator, `crates/snes`, like the other cartridge consoles: interpreted,
 - **Accessories.** Known multitap games offer four seats, in rooms too; the mouse, the Super Scope and the Justifier are played with the computer's mouse, outside rooms.
 - **Checked.** Both processors against recordings of real ones; every release of the library run for 40 seconds and continued from a state in a second console: 3,933 of 4,111 without a remark, the others mostly prototypes, homebrew and menus that random buttons do not get past. Cheat codes seen in play (99 lives in Super Mario World).
 - **Speed.** 1.5 to 3.4 ms a frame in Chromium and Firefox, of the 16.7 there are, the games with a Super FX or an SA-1 included.
+
+## D333: PlayStation 2: VU1's worker waited for less, colours unpacked in bulk (2027-01-02)
+
+The EE's own writes to VU1's memory no longer make it wait for VU1: its copy of that memory already has them. What a game usually reads back (The Sims, the same two blocks after each program) is asked for together with the work.
+
+The VU compiler leaves compiled code less: a program may end on a branch, square roots of the EFU call the exact unit directly, and XGKICK only notes where the data is. The last 4,096 inverse square roots are remembered.
+
+VIF1 unpacks 16-bit colours (V4-5) in bulk as it did the other formats, and takes a short way for the codes that only set a register. From Russia with Love sends 66,000 such colours a frame, which went word by word.
+
+VU0 programs that wait for the EE in a loop: the EE's compiled code writes VU0's registers itself unless the loop reads that register and its value changes. Flags written meanwhile still reach the flags' history as before, since saved states and rooms compare it.
+
+Frames per second, uncapped, WebGPU on, old and new builds in alternation, the fastest of three rounds or more:
+
+| Scene | Chromium | Firefox |
+| --- | --- | --- |
+| The Sims, house | 47.1 → 56.8 | 43.3 → 51.0 |
+| From Russia with Love | 45.0 → 53.7 | 41.3 → 50.2 |
+| Downhill Jam | 48.8 → 51.7 | 46.9 → 48.9 |
+| SSX | 51.2 → 51.2 | 47.9 → 48.4 |
+| Colin McRae Rally 2005 | 61.8 → 62.6 | 46.0 → 47.9 |
+| Ratchet & Clank 3 | 59.9 → 60.7 | 52.6 → 53.9 |
+| Ratchet: Deadlocked | 78.4 → 79.5 | 69.1 → 70.7 |
+| Asterix at the Olympic Games | 61.3 → 65.8 | 57.1 → 59.8 |
+| Midnight Club 3 | 68.6 → 71.4 | 63.2 → 63.7 |
+| Liberty City Stories | 58.4 → 58.4 | 67.5 → 70.8 |
+| Jak II | 66.3 → 67.2 | 62.9 → 64.5 |
+| Pro Skater 4 | 82.7 → 84.8 | 79.3 → 80.4 |
+| Kya: Dark Lineage | 75.5 → 76.4 | 66.1 → 66.1 |
+
+In the desktop app: The Sims 64 → 71, From Russia with Love 45 → 51, Ratchet & Clank 3 76 → 77.5; Colin McRae and Jak II the same. Checked: 28 scenes end in the same state as before (compiled, interpreted, VU1 on a thread), and 80,000 random VU programs and 40,000 random EE programs give the same compiled and interpreted.
