@@ -75,6 +75,8 @@ export function hasMouse(): boolean {
   return matchMedia("(any-pointer: fine)").matches && "requestPointerLock" in Element.prototype;
 }
 
+const NONE: ReadonlySet<number> = new Set();
+
 /** The mouse, playing once it is on (kept in this browser) and captured: by
  * a click on the picture, until Escape. */
 export class Mouse {
@@ -84,6 +86,11 @@ export class Mouse {
   private last = performance.now();
   private isOn = hasMouse() && kept(ON_KEY) === "1";
   private speedNow = Math.max(SPEEDS.least, Math.min(SPEEDS.most, Number(kept(SPEED_KEY)) || 1));
+  /** The console's controllers have no stick for it to be. */
+  idle = false;
+  /** The console has a mouse of its own: told of each move, in pixels, and
+   * of the buttons held (`MouseEvent.button`), instead. */
+  plain: ((dx: number, dy: number, down: ReadonlySet<number>) => void) | null = null;
   /** Called when it is captured, or let go. */
   onCapture: () => void = () => undefined;
 
@@ -108,6 +115,11 @@ export class Mouse {
 
   get on(): boolean {
     return this.isOn;
+  }
+
+  /** A click on the picture captures it. */
+  get wanted(): boolean {
+    return this.plain !== null || (this.isOn && !this.idle);
   }
 
   /** On (captured at once: call it on a click) or off. */
@@ -137,6 +149,7 @@ export class Mouse {
 
   /** Buttons held (`MouseEvent.button`), and the stick since last asked. */
   take(): { down: ReadonlySet<number>; stick: [number, number] } {
+    if (this.plain) return { down: NONE, stick: [0, 0] };
     const now = performance.now();
     // (After a pause, or a slow frame: not a long push.)
     const ms = Math.min(50, now - this.last);
@@ -150,21 +163,24 @@ export class Mouse {
   }
 
   private readonly onClick = () => {
-    if (this.isOn && !this.captured) this.capture();
+    if (this.wanted && !this.captured) this.capture();
   };
   private readonly onLock = () => {
     this.stick.rest();
     this.down.clear();
+    this.plain?.(0, 0, this.down);
     this.onCapture();
   };
   private readonly onMove = (e: MouseEvent) => {
-    if (this.captured) this.stick.move(e.movementX * this.speedNow, e.movementY * this.speedNow);
+    if (this.captured && this.plain) this.plain(e.movementX, e.movementY, this.down);
+    else if (this.captured) this.stick.move(e.movementX * this.speedNow, e.movementY * this.speedNow);
   };
   private readonly onButton = (e: MouseEvent) => {
     if (!this.captured) return;
     e.preventDefault();
     if (e.type === "mousedown") this.down.add(e.button);
     else this.down.delete(e.button);
+    this.plain?.(0, 0, this.down);
   };
   private readonly onMenu = (e: Event) => {
     if (this.captured) e.preventDefault();

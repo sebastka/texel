@@ -125,7 +125,34 @@ Controls.ScrollView {
         }
 
         Kirigami.Heading {
-            Layout.topMargin: gun.visible || sun.visible ? Kirigami.Units.largeSpacing : 0
+            visible: pointers.visible
+            level: 4
+            text: i18nc("@title:group", "Mouse and Light Guns")
+        }
+        Controls.ComboBox {
+            id: pointers
+            readonly property var kinds: ["", "mouse", "scope", "justifier"]
+            visible: root.has("pointers") && !root.player.together
+            model: [i18nc("@item:inlistbox", "Controllers only"), i18nc("@item:inlistbox", "Mouse"), "Super Scope", "Justifier"]
+            currentIndex: Math.max(0, kinds.indexOf(root.player.pointer))
+            Accessible.name: i18n("Plugged in")
+            onActivated: i => root.player.pointWith(kinds[i])
+        }
+        Controls.Label {
+            Layout.fillWidth: true
+            visible: pointers.visible
+            wrapMode: Text.Wrap
+            opacity: 0.7
+            text: [
+                i18n("Some games are played with the console's mouse, or with a light gun."),
+                i18n("The game has your mouse, until Escape. The first player's controller is then in the other port."),
+                i18n("In the second controller's place: aim with the mouse, click to fire; the right button is the Cursor button. Start pauses, and Select switches Turbo."),
+                i18n("In the second controller's place: aim with the mouse, click to shoot; the right button shoots away from the screen, to reload. Start is its own Start button."),
+            ][pointers.currentIndex]
+        }
+
+        Kirigami.Heading {
+            Layout.topMargin: pointers.visible || gun.visible || sun.visible ? Kirigami.Units.largeSpacing : 0
             visible: root.has("link")
             level: 4
             text: i18nc("@title:group", "Link Cable")

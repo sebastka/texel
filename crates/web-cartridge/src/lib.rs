@@ -2,7 +2,7 @@
 //! with the interface the worker asks of any console
 //! (`frontend/src/machine.ts`), and of one in a room (`netplay.ts`).
 
-use texel_cartridge::{Gun, Kind, Look, Machine, PORTS, Shown, Start};
+use texel_cartridge::{Gun, Kind, Look, Machine, PORTS, Pointer, Shown, Start};
 use wasm_bindgen::prelude::*;
 
 fn error(why: String) -> JsError {
@@ -26,6 +26,13 @@ pub fn check_save(console: &str, rom: &[u8], save: &[u8]) -> Result<(), JsError>
     texel_cartridge::check_save(kind(console)?, rom, save).map_err(error)
 }
 
+/// What a game needs of the library beside its own file: the program of a
+/// chip in its cartridge, by its name there.
+#[wasm_bindgen(js_name = programNeeded)]
+pub fn program_needed(console: &str, rom: &[u8]) -> Option<String> {
+    texel_cartridge::program_needed(kind(console).ok()?, rom).map(str::to_owned)
+}
+
 #[wasm_bindgen]
 pub struct CartridgeEmulator {
     machine: Machine,
@@ -35,7 +42,8 @@ pub struct CartridgeEmulator {
 impl CartridgeEmulator {
     /// A game on its `console` (its name in the library). `look`: what a
     /// game for the first Game Boy looks like ("greens", "greys", "color",
-    /// "super"). `boot`: the console's own boot ROM, to start by it. `name`:
+    /// "super"). `boot`: the console's own boot ROM, to start by it, or
+    /// the program of the cartridge's chip (empty: a state brings it). `name`:
     /// the game's file's.
     #[wasm_bindgen(constructor)]
     pub fn new(
@@ -58,7 +66,9 @@ impl CartridgeEmulator {
 
     /// What the cartridge and its console have: "tilt", "camera",
     /// "printer", "link" (and "four": three others can be), "codes", "gyro",
-    /// "light", "zapper", "bare" (those need no cartridge), by spaces.
+    /// "light", "zapper", "bare" (those need no cartridge), "pointers" (see
+    /// `pointWith`; "for-mouse" and such: this game is made for it),
+    /// "pads" (four controllers), by spaces.
     #[wasm_bindgen(getter)]
     pub fn senses(&self) -> String {
         let s = self.machine.core().senses();
@@ -73,9 +83,13 @@ impl CartridgeEmulator {
             (s.light, "light"),
             (s.zapper, "zapper"),
             (s.bare, "bare"),
+            (s.pointers, "pointers"),
+            (s.four, "pads"),
         ]
         .into_iter()
-        .filter_map(|(has, name)| has.then_some(name))
+        .filter(|(has, _)| *has)
+        .map(|(_, name)| name.to_owned())
+        .chain(s.made_for.map(|p| format!("for-{}", p.name())))
         .collect::<Vec<_>>()
         .join(" ")
     }
@@ -178,12 +192,29 @@ impl CartridgeEmulator {
     }
 
     /// The light gun points there on the picture (255 and more down: away
-    /// from it); -1 across: it is not plugged in.
+    /// from it); -1 across: it is not plugged in. `second`: its other
+    /// button.
     #[wasm_bindgen(js_name = setGun)]
-    pub fn set_gun(&mut self, x: i32, y: i32, trigger: bool) {
+    pub fn set_gun(&mut self, x: i32, y: i32, trigger: bool, second: bool) {
         let at = u8::try_from(x).ok().zip(u8::try_from(y).ok().filter(|y| *y < 255));
-        let gun = (x >= 0).then_some(Gun { at, trigger });
+        let gun = (x >= 0).then_some(Gun { at, trigger, second });
         self.machine.core_mut().set_gun(gun);
+    }
+
+    /// What is plugged in a controller's place: "mouse", "scope" or
+    /// "justifier"; else, controllers only.
+    #[wasm_bindgen(js_name = pointWith)]
+    pub fn point_with(&mut self, pointer: &str) {
+        self.machine.core_mut().point_with(Pointer::from_name(pointer));
+    }
+
+    /// The mouse moved so far since last told (right, down), and its
+    /// buttons.
+    #[wasm_bindgen(js_name = moveMouse)]
+    pub fn move_mouse(&mut self, right: i16, down: i16, left_button: bool, right_button: bool) {
+        self.machine
+            .core_mut()
+            .move_mouse(right, down, [left_button, right_button]);
     }
 
     #[wasm_bindgen(js_name = plugPrinter)]

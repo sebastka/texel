@@ -216,7 +216,7 @@ impl App {
     }
 
     /// A BIOS's bytes, from here or the server.
-    fn read_bios(&self, id: &str) -> anyhow::Result<Vec<u8>> {
+    pub(crate) fn read_bios(&self, id: &str) -> anyhow::Result<Vec<u8>> {
         match self.known().library.bios.iter().find(|b| b.id == id) {
             Some(b) => scan::read_bios(b),
             None => self.remote_bios(id),
@@ -505,6 +505,9 @@ impl App {
         let in_room = s.shared.is_some() || self.room().is_some_and(|r| r.is_host());
         let (codes, wide) = s.shared.clone().unwrap_or_default();
         let cartridge = s.cartridge;
+        let program = cartridge
+            .as_ref()
+            .and_then(|c| self.chip_program(&s.entry, &c.rom, s.shared.is_some()));
         // (A room's guest has the host's.)
         let key = cartridge.as_ref().map(|c| c.key.clone()).filter(|k| !k.is_empty());
         let game = player::Game {
@@ -514,6 +517,7 @@ impl App {
             } else {
                 self.read_bios(&s.bios)?
             },
+            program,
             cartridge,
             disc: s.disc.as_deref().map(|d| self.disc(d)).transpose()?,
             cards: s.cards,

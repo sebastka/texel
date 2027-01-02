@@ -384,7 +384,17 @@ pub fn scan(roots: &[Root], index_dir: &Path, dats: &crate::dat::AllDats, seen: 
                 lib.unopened.push(u);
                 continue;
             }
-            let (bios, firmware) = scan_bios(root.console, dir, seen);
+            let (bios, firmware) = if root.console.is_cartridge() {
+                // (By their names, as next to the games.)
+                let mut files = Vec::new();
+                walk(dir, &mut files, 0);
+                (
+                    crate::cartridge::roms_among(root.console, dir, &files, seen).1,
+                    Vec::new(),
+                )
+            } else {
+                scan_bios(root.console, dir, seen)
+            };
             for b in bios {
                 if bios_seen.insert(b.id.clone()) {
                     lib.bios.push(b);

@@ -529,7 +529,10 @@ fn playable(lib: &crate::library::Library, game: &str, bios: &str) -> bool {
 
 /// The consoles whose cartridges rooms play.
 fn on_cartridge(p: Platform) -> bool {
-    matches!(p, Platform::Gb | Platform::Gbc | Platform::Gba | Platform::Nes)
+    matches!(
+        p,
+        Platform::Gb | Platform::Gbc | Platform::Gba | Platform::Nes | Platform::Snes
+    )
 }
 
 /// A local disc's (or cartridge's) identity as the host sent it, checked and rebuilt from

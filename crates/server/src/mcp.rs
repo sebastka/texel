@@ -470,7 +470,7 @@ async fn overview(state: &AppState) -> Value {
             let games = lib.games.iter().filter(|g| g.console == p);
             let counts = json!({
                 "name": p.name(),
-                "played": p.console().is_some() || matches!(p, Platform::Nes | Platform::Gb | Platform::Gbc | Platform::Gba),
+                "played": p.console().is_some() || matches!(p, Platform::Nes | Platform::Snes | Platform::Gb | Platform::Gbc | Platform::Gba),
                 "games": games.clone().count(),
                 "unreadableGames": games.filter(|g| g.error.is_some()).count(),
                 "bioses": lib.bios.iter().filter(|b| b.console == p).count(),

@@ -13,12 +13,26 @@ const EXTENSIONS: Record<CartridgeConsole, readonly string[]> = {
   gbc: ["gbc", "cgb"],
   gba: ["gba", "agb"],
   nes: ["nes"],
+  snes: ["sfc", "smc", "swc", "fig"],
 };
 /** The largest cartridge. */
 const LARGEST = 64 << 20;
 
 const extension = (name: string) => name.match(/\.(\w+)$/)?.[1]?.toLowerCase() ?? "";
 const isRom = (name: string) => Object.values(EXTENSIONS).some((e) => e.includes(extension(name)));
+
+/** The programs some Super Nintendo cartridges' chips have, dumped apart from
+ * the games: by No-Intro's names ("DSP4 (World) (Enhancement Chip).bin"), or
+ * the plain ones ("dsp4.rom", "dsp1b.rom"). */
+export const CHIPS = ["DSP1", "DSP1 B", "DSP2", "DSP3", "DSP4", "ST010", "ST011", "ST018"];
+const chipOf = (name: string) => {
+  const file = name.replace(/^.*[\\/]/, "");
+  const found = /^(\w+(?: B)?) \([^)]*\) \(Enhancement Chip\)/.exec(file)?.[1] ?? /^(dsp\db?|st\d+)\.(bin|rom)$/i.exec(file)?.[1]?.toUpperCase().replace("1B", "1 B");
+  return found && CHIPS.includes(found) ? found : null;
+};
+/** The largest program of a chip. */
+const LARGEST_CHIP = 1 << 18;
+const chipKey = (chip: string) => `chip-${chip}`;
 
 /** The start of the logo every Game Boy cartridge holds. */
 const LOGO = [0xce, 0xed, 0x66, 0x66];
@@ -32,6 +46,12 @@ function consoleOf(name: string, rom: Uint8Array): CartridgeConsole | null {
   // fixed byte before its version.
   if (rom[0] === 0x4e && rom[1] === 0x45 && rom[2] === 0x53 && rom[3] === 0x1a) return "nes";
   if (rom[0xb2] === 0x96 && rom[0x03] === 0xea) return "gba";
+  // A Super Nintendo's header has a checksum and its complement.
+  const head = rom.length % 1024 === 512 ? 512 : 0;
+  for (const at of [0x7fc0, 0xffc0, 0x40ffc0]) {
+    const word = (k: number) => (rom[head + at + k] ?? 0) | ((rom[head + at + k + 1] ?? 0) << 8);
+    if ((word(0x1c) ^ word(0x1e)) === 0xffff && word(0x3c) >= 0x8000) return "snes";
+  }
   return null;
 }
 
@@ -73,7 +93,7 @@ async function unzip(file: File): Promise<{ name: string; data: Uint8Array }[]> 
     const names = view.getUint16(at + 28, true);
     const name = new TextDecoder().decode(zip.subarray(at + 46, at + 46 + names));
     at += 46 + names + view.getUint16(at + 30, true) + view.getUint16(at + 32, true);
-    if (!isRom(name)) continue;
+    if (!isRom(name) && !chipOf(name)) continue;
     if (size > LARGEST || offset + 30 > zip.length) throw damaged();
     const start = offset + 30 + view.getUint16(offset + 26, true) + view.getUint16(offset + 28, true);
     const data = zip.subarray(start, start + packed);
@@ -100,9 +120,19 @@ async function named(console: CartridgeConsole, id: string) {
   return null;
 }
 
-/** Keeps a ROM in this browser (one chosen again keeps its saves). */
-async function keep(file: string, name: string, data: Uint8Array): Promise<LocalRom> {
-  const guessed = consoleOf(name, data);
+/** Keeps a ROM in this browser (one chosen again keeps its saves), or the
+ * program of a cartridge's chip (null). */
+async function keep(file: string, name: string, all: Uint8Array): Promise<LocalRom | null> {
+  const chip = chipOf(name);
+  if (chip) {
+    if (all.length > LARGEST_CHIP) throw new Error(`${name} is too large for a chip's program.`);
+    await store.put("romData", { hash: chipKey(chip), bytes: all });
+    return null;
+  }
+  const guessed = consoleOf(name, all);
+  // (What copiers put before a Super Nintendo's: No-Intro's files are
+  // without.)
+  const data = guessed === "snes" && all.length % 1024 === 512 ? all.slice(512) : all;
   if (!guessed) throw new Error(`${name} is not a game Texel knows: choose ${accepted()} files, or zips of them.`);
   const hash = romId(data);
   const known = await store.get("roms", hash).catch(() => undefined);
@@ -130,17 +160,17 @@ const accepted = () =>
     .join(", ");
 
 /** The games among the files the player chooses, kept; empty when they
- * cancel. */
-export function addRoms(): Promise<LocalRom[]> {
+ * cancel. `onChips`: told of the chips whose programs were among them. */
+export function addRoms(onChips?: (names: string[]) => void): Promise<LocalRom[]> {
   const input = document.createElement("input");
   return new Promise<LocalRom[]>((resolve, reject) => {
     input.type = "file";
     input.multiple = true;
-    input.accept = [".zip", ...Object.values(EXTENSIONS).flatMap((all) => all.map((e) => `.${e}`))].join(",");
+    input.accept = [".zip", ".bin", ".rom", ...Object.values(EXTENSIONS).flatMap((all) => all.map((e) => `.${e}`))].join(",");
     input.hidden = true;
     input.oncancel = () => resolve([]);
     input.onchange = () => {
-      keepAll([...(input.files ?? [])]).then(resolve, reject);
+      keepAll([...(input.files ?? [])], onChips).then(resolve, reject);
     };
     // (In the page while it is used: nothing else holds on to it.)
     document.body.append(input);
@@ -148,19 +178,26 @@ export function addRoms(): Promise<LocalRom[]> {
   }).finally(() => input.remove());
 }
 
-async function keepAll(files: File[]): Promise<LocalRom[]> {
+async function keepAll(files: File[], onChips?: (names: string[]) => void): Promise<LocalRom[]> {
+  const chips: string[] = [];
   const kept: LocalRom[] = [];
+  const take = async (file: string, name: string, data: Uint8Array) => {
+    const rom = await keep(file, name, data);
+    if (rom) kept.push(rom);
+    else chips.push(chipOf(name)!);
+  };
   for (const file of files) {
     if (extension(file.name) === "zip") {
       const roms = await unzip(file);
       if (!roms.length) throw new Error(`${file.name} holds no game Texel knows (${accepted()}).`);
-      for (const { name, data } of roms) kept.push(await keep(file.name, name, data));
+      for (const { name, data } of roms) await take(file.name, name, data);
     } else {
       if (file.size > LARGEST) throw new Error(`${file.name} is too large for a cartridge.`);
-      kept.push(await keep(file.name, file.name, new Uint8Array(await file.arrayBuffer())));
+      await take(file.name, file.name, new Uint8Array(await file.arrayBuffer()));
     }
   }
-  if (kept.length) store.keep();
+  if (kept.length || chips.length) store.keep();
+  if (chips.length) onChips?.(chips);
   return kept;
 }
 
@@ -176,6 +213,16 @@ export async function romBytes(hash: string): Promise<Uint8Array> {
   const data = await store.get("romData", hash);
   if (!data) throw new Error("This game's file is no longer in this browser: add it again.");
   return data.bytes;
+}
+
+/** The chips' programs kept in this browser, by name. */
+export async function chipsKept(): Promise<Record<string, Uint8Array>> {
+  const found: Record<string, Uint8Array> = {};
+  for (const chip of CHIPS) {
+    const data = await store.get("romData", chipKey(chip)).catch(() => undefined);
+    if (data) found[chip] = data.bytes;
+  }
+  return found;
 }
 
 /** Forgets a cartridge, with what was saved here. */

@@ -11,6 +11,7 @@ publish.workspace = true
 texel-gb.workspace = true
 texel-gba.workspace = true
 texel-nes.workspace = true
+texel-snes.workspace = true
 
 [lints]
 workspace = true

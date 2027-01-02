@@ -51,7 +51,10 @@ function fitCanvas(canvas: OffscreenCanvas, viewport: Viewport) {
 export function placed(canvas: OffscreenCanvas, w: number, h: number, pixel: number, smooth: boolean): [number, number, number, number] {
   if (!pixel) return [0, 0, canvas.width, canvas.height];
   const fits = Math.min(canvas.width / (w * pixel), canvas.height / h);
-  const times = smooth || fits < 1 ? fits : Math.floor(fits);
+  // (A picture of finer lines, as some of the Super Nintendo's are, is as
+  // large as the others: of theirs, a whole number of times.)
+  const fine = h > 400 ? 2 : 1;
+  const times = smooth || fits * fine < 1 ? fits : Math.floor(fits * fine) / fine;
   const [width, height] = [Math.round(times * w * pixel), Math.round(times * h)];
   return [Math.floor((canvas.width - width) / 2), Math.floor((canvas.height - height) / 2), width, height];
 }

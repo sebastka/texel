@@ -22,7 +22,7 @@ use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 pub use aim::Aim;
-pub use texel_cartridge::{Kind, Look as Colours, Senses, check_save};
+pub use texel_cartridge::{Kind, Look as Colours, Pointer, Senses, check_save, program_needed};
 pub use texel_library::platform::Platform;
 pub use texel_library::scan::Console;
 pub use texel_native_jit::window::Heap;
@@ -69,6 +69,9 @@ pub struct Game {
     pub console: Platform,
     /// (Empty for a cartridge.)
     pub bios: Vec<u8>,
+    /// The program of the cartridge's chip, when it needs one
+    /// (`cartridge::Start::boot`).
+    pub program: Option<Vec<u8>>,
     /// Of a console with cartridges; the discs and cards below are the
     /// others'.
     pub cartridge: Option<Cartridge>,
@@ -189,6 +192,7 @@ enum Do {
     Disc(Disc, Reply<()>),
     Analog(usize),
     Light(u8),
+    Point(Option<Pointer>),
     Link(Box<Second>),
     Unlink(u32),
     Room(netplay::Room, Arc<dyn Fn(netplay::Out) + Send + Sync>),
@@ -248,6 +252,7 @@ impl Player {
 
     /// Shows pictures in `window`, `size` pixels large.
     pub fn show(&self, window: Window, size: (u32, u32)) {
+        lock(&self.mouse).window = size;
         self.video.show(Some(window), size);
     }
 
@@ -257,6 +262,7 @@ impl Player {
     }
 
     pub fn resize(&self, size: (u32, u32)) {
+        lock(&self.mouse).window = size;
         self.video.resize(size);
     }
 
@@ -271,6 +277,12 @@ impl Player {
         lock(&self.mouse).moved(dx, dy);
     }
 
+    /// A button of it (0: the left one, 1: the right): whether the console
+    /// has a mouse of its own, which takes it.
+    pub fn mouse_button(&self, k: usize, pressed: bool) -> bool {
+        lock(&self.mouse).button(k, pressed)
+    }
+
     /// The mouse plays no more: the stick comes to rest.
     pub fn mouse_rests(&self) {
         lock(&self.mouse).rest();
@@ -280,6 +292,14 @@ impl Player {
     /// not plugged in). Not in a room: the others would not know.
     pub fn aim(&self, aim: Option<Aim>) {
         *lock(&self.aim) = aim;
+    }
+
+    /// What is plugged in a controller's place, for a console that takes it
+    /// (None: nothing). Not in a room: each has a controller there.
+    pub fn point_with(&self, pointer: Option<Pointer>) {
+        lock(&self.mouse).set_plain(pointer == Some(Pointer::Mouse));
+        self.aim(None);
+        self.send(Do::Point(pointer));
     }
 
     /// The sun on a cartridge's sensor, from night (0) to noon.

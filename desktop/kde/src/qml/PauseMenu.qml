@@ -18,7 +18,7 @@ FocusScope {
     property var controllers: []
     property int keyboard: 0
     /// Two, or one for each console linked.
-    readonly property var players: Array.from({length: Math.max(2, 1 + player.consoles.length)}, (_, i) => i18n("Player %1", i + 1))
+    readonly property var players: Array.from({length: Math.max(player.senses.includes("pads") ? 4 : 2, 1 + player.consoles.length)}, (_, i) => i18n("Player %1", i + 1))
 
     function refreshPlayers(): void {
         const now = Backend.call("controllers") ?? [];
@@ -40,7 +40,7 @@ FocusScope {
     readonly property var places: (player.biosId ? [2] : together ? [2, 3] : [0, 1, 2, 3]).concat(accessories ? [4] : [])
     /// Something can be plugged in (in a room: the cable, which everyone
     /// has).
-    readonly property bool accessories: player.senses.some(s => s === "link" || (!together && (s === "light" || s === "zapper")))
+    readonly property bool accessories: player.senses.some(s => s === "link" || (!together && (s === "light" || s === "zapper" || s === "pointers")))
     readonly property int place: places[tabs.currentIndex] ?? places[0]
 
     Kirigami.Theme.inherit: false
@@ -264,7 +264,7 @@ FocusScope {
                 CodesList {
                     gameId: menu.player.gameId
                     typed: menu.player.cartridge
-                    kinds: menu.game.console === "gba" ? i18n("GameShark, Action Replay or CodeBreaker code") : menu.game.console === "nes" ? i18n("Game Genie or Pro Action Replay code") : i18n("Game Genie or GameShark code")
+                    kinds: menu.game.console === "gba" ? i18n("GameShark, Action Replay or CodeBreaker code") : ["nes", "snes"].includes(menu.game.console) ? i18n("Game Genie or Pro Action Replay code") : i18n("Game Genie or GameShark code")
                     own: menu.own
                     onChangeWanted: settings => menu.changeGame(settings)
                     active: menu.visible && menu.place === 1
@@ -387,6 +387,7 @@ FocusScope {
                         RoomPanel {
                             Layout.fillWidth: true
                             visible: !!Backend.room.code
+                            four: menu.player.senses.includes("pads")
                         }
                         Controls.Label {
                             Layout.fillWidth: true

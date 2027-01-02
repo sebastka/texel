@@ -59,6 +59,7 @@ The emulators run entirely in the browser, or in the desktop app: the server ser
 | `crates/gb` | The Game Boy and Game Boy Color emulator: CPU, picture dot by dot, sound, cartridges and their clock (D303); the colours old games have on a Game Boy Color (D305); the Super Game Boy, the printer, cheat codes (D310), two consoles linked (D311) |
 | `crates/gba` | The Game Boy Advance emulator, with a start-up program of its own in place of the console's BIOS (D313), and its cheat codes (D317) |
 | `crates/nes` | The NES and Famicom emulator, and the boards of their cartridges (D314) |
+| `crates/snes` | The Super Nintendo and Super Famicom emulator, and the chips of their cartridges (D332) |
 | `crates/cartridge` | What surrounds a console played from cartridges, for the browser and the desktop app: saves, clock, rewind, rooms' states, the consoles linked (D311, D321) |
 | `crates/disc` | Disc layouts (CUE/BIN, ISO), discs made up around PlayStation programs (D261), raw sectors, ISO 9660, `SYSTEM.CNF`, SBI files, DuckStation's build hash |
 | `crates/images` | Compressed disc images: CHD, PBP, zips (with their seek indexes), for the server and the browser (D194) |
@@ -182,13 +183,22 @@ One Rust library (`crates/desktop-ffi`) does everything but the interface, which
 
 ## The cartridge consoles' cores
 
-`crates/gb`, `crates/gba` and `crates/nes` each are a whole console, interpreted, with the chips their cartridges hold. They run at many times full speed, so there is no compiler and nothing to draw on the GPU. What is the same around them is `crates/cartridge`, for the website (`crates/web-cartridge`) and the desktop app alike: the save and the clock, rewind, fast-forward, cheat codes, a room's states, and the other consoles on the cable. Linked consoles run side by side in one machine, and each member of a room runs them all, so that only buttons travel (D311).
+`crates/gb`, `crates/gba`, `crates/nes` and `crates/snes` each are a whole console, interpreted, with the chips their cartridges hold. They run at many times full speed, so there is no compiler and nothing to draw on the GPU. What is the same around them is `crates/cartridge`, for the website (`crates/web-cartridge`) and the desktop app alike: the save and the clock, rewind, fast-forward, cheat codes, a room's states, and the other consoles on the cable. Linked consoles run side by side in one machine, and each member of a room runs them all, so that only buttons travel (D311).
 
 | Console | What is there | What is missing |
 |---|---|---|
 | Game Boy, Game Boy Color | Picture dot by dot, four sound channels, the licensed cartridges' chips and clocks, the camera and the printer, Super Game Boy frames and colours, the link cable and infrared (D303 to D311) | The chips of some unlicensed cartridges |
 | Game Boy Advance | The whole console, its own start-up program instead of Nintendo's BIOS, every kind of save, clocks, the tilt, turn, light and rumble cartridges, the link cable between up to four (D313, D321), also with one cartridge for all (D320) | A few cycles' exactness where the processor and a copy want the bus at once; the wireless adapter, the e-Reader |
 | NES, Famicom | Every board of licensed releases and the commonest others, both regions' speeds, two controllers, the light gun (D314) | Keyboards and other peripherals; ROMs without their header |
+| Super Nintendo, Super Famicom | Picture by lines, drawn in parts where a game changes it within one; the sound processor in step with the main one to the cycle; the chips of every licensed cartridge; up to five controllers, the mouse, the Super Scope, the Justifier (D332) | The satellite receiver (BS-X) and its memory cards, the Sufami Turbo's small cartridges, the Super Game Boy (the Game Boy's core has its frames and colours); pirated cartridges' protections |
+
+The Super Nintendo's chips (`crates/snes/src/cart`), and what each is made of:
+
+| Chip | How |
+|---|---|
+| Super FX (1 and 2), SA-1, CX4, S-DD1, SPC7110, OBC1, S-RTC and the SPC7110's clock | Written from public descriptions; nothing else is needed |
+| DSP-1, DSP-2 | The chip's processor runs its program when the library has it; otherwise a version written from public descriptions |
+| DSP-3, DSP-4, ST010, ST011 (the same processor), ST018 (an ARM) | The chip's processor, with its program from the library: without it, the game says what is missing |
 
 Determinism matters throughout: save states, netplay and the compilers' checks (a compiled and an interpreted machine must reach the same state) need a run to go the same way each time. VU1's worker syncs at points that depend on the EE's side only, so a machine with the worker and one without go the same way (D57).
 
@@ -283,7 +293,7 @@ The GS on the GPU (`crates/ps2-gpu`, with wgpu: Vulkan, Metal or DirectX 12 nati
 
 The Game Boys' core (`crates/gb`) is checked with public test ROMs, those of [game-boy-test-roms](https://github.com/c-sp/game-boy-test-roms) whose licences allow keeping them here (`crates/gb/tests/roms/roms.zip`): `cargo test -p texel-gb --test roms -- --nocapture`. With `TEXEL_GB_TESTS=folder`, the whole collection unpacked, Blargg's run too. For a new release, raise `version.txt` (Renovate proposes it) and run `python3 crates/gb/tests/roms/update.py`. Any result other than `failing.txt`'s fails the test. `TEXEL_GB_ONLY=part,part` runs those with such names, `TEXEL_GB_PICTURES=folder` keeps the pictures of those that fail, beside the ones expected. `cargo run --release -p texel-gb --example survey -- SECONDS FOLDER ROM...` runs games, pressing Start and A now and then, and tells which lock up, stay blank or silent.
 
-The Game Boy Advance's and the NES's are checked the same way (`cargo test -p texel-gba --test roms`, `-p texel-nes`), with ROMs kept in their `tests/roms` and a `failing.txt` each; `TEXEL_GBA_ONLY`, `TEXEL_GBA_PICTURES`, `TEXEL_NES_ONLY` and `TEXEL_NES_PICTURES` are as above, and `TEXEL_NES_TESTS=folder` adds the larger collections. Each has the `survey` example; the Game Boy Advance also has `play`, which plays a ROM by a script of buttons, with a save or cheat codes, and takes pictures: `cargo run --release -p texel-gba --example play -- GAME.zip OUT "900 START 120 A 300 !"`.
+The Game Boy Advance's and the NES's are checked the same way (`cargo test -p texel-gba --test roms`, `-p texel-nes`), with ROMs kept in their `tests/roms` and a `failing.txt` each; `TEXEL_GBA_ONLY`, `TEXEL_GBA_PICTURES`, `TEXEL_NES_ONLY` and `TEXEL_NES_PICTURES` are as above, and `TEXEL_NES_TESTS=folder` adds the larger collections. The Super Nintendo's too (`-p texel-snes --test roms`; `TEXEL_SNES_ONLY`, `TEXEL_SNES_PICTURES`; `TEXEL_SNES_TESTS=folder` adds the programs of [PeterLemon/SNES](https://github.com/PeterLemon/SNES), compared with their authors' pictures), and both its processors instruction by instruction against recordings (`crates/snes/tests/steps`, whose `update.py` makes a shorter archive of them). Each has the `survey` example; the Game Boy Advance also has `play`, which plays a ROM by a script of buttons, with a save or cheat codes, and takes pictures: `cargo run --release -p texel-gba --example play -- GAME.zip OUT "900 START 120 A 300 !"`.
 
 The compilers and VU1's worker are checked in WebAssembly with Node.js (in `frontend`, after `pnpm run wasm`), each failing unless both machines reach the same state every second:
 

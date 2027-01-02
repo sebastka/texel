@@ -8,14 +8,23 @@ use texel_cartridge::Gun;
 pub struct Aim {
     pub at: Option<(f32, f32)>,
     pub trigger: bool,
+    /// Its second button.
+    pub second: bool,
     /// The window's size, in pixels.
     pub window: (u32, u32),
+}
+
+/// A picture's size in the dots the beam draws: finer ones have several in
+/// each.
+pub(crate) fn beam_dots((w, h): (usize, usize)) -> (usize, usize) {
+    (w / w.div_ceil(256).max(1), h / h.div_ceil(256).max(1))
 }
 
 impl Aim {
     /// On a picture of `size`, shown in the middle of the window, as large as
     /// fits in the shape `ratio` (None: the window's).
     pub(crate) fn on(self, size: (usize, usize), ratio: Option<f32>) -> Gun {
+        let size = beam_dots(size);
         let (w, h) = (self.window.0 as f32, self.window.1 as f32);
         let (pw, ph) = ratio.map_or((w, h), |r| ((h * r).min(w), (w / r).min(h)));
         let place = |v: f32, all: f32, shown: f32, dots: usize| {
@@ -28,6 +37,7 @@ impl Aim {
         Gun {
             at,
             trigger: self.trigger,
+            second: self.second,
         }
     }
 }
@@ -41,6 +51,7 @@ mod tests {
         let aim = |x, y| Aim {
             at: Some((x, y)),
             trigger: true,
+            second: false,
             window: (1600, 900),
         };
         let size = (256, 240);
@@ -54,10 +65,12 @@ mod tests {
                 away.on(size, four),
                 Gun {
                     at: None,
-                    trigger: true
+                    trigger: true,
+                    second: false,
                 }
             );
         }
+        assert_eq!(aim(0.5, 0.5).on((512, 448), four).at, Some((128, 112)));
         assert_eq!(aim(0.1, 0.5).on(size, None).at, Some((25, 120)));
         // Before the window has a size.
         let none = Aim {

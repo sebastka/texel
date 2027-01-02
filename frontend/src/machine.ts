@@ -54,8 +54,12 @@ export interface Machine {
   /** The sun on the cartridge's sensor, 0 to 255. */
   setLight?(light: number): void;
   /** A light gun's aim on the picture (255 down: away from it); -1 across:
-   * none is plugged in. */
-  setGun?(x: number, y: number, trigger: boolean): void;
+   * none is plugged in. `second`: its other button. */
+  setGun?(x: number, y: number, trigger: boolean, second: boolean): void;
+  /** What is plugged in a controller's place (`Pointer`; "": nothing). */
+  pointWith?(pointer: string): void;
+  /** Its mouse moved so far since last told, in the picture's dots. */
+  moveMouse?(right: number, down: number, leftButton: boolean, rightButton: boolean): void;
   plugPrinter?(on: boolean): void;
   takePrint?(): Uint8Array | undefined;
   /** Other consoles, each by an id of its own: its cartridge at hand (or

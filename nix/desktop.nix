@@ -174,7 +174,7 @@ stdenv.mkDerivation {
 
   passthru = { inherit library dependencies; };
   meta = meta // {
-    description = "Play your PlayStation, NES and Game Boy games";
+    description = "Play your PlayStation, NES, Super Nintendo and Game Boy games";
     mainProgram = "texel-desktop";
   };
 }

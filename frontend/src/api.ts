@@ -7,7 +7,7 @@ export type DiscConsole = "ps1" | "ps2";
 /** A console Texel emulates. */
 export type Console = DiscConsole | CartridgeConsole;
 /** One whose games are cartridges. */
-export type CartridgeConsole = "gb" | "gbc" | "gba" | "nes";
+export type CartridgeConsole = "gb" | "gbc" | "gba" | "nes" | "snes";
 /** The console a game or a BIOS belongs to: emulated, or listed only. */
 export type Platform = Console | "psp" | "gamecube" | "saturn" | "dreamcast" | Cartridges;
 /** A console of cartridges: they are listed by title, apart from the discs. */

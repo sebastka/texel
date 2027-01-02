@@ -135,9 +135,13 @@ export const BIOS_PAGES: Record<Platform, BiosPage> = {
       [
         "Chips' programs",
         "The Super Nintendo has no BIOS, but some cartridges hold a chip with a program of its own: the DSP of Super Mario Kart and Pilotwings, the CX4 of Mega Man X2 and X3, the ST010, ST011 and ST018. The Super Game Boy has one too.",
-        "An emulator that runs these chips as they are needs their programs, which are dumped apart from the games.",
+        "They are dumped apart from the games, and some dumps of a game have the program at their end.",
       ],
-      NO_INTRO_BIOS,
+      [
+        "In Texel",
+        "Games look for their chip's program here by themselves. The DSP-3, the DSP-4, the ST010, the ST011 and the ST018 need it; the DSP-1 and the DSP-2 play without it too. The CX4's is not used, and Texel has its own version of the Super Game Boy's colours and frames.",
+        "The copy of No-Intro's list Texel downloads leaves these files out: they are marked as unchecked, which says nothing against them.",
+      ],
     ],
     regions: CARTRIDGE_REGIONS,
   },

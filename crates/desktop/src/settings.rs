@@ -77,6 +77,9 @@ pub struct GameSettings {
     pub codes: Vec<crate::Typed>,
     /// The light gun is plugged in (the consoles that take one).
     pub gun: bool,
+    /// What is in a controller's place, for a Super Nintendo's: "mouse",
+    /// "scope", "justifier" or "none"; else, what the game is made for.
+    pub pointer: Option<String>,
     /// When it was last played (Unix seconds).
     pub played: Option<u64>,
 }

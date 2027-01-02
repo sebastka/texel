@@ -213,10 +213,13 @@ impl App {
         }
         let mut bioses: Vec<server::RemoteBios> = self.listed("bios").unwrap_or_default();
         bioses.retain(|b| self.bios_file(&b.id).is_file());
+        let mut chips: Vec<server::RemoteChip> = self.listed("chips").unwrap_or_default();
+        chips.retain(|c| c.file.contains(crate::cartridges::CHIP) && self.bios_file(&c.id).is_file());
         Some(Remote {
             games,
             bioses,
             firmware: Vec::new(),
+            chips,
             cartridges: true,
         })
     }

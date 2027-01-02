@@ -43,7 +43,8 @@ Kirigami.AbstractApplicationWindow {
     property real ratio: 4 / 3
     readonly property bool cartridge: !!info.game?.cartridge || senses.length > 0
     /// What its cartridge and console have: "tilt", "gyro", "light",
-    /// "zapper", "link" ("four": three others can be), "bare".
+    /// "zapper", "link" ("four": three others can be), "bare", "pointers"
+    /// ("for-mouse" and such: made for it), "pads" (four controllers).
     property var senses: []
     /// The consoles linked, by their ids, from the second on; and, but in a
     /// room, what is in them: `{id, title}`, an empty title for none.
@@ -52,6 +53,9 @@ Kirigami.AbstractApplicationWindow {
     readonly property bool linked: consoles.length > 0
     /// The light gun is plugged in; the sun on the cartridge's sensor.
     property bool gun: false
+    /// In a controller's place, on a Super Nintendo: "mouse", "scope",
+    /// "justifier", or nothing.
+    property string pointer: ""
     property int sun: 0
     /// The game that runs (a room's too, which may not be listed here).
     property string playedId: gameId
@@ -154,6 +158,22 @@ Kirigami.AbstractApplicationWindow {
     function load(slot: int): void {
         // (The server's take a moment.)
         Backend.ask("loadState", {slot: slot}, null);
+    }
+
+    /// What the game is made for, when it is not a controller.
+    function madeFor(): string {
+        return ["mouse", "scope", "justifier"].find(p => senses.includes(`for-${p}`)) ?? "";
+    }
+
+    /// Something in a controller's place, the next time too.
+    function pointWith(what: string): void {
+        pointer = what;
+        Backend.call("point", {pointer: what});
+        Backend.call("changeGame", {id: gameId, settings: Object.assign({}, info.settings, {pointer: what === madeFor() ? null : what || "none"})});
+        refresh();
+        if (what === "mouse") {
+            say(i18n("The game has the mouse; Escape lets it go"));
+        }
     }
 
     /// The light gun, as it will be the next time too.
@@ -260,6 +280,16 @@ Kirigami.AbstractApplicationWindow {
                 if (root.gun) {
                     Backend.call("gun", {on: true});
                 }
+                if (!root.guest && data.senses.includes("pointers")) {
+                    const kept = root.info.settings?.pointer ?? root.madeFor();
+                    root.pointer = kept === "none" ? "" : kept;
+                    Backend.call("point", {pointer: root.pointer});
+                    if (root.pointer === "mouse") {
+                        root.say(i18n("The mouse is the console's; Escape lets it go"));
+                    } else if (root.pointer) {
+                        root.say(i18n("Aim the light gun with the mouse, click to shoot"));
+                    }
+                }
                 break;
             case "ratio":
                 root.ratio = data.ratio;
@@ -323,8 +353,9 @@ Kirigami.AbstractApplicationWindow {
         window: GameView {
             id: view
             playing: root.playing
-            mouse: !!root.settings.mouse && !root.cartridge
-            gun: root.gun && !root.together
+            mouse: root.cartridge ? root.pointer === "mouse" && !root.together : !!root.settings.mouse
+            gun: (root.gun || root.pointer === "scope" || root.pointer === "justifier") && !root.together
+            secondButton: root.pointer === "scope"
             mouseSpeed: root.settings.mouseSpeed ?? 1
             onMenuWanted: root.openMenu()
             onFullScreenWanted: root.toggleFullScreen()

@@ -21,6 +21,8 @@ export class Seats {
   keyboard = 0;
   /** How many play here. */
   players = 2;
+  /** They all play on one console. */
+  shared = false;
   /** By `Gamepad.index`. */
   private readonly pads = new Map<number, { id: string; seat: Seat }>();
   /** Those of gamepads that dropped out, the latest last. */

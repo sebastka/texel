@@ -1,0 +1,38 @@
+# Those of TEXEL_SNES_TESTS whose pictures cannot be had without a person, or
+# are not of these programs. All of roms.zip pass.
+
+# These stop until the console is reset, a button is pressed or something is plugged in.
+CPUTest/CPU/MSC/CPUMSC.sfc
+Games/MonsterFarmJump/MonsterFarmJump.sfc
+INPUT/ControllerLatency/ControllerLatency.sfc
+INPUT/XBandKeyboard/XBandKeyboard.sfc
+PPU/Interlace/InterlaceScroll/InterlaceScroll.sfc
+PPU/Mode7/RotZoom/RotZoom.sfc
+PPU/Mosaic/Mode3/MosaicMode3.sfc
+PPU/Mosaic/Mode5/MosaicMode5.sfc
+PPU/Window/WindowMultiHDMA/WindowMultiHDMA.sfc
+
+# Films read from a second file, by a cartridge made later.
+MSU/Touhou-BadApple!15FPS16ColInterlace/Touhou-BadApple!15FPS16ColInterlace.sfc
+MSU/Touhou-BadApple!30FPS4ColInterlace/Touhou-BadApple!30FPS4ColInterlace.sfc
+MSU/VIDEO15FPS15Col16Pal/VIDEO15FPS15Col16Pal.sfc
+MSU/VIDEO15FPS15Col8Pal/VIDEO15FPS15Col8Pal.sfc
+MSU/VIDEO15FPS16Col/VIDEO15FPS16Col.sfc
+MSU/VIDEO15FPS16Col8Pal/VIDEO15FPS16Col8Pal.sfc
+MSU/VIDEO15FPS16ColInterlace/VIDEO15FPS16ColInterlace.sfc
+
+# The pictures were taken of other versions: a grey that the program does not
+# have, two lines less of black, the letters some lines lower.
+Compress/LZ77/LZ77WRAMGFX/LZ77WRAMGFX.sfc
+PPU/Interlace/InterlaceMoogle/InterlaceMoogle.sfc
+CHIP/GSU/2BPP/PlotPixel/256x192/GSU2BPP256x192PlotPixel.sfc
+CHIP/GSU/4BPP/PlotPixel/256x192/GSU4BPP256x192PlotPixel.sfc
+CHIP/GSU/8BPP/PlotPixel/256x192/GSU8BPP256x192PlotPixel.sfc
+PPU/Interlace/InterlaceFont/InterlaceFont.sfc
+
+# The two halves of each point are mixed otherwise.
+PPU/Blend/HiColor/HiColor1241DLair/HiColor1241DLair.sfc
+PPU/HDMA/HiColor64PerTileRowPseudoHiRes/HiColor64PerTileRowPseudoHiRes.sfc
+PPU/HDMA/HiColor64PerTileRowPseudoHiRes/TEST/RGB_24bits_palette_color_test_chart64PerTileRowHiRes.sfc
+PPU/HDMA/HiColor64PerTileRowPseudoHiRes/TEST/lenna64PerTileRowHiRes.sfc
+PPU/HDMA/HiColor64PerTileRowPseudoHiRes/TEST/mandrill64PerTileRowHiRes.sfc

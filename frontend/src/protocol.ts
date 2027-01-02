@@ -61,6 +61,9 @@ export interface CartridgeStart {
   shades: Shades;
   /** The boot ROMs to start by (BIOS ids), by console. */
   boot: { gb: string | null; gbc: string | null } | null;
+  /** The programs of cartridges' chips, by name: the library's (BIOS ids),
+   * or those kept in the browser. */
+  chips: Record<string, string | Uint8Array>;
   /** From the player's computer: its bytes, and what it saved when that is
    * kept in the browser (no `gameId`: written back through the page,
    * `cartridge-written`). */
@@ -216,6 +219,18 @@ export interface ChatLine {
   at: number;
 }
 
+/** What a Super Nintendo takes in a controller's place. */
+export type Pointer = "mouse" | "scope" | "justifier";
+
+/** Where a light gun points, from the canvas's corner (0 to 1), and its two
+ * buttons. */
+export interface GunAim {
+  x: number;
+  y: number;
+  trigger: boolean;
+  second: boolean;
+}
+
 export type ToWorker =
   | StartMessage
   | { type: "buttons"; ports: number[] }
@@ -257,7 +272,11 @@ export type ToWorker =
   | { type: "light"; light: number }
   /** A light gun's aim, from the canvas's corner (0 to 1); null: not
    * plugged in. */
-  | { type: "gun"; aim: { x: number; y: number; trigger: boolean } | null }
+  | { type: "gun"; aim: GunAim | null }
+  /** What is plugged in a controller's place (a Super Nintendo's). */
+  | { type: "point-with"; pointer: Pointer | null }
+  /** Its mouse moved, in the canvas's pixels; its left and right buttons. */
+  | { type: "mouse"; right: number; down: number; buttons: [boolean, boolean] }
   | { type: "printer"; on: boolean }
   | { type: "save-state"; slot: number }
   /** `data`: a local disc's state (gzipped), from the browser's store. */

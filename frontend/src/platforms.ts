@@ -45,7 +45,7 @@ const BRANDS: { id: Brand; name: string; icon: string }[] = [
 export const isDiscConsole = (p: Platform): p is DiscConsole => p === "ps1" || p === "ps2";
 
 /** Whether Texel plays its cartridges. */
-export const isCartridgeConsole = (p: Platform): p is CartridgeConsole => p === "gb" || p === "gbc" || p === "gba" || p === "nes";
+export const isCartridgeConsole = (p: Platform): p is CartridgeConsole => p === "gb" || p === "gbc" || p === "gba" || p === "nes" || p === "snes";
 
 /** Whether Texel plays its games. */
 export const isPlayed = (p: Platform): p is Console => isDiscConsole(p) || isCartridgeConsole(p);

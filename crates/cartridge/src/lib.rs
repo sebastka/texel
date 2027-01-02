@@ -8,6 +8,7 @@ mod gba;
 mod nes;
 mod past;
 mod saves;
+mod snes;
 
 use std::sync::Arc;
 
@@ -22,6 +23,7 @@ pub enum Kind {
     Gb,
     Gba,
     Nes,
+    Snes,
 }
 
 impl Kind {
@@ -31,6 +33,7 @@ impl Kind {
             "gb" | "gbc" => Some(Self::Gb),
             "gba" => Some(Self::Gba),
             "nes" => Some(Self::Nes),
+            "snes" => Some(Self::Snes),
             _ => None,
         }
     }
@@ -41,9 +44,11 @@ impl Kind {
 pub struct Start {
     /// A Game Boy: the one an old game is played on.
     pub look: Look,
-    /// The console's own start (its boot ROM, or BIOS).
+    /// The console's own start (its boot ROM, or BIOS); for a Super
+    /// Nintendo, the program of the cartridge's chip (`program_needed`),
+    /// empty when a room's host is to send it.
     pub boot: Option<Vec<u8>>,
-    /// The game's file's: a NES's region may be told by it alone.
+    /// The game's file's: a console's region may be told by it alone.
     pub name: String,
     /// Where the player is, in seconds east of Greenwich: some cartridges'
     /// clocks show the time there.
@@ -94,6 +99,37 @@ pub struct Senses {
     pub light: bool,
     /// A light gun can be plugged in.
     pub zapper: bool,
+    /// Any `Pointer` can be plugged in.
+    pub pointers: bool,
+    /// The one this game is played with, when it is not a controller.
+    pub made_for: Option<Pointer>,
+    /// Up to four play it, each with a controller, on one console.
+    pub four: bool,
+}
+
+/// What the Super Nintendo takes in a controller's place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pointer {
+    Mouse,
+    /// Light guns.
+    SuperScope,
+    Justifier,
+}
+
+impl Pointer {
+    const NAMES: [(Self, &'static str); 3] = [
+        (Self::Mouse, "mouse"),
+        (Self::SuperScope, "scope"),
+        (Self::Justifier, "justifier"),
+    ];
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::NAMES.iter().find(|(_, n)| *n == name).map(|(p, _)| *p)
+    }
+
+    pub fn name(self) -> &'static str {
+        Self::NAMES.iter().find(|(p, _)| *p == self).map_or("", |(_, n)| n)
+    }
 }
 
 /// A light gun: where on the picture it points, or away from it.
@@ -101,6 +137,8 @@ pub struct Senses {
 pub struct Gun {
     pub at: Option<(u8, u8)>,
     pub trigger: bool,
+    /// Its second button (the Super Scope's).
+    pub second: bool,
 }
 
 /// The controllers' buttons as every part of Texel passes them (a
@@ -163,6 +201,11 @@ pub trait Core {
     fn set_light(&mut self, _light: u8) {}
     /// The gun plugged in, if one is.
     fn set_gun(&mut self, _gun: Option<Gun>) {}
+    /// Plugs one in a controller's place; None: controllers only.
+    fn point_with(&mut self, _pointer: Option<Pointer>) {}
+    /// The mouse plugged in moved so far since last told, and its left and
+    /// right buttons.
+    fn move_mouse(&mut self, _right: i16, _down: i16, _buttons: [bool; 2]) {}
     fn plug_printer(&mut self, _on: bool) {}
     /// The next strip of paper: 160 dots a line, 0 (white) to 3.
     fn take_print(&mut self) -> Option<Vec<u8>> {
@@ -213,7 +256,14 @@ pub fn open(kind: Kind, rom: &[u8], start: &Start) -> Result<Box<dyn Core>> {
         Kind::Gb => Ok(Box::new(gb::Gb::new(rom, start)?)),
         Kind::Gba => Ok(Box::new(gba::Gba::new(rom, start)?)),
         Kind::Nes => Ok(Box::new(nes::Nes::new(rom, start)?)),
+        Kind::Snes => Ok(Box::new(snes::Snes::new(rom, start)?)),
     }
+}
+
+/// What a game needs of the library beside its own file, by its name there:
+/// the program of a chip in its cartridge. It may do without, or not.
+pub fn program_needed(kind: Kind, rom: &[u8]) -> Option<&'static str> {
+    (kind == Kind::Snes).then(|| snes::program_needed(rom)).flatten()
 }
 
 /// Whether a file may be what this game saves: why, when it is not.
@@ -709,6 +759,40 @@ mod tests {
         assert_eq!(europe.size(), (256, 224));
         assert_eq!(europe.frame().len(), 4 * 256 * 224);
         // (The battery's, as the header says.)
+        europe.load_save(0, &[5; 0x2000]).unwrap();
+        // Another member's file has another name.
+        usa.load_state(&europe.save_state()).unwrap();
+        assert!(usa.core().rate() < 51.0);
+        assert_eq!(usa.checksum(), europe.checksum());
+        assert!(usa.load_state(b"none").is_err());
+    }
+
+    /// A loop, on the Super Nintendo, in a cartridge with memory.
+    fn snes_rom() -> Vec<u8> {
+        let mut rom = vec![0; 0x8000];
+        rom[..4].copy_from_slice(&[0x78, 0x18, 0x80, 0xFE]);
+        rom[0x7FC0..0x7FD5].fill(b' ');
+        rom[0x7FD5..0x7FDA].copy_from_slice(&[0x20, 2, 5, 3, 2]);
+        rom[0x7FDC..0x7FE0].copy_from_slice(&[0xFF, 0xFF, 0, 0]);
+        rom[0x7FFC..0x7FFE].copy_from_slice(&[0x00, 0x80]);
+        rom
+    }
+
+    #[test]
+    fn a_super_nintendo_of_the_games_region() {
+        let on = |name: &str| {
+            let start = Start {
+                name: name.to_owned(),
+                ..Start::default()
+            };
+            Machine::new(Kind::Snes, &snes_rom(), &start, 1e12).unwrap()
+        };
+        // (The header says Europe.)
+        let (mut europe, mut usa) = (on("Game.sfc"), on("Game (USA).sfc"));
+        assert!(europe.core().rate() < 51.0 && usa.core().rate() > 60.0);
+        europe.run_frame(1e12);
+        assert_eq!(europe.size(), (256, 224));
+        assert_eq!(europe.frame().len(), 4 * 256 * 224);
         europe.load_save(0, &[5; 0x2000]).unwrap();
         // Another member's file has another name.
         usa.load_state(&europe.save_state()).unwrap();

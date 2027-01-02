@@ -22,10 +22,21 @@ pub(crate) struct Mouse {
     x: f32,
     y: f32,
     taken: Option<Instant>,
+    /// The console has a mouse of its own: what this one moved (pixels),
+    /// and its left and right buttons, for it instead.
+    plain: bool,
+    way: [f32; 2],
+    buttons: [bool; 2],
+    /// The window it moves in, in pixels.
+    pub(crate) window: (u32, u32),
 }
 
 impl Mouse {
     pub(crate) fn moved(&mut self, dx: f32, dy: f32) {
+        if self.plain && dx.is_finite() && dy.is_finite() {
+            self.way = [self.way[0] + dx, self.way[1] + dy];
+            return;
+        }
         let (x, y) = (self.x + dx, self.y + dy);
         if !(x.is_finite() && y.is_finite()) {
             return;
@@ -36,6 +47,38 @@ impl Mouse {
 
     pub(crate) fn rest(&mut self) {
         (self.x, self.y) = (0.0, 0.0);
+        self.buttons = [false; 2];
+    }
+
+    /// For a console with a mouse of its own, or as the stick.
+    pub(crate) fn set_plain(&mut self, on: bool) {
+        self.plain = on;
+        self.way = [0.0; 2];
+        self.rest();
+    }
+
+    /// Whether it took a button (0: the left one).
+    pub(crate) fn button(&mut self, k: usize, pressed: bool) -> bool {
+        if self.plain && k < 2 {
+            self.buttons[k] = pressed;
+        }
+        self.plain
+    }
+
+    /// What it moved since last asked, in dots of a picture of `size` shown
+    /// in the shape `ratio` (None: the window's), and its buttons. Less than
+    /// a dot is kept for later.
+    pub(crate) fn take_way(&mut self, size: (usize, usize), ratio: Option<f32>) -> ([i16; 2], [bool; 2]) {
+        let (w, h) = (self.window.0 as f32, self.window.1 as f32);
+        let (pw, ph) = ratio.map_or((w, h), |r| ((h * r).min(w), (w / r).min(h)));
+        let dots = [size.0 as f32 / pw.max(1.0), size.1 as f32 / ph.max(1.0)];
+        let mut out = [0; 2];
+        for ((out, way), dots) in out.iter_mut().zip(&mut self.way).zip(dots) {
+            let whole = (*way * dots).trunc();
+            *way -= whole / dots;
+            *out = whole as i16;
+        }
+        (out, self.buttons)
     }
 
     /// The stick (as `Pad::axes` has it) from now on, until asked again.
@@ -73,6 +116,23 @@ mod tests {
                 ((x.abs() - REST) / (1.0 - REST)).max(0.0) * x.signum() * 16.7 * FULL
             })
             .sum()
+    }
+
+    #[test]
+    fn a_console_with_a_mouse() {
+        let mut mouse = Mouse::default();
+        assert!(!mouse.button(0, true));
+        mouse.set_plain(true);
+        mouse.window = (1024, 896);
+        mouse.moved(-9.0, 4.0);
+        assert!(mouse.button(1, true));
+        let four = Some(256.0 / 224.0);
+        assert_eq!(mouse.take_way((256, 224), four), ([-2, 1], [false, true]));
+        mouse.moved(-3.0, 0.0);
+        assert_eq!(mouse.take_way((256, 224), four), ([-1, 0], [false, true]));
+        mouse.rest();
+        assert_eq!(mouse.take_way((256, 224), None), ([0, 0], [false; 2]));
+        assert_eq!(mouse.stick(16.7), [128; 2]);
     }
 
     #[test]

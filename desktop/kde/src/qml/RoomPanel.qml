@@ -11,6 +11,8 @@ ColumnLayout {
     id: panel
 
     readonly property var room: Backend.room
+    /// The game takes four controllers.
+    property bool four: false
     readonly property bool host: room.me === room.host
     readonly property var game: room.game ?? null
     readonly property var members: room.members ?? []
@@ -137,15 +139,16 @@ ColumnLayout {
                 text: !row.inGame ? i18n("not in the game") : typeof row.member.rtt === "number" ? i18nc("milliseconds", "%1 ms", Math.round(row.member.rtt)) : ""
             }
             Repeater {
-                // (One for each console linked; two otherwise.)
-                model: Math.max(2, 1 + (panel.room.linked ?? []).length)
+                // (One for each console linked; else as many as the game
+                // takes.)
+                model: Math.max(panel.four ? 4 : 2, 1 + (panel.room.linked ?? []).length)
                 delegate: Controls.Button {
                     required property int index
                     readonly property var ports: panel.room.ports ?? [[], [], [], []]
                     readonly property bool holds: ports[index].includes(row.member.id)
                     text: index + 1
                     // (Four leave no room for it beside the names.)
-                    readonly property bool narrow: (panel.room.linked ?? []).length > 1
+                    readonly property bool narrow: panel.four || (panel.room.linked ?? []).length > 1
                     icon.name: narrow ? "" : "input-gamepad-symbolic"
                     Layout.preferredWidth: narrow ? Kirigami.Units.gridUnit * 2 : implicitWidth
                     // (Shown as it is, not as pressed: the session decides.

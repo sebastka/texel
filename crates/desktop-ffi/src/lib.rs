@@ -317,6 +317,11 @@ enum Request {
     Gun {
         on: bool,
     },
+    /// What is plugged in a controller's place: "mouse", "scope",
+    /// "justifier", else nothing.
+    Point {
+        pointer: String,
+    },
     Disc {
         id: String,
     },
@@ -604,6 +609,7 @@ impl Texel {
             Request::Players => Ok(json!(pads::players())),
             Request::Light { level } => self.with(|p| p.player.light(level)),
             Request::Gun { on } => self.with(|p| p.player.aim(on.then(player::Aim::default))),
+            Request::Point { pointer } => self.with(|p| p.player.point_with(player::Pointer::from_name(&pointer))),
             Request::Disc { id } => {
                 let tell = self.tell.clone();
                 self.with(|p| {
@@ -701,6 +707,11 @@ fn senses_of(s: player::Senses) -> Vec<&'static str> {
         (s.bare, "bare"),
         (s.links > 0, "link"),
         (s.links > 1, "four"),
+        (s.pointers, "pointers"),
+        (s.four, "pads"),
+        (s.made_for == Some(player::Pointer::Mouse), "for-mouse"),
+        (s.made_for == Some(player::Pointer::SuperScope), "for-scope"),
+        (s.made_for == Some(player::Pointer::Justifier), "for-justifier"),
     ];
     all.into_iter().filter_map(|(has, name)| has.then_some(name)).collect()
 }
@@ -937,6 +948,13 @@ pub unsafe extern "C" fn texel_key(texel: *const Texel, code: u32, pressed: bool
     let Some(texel) = (unsafe { texel.as_ref() }) else {
         return false;
     };
+    // (A console may have a mouse of its own.)
+    if let Some(k) = [0x110, 0x111].iter().position(|c| *c == code)
+        && let Some(p) = &*lock(&texel.playing)
+        && p.player.mouse_button(k, pressed)
+    {
+        return true;
+    }
     let mut keys = lock(&texel.keys);
     let taken = keys.key(code, pressed);
     if taken && let Some(p) = &*lock(&texel.playing) {
@@ -988,7 +1006,7 @@ pub unsafe extern "C" fn texel_mouse(texel: *const Texel, dx: f32, dy: f32) {
 /// `texel` is `texel_open`'s.
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn texel_aim(texel: *const Texel, x: f32, y: f32, trigger: bool) {
+pub unsafe extern "C" fn texel_aim(texel: *const Texel, x: f32, y: f32, trigger: bool, second: bool) {
     // SAFETY: the caller's.
     let Some(texel) = (unsafe { texel.as_ref() }) else {
         return;
@@ -998,6 +1016,7 @@ pub unsafe extern "C" fn texel_aim(texel: *const Texel, x: f32, y: f32, trigger:
         p.player.aim(Some(player::Aim {
             at: (x >= 0.0 && y >= 0.0).then_some((x, y)),
             trigger,
+            second,
             window,
         }));
     }

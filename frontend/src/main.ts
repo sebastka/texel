@@ -81,7 +81,7 @@ import {
 import { chooseFor, describe, reopen, sizeText, type DiscFiles } from "./local-disc";
 import * as local from "./local-store";
 import type { LocalDisc, LocalRom } from "./local-store";
-import { addRoms, forgetRom, localRoms, romBytes } from "./local-rom";
+import { addRoms, chipsKept, forgetRom, localRoms, romBytes } from "./local-rom";
 
 const app = document.querySelector<HTMLDivElement>("#app")!;
 // The theme last shown here, until the account says which.
@@ -124,6 +124,8 @@ let playerEpoch: number | null = null;
 const titles = new Map<string, string>();
 /** The player's cartridge page, told of the consoles linked in the room. */
 let onRoomLink: (() => void) | null = null;
+/** The cartridge played takes four controllers. */
+let fourPads = false;
 /** The player page's locks, to update with the room. */
 let onRoomChange: (() => void) | null = null;
 
@@ -156,7 +158,7 @@ function renderBar() {
       ? (room.game.local?.title ?? games.find((g) => g.id === room!.game!.game)?.title ?? titles.get(room.game.game) ?? null)
       : null;
     const here = playerEpoch !== null && playerEpoch === room.epoch;
-    bar.render({ room, net: here ? roomNet : null, title: title && shownTitle(title), here });
+    bar.render({ room, net: here ? roomNet : null, title: title && shownTitle(title), here, four: here && fourPads });
   } else bar.render(roomEnded ? { ended: roomEnded } : null);
   for (const b of document.querySelectorAll<HTMLElement>(".open-room")) b.hidden = !!room;
   onRoomChange?.();
@@ -984,6 +986,7 @@ function renderGames(platform: Platform = parsePlatform(undefined), kind: Cartri
     addError.textContent = e instanceof Error ? e.message : String(e);
     addError.hidden = false;
   };
+  const addNote = h("p.muted", { hidden: true, role: "status" });
   const add = !(me || visitorsAllowed)
     ? null
     : isDiscConsole(platform)
@@ -995,10 +998,14 @@ function renderGames(platform: Platform = parsePlatform(undefined), kind: Cartri
             h(
               "button.ghost",
               {
-                title: "The games' files, or zips of them. They stay on your computer, kept in this browser.",
+                title: `The games' files, or zips of them${platform === "snes" ? ", and the programs of their chips" : ""}. They stay on your computer, kept in this browser.`,
                 onclick: () => {
-                  addError.hidden = true;
-                  void addRoms().then((roms) => {
+                  addError.hidden = addNote.hidden = true;
+                  const noted = (chips: string[]) => {
+                    addNote.textContent = `Kept for the games that need it: ${chips.join(", ")}.`;
+                    addNote.hidden = false;
+                  };
+                  void addRoms(noted).then((roms) => {
                     const last = roms.at(-1);
                     if (!last) return;
                     // One game: its page; several: the list they are in.
@@ -1201,7 +1208,7 @@ function renderGames(platform: Platform = parsePlatform(undefined), kind: Cartri
           ? h("p.muted.small.console-note", {}, `Listed only: Texel does not emulate the ${platformName(platform)} yet.`)
           : null,
       table,
-      add && h("div.local-section.games-add", {}, addError, add),
+      add && h("div.local-section.games-add", {}, addError, addNote, add),
     ),
   );
   search.focus();
@@ -1737,6 +1744,17 @@ function bootRoms(): { gb: string | null; gbc: string | null } {
     gb: of("gb", /^\[BIOS\] Nintendo Game Boy Boot ROM \(World\)( \(Rev \w+\))?\.\w+$/),
     gbc: of("gbc", /^\[BIOS\] Nintendo Game Boy Color Boot ROM \(World\)( \(Rev \w+\))?\.\w+$/),
   };
+}
+
+/** The programs of the Super Nintendo cartridges' own chips in the library,
+ * by name ("DSP1 B"). */
+function chipPrograms(): Record<string, string> {
+  const found: Record<string, string> = {};
+  for (const b of listedBios) {
+    const name = b.console === "snes" && /^(\w+(?: B)?) \([^)]*\) \(Enhancement Chip\)/.exec(biosFileName(b.file))?.[1];
+    if (name) found[name] = b.id;
+  }
+  return found;
 }
 
 /** A cartridge from this computer's page. */
@@ -2981,6 +2999,7 @@ const CODES: Record<CartridgeConsole, { kinds: string; example: string }> = {
   gbc: { kinds: "Game Genie and GameShark", example: "01099FC1 or 00A-17B-C49" },
   gba: { kinds: "GameShark, Action Replay and CodeBreaker", example: "7881A409 E2026E0C" },
   nes: { kinds: "Game Genie and Pro Action Replay", example: "SXIOPO or 00075A09" },
+  snes: { kinds: "Game Genie and Pro Action Replay", example: "DD64-6DAD or 7E0DBE63" },
 };
 
 /** A cartridge in the player: a library's, or (`local-…`) one from this
@@ -3005,6 +3024,7 @@ function renderCartridge(id: string, platform: CartridgeConsole, roomGame = fals
   });
   const showColours = () => (colours.textContent = now === "greys" ? "Colours: greys" : "Colours: greens");
   showColours();
+  fourPads = false;
   const name = h("span.now");
   // (Not tied to a BIOS: a state of either Game Boy loads on the other.)
   const own = id.startsWith("local-") ? id.slice(6) : null;
@@ -3034,6 +3054,7 @@ function renderCartridge(id: string, platform: CartridgeConsole, roomGame = fals
     extras.printer.lock(busy);
     extras.codes.lock(inRoom());
     extras.gun.lock(inRoom());
+    extras.pointers.lock(inRoom());
     extras.sun.lock(inRoom());
   };
   const titleOf = (game: string) => {
@@ -3135,6 +3156,7 @@ function renderCartridge(id: string, platform: CartridgeConsole, roomGame = fals
     codes: CODES[platform],
     setLight: (light) => player?.setLight(light),
     plugGun: (on) => player?.plugGun(on),
+    pointWith: (pointer) => player?.pointWith(pointer),
     plugPrinter: (on) => player?.plugPrinter(on),
     seen: (view) => player?.setSeen(view),
     setCodes: (codes) => player?.setCodes({ codes, overclock: 100, ramMiB: 2, wide: false, noGteWidescreen: false }),
@@ -3183,6 +3205,8 @@ function renderCartridge(id: string, platform: CartridgeConsole, roomGame = fals
       },
       onSenses: (senses) => {
         extras.has(senses);
+        fourPads = senses.includes("pads");
+        renderBar();
         most = senses.includes("four") ? 3 : 1;
         showLink();
         tilts.hidden = !senses.includes("tilt") && !senses.includes("gyro");
@@ -3222,12 +3246,13 @@ function renderCartridge(id: string, platform: CartridgeConsole, roomGame = fals
     if (own && !r) throw new Error("this game is no longer in this browser: add it again");
     const g = r ? { id: me ? r.hash : null, title: r.title, files: [] } : await api.game(id);
     const rom = r ? await romBytes(r.hash) : null;
+    const chips = platform === "snes" ? { ...(await chipsKept()), ...chipPrograms() } : {};
     if (player !== p) return;
     name.textContent = shownTitle(g.title);
     document.title = `${shownTitle(g.title)} · Texel`;
     if (r) void local.update("roms", r.hash, (x) => (x.playedAt = Date.now()));
     playing = { game: own ?? id, bios: "", codes: null, local: r ? cartridgeIdentity(r) : null };
-    const start = { shades, boot: boot && !room ? bootRoms() : null, rom, save: me ? null : (r?.save ?? null), name: r?.file ?? "" };
+    const start = { shades, boot: boot && !room ? bootRoms() : null, chips, rom, save: me ? null : (r?.save ?? null), name: r?.file ?? "" };
     if (guest && room) {
       attach(room);
       await p.startCartridge(platform, g, start, room.snapshot());

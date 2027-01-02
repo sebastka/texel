@@ -887,6 +887,10 @@ impl App {
             let roots: Vec<Root> = cartridges::played()
                 .map(|console| {
                     let mut bios = Vec::new();
+                    if console == Platform::Snes {
+                        // (Its games' chips' programs.)
+                        bios.clone_from(&settings.bioses);
+                    }
                     if console.console().is_some() {
                         bios.clone_from(&settings.bioses);
                         bios.extend(Some(open.join(console.key())).filter(|own| own.is_dir()));
@@ -902,6 +906,13 @@ impl App {
             library
                 .games
                 .retain(|g| !g.other_console && (!g.console.is_cartridge() || cartridges::is_rom(g)));
+            // (A cartridge console's BIOS or its games' chips' programs: no
+            // disc's.)
+            library.games.retain(|g| {
+                !g.files
+                    .first()
+                    .is_some_and(|f| texel_library::cartridge::is_bios(&f.name))
+            });
             // Unreadable by either: listed once.
             let mut seen = HashSet::new();
             let refused = |g: &Game| g.error.is_some() || g.files.is_empty();

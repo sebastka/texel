@@ -24,6 +24,9 @@ const LARGEST: u64 = 64 << 20;
 /// A game does not wait longer for the server's word on its save.
 const PATIENCE: Duration = Duration::from_secs(8);
 
+/// What No-Intro's names of chips' programs have.
+pub(crate) const CHIP: &str = "(Enhancement Chip)";
+
 /// The consoles whose games are played here, as they are listed.
 pub fn played() -> impl Iterator<Item = Platform> {
     Platform::ALL
@@ -102,8 +105,11 @@ pub(crate) fn key_in(files: &[FileCheck]) -> Option<String> {
 /// Of this console, by its name: a zip of something else has another (a
 /// PlayStation disc's `.bin`).
 pub(crate) fn is_rom(g: &Game) -> bool {
-    let name = g.files.first().map(|f| f.name.to_ascii_lowercase());
-    name.is_some_and(|n| n.ends_with(&format!(".{}", g.console.key())))
+    let name = g.files.first().map(|f| Path::new(&f.name));
+    let extension = name
+        .and_then(|n| n.extension())
+        .map(|e| e.to_string_lossy().to_lowercase());
+    extension.is_some_and(|e| g.console.is_image(&e))
 }
 
 /// A cartridge for a second console.
@@ -624,6 +630,26 @@ impl App {
         })
     }
 
+    /// The program of the cartridge's chip, when it needs one and the library
+    /// has it. A room's guest may do without: the host's state brings it.
+    /// Blocking.
+    pub(crate) fn chip_program(&self, e: &Entry, rom: &[u8], guest: bool) -> Option<Vec<u8>> {
+        let name = player::program_needed(player::cartridges(e.console)?, rom)?;
+        let known = self.known();
+        let named = |file: &str| {
+            let file = file.rsplit(['/', '#']).next().unwrap_or(file);
+            file.strip_prefix(name).is_some_and(|rest| rest.starts_with(" (")) && file.contains(CHIP)
+        };
+        let here = known.library.bios.iter().filter(|b| b.console == e.console);
+        let here = here.map(|b| (&b.id, &b.file));
+        let there = known.remote.chips.iter().filter(|c| c.console == e.console.key());
+        let program = here
+            .chain(there.map(|c| (&c.id, &c.file)))
+            .filter(|(_, file)| named(file))
+            .find_map(|(id, _)| self.read_bios(id).ok());
+        program.or_else(|| guest.then(Vec::new))
+    }
+
     // --- A second console, and rooms ----------------------------------------------
 
     /// The cartridges that fit the other end of a game's cable, whose titles
@@ -945,6 +971,8 @@ mod tests {
             "Tests (Japan).gb",
             "Tests (USA, Europe).gb",
             "Other (Europe).gbc",
+            "Another (Europe).SFC",
+            "DSP4 (World) (Enhancement Chip).bin",
             "not one.bin",
         ];
         for (n, name) in names.iter().enumerate() {
@@ -962,7 +990,13 @@ mod tests {
         });
         while !matches!(from.recv().unwrap(), Event::Scanning { on: false, .. }) {}
         let list: Vec<Entry> = a.games().into_iter().filter(|e| e.cartridge).collect();
-        assert_eq!(list.len(), 2, "{list:?}");
+        assert_eq!(list.len(), 3, "{list:?}");
+        assert!(
+            list.iter()
+                .any(|e| (e.console, &*e.title) == (Platform::Snes, "Another"))
+        );
+        // (A chip's program is no damaged disc.)
+        assert!(!a.games().iter().any(|e| e.title.contains("DSP4")), "{:?}", a.games());
         let tests = list.iter().find(|e| e.title == "Tests").unwrap();
         assert_eq!((tests.console, tests.versions.len()), (Platform::Gb, 2));
         assert!(tests.key.starts_with("rom-"), "{}", tests.key);
@@ -971,6 +1005,17 @@ mod tests {
             assert_eq!((e.title.as_str(), e.versions.len()), ("Tests", 2));
             assert_eq!(a.rom(&v.id).unwrap().len(), 32768);
         }
+        // A chip's program is found next to the games.
+        let snes = list.iter().find(|e| e.console == Platform::Snes).unwrap();
+        let mut game = vec![0x78; 0x10000];
+        game[0x7FC0..0x7FD5].copy_from_slice(b"TOP GEAR 3000        ");
+        game[0x7FD5..0x7FDB].copy_from_slice(&[0x20, 0x03, 0x0A, 0x01, 0x01, 0x33]);
+        game[0x7FDC..0x7FE0].copy_from_slice(&[0xFF, 0xFF, 0x00, 0x00]);
+        game[0x7FFC..0x7FFE].copy_from_slice(&[0x00, 0x80]);
+        assert_eq!(
+            a.chip_program(snes, &game, false).as_deref(),
+            Some(&vec![4u8; 32768][..])
+        );
         // Chosen colours count where they can be chosen only.
         assert_eq!(a.colours(Platform::Gb), player::Colours::Greys);
         assert_eq!(a.colours(Platform::Gbc), player::Colours::Color);

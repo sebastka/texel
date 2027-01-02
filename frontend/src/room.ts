@@ -51,6 +51,8 @@ export type BarState =
       title: string | null;
       /** This page shows the room's game. */
       here: boolean;
+      /** It takes four controllers. */
+      four: boolean;
     }
   | { ended: string };
 
@@ -215,14 +217,14 @@ export function roomBar(a: BarActions): RoomBar {
   let docked = false;
   const element = h("section.room-bar", { hidden: true, "aria-label": "Room" }, body, members, more);
 
-  const chips = (room: Room, id: number, ports: Ports, net: NetStatus | null) =>
+  const chips = (room: Room, id: number, ports: Ports, net: NetStatus | null, four: boolean) =>
     h(
       "span.chips",
       {},
       ...ports.map((ids, port) => {
         const on = ids.includes(id);
-        // (One for each console linked; two otherwise.)
-        if (!on && port > Math.max(1, room.game?.links?.length ?? 0)) return null;
+        // (One for each console linked; else as many as the game takes.)
+        if (!on && port > Math.max(four ? 3 : 1, room.game?.links?.length ?? 0)) return null;
         const label = `Controller ${port + 1}`;
         if (!room.isHost) return on ? h("span.chip.on", { title: label }, `🎮 ${port + 1}`) : null;
         // In a game, only to those running it (the others would hold it up).
@@ -259,7 +261,7 @@ export function roomBar(a: BarActions): RoomBar {
       more.hidden = true;
       return;
     }
-    const { room, net, title, here } = s;
+    const { room, net, title, here, four } = s;
     if (room.state === "connecting" || !room.code) {
       body.replaceChildren(h("span.room-label", {}, "Room"), h("span.room-state", {}, "Connecting…"));
       members.replaceChildren();
@@ -363,7 +365,7 @@ export function roomBar(a: BarActions): RoomBar {
             status && !status.playing ? "not in the game" : m.rtt !== null ? `${Math.round(m.rtt)} ms` : "",
             peerText(room.peerStatus(m.id)),
           ),
-          chips(room, m.id, ports, inGame),
+          chips(room, m.id, ports, inGame, four),
         );
       }),
     );

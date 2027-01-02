@@ -13,12 +13,13 @@ use texel_ps1::{Rewind, System};
 use texel_ps2::Ps2;
 use texel_ps2::gs::Rendering;
 
+use crate::aim::beam_dots;
 use crate::mouse::Mouse;
 use crate::netplay::{self, Half, PORTS, Session, Step};
 use crate::pads::{self, Pad};
 use crate::sound::Sound;
 use crate::video::{Draw, GsState, Handle, Look};
-use crate::{Aim, Codes, Disc, Do, Event, Game, Saved, Second, Settings, Shape, lock};
+use crate::{Aim, Codes, Disc, Do, Event, Game, Pointer, Saved, Second, Settings, Shape, lock};
 
 /// Memory cards (and cartridges) are saved so often, when written.
 const CARDS_EVERY: Duration = Duration::from_secs(1);
@@ -50,6 +51,8 @@ struct Cartridge {
     told: Vec<u32>,
     /// The light gun is plugged in.
     gun: bool,
+    /// What is, in a controller's place, when alone.
+    pointer: Option<Pointer>,
 }
 
 /// Another console.
@@ -83,7 +86,7 @@ impl Cartridge {
             look: game.settings.colours,
             name: given.name,
             zone: crate::clock::zone(),
-            ..Default::default()
+            boot: game.program.take(),
         };
         let mut machine = cartridge::Machine::new(kind, &given.rom, &start, now())?;
         if let Some(save) = given.save {
@@ -99,6 +102,7 @@ impl Cartridge {
             others: Vec::new(),
             told: Vec::new(),
             gun: false,
+            pointer: None,
         })
     }
 
@@ -179,13 +183,24 @@ impl Cartridge {
 
     /// The light gun where it is aimed, on the picture shaped `shape`.
     fn aim(&mut self, aim: Option<Aim>, shape: Shape) {
-        if !self.senses.zapper || (aim.is_none() && !self.gun) {
+        let takes = self.senses.zapper || matches!(self.pointer, Some(Pointer::SuperScope | Pointer::Justifier));
+        if !takes || (aim.is_none() && !self.gun) {
             return;
         }
         self.gun = aim.is_some();
         let (size, ratio) = (self.machine.size(), crate::video::ratio(shape, self.ratio()));
         let gun = aim.map(|a| a.on(size, ratio));
         self.machine.core_mut().set_gun(gun);
+    }
+
+    /// Its own mouse, as the player's moved.
+    fn mouse(&mut self, mouse: &Mutex<Mouse>, shape: Shape) {
+        if self.pointer != Some(Pointer::Mouse) {
+            return;
+        }
+        let (size, ratio) = (self.machine.size(), crate::video::ratio(shape, self.ratio()));
+        let ([right, down], buttons) = lock(mouse).take_way(beam_dots(size), ratio);
+        self.machine.core_mut().move_mouse(right, down, buttons);
     }
 
     /// The buttons that go back in time: those its controller does not have.
@@ -611,6 +626,7 @@ impl Machine {
             c.unlink_all(events);
             c.aim(None, Shape::Own);
             c.machine.set_together(on);
+            c.machine.core_mut().point_with(c.pointer.filter(|_| !on));
             return Ok(());
         }
         if on {
@@ -936,7 +952,13 @@ pub fn run(
                         }
                     }
                     pads::together(true);
-                    session = Some(Session::new(room, matches!(machine, Machine::Ps2(_)), out));
+                    let mut joined = Session::new(room, matches!(machine, Machine::Ps2(_)), out);
+                    if let Machine::Cartridge(c) = &machine
+                        && c.senses.four
+                    {
+                        joined.pads = PORTS;
+                    }
+                    session = Some(joined);
                     (paused, fast) = (false, false);
                     if let Some(s) = &mut sound {
                         s.pause(false);
@@ -982,6 +1004,14 @@ pub fn run(
                 }
                 // (The others would not know.)
                 Do::Light(_) => {}
+                Do::Point(pointer) => {
+                    if let Machine::Cartridge(c) = &mut machine {
+                        c.pointer = pointer;
+                        if session.is_none() {
+                            c.machine.core_mut().point_with(pointer);
+                        }
+                    }
+                }
                 Do::Link(second) => {
                     if let Machine::Cartridge(c) = &mut machine {
                         c.link(*second, session.is_some(), events);
@@ -1110,10 +1140,12 @@ pub fn run(
                 });
             } else {
                 c.machine.show(Shown::All);
-                if pads::players() != count.max(2) {
-                    pads::set_players(count);
+                let players = if c.senses.four { PORTS } else { count.max(2) };
+                if pads::players() != players {
+                    pads::set_players(players);
                 }
                 c.aim(*lock(&hands.aim), settings.shape);
+                c.mouse(&hands.mouse, settings.shape);
             }
             if c.ratio() != ratio {
                 ratio = c.ratio();
@@ -1276,6 +1308,7 @@ mod tests {
                 console: Platform::Ps2,
                 cartridge: None,
                 bios: std::fs::read(bios).unwrap(),
+                program: None,
                 disc: Some(crate::disc::from_library(&found[0], None).unwrap()),
                 cards: [None, None],
                 state: None,

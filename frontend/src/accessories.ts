@@ -3,7 +3,7 @@
 // player's bar opens the panel.
 
 import { h } from "./dom";
-import type { EnabledCode } from "./protocol";
+import type { EnabledCode, Pointer } from "./protocol";
 
 /** A cartridge another console may have. */
 export interface Choice {
@@ -27,6 +27,7 @@ export interface AccessoriesParts {
   codes: { kinds: string; example: string };
   setLight: (light: number) => void;
   plugGun: (on: boolean) => void;
+  pointWith: (pointer: Pointer | null) => void;
 }
 
 /** The link cable, as the page knows it. */
@@ -331,6 +332,79 @@ function gunSection(game: string, plug: (on: boolean) => void) {
   };
 }
 
+// --- The Super Nintendo's ------------------------------------------------------
+
+const POINTERS: { pointer: Pointer | null; name: string; how: string }[] = [
+  { pointer: null, name: "Controllers", how: "Some games are played with the console's mouse, or with a light gun." },
+  {
+    pointer: "mouse",
+    name: "Mouse",
+    how: "The Super NES Mouse: click the picture to play with yours, Escape lets it go. The first player's controller is then in the other port.",
+  },
+  {
+    pointer: "scope",
+    name: "Super Scope",
+    how: "In the second controller's place: aim with the mouse, click to fire; the right button is the Cursor button. Start pauses, and Select switches Turbo.",
+  },
+  {
+    pointer: "justifier",
+    name: "Justifier",
+    how: "In the second controller's place: aim with the mouse, click to shoot; the right button shoots away from the screen, to reload. Start is its own Start button.",
+  },
+];
+
+function pointerSection(game: string, plug: (pointer: Pointer | null) => void) {
+  const key = `texel.pointer.${game}`;
+  let locked = false;
+  let begun = false;
+  /** What the game is made for, until something else is chosen. */
+  let usual: Pointer | null = null;
+  const how = h("p.muted.small", {});
+  const options = POINTERS.map((p) => h("option", { value: p.pointer ?? "" }, p.name));
+  const pick = h("select", { "aria-label": "Plugged in", onchange: () => choose() }, ...options) as HTMLSelectElement;
+  const set = (pointer: Pointer | null) => {
+    pick.value = pointer ?? "";
+    how.textContent = POINTERS.find((p) => p.pointer === pointer)!.how;
+    plug(pointer);
+  };
+  const choose = () => {
+    const pointer = POINTERS.find((p) => (p.pointer ?? "") === pick.value)!.pointer;
+    set(pointer);
+    try {
+      if (pointer === usual) localStorage.removeItem(key);
+      else localStorage.setItem(key, pointer ?? "none");
+    } catch {
+      // Private mode: not remembered.
+    }
+  };
+  /** As it was the last time the game was played. */
+  const again = () => {
+    let kept: string | null = null;
+    try {
+      kept = localStorage.getItem(key);
+    } catch {
+      // Private mode.
+    }
+    set(kept === null ? usual : (POINTERS.find((p) => p.pointer === kept)?.pointer ?? null));
+  };
+  return {
+    element: h("section.accessory", {}, h("h3", {}, "Mouse and light guns"), how, pick),
+    begin(madeFor: Pointer | null) {
+      usual = madeFor;
+      begun = true;
+      if (!locked) again();
+    },
+    /** In a room, each player has a controller only. */
+    lock(on: boolean) {
+      if (on === locked) return;
+      locked = pick.disabled = on;
+      if (!begun) return;
+      if (on) set(null);
+      else again();
+    },
+  };
+}
+
 // --- The printer ---------------------------------------------------------------
 
 const PAPER_WIDTH = 160;
@@ -501,6 +575,7 @@ export function accessories(parts: AccessoriesParts) {
   const link = linkSection(parts);
   const printer = printerSection(parts.plugPrinter);
   const gun = gunSection(parts.game, parts.plugGun);
+  const pointers = pointerSection(parts.game, parts.pointWith);
   const sun = sunSection(parts.setLight);
   const codes = codesSection(parts.game, parts.codes, parts.setCodes);
   return {
@@ -510,12 +585,14 @@ export function accessories(parts: AccessoriesParts) {
     printer,
     codes,
     gun,
+    pointers,
     sun,
     has(senses: string[]) {
       panel.replaceChildren(
         ...(senses.includes("camera") ? [cameraSection(parts.seen)] : []),
         ...(senses.includes("light") ? [sun.element] : []),
         ...(senses.includes("zapper") ? [gun.element] : []),
+        ...(senses.includes("pointers") ? [pointers.element] : []),
         ...(senses.includes("link") ? [link.element] : []),
         ...(senses.includes("codes") ? [codes.element] : []),
         ...(senses.includes("printer") ? [printer.element] : []),
@@ -523,6 +600,7 @@ export function accessories(parts: AccessoriesParts) {
       link.setBare(senses.includes("bare"));
       button.hidden = !panel.childElementCount;
       if (senses.includes("zapper")) gun.begin();
+      if (senses.includes("pointers")) pointers.begin(POINTERS.find((p) => p.pointer && senses.includes(`for-${p.pointer}`))?.pointer ?? null);
     },
   };
 }

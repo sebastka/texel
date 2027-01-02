@@ -12,7 +12,7 @@ import type { Seat } from "./seats";
 import type { DiscFiles } from "./local-disc";
 import { Mouse } from "./mouse";
 import { PORTS } from "./protocol";
-import type { CartridgeStart, CodeSet, FromWorker, LocalStart, NetStatus, OtherConsole, Ports, RoomSnapshot, Shades, Slots, SplitView, StartMessage, ToWorker } from "./protocol";
+import type { CartridgeStart, CodeSet, FromWorker, LocalStart, NetStatus, OtherConsole, Ports, Pointer, RoomSnapshot, Shades, Slots, SplitView, StartMessage, ToWorker } from "./protocol";
 import { keepScreenOn } from "./wake";
 import { checkUpdated } from "./updated";
 
@@ -286,9 +286,25 @@ export class Player {
 
   private unplugGun: (() => void) | null = null;
 
+  /** In a controller's place on a Super Nintendo: its mouse, a light gun;
+   * null: controllers only. */
+  pointWith(pointer: Pointer | null) {
+    this.send({ type: "point-with", pointer });
+    this.plugGun(pointer === "scope" || pointer === "justifier", pointer === "scope");
+    const mouse = this.mouse;
+    if (pointer === "mouse") {
+      const ratio = () => devicePixelRatio;
+      mouse.plain = (dx, dy, down) => this.send({ type: "mouse", right: dx * ratio(), down: dy * ratio(), buttons: [down.has(0), down.has(2)] });
+    } else if (mouse.plain) {
+      mouse.release();
+      mouse.plain = null;
+    }
+    this.showMouse();
+  }
+
   /** A light gun, which the pointer aims on the screen: a click shoots (the
-   * right button, away from the screen). */
-  plugGun(on: boolean) {
+   * right button, away from the screen; or it is the gun's `second`). */
+  plugGun(on: boolean, second = false) {
     this.unplugGun?.();
     this.unplugGun = null;
     if (!on) return this.send({ type: "gun", aim: null });
@@ -296,8 +312,9 @@ export class Player {
     const aim = (e: PointerEvent) => {
       const box = screen.getBoundingClientRect();
       const [x, y] = [(e.clientX - box.left) / box.width, (e.clientY - box.top) / box.height];
-      const away = (e.buttons & 2) !== 0;
-      this.send({ type: "gun", aim: { x: away ? -1 : x, y, trigger: (e.buttons & 3) !== 0 } });
+      const right = (e.buttons & 2) !== 0;
+      const left = (e.buttons & 1) !== 0;
+      this.send({ type: "gun", aim: { x: right && !second ? -1 : x, y, trigger: left || (right && !second), second: right && second } });
     };
     const menu = (e: Event) => e.preventDefault();
     const events = ["pointermove", "pointerdown", "pointerup", "pointerleave"] as const;
@@ -309,7 +326,7 @@ export class Player {
       screen.removeEventListener("contextmenu", menu);
       screen.classList.remove("aimed");
     };
-    this.send({ type: "gun", aim: { x: -1, y: -1, trigger: false } });
+    this.send({ type: "gun", aim: { x: -1, y: -1, trigger: false, second: false } });
   }
 
   plugPrinter(on: boolean) {
@@ -371,6 +388,7 @@ export class Player {
     recordGame({ title, console: what.console, bios: what.biosId, disc: what.local || what.cartridge?.rom ? "from the computer" : what.gameId ? "from the server" : "none" });
     // For the administrators' activity log: never in the game's way.
     if (what.gameId && !what.local && !what.cartridge?.rom) void api.played(what.gameId).catch(() => undefined);
+    this.mouse.idle = TRAITS[what.console].pad !== "playstation";
     const canvas = newCanvas();
     const offscreen = canvas.transferControlToOffscreen();
     // Keep the canvas at its on-screen size in device pixels.
@@ -587,6 +605,11 @@ export class Player {
         this.cb.onCartridgeWritten?.(msg.data, msg.of);
         break;
       case "senses":
+        if (msg.senses.includes("pads")) {
+          this.single = false;
+          this.input.seats.shared = true;
+          this.input.seats.setPlayers(PORTS);
+        }
         this.cb.onSenses?.(msg.senses);
         break;
       case "size":
@@ -725,7 +748,7 @@ export class Player {
 
   /** Says how to capture the mouse, while it is on and the game has sticks. */
   private showMouse() {
-    this.mouseOver.hidden = !this.mouse.on || this.mouse.captured || !this.analogShown || this.paused;
+    this.mouseOver.hidden = !this.mouse.wanted || this.mouse.captured || !(this.analogShown || this.mouse.plain) || this.paused;
   }
 
   /** The mouse as the right stick: on (call it on a click) or off. */

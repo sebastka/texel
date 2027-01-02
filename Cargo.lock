@@ -3834,6 +3834,7 @@ dependencies = [
  "texel-gb",
  "texel-gba",
  "texel-nes",
+ "texel-snes",
 ]
 
 [[package]]
@@ -4084,6 +4085,17 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "wtransport",
+ "zip",
+]
+
+[[package]]
+name = "texel-snes"
+version = "0.1.0"
+dependencies = [
+ "png",
+ "postcard",
+ "serde",
+ "serde_json",
  "zip",
 ]
 

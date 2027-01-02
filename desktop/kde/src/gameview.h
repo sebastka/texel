@@ -20,8 +20,10 @@ class GameView : public QWindow
     /// The game has the mouse too, while it has the keys: as the right
     /// stick, so fast.
     Q_PROPERTY(bool mouse MEMBER m_mouse NOTIFY mouseChanged)
-    /// The mouse aims a light gun.
+    /// The mouse aims a light gun; its right button is the gun's second
+    /// one, or shoots away from the screen.
     Q_PROPERTY(bool gun MEMBER m_gun NOTIFY gunChanged)
+    Q_PROPERTY(bool secondButton MEMBER m_secondButton NOTIFY gunChanged)
     Q_PROPERTY(qreal mouseSpeed MEMBER m_mouseSpeed NOTIFY mouseChanged)
 
 public:
@@ -74,6 +76,7 @@ private:
     QTimer m_pointer;
     bool m_mouse = false;
     bool m_gun = false;
+    bool m_secondButton = false;
     qreal m_mouseSpeed = 1;
     MouseCapture m_capture{this};
 };

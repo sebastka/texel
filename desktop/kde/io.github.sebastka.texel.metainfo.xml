@@ -2,14 +2,14 @@
 <component type="desktop-application">
   <id>io.github.sebastka.texel</id>
   <name>Texel</name>
-  <summary>Play your PlayStation, NES and Game Boy games</summary>
+  <summary>Play your PlayStation, NES, Super Nintendo and Game Boy games</summary>
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>MIT</project_license>
   <developer id="io.github.sebastka">
     <name>Sebastian Karlsen</name>
   </developer>
   <description>
-    <p>Texel plays the PlayStation and PlayStation 2 discs, and the NES, Game Boy, Game Boy Color and Game Boy Advance cartridges in your folders, with their covers. PlayStation games run at higher resolutions than the console had.</p>
+    <p>Texel plays the PlayStation and PlayStation 2 discs, and the NES, Super Nintendo, Game Boy, Game Boy Color and Game Boy Advance cartridges in your folders, with their covers. PlayStation games run at higher resolutions than the console had.</p>
     <ul>
       <li>Save states, memory cards and cartridge saves, cheats and patches</li>
       <li>Controllers, or the keyboard: the menus too</li>

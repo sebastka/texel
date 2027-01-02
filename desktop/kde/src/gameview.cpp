@@ -167,10 +167,11 @@ void GameView::aim(QMouseEvent *e)
     if (!m_gun || !m_playing || !Backend::self()) {
         return;
     }
-    // (The right button shoots away from the screen.)
-    const bool away = e->buttons() & Qt::RightButton;
+    const bool left = e->buttons() & Qt::LeftButton;
+    const bool right = e->buttons() & Qt::RightButton;
+    const bool away = right && !m_secondButton;
     const QPointF at = e->position();
-    texel_aim(Backend::self()->app(), away ? -1 : float(at.x() / width()), float(at.y() / height()), e->buttons() & (Qt::LeftButton | Qt::RightButton));
+    texel_aim(Backend::self()->app(), away ? -1 : float(at.x() / width()), float(at.y() / height()), left || away, right && m_secondButton);
 }
 
 void GameView::mouseButton(QMouseEvent *e, bool pressed)

@@ -153,6 +153,15 @@ pub(crate) struct RemoteBios {
     pub commit: Option<String>,
 }
 
+/// The program of a cartridge's chip, among the server's BIOSes.
+#[derive(Clone, Deserialize)]
+pub(crate) struct RemoteChip {
+    pub id: String,
+    /// (Of any console, those not known here too.)
+    pub console: String,
+    pub file: String,
+}
+
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct RemoteCard {
@@ -196,12 +205,21 @@ struct Me {
     name: String,
 }
 
+/// The chips' programs in a list of BIOSes.
+pub(crate) fn chips_among(list: &[u8]) -> Vec<RemoteChip> {
+    let all: Vec<RemoteChip> = serde_json::from_slice(list).unwrap_or_default();
+    all.into_iter()
+        .filter(|b| b.file.contains(crate::cartridges::CHIP))
+        .collect()
+}
+
 /// What the server has, as last listed.
 #[derive(Default)]
 pub(crate) struct Remote {
     pub games: Vec<RemoteGame>,
     pub bioses: Vec<RemoteBios>,
     pub firmware: Vec<RemoteFirmware>,
+    pub chips: Vec<RemoteChip>,
     /// It keeps what games save in their cartridges.
     pub cartridges: bool,
 }
@@ -606,10 +624,12 @@ impl App {
             let (games, bioses) = tokio::try_join!(link.bytes("games"), link.bytes("bios"))?;
             // (Only listed: a server without it is as good.)
             let firmware = link.json("firmware").await.unwrap_or_default();
+            let chips = link.bytes("bios?all=true").await.unwrap_or_default();
             let mut remote = Remote {
                 games: serde_json::from_slice(&games)?,
                 bioses: serde_json::from_slice(&bioses)?,
                 firmware,
+                chips: chips_among(&chips),
                 cartridges: false,
             };
             for p in crate::cartridges::played().filter(|p| p.is_cartridge()) {
@@ -627,6 +647,7 @@ impl App {
             }
             self.keep_listed("games", &games);
             self.keep_listed("bios", &bioses);
+            self.keep_listed("chips", &chips);
             if let Ok(cards) = link.bytes("cards").await {
                 self.keep_listed("cards", &cards);
             }

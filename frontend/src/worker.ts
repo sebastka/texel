@@ -18,7 +18,7 @@ import { type Painter, painter as makePainter, placed } from "./paint";
 import { SOUND_RATE, Session } from "./netplay";
 import { cardUrl } from "./api";
 import { ServerDisc, START } from "./disc-reader";
-import { type Axes, type CodeSet, type DiscFile, type FromWorker, HIDDEN_CODES, type OtherConsole, PORTS, type Ports, type RoomSnapshot, type Slots, type StartMessage, type ToWorker } from "./protocol";
+import { type Axes, type CodeSet, type DiscFile, type FromWorker, type GunAim, HIDDEN_CODES, type OtherConsole, PORTS, type Ports, type RoomSnapshot, type Slots, type StartMessage, type ToWorker } from "./protocol";
 
 const scope = self as unknown as DedicatedWorkerGlobalScope;
 const post = (msg: FromWorker) => scope.postMessage(msg);
@@ -666,9 +666,16 @@ async function startCartridge(msg: StartMessage): Promise<Machine> {
   const color = gameBoy && (shades === "color" || module.isForColor(rom));
   // (None to start a Super Game Boy by.)
   const bootId = shades === "super" ? null : boot?.[color ? "gbc" : "gb"];
-  const start = gameBoy && bootId ? await fetchBytes(`/api/bios/${encodeURIComponent(bootId)}/data`) : null;
+  const bios = (id: string) => fetchBytes(`/api/bios/${encodeURIComponent(id)}/data`);
+  let start = gameBoy && bootId ? await bios(bootId) : null;
   // A guest plays on the host's console: what it saved comes with its state.
   const guest = msg.room !== null && msg.room.me !== msg.room.host;
+  const program = module.programNeeded(msg.console, rom);
+  if (program) {
+    const has = msg.cartridge.chips[program];
+    // (So does the program of its cartridge's chip, for who may not read it.)
+    start = (typeof has === "string" ? await bios(has).catch(() => null) : (has ?? null)) ?? (guest ? new Uint8Array() : null);
+  }
   // (Not started without it when it cannot be read: a new one would take its
   // place.)
   const kept = guest ? null : id ? await fetchBytes(saveUrl(id)) : msg.cartridge.save;
@@ -941,8 +948,9 @@ function advance(): boolean {
   return true;
 }
 
-/** The controllers there are: one for each console linked; two otherwise. */
-const ports = () => (linkedTold ? PORTS : 2);
+/** The controllers there are: one for each console linked; or as many as the
+ * game takes. */
+const ports = () => (linkedTold || emu?.senses?.includes("pads") ? PORTS : 2);
 
 /** Last reported controller state, per port. */
 const padState = Array.from({ length: PORTS }, () => "");
@@ -1045,15 +1053,34 @@ function draw() {
 
 /** The light gun, where the page's pointer is. (Not in a room: the others
  * would not know.) */
-function aim(at: { x: number; y: number; trigger: boolean } | null) {
+function aim(at: GunAim | null) {
   if (!emu?.setGun || !canvas) return;
-  if (!at || net) return emu.setGun(-1, 0, false);
-  const [w, h] = [emu.frameWidth, emu.frameHeight];
-  const [left, top, width, height] = placed(canvas, w, h, traits.pixel, smooth);
+  if (!at || net) return emu.setGun(-1, 0, false, false);
+  const [w, h, left, top, width, height] = beamDots(emu, canvas);
   const x = Math.floor(((at.x * canvas.width - left) / width) * w);
   const y = Math.floor(((at.y * canvas.height - top) / height) * h);
   const on = x >= 0 && x < w && y >= 0 && y < h;
-  emu.setGun(on ? x : 0, on ? y : 255, at.trigger);
+  emu.setGun(on ? x : 0, on ? y : 255, at.trigger, at.second);
+}
+
+/** The picture's size in the dots the beam draws (finer pictures have
+ * several in each), and its place on the canvas. */
+function beamDots(e: Machine, on: OffscreenCanvas): [number, number, number, number, number, number] {
+  const [w, h] = [e.frameWidth, e.frameHeight];
+  return [w / Math.ceil(w / 256), h / Math.ceil(h / 256), ...placed(on, w, h, traits.pixel, smooth)];
+}
+
+/** What the console's own mouse moved, less than a dot. */
+let moved: [number, number] = [0, 0];
+
+/** The console's own mouse: its pointer goes as far as the hand's. */
+function moveMouse(right: number, down: number, buttons: [boolean, boolean]) {
+  if (!emu?.moveMouse || !canvas || net) return;
+  const [w, h, , , width, height] = beamDots(emu, canvas);
+  moved = [moved[0] + (right * w) / width, moved[1] + (down * h) / height];
+  const dots = moved.map(Math.trunc) as [number, number];
+  moved = [moved[0] - dots[0], moved[1] - dots[1]];
+  emu.moveMouse(dots[0], dots[1], ...buttons);
 }
 
 /** The picture's size the page knows (a cartridge's console). */
@@ -1449,6 +1476,12 @@ scope.onmessage = (e: MessageEvent<ToWorker>) => {
       break;
     case "gun":
       aim(msg.aim);
+      break;
+    case "point-with":
+      emu?.pointWith?.(net ? "" : (msg.pointer ?? ""));
+      break;
+    case "mouse":
+      moveMouse(msg.right, msg.down, msg.buttons);
       break;
     case "printer":
       emu?.plugPrinter?.(msg.on);

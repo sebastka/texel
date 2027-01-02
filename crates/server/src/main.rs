@@ -108,8 +108,8 @@ pub struct Config {
     )]
     pub gb_games: Vec<PathBuf>,
 
-    /// Super Nintendo cartridges (read-only; listed, not played): `.sfc`, `.smc`,
-    /// zipped or not; and their `[BIOS]` files. Several directories: as for
+    /// Super Nintendo cartridges (read-only): `.sfc`, `.smc`, zipped or not;
+    /// and the programs of their chips. Several directories: as for
     /// `--ps1-bios`.
     #[arg(
         long,

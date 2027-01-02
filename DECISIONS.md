@@ -3040,3 +3040,14 @@ The web app's files are named by their content, so an update replaces them. A pa
 - **Looked at when something fails** (`updated.ts`): an emulator or a disc's reader that does not start asks whether the page's own main script still exists (its name changes with each version). If not: "Texel was updated. Reload the page to play.", with a button. An old page that works is left alone.
 - **Never reloaded by itself**: a game or a room may be under way.
 - **Checked** in Chromium on a server of its own, its files replaced under an open page: the notice, then the game after Reload; PlayStation and PlayStation 2 games start as before.
+
+## D332: Super Nintendo and Super Famicom (2027-01-02)
+
+Our own emulator, `crates/snes`, like the other cartridge consoles: interpreted, no BIOS needed, on the website, in rooms with rollback and in the KDE app.
+
+- **Picture and sound.** The picture is drawn by lines, in parts where a game changes it within one; the sound processor keeps step with the main one.
+- **The cartridges' chips** are written by us from public descriptions: Super FX, SA-1, S-DD1, CX4, SPC7110, OBC1 and both clocks. DSP-3, DSP-4, ST010, ST011 and ST018 have a program of their own, which is taken from the library, the BIOS folder or the player's files; the game says so when it is missing. DSP-1 and DSP-2 do without it. No such program is bundled.
+- **The region** comes from the file's name, then from the header; download re-releases go by the header.
+- **Accessories.** Known multitap games offer four seats, in rooms too; the mouse, the Super Scope and the Justifier are played with the computer's mouse, outside rooms.
+- **Checked.** Both processors against recordings of real ones; every release of the library run for 40 seconds and continued from a state in a second console: 3,933 of 4,111 without a remark, the others mostly prototypes, homebrew and menus that random buttons do not get past. Cheat codes seen in play (99 lives in Super Mario World).
+- **Speed.** 1.5 to 3.4 ms a frame in Chromium and Firefox, of the 16.7 there are, the games with a Super FX or an SA-1 included.

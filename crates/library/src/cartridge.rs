@@ -41,7 +41,7 @@ struct Rom {
 /// Whether a file's name, as No-Intro gives it, is of what a console or a
 /// cartridge has inside, not of a game: "[BIOS] Mega-CD (Europe)", "DSP1
 /// (World) (Enhancement Chip)".
-pub(crate) fn is_bios(name: &str) -> bool {
+pub fn is_bios(name: &str) -> bool {
     name.starts_with("[BIOS]") || name.contains("(Enhancement Chip)")
 }
 
@@ -120,6 +120,11 @@ pub(crate) fn roms_among(platform: Platform, dir: &Path, files: &[PathBuf], seen
             let rel = rel_path(&kind, dir, path);
             let entry = rom.zipped.as_ref().map(|_| rom.name.clone());
             if let Some(sha1) = rom.sha1 {
+                // (Any console's directory may be another's too: only one's
+                // cartridges have chips dumped apart.)
+                if rom.name.contains("(Enhancement Chip)") && platform != Platform::Snes {
+                    continue;
+                }
                 bios.push(bios_of(platform, path, &rel, entry, &rom.name, sha1));
                 continue;
             }

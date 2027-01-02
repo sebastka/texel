@@ -453,9 +453,15 @@ export class Session {
     return this.epoch;
   }
 
-  /** Whether the two controllers every console has are held. */
+  /** Two controllers, or as many as the game takes. */
+  private get pads(): number {
+    return this.hooks.emu()?.senses?.includes("pads") ? PORTS : 2;
+  }
+
+  /** Whether the game's controllers are held, those of consoles linked
+   * left out. */
   private allHeld(): boolean {
-    return this.wantedPorts.slice(0, 2).every((ids) => ids.length > 0);
+    return this.wantedPorts.slice(0, this.pads).every((ids) => ids.length > 0);
   }
 
   /** Host: the `k`th console is a member's, linked now: that member plays on
@@ -709,7 +715,7 @@ export class Session {
           if (m) m.playing = true;
           // The first guest to arrive gets the second controller, or the
           // one whose holder left.
-          const free = ([1, 0] as const).find((p) => !this.wantedPorts[p].length);
+          const free = ([1, 0, 2, 3] as const).slice(0, this.pads).find((p) => !this.wantedPorts[p].length);
           const held = this.wantedPorts.some((ids) => ids.includes(from));
           if (this.isHost && !this.autoAssigned && !held && free !== undefined) {
             this.wantedPorts = this.wantedPorts.map((ids, p) => (p === free ? [from] : ids)) as Ports;
@@ -1269,7 +1275,7 @@ export class Session {
       this.ports = ports;
       this.report();
     }
-    // (The third and fourth: of consoles linked.)
+    // (The third and fourth: of consoles linked, or of games for four.)
     ports.slice(0, emu.linked ? PORTS : 2).forEach((ids, port) => {
       const from = ids.map((id) => set.get(id)).filter((p): p is Packet => p !== undefined);
       const buttons = from.reduce((m, p) => m | p.buttons, 0);

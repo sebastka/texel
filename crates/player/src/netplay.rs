@@ -384,6 +384,8 @@ pub struct Session {
     ports: Ports,
     wanted: Ports,
     assigned: bool,
+    /// The controllers the game takes (those of consoles linked left out).
+    pub pads: usize,
     /// Checksums by frame, then member.
     checks: BTreeMap<u32, HashMap<u8, u32>>,
     check_floor: u32,
@@ -456,6 +458,7 @@ impl Session {
             wanted: room.ports.clone(),
             ports: room.ports,
             assigned: room.assigned,
+            pads: 2,
             checks: BTreeMap::new(),
             check_floor: 0,
             resync_asked: None,
@@ -520,9 +523,9 @@ impl Session {
         [0, 1, 2, 3].map(|p| self.started && self.ports[p].contains(&self.me))
     }
 
-    /// Whether the two controllers every console has are held.
+    /// Whether the game's controllers are held.
     fn all_held(&self) -> bool {
-        self.wanted[..2].iter().all(|ids| !ids.is_empty())
+        self.wanted[..self.pads].iter().all(|ids| !ids.is_empty())
     }
 
     /// Host: the `k`th console is a member's, linked now: that member plays
@@ -834,7 +837,10 @@ impl Session {
                 if self.is_host()
                     && !self.assigned
                     && !held
-                    && let Some(free) = [1, 0].into_iter().find(|p| self.wanted[*p].is_empty())
+                    && let Some(free) = [1, 0, 2, 3]
+                        .into_iter()
+                        .take(self.pads)
+                        .find(|p| self.wanted[*p].is_empty())
                 {
                     self.wanted[free] = vec![from];
                     self.assigned = self.all_held();

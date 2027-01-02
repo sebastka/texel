@@ -23,7 +23,7 @@ export interface Traits {
   /** What the screen is before the first picture comes. */
   ratio: number;
   /** Its controller, as drawn. */
-  pad: "playstation" | "gb" | "gba" | "nes";
+  pad: "playstation" | "gb" | "gba" | "nes" | "snes";
   /** Two players, each with a controller of theirs, and not one console in
    * the hands of both. */
   twoPads: boolean;
@@ -54,4 +54,6 @@ export const TRAITS: Record<Console, Traits> = {
   // (Its L and R are the controller's.)
   gba: { ...GAME_BOY, ratio: 3 / 2, pad: "gba", rewind: Button.L2 },
   nes: { ...GAME_BOY, rate: 60.1, palRate: 50.01, pixel: 8 / 7, ratio: (256 * 8) / 7 / 224, pad: "nes", twoPads: true },
+  // (Pictures of twice the dots and lines have the same shape.)
+  snes: { ...GAME_BOY, rate: 60.1, palRate: 50.01, pixel: 8 / 7, ratio: (256 * 8) / 7 / 224, pad: "snes", twoPads: true, rewind: Button.L2 },
 };

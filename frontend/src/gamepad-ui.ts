@@ -138,7 +138,7 @@ export function playersPanel(playing: () => PlayersOf | null, analog: boolean, a
         "muted",
         seats.players === 2
           ? "For two players on this screen. Each game starts with the keyboard and the first gamepad for player 1, the second gamepad for player 2."
-          : `For ${seats.players} players on this screen, each with their own console: the next gamepads play the next ones.`,
+          : `For ${seats.players} players on this screen${seats.shared ? "" : ", each with their own console"}: the next gamepads play the next ones.`,
       ),
     );
     if (seats.players === 2) foot.append(action("swap", "Swap the players", "Each player gets the other's devices", () => seats.swap()));

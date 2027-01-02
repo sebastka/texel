@@ -2,12 +2,12 @@
 Type=Application
 Name=Texel
 GenericName=Game Console Emulator
-Comment=Play your PlayStation, NES and Game Boy games
+Comment=Play your PlayStation, NES, Super Nintendo and Game Boy games
 Exec=texel-desktop
 Icon=io.github.sebastka.texel
 Terminal=false
 Categories=Qt;KDE;Game;Emulator;
-Keywords=PlayStation;PS1;PS2;PSX;Nintendo;NES;Game Boy;GBC;GBA;Emulator;
+Keywords=PlayStation;PS1;PS2;PSX;Nintendo;NES;SNES;Super Nintendo;Super Famicom;Game Boy;GBC;GBA;Emulator;
 StartupNotify=true
 DBusActivatable=false
 SingleMainWindow=true

@@ -278,7 +278,7 @@ function drawLabels(svg: SVGSVGElement, labels: Label[]) {
 }
 
 /** The controllers of the consoles played from cartridges. */
-export type SmallPad = "gb" | "gba" | "nes";
+export type SmallPad = "gb" | "gba" | "nes" | "snes";
 
 /** Where things are on each, by their middles: the body and the screen's
  * outlines, the directional pad, the buttons. */
@@ -290,6 +290,9 @@ const SMALL_PADS: Record<
     cross: [number, number];
     a: [number, number];
     b: [number, number];
+    /** Those of the Super Nintendo alone. */
+    x?: [number, number];
+    y?: [number, number];
     select: [number, number];
     start: [number, number];
     /** Start and Select are at an angle. */
@@ -331,13 +334,29 @@ const SMALL_PADS: Record<
     turn: 0,
     shoulders: false,
   },
+  snes: {
+    body: "M 262 92 Q 290 92 308 108 H 412 Q 430 92 458 92 A 66 66 0 0 1 458 224 Q 430 224 412 206 H 308 Q 290 224 262 224 A 66 66 0 0 1 262 92 Z",
+    screen: null,
+    cross: [262, 158],
+    a: [488, 158],
+    b: [458, 186],
+    x: [458, 130],
+    y: [428, 158],
+    select: [340, 166],
+    start: [378, 166],
+    turn: -35,
+    shoulders: true,
+  },
 };
 
 function smallPadDiagram(pad: SmallPad): SVGSVGElement {
   const svg = el("svg", { viewBox: "0 0 720 322", class: "controls-diagram", role: "img" });
   const at = SMALL_PADS[pad];
-  const a = [...keysFor(Button.Circle), ...keysFor(Button.Triangle)];
-  const b = [...keysFor(Button.Square), ...keysFor(Button.Cross)];
+  // (Two buttons are on four of a PlayStation's.)
+  const four = !!at.x && !!at.y;
+  const a = [...keysFor(Button.Circle), ...(four ? [] : keysFor(Button.Triangle))];
+  const b = [...(four ? [] : keysFor(Button.Square)), ...keysFor(Button.Cross)];
+  const [x, y] = four ? [keysFor(Button.Triangle), keysFor(Button.Square)] : [[], []];
   const [start, select] = [keysFor(Button.Start), keysFor(Button.Select)];
   const [l, r] = [keysFor(Button.L1), keysFor(Button.R1)];
   svg.append(
@@ -345,14 +364,15 @@ function smallPadDiagram(pad: SmallPad): SVGSVGElement {
       "title",
       {},
       `Keyboard controls. D-pad: ${[...ARROWS, ...LEFT_HAND].join(" or ")}, A: ${a.join(" or ")}, B: ${b.join(" or ")}, ` +
+        (four ? `X: ${x.join(" or ")}, Y: ${y.join(" or ")}, ` : "") +
         (at.shoulders ? `L: ${l.join(" or ")}, R: ${r.join(" or ")}, ` : "") +
         `Start: ${start.join(" or ")}, Select: ${select.join(" or ")}.`,
     ),
   );
   if (at.shoulders)
     svg.append(
-      el("path", { class: "pad-button", d: "M 234 76 Q 240 48 272 48 H 306 V 62 H 262 Q 244 64 234 76 Z" }),
-      el("path", { class: "pad-button", d: "M 486 76 Q 480 48 448 48 H 414 V 62 H 458 Q 476 64 486 76 Z" }),
+      el("path", { class: "pad-button", d: four ? "M 222 104 Q 236 78 268 78 H 308 V 102 Q 290 92 262 92 Q 240 92 222 104 Z" : "M 234 76 Q 240 48 272 48 H 306 V 62 H 262 Q 244 64 234 76 Z" }),
+      el("path", { class: "pad-button", d: four ? "M 498 104 Q 484 78 452 78 H 412 V 102 Q 430 92 458 92 Q 480 92 498 104 Z" : "M 486 76 Q 480 48 448 48 H 414 V 62 H 458 Q 476 64 486 76 Z" }),
     );
   svg.append(el("path", { class: "pad-body", d: at.body }));
   if (at.screen) {
@@ -361,7 +381,8 @@ function smallPadDiagram(pad: SmallPad): SVGSVGElement {
       el("rect", { class: "pad-stick-well", x: x - 20, y: y - 11, width: width + 40, height: height + 22, rx: 8 }),
       el("rect", { class: "pad-screen", x, y, width, height }),
     );
-  } else svg.append(el("rect", { class: "pad-stick-well", x: 300, y: 130, width: 106, height: 62, rx: 6 }));
+  } else if (four) svg.append(el("circle", { class: "pad-stick-well", cx: 458, cy: 158, r: 52 }));
+  else svg.append(el("rect", { class: "pad-stick-well", x: 300, y: 130, width: 106, height: 62, rx: 6 }));
   const [dx, dy] = at.cross;
   svg.append(
     el("path", { class: "pad-button", d: `M ${dx - 8} ${dy - 24} h 16 v 16 h 16 v 16 h -16 v 16 h -16 v -16 h -16 v -16 h 16 Z` }),
@@ -369,6 +390,12 @@ function smallPadDiagram(pad: SmallPad): SVGSVGElement {
   for (const [[x, y], letter] of [
     [at.a, "A"],
     [at.b, "B"],
+    ...(at.x && at.y
+      ? ([
+          [at.x, "X"],
+          [at.y, "Y"],
+        ] as const)
+      : []),
   ] as const) {
     svg.append(
       el("circle", { class: "pad-button", cx: x, cy: y, r: 13 }),
@@ -393,16 +420,22 @@ function smallPadDiagram(pad: SmallPad): SVGSVGElement {
   drawLabels(svg, [
     { keys: ARROWS, cluster: ARROWS, caption: "D-pad", x: left, y: dy - 30, side: "left", path: [[left, dy - 30], [dx - 24, dy - 2]] },
     { keys: LEFT_HAND, cluster: LEFT_HAND, caption: "D-pad", x: left, y: dy + 35, side: "left", path: [[left, dy + 35], [left + 20, dy + 35], [dx - 24, dy + 2]] },
-    { keys: a, caption: "A", x: right, y: ay - 15, side: "right", path: [[right, ay - 15], [ax + 13, ay - 2]] },
-    { keys: b, caption: "B", x: right, y: by + 24, side: "right", path: [[right, by + 24], [bx + 10, by + 9]] },
+    { keys: a, caption: "A", x: right, y: four ? ay : ay - 15, side: "right", path: [[right, four ? ay : ay - 15], [ax + 13, four ? ay : ay - 2]] },
+    { keys: b, caption: "B", x: right, y: four ? by + 16 : by + 24, side: "right", path: [[right, four ? by + 16 : by + 24], [bx + 10, by + 9]] },
+    ...(at.x && at.y
+      ? ([
+          { keys: x, caption: "X", x: right, y: at.x[1] - 14, side: "right", path: [[right, at.x[1] - 14], [at.x[0] + 11, at.x[1] - 8]] },
+          { keys: y, caption: "Y", x: right, y: 246, side: "right", path: [[right, 246], [420, 246], [at.y[0] - 4, at.y[1] + 13]] },
+        ] satisfies Label[])
+      : []),
     { keys: select, caption: "Select", x: 215, y: 285, side: "left", path: [[215, 285], [250, 285], [at.select[0] - 12, at.select[1] + 5]] },
     pad === "gba"
       ? { keys: start, caption: "Start", x: 215, y: 242, side: "left", path: [[215, 242], [232, 242], [at.start[0] - 12, at.start[1] + 2]] }
-      : { keys: start, caption: "Start", x: right, y: 262, side: "right", path: [[right, 262], [at.start[0] + 12, at.start[1] + 2]] },
+      : { keys: start, caption: "Start", x: right, y: four ? 284 : 262, side: "right", path: [[right, four ? 284 : 262], [at.start[0] + (four ? 3 : 12), four ? 284 : at.start[1] + 2], ...(four ? [[at.start[0] + 3, at.start[1] + 9] as [number, number]] : [])] },
     ...(at.shoulders
       ? [
-          { keys: l, caption: "L", x: 160, y: 40, side: "left", path: [[160, 40], [256, 54]] },
-          { keys: r, caption: "R", x: 560, y: 40, side: "right", path: [[560, 40], [464, 54]] },
+          { keys: l, caption: "L", x: 160, y: 40, side: "left", path: [[160, 40], [256, four ? 82 : 54]] },
+          { keys: r, caption: "R", x: 560, y: 40, side: "right", path: [[560, 40], [464, four ? 82 : 54]] },
         ] satisfies Label[]
       : []),
   ]);

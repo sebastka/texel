@@ -142,7 +142,7 @@ impl Platform {
 
     /// Whether a file of this extension (lower case) may be a game's image
     /// by itself. CUE sheets, CHDs, PBPs and zips are looked at apart.
-    pub(crate) fn is_image(self, extension: &str) -> bool {
+    pub fn is_image(self, extension: &str) -> bool {
         match self {
             Self::Ps1 => matches!(extension, "iso" | "bin" | "img" | "exe"),
             Self::Ps2 | Self::Saturn | Self::Dreamcast => matches!(extension, "iso" | "bin" | "img"),

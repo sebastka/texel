@@ -35,6 +35,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         console: console.into(),
         cartridge: None,
         bios: std::fs::read(bios)?,
+        program: None,
         disc: Some(texel_player::disc::from_library(&found, None)?),
         cards: [Some(Vec::new()), None],
         state: state.first().map(std::fs::read).transpose()?,
