@@ -3951,6 +3951,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "texel-n64"
+version = "0.1.0"
+dependencies = [
+ "png",
+ "postcard",
+ "serde",
+ "texel-cartridge",
+ "texel-gb",
+ "texel-ps1",
+ "zip",
+]
+
+[[package]]
+name = "texel-n64-gpu"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "js-sys",
+ "pollster",
+ "texel-n64",
+ "wgpu",
+]
+
+[[package]]
 name = "texel-native-jit"
 version = "0.1.0"
 dependencies = [
@@ -3959,10 +3983,14 @@ dependencies = [
  "cranelift-native",
  "dlmalloc",
  "libc",
+ "png",
  "texel-disc",
+ "texel-n64",
+ "texel-n64-gpu",
  "texel-ps1",
  "texel-ps2",
  "wasmparser",
+ "zip",
 ]
 
 [[package]]
@@ -3990,6 +4018,8 @@ dependencies = [
  "texel-cartridge",
  "texel-disc",
  "texel-library",
+ "texel-n64",
+ "texel-n64-gpu",
  "texel-native-jit",
  "texel-ps1",
  "texel-ps1-gpu",
@@ -4142,6 +4172,18 @@ dependencies = [
  "texel-cards",
  "texel-images",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "texel-web-n64"
+version = "0.1.0"
+dependencies = [
+ "js-sys",
+ "texel-cartridge",
+ "texel-n64",
+ "texel-n64-gpu",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
 ]
 
 [[package]]

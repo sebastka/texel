@@ -45,8 +45,13 @@ export interface Machine {
   /** A cartridge's memory, if the game wrote to it and it is time to keep
    * it (`now`: at once). To be asked every few seconds. */
   takeSave?(now: boolean, which: number): Uint8Array | undefined;
+  /** Draws in another worker (see rdp-client.ts), or here again. */
+  drawElsewhere?(send?: (words: Uint32Array<ArrayBuffer>, pictures: number) => void, answer?: () => Uint32Array | undefined): void;
+  readonly drawingLost?: boolean;
   /** Goes back a little, and shows it. False: no further. */
   rewind?(): boolean;
+  /** How long to show that (ms). */
+  readonly rewindPause?: number;
   /** The first Game Boy's shades. */
   setLook?(look: string): void;
   readonly senses?: string;
@@ -60,6 +65,10 @@ export interface Machine {
   pointWith?(pointer: string): void;
   /** Its mouse moved so far since last told, in the picture's dots. */
   moveMouse?(right: number, down: number, leftButton: boolean, rightButton: boolean): void;
+  /** What is plugged in a controller (a `Pak`). */
+  setPak?(port: number, pak: string): void;
+  /** The next one linked is this controller's. */
+  placeNext?(port: number): void;
   plugPrinter?(on: boolean): void;
   takePrint?(): Uint8Array | undefined;
   /** Other consoles, each by an id of its own: its cartridge at hand (or

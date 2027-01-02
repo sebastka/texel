@@ -19,13 +19,12 @@ mod synth;
 mod timer;
 
 pub use bus::button;
-pub use cart::{Chip, Header};
+pub use cart::{Cart, Chip, Header};
 pub use chips::SEEN;
 pub use printer::Print;
 pub use sgb::{FULL_HEIGHT, FULL_WIDTH};
 
 use bus::Bus;
-use cart::Cart;
 use cart::Many;
 use chips::Extra;
 use codes::Code;

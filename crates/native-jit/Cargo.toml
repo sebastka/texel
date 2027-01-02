@@ -8,6 +8,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+texel-n64.workspace = true
 texel-ps1.workspace = true
 texel-ps2.workspace = true
 # Machine code from the WebAssembly the compilers make.
@@ -20,7 +21,10 @@ dlmalloc = "0.2.14"
 libc = "0.2.192"
 
 [dev-dependencies]
+texel-n64-gpu.workspace = true
+png = "0.18.1"
 texel-disc.workspace = true
+zip = { version = "9.10.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [lints]
 workspace = true

@@ -119,7 +119,7 @@ pub struct Config {
     )]
     pub snes_games: Vec<PathBuf>,
 
-    /// Nintendo 64 cartridges (read-only; listed, not played): `.z64`, `.n64`, `.v64`,
+    /// Nintendo 64 cartridges (read-only): `.z64`, `.n64`, `.v64`,
     /// zipped or not; and their `[BIOS]` files. Several directories: as for
     /// `--ps1-bios`.
     #[arg(

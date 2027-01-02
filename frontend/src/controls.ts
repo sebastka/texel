@@ -4,7 +4,7 @@
 // mouse's buttons, while it plays); or a Game Boy. Built from KEYS, so it always shows the
 // actual bindings (every console reads the same ones).
 
-import { Button, KEYS, MOUSE_BUTTONS, STICK_KEYS } from "./input";
+import { Button, KEYS, N64_KEYS, MOUSE_BUTTONS, STICK_KEYS } from "./input";
 
 const NS = "http://www.w3.org/2000/svg";
 
@@ -442,14 +442,73 @@ function smallPadDiagram(pad: SmallPad): SVGSVGElement {
   return svg;
 }
 
+/** The Nintendo 64's, with its three grips. */
+function n64Diagram(): SVGSVGElement {
+  const keys = (button: number) => Object.entries(N64_KEYS).filter(([, b]) => b === button).map(([code]) => keyName(code));
+  const svg = el("svg", { viewBox: "0 0 720 322", class: "controls-diagram", role: "img" });
+  const pad = ["KeyT", "KeyF", "KeyG", "KeyH"].map(keyName) as Cluster;
+  const [a, b, z, l, r, start] = [Button.Cross, Button.Square, Button.L2, Button.L1, Button.R1, Button.Start].map(keys) as [string[], string[], string[], string[], string[], string[]];
+  svg.append(
+    el(
+      "title",
+      {},
+      `Keyboard controls. Stick: ${LEFT_HAND.join(" ")}, C buttons: ${ARROWS.join(" ")}, D-pad: ${pad.join(" ")}, A: ${a.join(" or ")}, B: ${b.join(" or ")}, Z: ${z.join(" or ")}, L: ${l.join(" or ")}, R: ${r.join(" or ")}, Start: ${start.join(" or ")}.`,
+    ),
+    // L and R, behind the body.
+    el("path", { class: "pad-button", d: "M 206 84 Q 216 56 250 54 L 300 52 V 72 L 246 78 Z" }),
+    el("path", { class: "pad-button", d: "M 514 84 Q 504 56 470 54 L 420 52 V 72 L 474 78 Z" }),
+    el("path", {
+      class: "pad-body",
+      d:
+        "M 250 70 Q 360 58 470 70 Q 532 82 540 142 L 548 232 Q 548 262 524 262 Q 504 262 496 236 L 480 184 Q 444 196 404 186 " +
+        "L 392 262 Q 388 296 360 296 Q 332 296 328 262 L 316 186 Q 276 196 240 184 L 224 236 Q 216 262 196 262 Q 172 262 172 232 L 180 142 Q 188 82 250 70 Z",
+    }),
+    el("path", { class: "pad-button", d: "M 237 108 h 16 v 16 h 16 v 16 h -16 v 16 h -16 v -16 h -16 v -16 h 16 Z" }),
+    el("circle", { class: "pad-stick-well", cx: 360, cy: 196, r: 25 }),
+    el("circle", { class: "pad-stick", cx: 360, cy: 196, r: 14 }),
+    el("circle", { class: "pad-button", cx: 360, cy: 122, r: 10 }),
+    el("text", { class: "pad-legend small", x: 360, y: 146, "text-anchor": "middle" }, "START"),
+  );
+  for (const [x, y, letter, size] of [
+    [448, 162, "A", 13],
+    [420, 136, "B", 13],
+    [490, 88, "▲", 9],
+    [490, 128, "▼", 9],
+    [470, 108, "◀", 9],
+    [510, 108, "▶", 9],
+  ] as const)
+    svg.append(
+      el("circle", { class: size < 10 ? "pad-button pad-c" : "pad-button", cx: x, cy: y, r: size }),
+      el("text", { class: size < 10 ? "pad-legend small" : "pad-legend", x, y: y + 3.5, "text-anchor": "middle" }, letter),
+    );
+  for (const [x, letter] of [
+    [262, "L"],
+    [458, "R"],
+  ] as const)
+    svg.append(el("text", { class: "pad-legend small", x, y: 68, "text-anchor": "middle" }, letter));
+  drawLabels(svg, [
+    { keys: l, caption: "L", x: 150, y: 50, side: "left", path: [[150, 50], [232, 62]] },
+    { keys: pad, cluster: pad, caption: "D-pad", x: 150, y: 120, side: "left", path: [[150, 120], [221, 130]] },
+    { keys: LEFT_HAND, cluster: LEFT_HAND, caption: "Stick", x: 150, y: 212, side: "left", path: [[150, 212], [160, 285], [300, 285], [338, 208]] },
+    { keys: start, caption: "Start", x: 360, y: 20, side: "right", path: [[360, 24], [360, 112]] },
+    { keys: r, caption: "R", x: 570, y: 50, side: "right", path: [[570, 50], [488, 62]] },
+    { keys: ARROWS, cluster: ARROWS, caption: "", x: 656, y: 110, side: "left", path: [[566, 110], [519, 108]] },
+    { keys: b, caption: "B", x: 570, y: 176, side: "right", path: [[570, 176], [480, 170], [432, 143]] },
+    { keys: a, caption: "A", x: 570, y: 212, side: "right", path: [[570, 212], [470, 200], [455, 173]] },
+    { keys: z, caption: "Z (behind)", x: 570, y: 285, side: "right", path: [[570, 285], [420, 285], [374, 262]] },
+  ]);
+  svg.append(el("text", { class: "caption", x: 664, y: 126 }, "C"));
+  return svg;
+}
+
 /** The controls' drawing, kept to what plays now: `pad`, the
  * console's controller. */
-export function controlsView(analog: boolean, pad: "playstation" | SmallPad = "playstation") {
+export function controlsView(analog: boolean, pad: "playstation" | "n64" | SmallPad = "playstation") {
   const view = document.createElement("div");
   const now = { analog, mouse: false };
   const show = (change: Partial<typeof now>) => {
     Object.assign(now, change);
-    view.replaceChildren(pad === "playstation" ? controlsDiagram(now) : smallPadDiagram(pad));
+    view.replaceChildren(pad === "playstation" ? controlsDiagram(now) : pad === "n64" ? n64Diagram() : smallPadDiagram(pad));
   };
   show({});
   return { view, show };

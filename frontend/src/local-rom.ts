@@ -14,6 +14,7 @@ const EXTENSIONS: Record<CartridgeConsole, readonly string[]> = {
   gba: ["gba", "agb"],
   nes: ["nes"],
   snes: ["sfc", "smc", "swc", "fig"],
+  n64: ["z64", "n64", "v64"],
 };
 /** The largest cartridge. */
 const LARGEST = 64 << 20;
@@ -37,11 +38,23 @@ const chipKey = (chip: string) => `chip-${chip}`;
 /** The start of the logo every Game Boy cartridge holds. */
 const LOGO = [0xce, 0xed, 0x66, 0x66];
 
+/** A Nintendo 64's ROM in the order No-Intro lists it (and the console reads
+ * it): files come with its bytes swapped by twos (.v64) or by fours (.n64). */
+function inOrder(rom: Uint8Array): Uint8Array {
+  const order = rom[0] === 0x37 ? [1, 0, 3, 2] : rom[0] === 0x40 ? [3, 2, 1, 0] : null;
+  if (!order) return rom;
+  const out = new Uint8Array(rom.length & ~3);
+  for (let at = 0; at < out.length; at += 4) for (let k = 0; k < 4; k++) out[at + k] = rom[at + order[k]!]!;
+  return out;
+}
+
 /** The console a ROM is for, by its file's name, else by its content. */
 function consoleOf(name: string, rom: Uint8Array): CartridgeConsole | null {
   const ext = extension(name);
   for (const [console, known] of Object.entries(EXTENSIONS)) if (known.includes(ext)) return console as CartridgeConsole;
   if (LOGO.every((b, i) => rom[0x104 + i] === b)) return (rom[0x143] ?? 0) & 0x80 ? "gbc" : "gb";
+  // A Nintendo 64's begins with these four, in one order or another.
+  if ([0x80, 0x37, 0x12, 0x40].every((b) => rom.subarray(0, 4).includes(b))) return "n64";
   // A NES's file begins with "NES", and a Game Boy Advance cartridge has a
   // fixed byte before its version.
   if (rom[0] === 0x4e && rom[1] === 0x45 && rom[2] === 0x53 && rom[3] === 0x1a) return "nes";
@@ -132,7 +145,7 @@ async function keep(file: string, name: string, all: Uint8Array): Promise<LocalR
   const guessed = consoleOf(name, all);
   // (What copiers put before a Super Nintendo's: No-Intro's files are
   // without.)
-  const data = guessed === "snes" && all.length % 1024 === 512 ? all.slice(512) : all;
+  const data = guessed === "snes" && all.length % 1024 === 512 ? all.slice(512) : guessed === "n64" ? inOrder(all) : all;
   if (!guessed) throw new Error(`${name} is not a game Texel knows: choose ${accepted()} files, or zips of them.`);
   const hash = romId(data);
   const known = await store.get("roms", hash).catch(() => undefined);

@@ -3,7 +3,7 @@
 // player's bar opens the panel.
 
 import { h } from "./dom";
-import type { EnabledCode, Pointer } from "./protocol";
+import { PORTS, type EnabledCode, type Pak, type Pointer } from "./protocol";
 
 /** A cartridge another console may have. */
 export interface Choice {
@@ -32,6 +32,7 @@ export interface AccessoriesParts {
   setLight: (light: number) => void;
   plugGun: (on: boolean) => void;
   pointWith: (pointer: Pointer | null) => void;
+  setPak: (port: number, pak: Pak) => void;
 }
 
 /** The link cable, as the page knows it. */
@@ -472,6 +473,76 @@ function pointerSection(game: string, plug: (pointer: Pointer | null) => void) {
   };
 }
 
+// --- The Nintendo 64's paks ----------------------------------------------------------
+
+const PAKS: { pak: Pak; name: string }[] = [
+  { pak: "memory", name: "Controller Pak" },
+  { pak: "rumble", name: "Rumble Pak" },
+  { pak: "none", name: "Nothing" },
+];
+
+function paksSection(game: string, plug: (port: number, pak: Pak) => void) {
+  const key = `texel.paks.${game}`;
+  // (Only the first controller has a Controller Pak by itself, as in the core.)
+  let best: Pak = "memory";
+  const usual = (port: number): Pak => (best === "memory" && port > 0 ? "none" : best);
+  let begun = false;
+  const isPak = (p: unknown): p is Pak => PAKS.some(({ pak }) => pak === p);
+  const picks = Array.from({ length: PORTS }, (_, port) => {
+    const pick = h(
+      "select",
+      {
+        "aria-label": `Player ${port + 1}'s controller`,
+        onchange: () => {
+          plug(port, pick.value as Pak);
+          try {
+            const now = picks.map((p) => p.value);
+            if (now.every((p, n) => p === usual(n))) localStorage.removeItem(key);
+            else localStorage.setItem(key, JSON.stringify(now));
+          } catch {
+            // Private mode: not remembered.
+          }
+        },
+      },
+      ...PAKS.map((p) => h("option", { value: p.pak }, p.name)),
+    ) as HTMLSelectElement;
+    return pick;
+  });
+  return {
+    element: h(
+      "section.accessory",
+      {},
+      h("h3", {}, "In the controllers"),
+      h("p.muted.small", {}, "A Controller Pak keeps what some games save; a Rumble Pak shakes. A Rumble Pak can take its place once the game is saved, as on the console. In a room, they stay as the host had them."),
+      ...picks.map((pick, port) => h("label.accessory-pak", {}, h("span", {}, `Player ${port + 1}`), pick)),
+    ),
+    /** As they were the last time the game was played. */
+    begin(pak: Pak) {
+      best = pak;
+      begun = true;
+      let kept: unknown = null;
+      try {
+        kept = JSON.parse(localStorage.getItem(key) ?? "null");
+      } catch {
+        // Private mode.
+      }
+      picks.forEach((pick, port) => {
+        const was: unknown = Array.isArray(kept) ? kept[port] : null;
+        pick.value = isPak(was) ? was : usual(port);
+        if (!pick.disabled && pick.value !== usual(port)) plug(port, pick.value as Pak);
+      });
+    },
+    /** `taken`: of the first ones, those with a Transfer Pak. */
+    lock(on: boolean, taken: number) {
+      picks.forEach((pick, port) => {
+        pick.disabled = on || port < taken;
+        pick.title = port < taken ? "This controller has a Transfer Pak." : "";
+      });
+      return begun;
+    },
+  };
+}
+
 // --- The printer ---------------------------------------------------------------
 
 const PAPER_WIDTH = 160;
@@ -548,6 +619,7 @@ function printerSection(plug: (on: boolean) => void) {
 // --- The link cable --------------------------------------------------------------
 
 function linkSection(parts: AccessoriesParts) {
+  const heading = h("h3", {}, "Link cable");
   const text = h("p.muted.small");
   const error = h("p.error.small", { hidden: true, role: "alert" });
   const titles = h("datalist", { id: "link-cartridges" });
@@ -608,7 +680,14 @@ function linkSection(parts: AccessoriesParts) {
   );
   const list = h("ul.linked-consoles", { hidden: true });
   return {
-    element: h("section.accessory", {}, h("h3", {}, "Link cable"), text, list, form, bare, adapters, error),
+    element: h("section.accessory", {}, heading, text, list, form, bare, adapters, error),
+    /** What is linked are Game Boy cartridges, in Transfer Paks. */
+    setTransfer() {
+      heading.textContent = "Transfer Pak";
+      input.placeholder = "A Game Boy cartridge";
+      input.setAttribute("aria-label", "The Game Boy's cartridge");
+      plug.textContent = "Plug in";
+    },
     setWireless(has: boolean) {
       adapters.hidden = !has;
     },
@@ -658,6 +737,7 @@ export function accessories(parts: AccessoriesParts) {
   const printer = printerSection(parts.plugPrinter);
   const gun = gunSection(parts.game, parts.plugGun);
   const pointers = pointerSection(parts.game, parts.pointWith);
+  const paks = paksSection(parts.game, parts.setPak);
   const sun = sunSection(parts.setLight);
   const cards = cardsSection(parts.showCards);
   const codes = codesSection(parts.game, parts.codes, parts.setCodes);
@@ -669,6 +749,7 @@ export function accessories(parts: AccessoriesParts) {
     codes,
     gun,
     pointers,
+    paks,
     sun,
     cards,
     /** One of the consoles reads cards, or none any more. */
@@ -678,19 +759,23 @@ export function accessories(parts: AccessoriesParts) {
       else cards.element.remove();
     },
     has(senses: string[]) {
+      const pak = PAKS.find((p) => senses.includes(`pak-${p.pak}`));
+      if (pak) link.setTransfer();
       panel.replaceChildren(
         ...(senses.includes("camera") ? [cameraSection(parts.seen)] : []),
         ...(senses.includes("cards") ? [cards.element] : []),
         ...(senses.includes("light") ? [sun.element] : []),
         ...(senses.includes("zapper") ? [gun.element] : []),
         ...(senses.includes("pointers") ? [pointers.element] : []),
-        ...(senses.includes("link") ? [link.element] : []),
+        ...(pak ? [paks.element] : []),
+        ...(senses.includes(pak ? "transfer" : "link") ? [link.element] : []),
         ...(senses.includes("codes") ? [codes.element] : []),
         ...(senses.includes("printer") ? [printer.element] : []),
       );
       link.setBare(senses.includes("bare"));
       link.setWireless(senses.includes("wireless"));
       button.hidden = !panel.childElementCount;
+      if (pak) paks.begin(pak.pak);
       if (senses.includes("zapper")) gun.begin();
       if (senses.includes("pointers")) pointers.begin(POINTERS.find((p) => p.pointer && senses.includes(`for-${p.pointer}`))?.pointer ?? null);
     },

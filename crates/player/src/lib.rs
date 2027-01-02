@@ -12,7 +12,9 @@ mod aim;
 mod clock;
 mod console;
 pub mod disc;
+mod kind;
 mod mouse;
+mod n64;
 pub mod netplay;
 pub mod pads;
 mod sound;
@@ -22,7 +24,8 @@ use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 pub use aim::Aim;
-pub use texel_cartridge::{Kind, Look as Colours, Pointer, Senses, check_save, program_needed};
+pub use kind::{Kind, check_save, program_needed};
+pub use texel_cartridge::{Look as Colours, Pointer, Senses};
 pub use texel_library::platform::Platform;
 pub use texel_library::scan::Console;
 pub use texel_native_jit::window::Heap;
@@ -34,7 +37,7 @@ pub type Disc = texel_disc::Disc<Box<dyn texel_disc::FileReader + Send>>;
 
 /// What plays a console's cartridges, if they can be played.
 pub fn cartridges(p: Platform) -> Option<Kind> {
-    Kind::from_name(p.key()).filter(|_| p.is_cartridge())
+    Kind::of(p)
 }
 
 /// The Game Boy Advance's own BIOS, which Texel's stands in for otherwise: 16
@@ -204,6 +207,7 @@ enum Do {
     Analog(usize),
     Light(u8),
     Point(Option<Pointer>),
+    Pak(usize, String),
     Wireless(bool),
     Cards(Vec<u8>, Reply<()>),
     Link(Box<Second>),
@@ -313,6 +317,13 @@ impl Player {
         lock(&self.mouse).set_plain(pointer == Some(Pointer::Mouse));
         self.aim(None);
         self.send(Do::Point(pointer));
+    }
+
+    /// What is plugged in a controller that takes something (a Nintendo 64's):
+    /// "memory" (a Controller Pak), "rumble" or "none". Not in a room: what
+    /// the host had stays.
+    pub fn pak(&self, port: usize, name: &str) {
+        self.send(Do::Pak(port, name.to_owned()));
     }
 
     /// The sun on a cartridge's sensor, from night (0) to noon.

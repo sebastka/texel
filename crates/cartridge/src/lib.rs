@@ -53,6 +53,8 @@ pub struct Start {
     /// Where the player is, in seconds east of Greenwich: some cartridges'
     /// clocks show the time there.
     pub zone: i32,
+    /// A Nintendo 64 without its Expansion Pak.
+    pub small: bool,
 }
 
 /// What a game for the first Game Boy looks like.
@@ -109,6 +111,13 @@ pub struct Senses {
     pub wireless: bool,
     /// Reads cards with dot codes.
     pub cards: bool,
+    /// Its controllers have sticks (`set_sticks`).
+    pub sticks: bool,
+    /// Its controllers take paks: the one this game is best played with.
+    pub pak: Option<&'static str>,
+    /// What is linked is not a console but a Game Boy's cartridge, and this
+    /// game reads them.
+    pub transfer: bool,
 }
 
 /// What the Super Nintendo takes in a controller's place.
@@ -149,11 +158,15 @@ pub struct Gun {
 /// PlayStation's).
 pub mod pad {
     pub const SELECT: u16 = 1 << 0;
+    pub const L3: u16 = 1 << 1;
+    pub const R3: u16 = 1 << 2;
     pub const START: u16 = 1 << 3;
     pub const UP: u16 = 1 << 4;
     pub const RIGHT: u16 = 1 << 5;
     pub const DOWN: u16 = 1 << 6;
     pub const LEFT: u16 = 1 << 7;
+    pub const L2: u16 = 1 << 8;
+    pub const R2: u16 = 1 << 9;
     pub const L1: u16 = 1 << 10;
     pub const R1: u16 = 1 << 11;
     pub const TRIANGLE: u16 = 1 << 12;
@@ -174,6 +187,27 @@ pub trait Core {
     fn count(&self) -> usize {
         1
     }
+    /// Frames between two of the states kept to go back to.
+    fn kept_every(&self) -> u32 {
+        6
+    }
+
+    /// Its states are too heavy to keep each frame: rooms wait for every
+    /// input instead of going back (rollback).
+    fn is_heavy(&self) -> bool {
+        false
+    }
+
+    /// As what it is, for what only its own module asks of it.
+    fn own(&mut self) -> Option<&mut dyn std::any::Any> {
+        None
+    }
+
+    /// How it runs, for diagnostics.
+    fn about(&self) -> String {
+        String::new()
+    }
+
     /// Frames a second.
     fn rate(&self) -> f64;
     fn run_frame(&mut self);
@@ -188,6 +222,16 @@ pub trait Core {
     fn take_audio(&mut self, k: usize) -> Vec<i16>;
     /// The buttons held on each controller (`pad`).
     fn press(&mut self, pads: [u16; PORTS]);
+    /// A controller's sticks: the left one, the right one, each from 0 to
+    /// 255, right and down.
+    fn set_sticks(&mut self, _port: usize, _sticks: [u8; 4]) {}
+    /// Whether a controller is plugged in.
+    fn set_present(&mut self, _port: usize, _there: bool) {}
+    /// What is plugged in a controller: "memory", "rumble" or "none".
+    fn set_pak(&mut self, _port: usize, _name: &str) {}
+    /// The next one linked is this controller's (a cartridge in its Transfer
+    /// Pak), or the first without one.
+    fn place_next(&mut self, _port: usize) {}
     fn reset(&mut self);
     /// The first console alone: the host's, in a room, where each member has
     /// one.
@@ -274,7 +318,7 @@ pub trait Core {
     fn hold_clock(&mut self, _held: bool) {}
     fn skip_clock(&mut self, _seconds: u64) {}
 
-    fn save_state(&self) -> Vec<u8>;
+    fn save_state(&mut self) -> Vec<u8>;
     /// One of as many consoles, with the same cartridges.
     fn load_state(&mut self, data: &[u8]) -> Result<()>;
 }
@@ -296,7 +340,11 @@ pub fn program_needed(kind: Kind, rom: &[u8]) -> Option<&'static str> {
 
 /// Whether a file may be what this game saves: why, when it is not.
 pub fn check_save(kind: Kind, rom: &[u8], save: &[u8]) -> Result<()> {
-    let core = open(kind, rom, &Start::default())?;
+    check_save_of(&*open(kind, rom, &Start::default())?, save)
+}
+
+/// The same, of a console that has the game.
+pub fn check_save_of(core: &dyn Core, save: &[u8]) -> Result<()> {
     if !core.has_battery(0) {
         return Err("this game saves nothing in its cartridge".to_owned());
     }
@@ -355,9 +403,14 @@ pub struct Machine {
 impl Machine {
     /// `now`: the world's time, here and below (Unix, ms).
     pub fn new(kind: Kind, rom: &[u8], start: &Start, now: f64) -> Result<Self> {
-        let mut core = open(kind, rom, start)?;
+        Ok(Self::with(open(kind, rom, start)?, start, now))
+    }
+
+    /// Around a console of another crate: the Nintendo 64, larger than all
+    /// those here, is in one of its own (and so are its bindings).
+    pub fn with(mut core: Box<dyn Core>, start: &Start, now: f64) -> Self {
         core.set_time(((now / 1000.0) as u64).saturating_add_signed(i64::from(start.zone)));
-        Ok(Self {
+        Self {
             core,
             held: [0; PORTS],
             time: WorldTime::new(now),
@@ -368,7 +421,7 @@ impl Machine {
             shown: Shown::One(0),
             together: false,
             kept: Vec::new(),
-        })
+        }
     }
 
     pub fn core(&self) -> &dyn Core {
@@ -383,7 +436,7 @@ impl Machine {
         if self.together {
             self.time.by_frames(&mut *self.core);
         } else {
-            if self.past.frame() {
+            if self.past.frame(self.core.kept_every()) {
                 let state = self.save_state();
                 self.past.keep(state);
             }
@@ -392,7 +445,14 @@ impl Machine {
         self.core.run_frame();
     }
 
-    /// Goes back a tenth of a second, and shows it. False: no further.
+    /// How long to show what `rewind` goes back to, in milliseconds: three
+    /// times as fast as it was played.
+    pub fn rewind_pause(&self) -> f64 {
+        f64::from(self.core.kept_every()) * 1000.0 / 180.0
+    }
+
+    /// Goes back a tenth of a second (or as `kept_every` has it), and shows
+    /// it. False: no further.
     pub fn rewind(&mut self) -> bool {
         let Some(state) = self.past.back() else { return false };
         if self.load_state(&state).is_err() {
@@ -579,7 +639,7 @@ impl Machine {
     }
 
     pub fn is_linked(&self) -> bool {
-        self.core.count() > 1
+        !self.linked.is_empty()
     }
 
     // What the cartridges keep.
@@ -592,7 +652,7 @@ impl Machine {
     /// done writing, or it has been a while; at once when `now`. To be asked
     /// every few seconds.
     pub fn take_save(&mut self, k: usize, now: bool) -> Option<Vec<u8>> {
-        if k >= self.core.count() {
+        if k >= self.saves.len() {
             return None;
         }
         let written = self.core.take_written(k);
@@ -604,7 +664,7 @@ impl Machine {
     // States.
 
     /// The consoles', then the world's time their clocks show.
-    pub fn save_state(&self) -> Vec<u8> {
+    pub fn save_state(&mut self) -> Vec<u8> {
         let mut state = Vec::new();
         if self.is_linked() {
             state.extend(LINKED);
@@ -637,7 +697,7 @@ impl Machine {
             let Some(others) = ids.iter().map(find).collect::<Option<Vec<_>>>() else {
                 return Err("this state is of other linked consoles".to_owned());
             };
-            for k in 1..self.core.count() {
+            for k in 1..self.saves.len() {
                 let written = self.core.take_written(k);
                 self.saves[k].note(written);
             }
@@ -657,7 +717,7 @@ impl Machine {
     }
 
     /// For a room's members to compare theirs.
-    pub fn checksum(&self) -> u32 {
+    pub fn checksum(&mut self) -> u32 {
         checksum(&self.core.save_state())
     }
 

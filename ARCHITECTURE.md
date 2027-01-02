@@ -60,12 +60,15 @@ The emulators run entirely in the browser, or in the desktop app: the server ser
 | `crates/gba` | The Game Boy Advance emulator, with a start-up program of its own in place of the console's BIOS (D313), and its cheat codes (D317) |
 | `crates/nes` | The NES and Famicom emulator, and the boards of their cartridges (D314) |
 | `crates/snes` | The Super Nintendo and Super Famicom emulator, and the chips of their cartridges (D332) |
+| `crates/n64` | The Nintendo 64 emulator: processor and RSP (interpreted, and compiled to WebAssembly in browsers), RDP in software, the controllers and their paks, with a start-up of its own (D334) |
+| `crates/n64-gpu` | The Nintendo 64's RDP on the GPU (a wgpu compute shader), to the same bits as the software one (D334) |
 | `crates/cartridge` | What surrounds a console played from cartridges, for the browser and the desktop app: saves, clock, rewind, rooms' states, the consoles linked (D311, D321) |
 | `crates/disc` | Disc layouts (CUE/BIN, ISO), discs made up around PlayStation programs (D261), raw sectors, ISO 9660, `SYSTEM.CNF`, SBI files, DuckStation's build hash |
 | `crates/images` | Compressed disc images: CHD, PBP, zips (with their seek indexes), for the server and the browser (D194) |
 | `crates/cards` | Memory card images: their saves listed, copied, deleted, for the server and the browser (D122, D194) |
 | `crates/web`, `crates/web-ps2` | The WebAssembly bindings of each emulator: two modules, each loaded only for its console |
 | `crates/web-cartridge` | The cartridge consoles' WebAssembly module, loaded only for their games (D305, D311) |
+| `crates/web-n64` | The Nintendo 64's WebAssembly module, loaded only for its games (D334) |
 | `crates/web-files` | A third WebAssembly module, loaded only for compressed discs and memory cards from the player's computer (D194) |
 | `crates/web-disc` | Disc images in the browser, for both modules: sectors fetched from the server on demand, through the worker |
 | `crates/library` | The library, for the server and the desktop app: directories scanned, what each file is remembered between looks (D268), games identified and verified against Redump, artwork and descriptions found, cheat codes, the open-source BIOSes (D252) |
@@ -201,6 +204,23 @@ The Super Nintendo's chips (`crates/snes/src/cart`), and what each is made of:
 | DSP-3, DSP-4, ST010, ST011 (the same processor), ST018 (an ARM) | The chip's processor, with its program from the library: without it, the game says what is missing |
 
 Determinism matters throughout: save states, netplay and the compilers' checks (a compiled and an interpreted machine must reach the same state) need a run to go the same way each time. VU1's worker syncs at points that depend on the EE's side only, so a machine with the worker and one without go the same way (D57).
+
+## The Nintendo 64 core
+
+`crates/n64` is played like a cartridge (`crates/cartridge`: saves, rewind, codes, states), but is as heavy as a PlayStation 2 in places, and built like one: compilers, and drawing in a worker of its own (D334).
+
+- **Start-up.** What the console's own start-up leaves behind (registers, memory size, the cartridge chip's seed) is put in place, and the cartridge's first 4 KB run on the RSP's memory as on the console. No Nintendo file is used.
+- **Time.** An instruction of the VR4300 takes 2 of its cycles on average, whichever it is; the RSP, an instruction a cycle of its clock; both run in slices up to the next event (the picture's lines, transfers, the timer). Caches are not modelled.
+- **Compilers** (`jit`). The processor's code and the RSP's are made into WebAssembly as they run, and into machine code natively by `crates/native-jit`. The interpreters stay the reference: compiled code does the same, cycle for cycle, so a console runs the same with its code compiled or not. Random programs check it (`crates/native-jit/tests/n64.rs`).
+- **RSP.** Run as the processor it is, each game's own microcode with it; there are no substitutes for particular microcodes.
+- **RDP** (`rdp`). The software one draws every mode: one and two cycles, copy, fill, the texture filters and formats, coverage, depth with its slopes, dithering. `crates/n64-gpu` draws the same bits in a compute shader, batch by batch in tiles of 8×8 pixels; what cannot be drawn by independent pixels goes to the software one.
+- **Drawing elsewhere** (`away`). What draws has a copy of the console's memory, and is sent the commands with the pages they need. When the processor reads what was drawn, it waits for that page: the console finds in its memory what it would if all were drawn at once, whatever draws and however long it takes. That is what lets a room's members each draw with the GPU or without.
+- **Picture** (`scan`). The video interface's smoothing, divots and scaling are done on the CPU from the drawn memory. There is no upscaling.
+- **Saves.** The kind is told by a table by game (`games.rs`) and, for games it does not know, by what the game does. A cartridge's save is followed in the same file by the Controller Paks the game used.
+- **Rooms** run in step with a delay on the buttons, without rollback (as the PlayStation 2): a state is 8 MB and a frame too long to run several times over.
+- **Missing.** The 64DD; the microphone (VRU) and the mouse; upscaling; the exact timing of caches and memory, and so of a few timing tests (`crates/n64/tests/roms/results.txt`).
+
+`cargo test -p texel-n64 --test roms` runs public test programs ([PeterLemon/N64](https://github.com/PeterLemon/N64)) and compares what they show with `results.txt`; `TEXEL_N64_PICTURES=folder` writes their pictures. `cargo run --release -p texel-native-jit --example run-n64 -- GAME.zip --frames 3000 --shots 500 --random 5 --out FOLDER` plays a game with random buttons and takes pictures (`--gpu`: on the graphics card; `--interpret`; `--press FRAME:BUTTONS`, `--code`, `--transfer ROM SAVE`).
 
 ## Development
 

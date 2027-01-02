@@ -159,6 +159,16 @@
       datasourceTemplate: "git-refs",
     },
     {
+      description: "The Nintendo 64's test ROMs (crates/n64/tests/roms).",
+      customType: "regex",
+      managerFilePatterns: ["/^crates/n64/tests/roms/version\\.txt$/"],
+      matchStrings: ["(?<currentDigest>[a-f0-9]{40})"],
+      currentValueTemplate: "master",
+      depNameTemplate: "PeterLemon/N64",
+      packageNameTemplate: "https://github.com/PeterLemon/N64",
+      datasourceTemplate: "git-refs",
+    },
+    {
       description: "The NES's test ROMs (crates/nes/tests/roms).",
       customType: "regex",
       managerFilePatterns: ["/^crates/nes/tests/roms/version\\.txt$/"],

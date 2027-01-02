@@ -34,9 +34,10 @@ const MEMCARD_SIZE: usize = texel_ps1::MEMCARD_SIZE;
 /// A PlayStation 2 memory card: 16384 pages of 512 bytes and 16 of ECC
 /// (`texel_ps2::memcard::SIZE`).
 const PS2_MEMCARD_SIZE: usize = 16_384 * (512 + 16);
+/// The largest cartridge memory, 128 KiB, with a clock's data or four
+/// Controller Paks.
+const MAX_CARTRIDGE_SAVE: usize = (256 << 10) + 48;
 /// Save states are compressed by the browser; their content is opaque here.
-/// The largest cartridge memory, 128 KiB, and a clock's data.
-const MAX_CARTRIDGE_SAVE: usize = (128 << 10) + 48;
 const MAX_STATE: usize = 32 << 20;
 const MAX_SCREENSHOT: usize = 8 << 20;
 const STATE_SLOTS: u8 = 4;

@@ -386,7 +386,8 @@ async function renderCartridges(shell: Shell, platform: CartridgeConsole, owner?
         user !== undefined
           ? "What another user's games saved in their cartridges, as an administrator: what you change here is theirs (and in the activity log)."
           : `What your games saved in their cartridges, ${me ? "kept in your account" : "kept in this browser"}: one save for each game. ` +
-              "Download one as a file other emulators read, or put such a file in its place.",
+              "Download one as a file other emulators read, or put such a file in its place. " +
+              "(On the Nintendo 64, the Controller Paks a game used follow its cartridge's own save in that file.)",
       ),
       status,
       body,

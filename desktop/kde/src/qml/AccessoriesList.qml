@@ -18,7 +18,7 @@ Controls.ScrollView {
     readonly property bool linked: theirs.length > 0
     readonly property bool mine: theirs.some(l => l.by === Backend.room.me)
     readonly property bool host: Backend.room.me === Backend.room.host
-    readonly property int most: has("four") ? 3 : 1
+    readonly property int most: player.n64 ? 4 : has("four") ? 3 : 1
     /// This player may link one more.
     readonly property bool more: has("link") && theirs.length < most && (!player.together || !host && !mine)
     property var choices: []
@@ -53,6 +53,9 @@ Controls.ScrollView {
         player.others = player.others.filter(o => o.id !== id);
     }
     function told(): string {
+        if (player.n64) {
+            return i18n("This game reads Game Boy cartridges: the first goes in player 1's controller, the next in player 2's. Some games only look for them as they start: restart the game once they are plugged in. What the game writes to them is kept as their saves.");
+        }
         if (!player.together) {
             return linked ? i18n("This console is player 1's, each other one the next player's. Who is which is chosen in the settings.") : most > 1 ? i18n("Up to three other consoles beside this one, for several players here, or to trade with yourself. To play with someone elsewhere, open a room.") : i18n("A second console beside this one, for two players here, or to trade with yourself. To play with someone elsewhere, open a room.");
         }
@@ -64,6 +67,9 @@ Controls.ScrollView {
     function named(console: var): string {
         // (Known once it is linked, in a room.)
         const place = player.together ? player.consoles.indexOf(console.id) : player.others.findIndex(o => o.id === console.id);
+        if (player.n64) {
+            return place < 0 || player.together ? console.title : i18nc("Of a Transfer Pak: %1 a number, %2 a game", "Player %1: %2", place + 1, console.title);
+        }
         const number = place < 0 ? "" : i18n("Player %1", place + 2);
         const who = !player.together ? "" : console.by === Backend.room.me ? i18n("your console") : (Backend.room.members ?? []).find(m => m.id === console.by)?.name ?? "?";
         const bare = player.together ? console.bare : !console.title;
@@ -185,10 +191,52 @@ Controls.ScrollView {
         }
 
         Kirigami.Heading {
-            Layout.topMargin: pointers.visible || gun.visible || sun.visible ? Kirigami.Units.largeSpacing : 0
+            visible: paks.visible
+            level: 4
+            text: i18nc("@title:group", "In the Controllers")
+        }
+        Controls.Label {
+            Layout.fillWidth: true
+            visible: paks.visible
+            wrapMode: Text.Wrap
+            text: i18n("A Controller Pak keeps what some games save; a Rumble Pak shakes. A Rumble Pak can take its place once the game is saved, as on the console.")
+        }
+        GridLayout {
+            id: paks
+            readonly property var kinds: ["memory", "rumble", "none"]
+            visible: root.player.n64 && !root.player.together
+            columns: 2
+            Repeater {
+                model: paks.visible ? 8 : 0
+                delegate: Loader {
+                    id: cell
+                    required property int index
+                    readonly property int port: index >> 1
+                    sourceComponent: index % 2 ? choice : label
+                    Component {
+                        id: label
+                        Controls.Label {
+                            text: i18n("Player %1", cell.port + 1)
+                        }
+                    }
+                    Component {
+                        id: choice
+                        Controls.ComboBox {
+                            model: [i18nc("@item:inlistbox", "Controller Pak"), i18nc("@item:inlistbox", "Rumble Pak"), i18nc("@item:inlistbox", "Nothing")]
+                            currentIndex: paks.kinds.indexOf(root.player.paks[cell.port])
+                            Accessible.name: i18n("Player %1's controller", cell.port + 1)
+                            onActivated: i => root.player.plugPak(cell.port, paks.kinds[i])
+                        }
+                    }
+                }
+            }
+        }
+
+        Kirigami.Heading {
+            Layout.topMargin: pointers.visible || gun.visible || sun.visible || paks.visible ? Kirigami.Units.largeSpacing : 0
             visible: root.has("link")
             level: 4
-            text: i18nc("@title:group", "Link Cable")
+            text: root.player.n64 ? i18nc("@title:group", "Transfer Pak") : i18nc("@title:group", "Link Cable")
         }
         Controls.Label {
             Layout.fillWidth: true
@@ -229,7 +277,7 @@ Controls.ScrollView {
             id: search
             Layout.fillWidth: true
             visible: root.more
-            placeholderText: i18nc("@info:placeholder", "A cartridge for it")
+            placeholderText: root.player.n64 ? i18nc("@info:placeholder", "A Game Boy cartridge") : i18nc("@info:placeholder", "A cartridge for it")
             onTextChanged: root.find()
         }
         Controls.ItemDelegate {

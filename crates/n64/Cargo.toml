@@ -1,0 +1,27 @@
+[package]
+name = "texel-n64"
+description = "Nintendo 64 emulation core: CPU, signal processor, drawing, sound, cartridges and controllers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+postcard = { version = "1.2.0", default-features = false, features = ["use-std"] }
+serde = { version = "1.0.230", features = ["derive"] }
+texel-cartridge.workspace = true
+texel-gb.workspace = true
+# The WebAssembly encoder.
+texel-ps1.workspace = true
+
+[dev-dependencies]
+png = "0.18.1"
+zip = { version = "9.10.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+[features]
+# Random drawings, for the tests of what draws.
+random = []
+
+[lints]
+workspace = true

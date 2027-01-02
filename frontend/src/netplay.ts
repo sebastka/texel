@@ -348,8 +348,9 @@ export class Session {
   constructor(
     room: RoomSnapshot,
     private readonly hooks: SessionHooks,
-    /** The PS2: lockstep whatever the room's mode. */
-    ps2 = false,
+    /** Lockstep whatever the room's mode: for consoles whose states are too
+     * heavy to keep each frame. */
+    lockstep = false,
   ) {
     this.me = room.me;
     this.host = room.host;
@@ -361,7 +362,7 @@ export class Session {
     this.wantedPorts = room.ports;
     this.autoAssigned = room.assigned;
     this.view = room.view;
-    this.rollback = room.rollback && !ps2;
+    this.rollback = room.rollback && !lockstep;
     this.timers.push(setInterval(() => this.adapt(), 2000));
     this.timers.push(
       setInterval(() => {

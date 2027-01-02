@@ -219,7 +219,7 @@ impl Core for Snes {
         self.system.set_clock(now + seconds as i64);
     }
 
-    fn save_state(&self) -> Vec<u8> {
+    fn save_state(&mut self) -> Vec<u8> {
         self.system.save_state()
     }
 

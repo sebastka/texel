@@ -121,15 +121,24 @@ impl Playing {
     /// need no cartridge: some of its games are sent over the cable. (Any
     /// other Game Boy, one.)
     fn is_advance(&self, lib: &crate::library::Library) -> bool {
+        self.is_on(Platform::Gba, lib)
+    }
+
+    fn is_on(&self, console: Platform, lib: &crate::library::Library) -> bool {
         match &self.local {
-            Some(l) => l["console"] == Platform::Gba.key(),
-            None => lib.game(&self.game).is_some_and(|g| g.console == Platform::Gba),
+            Some(l) => l["console"] == console.key(),
+            None => lib.game(&self.game).is_some_and(|g| g.console == console),
         }
     }
 
     /// Whether as many are linked as can be, not counting `from`'s.
     fn is_full(&self, lib: &crate::library::Library, from: u8) -> bool {
-        let most = if self.is_advance(lib) { 3 } else { 1 };
+        let most = match () {
+            () if self.is_advance(lib) => 3,
+            // Game Boy cartridges, in its controllers.
+            () if self.is_on(Platform::N64, lib) => 4,
+            () => 1,
+        };
         self.links.iter().filter(|l| l.by != from).count() >= most
     }
 
@@ -537,7 +546,7 @@ fn takes_bios(p: Platform) -> bool {
 fn on_cartridge(p: Platform) -> bool {
     matches!(
         p,
-        Platform::Gb | Platform::Gbc | Platform::Gba | Platform::Nes | Platform::Snes
+        Platform::Gb | Platform::Gbc | Platform::Gba | Platform::Nes | Platform::Snes | Platform::N64
     )
 }
 

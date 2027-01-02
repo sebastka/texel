@@ -3126,3 +3126,43 @@ Frames per second, uncapped, WebGPU on, old and new builds in alternation, the f
 | Kya: Dark Lineage | 75.5 → 76.4 | 66.1 → 66.1 |
 
 In the desktop app: The Sims 64 → 71, From Russia with Love 45 → 51, Ratchet & Clank 3 76 → 77.5; Colin McRae and Jak II the same. Checked: 28 scenes end in the same state as before (compiled, interpreted, VU1 on a thread), and 80,000 random VU programs and 40,000 random EE programs give the same compiled and interpreted.
+
+## D334: Nintendo 64 (2027-01-02)
+
+Our own emulator, `crates/n64`, on the website, in rooms of up to four players and in the KDE app.
+
+- **Low level throughout.** The RSP runs each game's own microcode and the RDP's commands are drawn as the chip draws them, rather than recognising microcodes and drawing their triangles our own way. It is heavier, but one implementation serves every game, and there is no list of games and plugins that suit them.
+- **No Nintendo file.** The start-up is our own, in place of the PIF's ROM; the public test programs kept in the repository have Nintendo's part removed.
+- **Compiled.** The interpreters came first and stay the reference; the processor's and the RSP's code are compiled to WebAssembly, as the PlayStations', through the same `Backend` (natively by `crates/native-jit`).
+- **The same bits whatever draws.** WebGPU draws exactly what the software RDP does, and the processor waits for a page it reads that is still being drawn. So members of a room may draw differently, and a state made with one continues with the other. Upscaling was left out: games read back and redraw their own pictures, and the exact renderer gives no place for more pixels yet.
+- **Rooms in step, without rollback**: running several frames again for each late button would not fit in a frame. The buttons are delayed instead, as on the PlayStation 2.
+- **An average instruction.** Two cycles each, caches and memory not modelled: games pace themselves by the picture, and modelling caches would cost the compilers most of their gain. Code that measures time sees small differences.
+- **Saves.** One file for a game: the cartridge's own memory, then the Controller Paks it used, so that the account, the browser and the app keep one thing. The first controller has a Controller Pak by default, or all of them a Rumble Pak in the games that shake and save in their cartridge; each one's may be changed, also for a Game Boy cartridge. Not one each: South Park Rally asks every player about theirs, and waits for that controller's answer.
+- **The Expansion Pak is always in**, as nearly every game runs the same or better with it.
+- **Cheat codes wait** for the game to run its picture's interrupt: applied from power on, they change what the cartridge's own start-up checks.
+- **64 MB cartridges** are fetched in parts of 8 MB, four at once.
+- **A changed cartridge starts.** The start-up code stops at a wrong sum; the Wii's editions and betas have one, so we let it go on.
+- **Timings games depend on**, found by playing the whole library: the quarter of a second the memory's set-up takes at power-on (BattleTanx), the beam reading as line 0 until the game sets the picture up (FIFA 64), and then three quarters down the picture, so that the first interrupt comes neither too early (FIFA 64) nor too late (Xena), an RSP seen to have ended interrupting at once (Ogre Battle 64), and the count the start-up's RSP program leaves, by which Rare's later games decide whether to sabotage themselves (Banjo-Tooie, Jet Force Gemini).
+- **What saves where is a table by game code** (`games.rs`), completed by watching which games use a memory the table did not give them.
+- **The library.** All 1,220 files were played with random buttons, on the card and in software: the same pictures, and practically every shop game plays. Not: Pokémon Stadium (Japan, 1998), which depends on the processor's caches; Pro Mahjong Kiwame 64, past its menu; Mario Tennis in the Wii's editions; some betas, and what needs hardware of its own.
+- **Speed.** Frames a second as fast as it goes, with buttons pressed from power on for 20 seconds (the slowest five seconds, and the middle), on a fast desktop computer; a game needs 60, or 50:
+
+| Game | Chromium, WebGPU | Chromium, software | Firefox, WebGPU | Firefox, software |
+|---|---|---|---|---|
+| Super Mario 64 | 252–357 | 111–185 | 233–261 | 91–116 |
+| GoldenEye | 204–242 | 48–111 | 152–170 | 40–98 |
+| Conker | 117–173 | 99–119 | 93–115 | 81–109 |
+| Banjo-Tooie | 95–310 | 51–185 | 83–290 | 41–93 |
+| Donkey Kong 64 | 119–168 | 54–149 | 98–164 | 49–107 |
+| Perfect Dark | 188–230 | 35–94 | 65–165 | 29–70 |
+| Jet Force | 211–262 | 97–150 | 184–212 | 124–126 |
+| Ogre Battle | 201–304 | 108–138 | 150–292 | 86–148 |
+| Gauntlet | 144–279 | 84–147 | 143–177 | 76–118 |
+| South Park Rally | 320–320 | 34–35 | 229–229 | 29–29 |
+| 64 Trump | 134–203 | 16–20 | 84–93 | 11–16 |
+| Top Gear Hyper | 192–205 | 15–31 | 137–153 | 14–23 |
+| World Driver | 226–230 | 76–80 | 165–171 | 62–66 |
+| Turok 2 | 265–313 | 61–96 | 211–242 | 75–76 |
+| Star Wars - Rogue | 152–243 | 48–111 | 162–212 | 55–137 |
+
+With WebGPU all have room to spare. Without it, the games in high resolution are too slow, and a few others dip.

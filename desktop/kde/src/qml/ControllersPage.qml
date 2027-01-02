@@ -120,11 +120,17 @@ FormCard.FormCardPage {
         ControllerDiagram {
             Layout.fillWidth: true
             Layout.margins: Kirigami.Units.largeSpacing
+            n64: n64.checked
             analog: !digital.checked
             mouse: !!page.settings.mouse
         }
         FormCard.FormCheckDelegate {
+            id: n64
+            text: i18n("For the Nintendo 64")
+        }
+        FormCard.FormCheckDelegate {
             id: digital
+            visible: !n64.checked
             text: i18n("As in games that do not use the sticks")
         }
         FormCard.FormDelegateSeparator {}
@@ -134,7 +140,7 @@ FormCard.FormCardPage {
                 [i18n("Full screen"), "F11"],
                 [i18n("Save state, load it"), "F5, F9"],
                 [i18n("Faster, while held"), "Tab"],
-                [i18n("Back in time, while held (cartridges)"), i18n("1, or L2 on a controller")]
+                [i18n("Back in time, while held (cartridges)"), i18n("1, or L2 on a controller; Nintendo 64: Backspace, or Select")]
             ]
             delegate: FormCard.FormTextDelegate {
                 required property var modelData

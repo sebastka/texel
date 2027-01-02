@@ -223,7 +223,7 @@ impl App {
             {
                 return Ok(data);
             }
-            let data = link.range(&format!("games/{id}/files/0"), 0, file.size).await?;
+            let data = link.whole(&format!("games/{id}/files/0"), file.size).await?;
             ensure!(data.len() as u64 == file.size, "the cartridge came cut short");
             crate::write(&rom, &data)?;
             crate::write(&version, file.version.as_bytes())?;
@@ -659,7 +659,7 @@ impl App {
         let Some(first) = self.entry(id) else {
             return Vec::new();
         };
-        let kind = player::cartridges(first.console);
+        let kind = player::cartridges(first.console).map(Kind::links);
         let wanted = search.to_lowercase();
         let fits = |e: &&Entry| {
             let title = e.title.to_lowercase();

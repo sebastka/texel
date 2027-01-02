@@ -12,7 +12,7 @@ import type { Seat } from "./seats";
 import type { DiscFiles } from "./local-disc";
 import { Mouse } from "./mouse";
 import { PORTS } from "./protocol";
-import type { CartridgeStart, CodeSet, FromWorker, LocalStart, NetStatus, OtherConsole, Ports, Pointer, RoomSnapshot, Shades, Slots, SplitView, StartMessage, ToWorker } from "./protocol";
+import type { CartridgeStart, CodeSet, FromWorker, LocalStart, NetStatus, OtherConsole, Pak, Ports, Pointer, RoomSnapshot, Shades, Slots, SplitView, StartMessage, ToWorker } from "./protocol";
 import { keepScreenOn } from "./wake";
 import { checkUpdated } from "./updated";
 
@@ -335,6 +335,11 @@ export class Player {
     this.send({ type: "cards", name, file });
   }
 
+  /** What is plugged in a controller of the Nintendo 64's. */
+  setPak(port: number, pak: Pak) {
+    this.send({ type: "pak", port, pak });
+  }
+
   setWireless(on: boolean) {
     this.send({ type: "wireless", on });
   }
@@ -398,7 +403,9 @@ export class Player {
     recordGame({ title, console: what.console, bios: what.biosId, disc: what.local || what.cartridge?.rom ? "from the computer" : what.gameId ? "from the server" : "none" });
     // For the administrators' activity log: never in the game's way.
     if (what.gameId && !what.local && !what.cartridge?.rom) void api.played(what.gameId).catch(() => undefined);
-    this.mouse.idle = TRAITS[what.console].pad !== "playstation";
+    const { pad } = TRAITS[what.console];
+    this.mouse.idle = pad !== "playstation";
+    this.input.keyboardOf(pad);
     const canvas = newCanvas();
     const offscreen = canvas.transferControlToOffscreen();
     // Keep the canvas at its on-screen size in device pixels.

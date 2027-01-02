@@ -19,4 +19,4 @@ mod code;
 mod translate;
 pub mod window;
 
-pub use backend::{Native, attach_ps1, attach_ps2, attach_vu, thread_vu1};
+pub use backend::{Native, attach_n64, attach_ps1, attach_ps2, attach_vu, thread_vu1};

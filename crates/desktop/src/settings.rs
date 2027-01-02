@@ -83,6 +83,9 @@ pub struct GameSettings {
     /// What is in a controller's place, for a Super Nintendo's: "mouse",
     /// "scope", "justifier" or "none"; else, what the game is made for.
     pub pointer: Option<String>,
+    /// What is plugged in each controller of a Nintendo 64: "memory",
+    /// "rumble" or "none"; else, what the game uses.
+    pub paks: Option<[String; 4]>,
     /// When it was last played (Unix seconds).
     pub played: Option<u64>,
 }

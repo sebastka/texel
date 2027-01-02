@@ -332,6 +332,11 @@ enum Request {
     Point {
         pointer: String,
     },
+    /// What is plugged in a controller: "memory", "rumble" or "none".
+    Pak {
+        port: usize,
+        pak: String,
+    },
     Disc {
         id: String,
     },
@@ -630,6 +635,7 @@ impl Texel {
             }
             Request::Wireless { on } => self.with(|p| p.player.wireless(on)),
             Request::Gun { on } => self.with(|p| p.player.aim(on.then(player::Aim::default))),
+            Request::Pak { port, pak } => self.with(|p| p.player.pak(port, &pak)),
             Request::Point { pointer } => self.with(|p| p.player.point_with(player::Pointer::from_name(&pointer))),
             Request::Disc { id } => {
                 let tell = self.tell.clone();
@@ -719,6 +725,7 @@ impl Texel {
         }
         // (A room's may not be in the library here.)
         let listed = self.app.game(&p.entry.id).is_some();
+        lock(&self.keys).begin(p.entry.console.key() == "n64");
         let answer = json!({"id": p.entry.id, "listed": listed});
         *playing = Some(p);
         Ok(answer)
@@ -727,6 +734,8 @@ impl Texel {
 
 /// What a cartridge and its console have, by the names the web app uses.
 fn senses_of(s: player::Senses) -> Vec<&'static str> {
+    // (Of a console whose controllers take paks, only Game Boy cartridges.)
+    let links = if s.pak.is_none() || s.transfer { s.links } else { 0 };
     let all = [
         (s.tilt, "tilt"),
         (s.gyro, "gyro"),
@@ -735,8 +744,12 @@ fn senses_of(s: player::Senses) -> Vec<&'static str> {
         (s.cards, "cards"),
         (s.zapper, "zapper"),
         (s.bare, "bare"),
-        (s.links > 0, "link"),
-        (s.links > 1, "four"),
+        (links > 0, "link"),
+        (links > 1, "four"),
+        (s.transfer, "transfer"),
+        (s.pak == Some("memory"), "pak-memory"),
+        (s.pak == Some("rumble"), "pak-rumble"),
+        (s.pak == Some("none"), "pak-none"),
         (s.pointers, "pointers"),
         (s.four, "pads"),
         (s.made_for == Some(player::Pointer::Mouse), "for-mouse"),

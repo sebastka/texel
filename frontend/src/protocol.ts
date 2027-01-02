@@ -80,6 +80,9 @@ export interface CartridgeStart {
   name: string;
 }
 
+/** What a Nintendo 64's controllers take. */
+export type Pak = "memory" | "rumble" | "none";
+
 /** Controllers at most: one for each console linked; two otherwise. */
 export const PORTS = 4;
 
@@ -273,6 +276,8 @@ export type ToWorker =
   | { type: "look"; look: Shades }
   /** One more console is linked; that one no more. */
   | { type: "link"; console: OtherConsole }
+  /** What is plugged in a controller of the Nintendo 64's. */
+  | { type: "pak"; port: number; pak: Pak }
   | { type: "unlink"; id: number }
   /** What the cartridge's camera sees: 128 by 112, black to white. */
   | { type: "seen"; view: Uint8Array }

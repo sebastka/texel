@@ -15,11 +15,12 @@ use texel_ps2::gs::Rendering;
 
 use crate::aim::beam_dots;
 use crate::mouse::Mouse;
+use crate::n64;
 use crate::netplay::{self, Half, PORTS, Session, Step};
 use crate::pads::{self, Pad};
 use crate::sound::Sound;
 use crate::video::{Draw, GsState, Handle, Look};
-use crate::{Aim, Codes, Disc, Do, Event, Game, Pointer, Saved, Second, Settings, Shape, lock};
+use crate::{Aim, Codes, Disc, Do, Event, Game, Kind, Pointer, Saved, Second, Settings, Shape, lock};
 
 /// Memory cards (and cartridges) are saved so often, when written.
 const CARDS_EVERY: Duration = Duration::from_secs(1);
@@ -40,7 +41,7 @@ enum Machine {
 /// A console of cartridges.
 struct Cartridge {
     machine: cartridge::Machine,
-    kind: cartridge::Kind,
+    kind: Kind,
     senses: cartridge::Senses,
     /// What the save is kept under (`Cartridge::key`).
     key: String,
@@ -81,19 +82,21 @@ pub struct Hands {
 }
 
 impl Cartridge {
-    fn new(kind: cartridge::Kind, game: &mut Game) -> Result<Self, String> {
+    fn new(kind: Kind, game: &mut Game) -> Result<Self, String> {
         let given = game.cartridge.take().ok_or("no cartridge")?;
         let start = cartridge::Start {
             look: game.settings.colours,
             name: given.name,
             zone: crate::clock::zone(),
+            small: false,
             // (Its chip's program, or its console's own BIOS.)
             boot: game
                 .program
                 .take()
                 .or_else(|| Some(std::mem::take(&mut game.bios)).filter(|b| !b.is_empty())),
         };
-        let mut machine = cartridge::Machine::new(kind, &given.rom, &start, now())?;
+        let mut machine = kind.open(&given.rom, &start, now())?;
+        n64::speed_up(&mut machine)?;
         if let Some(save) = given.save {
             machine
                 .load_save(0, &save)
@@ -112,8 +115,17 @@ impl Cartridge {
         })
     }
 
-    /// The left stick tilts it, or turns it.
-    fn tilts(&self, port: usize) -> bool {
+    /// Consoles are linked to it (Game Boy cartridges in Transfer Paks are
+    /// none).
+    fn has_others(&self) -> bool {
+        self.machine.is_linked() && self.senses.pak.is_none()
+    }
+
+    /// Its controllers have sticks; or the left one tilts it, or turns it.
+    fn has_stick(&self, port: usize) -> bool {
+        if self.senses.sticks {
+            return true;
+        }
         (self.senses.tilt || self.senses.gyro) && (port == 0 || self.machine.is_linked())
     }
 
@@ -223,8 +235,10 @@ impl Cartridge {
         const L1_L2: u16 = 1 << 10 | 1 << 8;
         const L2: u16 = 1 << 8;
         match self.kind {
-            _ if self.machine.is_linked() => 0,
-            cartridge::Kind::Gb => L1_L2,
+            _ if self.has_others() => 0,
+            Kind::Small(cartridge::Kind::Gb) => L1_L2,
+            // (L2 is its Z.)
+            Kind::N64 => 1,
             _ => L2,
         }
     }
@@ -418,6 +432,7 @@ impl Machine {
                     let [left, up, ..] = pad.axes.map(|a| -(f32::from(a) - 128.0) / 128.0);
                     c.machine.core_mut().set_tilt(port, left, up);
                 }
+                c.machine.core_mut().set_sticks(port, pad.axes);
                 c.machine.press(port, pad.buttons);
             }
         }
@@ -438,13 +453,13 @@ impl Machine {
             Self::Ps1(s) => s.is_analog(port),
             Self::Ps2(p) => p.bus.iop.sio2.pads.get(port).is_some_and(|p| p.analog),
             // (Else its left stick plays as the directions.)
-            Self::Cartridge(c) => c.tilts(port),
+            Self::Cartridge(c) => c.has_stick(port),
         }
     }
 
     /// Several consoles of cartridges.
     fn is_linked(&self) -> bool {
-        matches!(self, Self::Cartridge(c) if c.machine.is_linked())
+        matches!(self, Self::Cartridge(c) if c.has_others())
     }
 
     fn press_analog(&mut self, port: usize) {
@@ -798,6 +813,7 @@ impl Seat<'_> {
         let Machine::Cartridge(c) = &mut *self.machine else {
             return;
         };
+        let paks = c.senses.pak.is_some();
         let linked = c.machine.linked();
         let epoch = s.epoch();
         for o in c.others.iter_mut().filter(|o| o.mine && !linked.contains(&o.id)) {
@@ -815,17 +831,30 @@ impl Seat<'_> {
             let Machine::Cartridge(c) = &mut *self.machine else {
                 return;
             };
-            let k = linked.iter().position(|l| l == id).map_or(1, |k| k + 1);
-            s.unlinked(k, c.machine.linked().len());
+            if !paks {
+                let k = linked.iter().position(|l| l == id).map_or(1, |k| k + 1);
+                s.unlinked(k, c.machine.linked().len());
+            }
         }
         let mut error = None;
         for (id, by, _) in wanted.into_iter().filter(|w| !w.2 && !linked.contains(&w.0)) {
             let Some(save) = s.brought(id) else { continue };
             let mut done = Ok(());
-            s.change(self, |m| m.with(|c| done = c.machine.plug(id, &save)));
+            // (In the controller that member plays with.)
+            let port = s.port_of(by).filter(|_| paks);
+            s.change(self, |m| {
+                m.with(|c| {
+                    if let Some(port) = port {
+                        c.machine.core_mut().place_next(port);
+                    }
+                    done = c.machine.plug(id, &save);
+                });
+            });
             self.with(|c| {
                 if done.is_ok() {
-                    s.linked(c.machine.linked().len(), by);
+                    if !paks {
+                        s.linked(c.machine.linked().len(), by);
+                    }
                 } else if let Some(o) = c.others.iter_mut().find(|o| o.id == id) {
                     o.failed = true;
                 }
@@ -979,7 +1008,12 @@ pub fn run(
                         }
                     }
                     pads::together(true);
-                    let mut joined = Session::new(room, matches!(machine, Machine::Ps2(_)), out);
+                    let lockstep = match &machine {
+                        Machine::Ps1(_) => false,
+                        Machine::Ps2(_) => true,
+                        Machine::Cartridge(c) => c.machine.core().is_heavy(),
+                    };
+                    let mut joined = Session::new(room, lockstep, out);
                     if let Machine::Cartridge(c) = &machine
                         && c.senses.four
                     {
@@ -1037,6 +1071,13 @@ pub fn run(
                         if session.is_none() {
                             c.machine.core_mut().point_with(pointer);
                         }
+                    }
+                }
+                // (The others would not know.)
+                Do::Pak(..) if session.is_some() => {}
+                Do::Pak(port, name) => {
+                    if let Machine::Cartridge(c) = &mut machine {
+                        c.machine.core_mut().set_pak(port, &name);
                     }
                 }
                 Do::Wireless(on) => match &mut session {
@@ -1200,13 +1241,21 @@ pub fn run(
             }
         }
         if let Machine::Cartridge(c) = &mut machine {
-            let count = 1 + c.machine.linked().len();
+            if n64::is_lost(&mut c.machine) {
+                c.saves(events, true);
+                return Err("the graphics card stopped: start the game again".into());
+            }
+            let count = if c.has_others() {
+                1 + c.machine.linked().len()
+            } else {
+                1
+            };
             if let Some(s) = &session {
                 // Who plays on one console sees and hears that one.
                 let mine = s.mine();
                 let mut mine = (0..count).filter(|k| mine.get(*k) == Some(&true));
                 c.machine.show(match (mine.next(), mine.next()) {
-                    (Some(k), None) => Shown::One(k),
+                    (Some(k), None) if count > 1 => Shown::One(k),
                     _ => Shown::All,
                 });
             } else {
@@ -1262,12 +1311,14 @@ pub fn run(
         // (The others would not go back.)
         let back = if session.is_some() { 0 } else { machine.back() };
         if back != 0 && (0..2).any(|p| held(p, &machine, p).buttons & back != 0) {
-            if let Machine::Cartridge(c) = &mut machine
-                && c.machine.rewind()
-            {
-                c.show(video);
+            let mut pause = BACK_EVERY;
+            if let Machine::Cartridge(c) = &mut machine {
+                pause = Duration::from_secs_f64(c.machine.rewind_pause() / 1000.0);
+                if c.machine.rewind() {
+                    c.show(video);
+                }
             }
-            next = Instant::now() + BACK_EVERY;
+            next = Instant::now() + pause;
             (second, frames) = (next, 0);
             continue;
         }

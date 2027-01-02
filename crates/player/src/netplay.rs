@@ -4,7 +4,8 @@
 //!
 //! Each member sends its input for a frame a few frames ahead (its delay).
 //! In lockstep, a frame runs once the inputs of all who hold a controller
-//! are there. With rollback (PlayStation only), it runs at once, inputs not
+//! are there. With rollback (but for the consoles whose states are too
+//! heavy: the PlayStation 2, the Nintendo 64), it runs at once, inputs not
 //! there yet predicted, and the machine goes back and runs again when one
 //! turns out otherwise. Every so often the members compare a checksum of
 //! their machines: one that drifted apart gets another's state.
@@ -423,7 +424,8 @@ pub struct Session {
 
 impl Session {
     /// The host runs the game from its machine as it is; the others ask it
-    /// for its state. `lockstep`: whatever the room says (PlayStation 2).
+    /// for its state. `lockstep`: whatever the room says (the consoles whose
+    /// states are too heavy to keep each frame).
     pub fn new(room: Room, lockstep: bool, out: Arc<dyn Fn(Out) + Send + Sync>) -> Self {
         let now = Instant::now();
         let mut s = Self {
@@ -526,6 +528,11 @@ impl Session {
     /// Whether the game's controllers are held.
     fn all_held(&self) -> bool {
         self.wanted[..self.pads].iter().all(|ids| !ids.is_empty())
+    }
+
+    /// The controller a member has (the first, if several).
+    pub fn port_of(&self, member: u8) -> Option<usize> {
+        self.ports.iter().position(|ids| ids.contains(&member))
     }
 
     /// Host: the `k`th console is a member's, linked now: that member plays

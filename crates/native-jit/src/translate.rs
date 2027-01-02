@@ -1165,6 +1165,33 @@ impl Emit<'_, '_> {
             O::I16x8SubSatU => vbin!(I16X8, usub_sat),
             O::I16x8MinS => vbin!(I16X8, smin),
             O::I16x8MaxS => vbin!(I16X8, smax),
+            O::I16x8Mul => vbin!(I16X8, imul),
+            O::I16x8Q15MulrSatS => vbin!(I16X8, sqmul_round_sat),
+            O::I16x8Ne => self.vicmp(I16X8, IntCC::NotEqual)?,
+            O::I16x8LtS => self.vicmp(I16X8, IntCC::SignedLessThan)?,
+            O::I16x8LtU => self.vicmp(I16X8, IntCC::UnsignedLessThan)?,
+            O::I16x8ExtractLaneU { lane } => {
+                lane!(I16X8, lane);
+                to!(uextend, I32);
+            }
+            O::I16x8ExtractLaneS { lane } => {
+                lane!(I16X8, lane);
+                to!(sextend, I32);
+            }
+            O::I16x8ReplaceLane { lane } => {
+                to!(ireduce, ir::types::I16);
+                set_lane!(I16X8, lane);
+            }
+            O::I32x4ExtMulLowI16x8U | O::I32x4ExtMulHighI16x8U => {
+                let (x, y) = self.pop2v(I16X8)?;
+                let (x, y) = if matches!(op, O::I32x4ExtMulLowI16x8U) {
+                    (self.b.ins().uwiden_low(x), self.b.ins().uwiden_low(y))
+                } else {
+                    (self.b.ins().uwiden_high(x), self.b.ins().uwiden_high(y))
+                };
+                let v = self.b.ins().imul(x, y);
+                self.pushv(v);
+            }
             O::I16x8Shl => vshift!(I16X8, ishl),
             O::I16x8ShrS => vshift!(I16X8, sshr),
             O::I16x8ShrU => vshift!(I16X8, ushr),

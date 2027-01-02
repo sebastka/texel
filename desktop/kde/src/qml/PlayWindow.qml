@@ -44,7 +44,9 @@ Kirigami.AbstractApplicationWindow {
     readonly property bool cartridge: !!info.game?.cartridge || senses.length > 0
     /// What its cartridge and console have: "tilt", "gyro", "light",
     /// "zapper", "link" ("four": three others can be), "bare", "pointers"
-    /// ("for-mouse" and such: made for it), "pads" (four controllers).
+    /// ("for-mouse" and such: made for it), "pads" (four controllers),
+    /// "pak-memory" and such (controllers take paks: the best one for it),
+    /// "transfer" (what is linked are Game Boy cartridges).
     property var senses: []
     /// The consoles linked, by their ids, from the second on; and, but in a
     /// room, what is in them: `{id, title}`, an empty title for none.
@@ -61,6 +63,9 @@ Kirigami.AbstractApplicationWindow {
     /// "justifier", or nothing.
     property string pointer: ""
     property int sun: 0
+    /// Of a Nintendo 64: what is in each controller.
+    property var paks: []
+    readonly property bool n64: senses.some(s => s.startsWith("pak-"))
     /// The game that runs (a room's too, which may not be listed here).
     property string playedId: gameId
     /// The slot of F5 and F9.
@@ -180,6 +185,15 @@ Kirigami.AbstractApplicationWindow {
         }
     }
 
+    /// What is in a controller, the next time too: "memory", "rumble" or
+    /// "none".
+    function plugPak(port: int, pak: string): void {
+        paks = paks.map((p, i) => i === port ? pak : p);
+        Backend.call("pak", {port: port, pak: pak});
+        Backend.call("changeGame", {id: gameId, settings: Object.assign({}, info.settings, {paks: paks})});
+        refresh();
+    }
+
     /// The light gun, as it will be the next time too.
     function plugGun(on: bool): void {
         gun = on;
@@ -284,6 +298,15 @@ Kirigami.AbstractApplicationWindow {
                 if (root.gun) {
                     Backend.call("gun", {on: true});
                 }
+                if (root.n64) {
+                    // (Only the first has a Controller Pak by itself, as in the core.)
+                    const usual = data.senses.find(s => s.startsWith("pak-")).slice(4);
+                    const kept = root.guest ? null : root.info.settings?.paks;
+                    root.paks = [0, 1, 2, 3].map(port => kept?.[port] || (usual === "memory" && port > 0 ? "none" : usual));
+                    if (kept) {
+                        root.paks.forEach((pak, port) => Backend.call("pak", {port: port, pak: pak}));
+                    }
+                }
                 if (!root.guest && data.senses.includes("pointers")) {
                     const kept = root.info.settings?.pointer ?? root.madeFor();
                     root.pointer = kept === "none" ? "" : kept;
@@ -362,7 +385,7 @@ Kirigami.AbstractApplicationWindow {
         window: GameView {
             id: view
             playing: root.playing
-            mouse: root.cartridge ? root.pointer === "mouse" && !root.together : !!root.settings.mouse
+            mouse: root.cartridge && !root.n64 ? root.pointer === "mouse" && !root.together : !!root.settings.mouse
             gun: (root.gun || root.pointer === "scope" || root.pointer === "justifier") && !root.together
             secondButton: root.pointer === "scope"
             mouseSpeed: root.settings.mouseSpeed ?? 1

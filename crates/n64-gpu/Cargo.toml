@@ -1,0 +1,35 @@
+[package]
+name = "texel-n64-gpu"
+description = "The Nintendo 64's RDP on the GPU (wgpu: Vulkan, Metal, DX12 natively; WebGPU in browsers)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+# Words handed to the GPU as bytes, without a copy (already wgpu's).
+bytemuck = "=1.25.2"
+texel-n64.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+pollster = "1.0.3"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies.wgpu]
+version = "=31.0.1"
+default-features = false
+features = ["wgsl", "std", "vulkan", "metal", "dx12"]
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys = "0.3.108"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies.wgpu]
+version = "=31.0.1"
+default-features = false
+features = ["wgsl", "std", "webgpu"]
+
+[dev-dependencies]
+texel-n64 = { workspace = true, features = ["random"] }
+
+[lints]
+workspace = true

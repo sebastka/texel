@@ -174,7 +174,7 @@ export function roomBar(a: BarActions): RoomBar {
   };
   const rollbackToggle = toggle(
     "Rollback",
-    "PlayStation games: everyone runs ahead with the others' last inputs and goes back when one differs, hiding the " +
+    "All consoles but the PlayStation 2 and the Nintendo 64: everyone runs ahead with the others' last inputs and goes back when one differs, hiding the " +
       "input delay. Off: each frame waits for every input. Changed during a game, its session starts again: the others " +
       "take your state. Off while three consoles or more are linked.",
     "rollback",

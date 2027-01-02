@@ -40,7 +40,7 @@ FocusScope {
     readonly property var places: (player.biosId ? [2] : together ? [2, 3] : [0, 1, 2, 3]).concat(accessories ? [4] : [])
     /// Something can be plugged in (in a room: the cable, which everyone
     /// has).
-    readonly property bool accessories: player.senses.some(s => s === "link" || (!together && (s === "light" || s === "zapper" || s === "pointers")))
+    readonly property bool accessories: player.senses.some(s => s === "link" || (!together && (s === "light" || s === "zapper" || s === "pointers" || s.startsWith("pak-"))))
     readonly property int place: places[tabs.currentIndex] ?? places[0]
 
     Kirigami.Theme.inherit: false
@@ -265,7 +265,7 @@ FocusScope {
                 CodesList {
                     gameId: menu.player.gameId
                     typed: menu.player.cartridge
-                    kinds: menu.game.console === "gba" ? i18n("GameShark, Action Replay or CodeBreaker code") : ["nes", "snes"].includes(menu.game.console) ? i18n("Game Genie or Pro Action Replay code") : i18n("Game Genie or GameShark code")
+                    kinds: menu.game.console === "n64" ? i18n("GameShark or Action Replay code") : menu.game.console === "gba" ? i18n("GameShark, Action Replay or CodeBreaker code") : ["nes", "snes"].includes(menu.game.console) ? i18n("Game Genie or Pro Action Replay code") : i18n("Game Genie or GameShark code")
                     own: menu.own
                     onChangeWanted: settings => menu.changeGame(settings)
                     active: menu.visible && menu.place === 1
@@ -322,17 +322,17 @@ FocusScope {
                         Controls.Label {
                             visible: menu.player.cartridge && !menu.together && !menu.player.linked
                             Kirigami.FormData.label: i18nc("@label", "Back in time:")
-                            text: i18n("Hold L2, or the key 1")
+                            text: menu.player.n64 ? i18n("Hold Select, or Backspace") : i18n("Hold L2, or the key 1")
                         }
                         Controls.CheckBox {
-                            visible: !menu.player.cartridge
-                            text: i18nc("@option:check", "The mouse is the right stick")
+                            visible: !menu.player.cartridge || menu.player.n64
+                            text: menu.player.n64 ? i18nc("@option:check", "The mouse is the C buttons") : i18nc("@option:check", "The mouse is the right stick")
                             checked: !!menu.settings.mouse
                             onToggled: menu.change({mouse: checked})
                         }
                         Controls.Slider {
                             Kirigami.FormData.label: i18nc("@label:slider", "Mouse speed:")
-                            visible: !!menu.settings.mouse && !menu.player.cartridge
+                            visible: !!menu.settings.mouse && (!menu.player.cartridge || menu.player.n64)
                             from: 0.2
                             to: 3
                             value: menu.settings.mouseSpeed ?? 1

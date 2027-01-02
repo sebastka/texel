@@ -3000,7 +3000,7 @@ function renderPlayer(id: string, biosId: string, roomGame = false, cards: Slots
 /** The cartridges that fit the other end of a console's cable: the
  * library's, and those of this computer. */
 async function linkable(platform: CartridgeConsole, first: Choice | null): Promise<Choice[]> {
-  const family: CartridgeConsole[] = platform === "gb" || platform === "gbc" ? ["gb", "gbc"] : [platform];
+  const family: CartridgeConsole[] = platform === "gb" || platform === "gbc" || platform === "n64" ? ["gb", "gbc"] : [platform];
   const own = (await Promise.all(family.map(localRoms))).flat().map((r) => ({ id: `local-${r.hash}`, title: `${shownTitle(r.title)} (this computer)` }));
   const listed = me ? (await Promise.all(family.map((c) => api.cartridges(c)))).flat().map((t) => ({ id: t.id, title: shownTitle(t.title) })) : [];
   return [...(first ? [first] : []), ...own, ...listed];
@@ -3015,6 +3015,7 @@ const CODES: Record<CartridgeConsole, { kinds: string; example: string }> = {
   gba: { kinds: "GameShark, Action Replay and CodeBreaker", example: "7881A409 E2026E0C" },
   nes: { kinds: "Game Genie and Pro Action Replay", example: "SXIOPO or 00075A09" },
   snes: { kinds: "Game Genie and Pro Action Replay", example: "DD64-6DAD or 7E0DBE63" },
+  n64: { kinds: "GameShark and Action Replay", example: "8033B21E 0008" },
 };
 
 /** A cartridge in the player: a library's, or (`local-…`) one from this
@@ -3073,6 +3074,7 @@ function renderCartridge(id: string, platform: CartridgeConsole, roomGame = fals
     extras.pointers.lock(inRoom());
     extras.sun.lock(inRoom());
     extras.cards.lock(inRoom() && !room!.isHost);
+    extras.paks.lock(inRoom(), platform === "n64" ? linked.length : 0);
   };
   const titleOf = (game: string) => {
     const t = titles.get(game) ?? games.find((g) => g.id === game)?.title;
@@ -3082,7 +3084,20 @@ function renderCartridge(id: string, platform: CartridgeConsole, roomGame = fals
     const bare = ", without a cartridge: choose the game's single-cartridge mode, and it is sent over the cable";
     /** Which one it is, once linked. */
     const nth = (id: number) => (linked.length > 1 && linked.includes(id) ? ` (player ${linked.indexOf(id) + 2})` : "");
-    if (inRoom()) {
+    if (platform === "n64") {
+      const r = inRoom() ? room! : null;
+      const there = r ? (r.game?.links ?? []).map((l) => ({ id: l.id, game: l.local ? `local-${l.game}` : l.game, title: l.local?.title, by: l.by })) : [...here].map(([id, game]) => ({ id, game, title: undefined, by: 0 }));
+      extras.link.show({
+        text: r
+          ? "A Game Boy cartridge of yours, with what you saved in it, in the Transfer Pak of the controller you play with."
+          : "This game reads Game Boy cartridges: the first goes in player 1's controller, the next in player 2's… Some games only look for them as they start: restart the game once they are plugged in. What the game writes to them is kept as their saves.",
+        consoles: there.map((l, k) => {
+          const who = r ? (l.by === r.me ? "Yours" : `${r.members.get(l.by)?.name ?? "A player"}'s`) : `Player ${k + 1}'s`;
+          return { id: l.id, text: `${who}: ${l.title ? shownTitle(l.title) : (titleOf(l.game) ?? "a cartridge")}.`, may: !r || l.by === r.me || r.isHost };
+        }),
+        more: r ? !there.some((l) => l.by === r.me) : there.length < most,
+      });
+    } else if (inRoom()) {
       const r = room!;
       const there = r.game?.links ?? [];
       const none = there.length === 0;
@@ -3138,7 +3153,7 @@ function renderCartridge(id: string, platform: CartridgeConsole, roomGame = fals
   const extras = accessories({
     game: own ?? id,
     cartridges: async () => {
-      const g = name.textContent ? { id, title: `${name.textContent} (the same game)` } : null;
+      const g = name.textContent && platform !== "n64" ? { id, title: `${name.textContent} (the same game)` } : null;
       return linkable(platform, g);
     },
     link: (wanted) => {
@@ -3175,6 +3190,7 @@ function renderCartridge(id: string, platform: CartridgeConsole, roomGame = fals
     setLight: (light) => player?.setLight(light),
     plugGun: (on) => player?.plugGun(on),
     pointWith: (pointer) => player?.pointWith(pointer),
+    setPak: (port, pak) => player?.setPak(port, pak),
     plugPrinter: (on) => player?.plugPrinter(on),
     setWireless: (on) => player?.setWireless(on),
     showCards: (name, file) => player?.showCards(name, file),
@@ -3227,7 +3243,7 @@ function renderCartridge(id: string, platform: CartridgeConsole, roomGame = fals
         extras.has(senses);
         fourPads = senses.includes("pads");
         renderBar();
-        most = senses.includes("four") ? 3 : 1;
+        most = platform === "n64" ? 4 : senses.includes("four") ? 3 : 1;
         showLink();
         tilts.hidden = !senses.includes("tilt") && !senses.includes("gyro");
       },
@@ -3257,7 +3273,11 @@ function renderCartridge(id: string, platform: CartridgeConsole, roomGame = fals
       tilts,
       guest
         ? "You play in the room's game: what it saves is the host's, unless you link a console of your own (Accessories)."
-        : `What the game saves is kept in ${me ? "your account" : "this browser"}. F5 saves a state to slot 1, F9 loads it; hold ${platform === "gba" ? "L2 on a gamepad, or Rewind," : "Q"} to go back. Gamepads work too: A is the right button, B the one below.`,
+        : `What the game saves is kept in ${me ? "your account" : "this browser"}. F5 saves a state to slot 1, F9 loads it; hold ${platform === "n64" ? "Backspace (Select on a gamepad)" : platform === "gba" ? "L2 on a gamepad, or Rewind," : "Q"} to go back. ${
+            platform === "n64"
+              ? "Gamepads work too: A is the button below, B the left one, Z either trigger, and the C buttons the right stick (also the two other buttons, and the sticks pressed in)."
+              : "Gamepads work too: A is the right button, B the one below."
+          }`,
     ],
   });
   page.onLock(showLink);

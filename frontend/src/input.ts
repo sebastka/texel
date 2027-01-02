@@ -40,12 +40,36 @@ export const KEYS: Record<string, number> = {
   Backspace: Button.Select,
 };
 
+/**
+ * The Nintendo 64's: its stick on WASD, and the yellow C buttons where the
+ * arrows are, as they look around in most games; Z under the left thumb. (Its
+ * C buttons to the left and down are a gamepad's sticks pressed in, or its
+ * right stick: see crates/n64/src/console.rs.)
+ */
+export const N64_KEYS: Record<string, number> = {
+  ArrowUp: Button.Triangle,
+  ArrowDown: Button.R3,
+  ArrowLeft: Button.L3,
+  ArrowRight: Button.Circle,
+  KeyT: Button.Up,
+  KeyG: Button.Down,
+  KeyF: Button.Left,
+  KeyH: Button.Right,
+  KeyJ: Button.Square,
+  KeyK: Button.Cross,
+  Space: Button.L2,
+  KeyQ: Button.L1,
+  KeyE: Button.R1,
+  Enter: Button.Start,
+  Backspace: Button.Select,
+};
+
 /** The mouse's buttons, by `MouseEvent.button`, while the game has it. */
 export const MOUSE_BUTTONS: Record<number, number> = { 0: Button.R1, 1: Button.R3, 2: Button.L1 };
 
-/** Whether a key plays. */
-function plays(code: string): boolean {
-  return KEYS[code] !== undefined || (STICK_KEYS as readonly string[]).includes(code);
+/** Whether a key of `keys` plays. */
+function plays(keys: Record<string, number>, code: string): boolean {
+  return keys[code] !== undefined || (STICK_KEYS as readonly string[]).includes(code);
 }
 
 /** A stick's place (-1 to 1) as the controller gives it. */
@@ -59,9 +83,9 @@ function typing(e: KeyboardEvent): boolean {
 
 /** A key that resumes a paused game: any that types something, or plays.
  * Not Escape (it leaves full screen), Tab, nor the function keys. */
-function resumes(e: KeyboardEvent): boolean {
+function resumes(keys: Record<string, number>, e: KeyboardEvent): boolean {
   if (e.repeat || e.ctrlKey || e.metaKey || e.altKey || typing(e)) return false;
-  return e.key.length === 1 || plays(e.code);
+  return e.key.length === 1 || plays(keys, e.code);
 }
 
 /** Enter or Space on a button or a link: it is pressed. */
@@ -70,6 +94,8 @@ function presses(e: KeyboardEvent): boolean {
 }
 
 export class Input {
+  /** What each key is. */
+  private layout: Record<string, number> = KEYS;
   /** The keys held, by `KeyboardEvent.code`. */
   private readonly keys = new Set<string>();
   /** Who plays with what. */
@@ -86,7 +112,7 @@ export class Input {
   private readonly onKey = (e: KeyboardEvent) => {
     // Released wherever the focus is now: the key would stay held.
     if (e.type === "keyup") this.keys.delete(e.code);
-    if (e.type === "keydown" && resumes(e) && this.paused()) {
+    if (e.type === "keydown" && resumes(this.layout, e) && this.paused()) {
       // Only that: the game does not get it, nor its repeats. The page's
       // buttons (Resume, or the states') keep Enter and Space.
       this.resumedBy = e.code;
@@ -100,7 +126,7 @@ export class Input {
       else if (e.repeat) return e.preventDefault();
       else this.resumedBy = null;
     }
-    if (!plays(e.code) || e.ctrlKey || e.metaKey || e.altKey || typing(e)) return;
+    if (!plays(this.layout, e.code) || e.ctrlKey || e.metaKey || e.altKey || typing(e)) return;
     e.preventDefault();
     if (e.type === "keydown") this.keys.add(e.code);
   };
@@ -112,6 +138,11 @@ export class Input {
     window.addEventListener("keydown", this.onKey);
     window.addEventListener("keyup", this.onKey);
     window.addEventListener("blur", this.onBlur);
+  }
+
+  /** The keyboard is the controller of a console, by its name as drawn. */
+  keyboardOf(pad: string) {
+    this.layout = pad === "n64" ? N64_KEYS : KEYS;
   }
 
   dispose() {
@@ -163,7 +194,7 @@ export class Input {
     const buttons = Array.from({ length: PORTS }, () => 0);
     const sticks = Array.from({ length: PORTS }, (): Axes => [0, 0, 0, 0]);
     const own = this.keyboard;
-    for (const code of this.keys) buttons[own]! |= KEYS[code] ?? 0;
+    for (const code of this.keys) buttons[own]! |= this.layout[code] ?? 0;
     const { down, stick: right } = this.mouse.take();
     for (const b of down) buttons[own]! |= MOUSE_BUTTONS[b] ?? 0;
     const [up, left, back, forth] = STICK_KEYS.map((k) => Number(this.keys.has(k))) as [number, number, number, number];

@@ -1,13 +1,15 @@
 // What a game saved in its cartridge, on its page and the Saves page: downloaded as a file
 // other emulators read (.sav), replaced by such a file, or deleted.
 
-import { api, type CartridgeSave, type GameDetail } from "./api";
+import { cartridgeModule } from "./cartridge-module";
+import { api, type CartridgeConsole, type CartridgeSave, type GameDetail } from "./api";
 import { confirmButton } from "./cards";
 import { h } from "./dom";
 import { romBytes } from "./local-rom";
 import * as store from "./local-store";
 import type { LocalRom } from "./local-store";
 import { formatDateTime } from "./meta";
+import { fetchRom } from "./rom";
 
 /** Where a cartridge's save is kept. */
 interface Keeper {
@@ -46,10 +48,9 @@ const inAccount = (console: string, id: string, savedAt: number | null, name: st
 async function libraryRom(game: GameDetail): Promise<Uint8Array> {
   const file = game.files[0];
   if (!file) throw new Error("the cartridge's file was not found");
-  // (Zipped ones are served by parts.)
-  const r = await fetch(`/api/games/${encodeURIComponent(game.id)}/files/0`, { headers: { range: `bytes=0-${file.size - 1}` } });
-  if (!r.ok) throw new Error(`reading the cartridge: HTTP ${r.status}`);
-  return new Uint8Array(await r.arrayBuffer());
+  const rom = await fetchRom(`/api/games/${encodeURIComponent(game.id)}/files/0`, file.size);
+  if (!rom) throw new Error("the cartridge's file was not found");
+  return rom;
 }
 
 /** A library's game's. */
@@ -134,7 +135,7 @@ function cartridgeSave(kept: Keeper, listed?: Listed): HTMLElement {
       void act(async () => {
         const data = await file.arrayBuffer();
         // (The game would not start with one that cannot be its own.)
-        const [module, rom] = await Promise.all([import("./wasm/texel_web_cartridge.js").then(async (m) => (await m.default(), m)), kept.rom()]);
+        const [module, rom] = await Promise.all([cartridgeModule(kept.console as CartridgeConsole), kept.rom()]);
         module.checkSave(kept.console, rom, new Uint8Array(data));
         await kept.put(data);
         return Date.now() / 1000;

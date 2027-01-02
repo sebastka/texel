@@ -1,10 +1,10 @@
 [workspace]
 resolver = "3"
-members = ["crates/disc", "crates/ps1", "crates/ps2", "crates/web", "crates/ps2-gpu", "crates/ps1-gpu", "crates/web-ps2", "crates/web-disc", "crates/server", "crates/cards", "crates/images", "crates/web-files", "crates/cartridge", "crates/web-cartridge", "crates/gba", "crates/nes", "crates/snes", "crates/native-jit", "crates/library", "crates/gb", "crates/player", "crates/desktop", "crates/desktop-ffi"]
+members = ["crates/disc", "crates/ps1", "crates/ps2", "crates/web", "crates/ps2-gpu", "crates/ps1-gpu", "crates/web-ps2", "crates/web-disc", "crates/server", "crates/cards", "crates/images", "crates/web-files", "crates/cartridge", "crates/web-cartridge", "crates/web-n64", "crates/n64-gpu", "crates/gba", "crates/nes", "crates/snes", "crates/n64", "crates/native-jit", "crates/library", "crates/gb", "crates/player", "crates/desktop", "crates/desktop-ffi"]
 
 # The desktop application's crates need SDL and Qt: checked and built on their own
 # (`nix build .#texel-desktop`, `nix develop .#desktop`).
-default-members = ["crates/disc", "crates/ps1", "crates/ps2", "crates/web", "crates/ps2-gpu", "crates/ps1-gpu", "crates/web-ps2", "crates/web-disc", "crates/server", "crates/cards", "crates/images", "crates/web-files", "crates/cartridge", "crates/web-cartridge", "crates/gba", "crates/nes", "crates/snes", "crates/native-jit", "crates/library", "crates/gb"]
+default-members = ["crates/disc", "crates/ps1", "crates/ps2", "crates/web", "crates/ps2-gpu", "crates/ps1-gpu", "crates/web-ps2", "crates/web-disc", "crates/server", "crates/cards", "crates/images", "crates/web-files", "crates/cartridge", "crates/web-cartridge", "crates/web-n64", "crates/n64-gpu", "crates/gba", "crates/nes", "crates/snes", "crates/n64", "crates/native-jit", "crates/library", "crates/gb"]
 
 [workspace.package]
 version = "0.1.0"
@@ -19,6 +19,7 @@ texel-ps1 = { path = "crates/ps1" }
 texel-ps2 = { path = "crates/ps2" }
 texel-ps2-gpu = { path = "crates/ps2-gpu" }
 texel-ps1-gpu = { path = "crates/ps1-gpu" }
+texel-n64-gpu = { path = "crates/n64-gpu" }
 texel-web-disc = { path = "crates/web-disc" }
 texel-native-jit = { path = "crates/native-jit" }
 texel-library = { path = "crates/library" }
@@ -31,6 +32,7 @@ texel-cartridge = { path = "crates/cartridge" }
 texel-gba = { path = "crates/gba" }
 texel-nes = { path = "crates/nes" }
 texel-snes = { path = "crates/snes" }
+texel-n64 = { path = "crates/n64" }
 
 [workspace.lints.rust]
 # Denied, not forbidden: a module that needs unsafe code allows it, with
@@ -60,6 +62,9 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.texel-snes]
+opt-level = 3
+
+[profile.dev.package.texel-n64]
 opt-level = 3
 
 [profile.dev.package.texel-nes]

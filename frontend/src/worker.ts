@@ -6,17 +6,20 @@ import init, { Emulator } from "./wasm/texel_web.js";
 // Types only: the PS2's module is imported when a PS2 session starts.
 import type { Ps2Emulator } from "./wasm/texel_web_ps2.js";
 import { Downsampler, RING_FRAMES, Ring } from "./audio";
+import { cartridgeModule } from "./cartridge-module";
 import { TRAITS } from "./consoles";
 import type { Machine, RoomMachine } from "./machine";
 import type { FromDrawer, ToDrawer } from "./draw-worker";
 import { GS_DATA_BYTES, OPS_BYTES, Pipe, RECORDS_BYTES, Vu1Link } from "./vu1-pipe";
 import { GsClient } from "./gs-client";
+import { canDrawElsewhere, RdpClient } from "./rdp-client";
+import { fetchRom } from "./rom";
 import type { ToGs } from "./gs-worker";
 import type { ToVu1 } from "./vu1-worker";
 import { optimisesLate, Warmer } from "./warmer";
 import { type Painter, painter as makePainter, placed } from "./paint";
 import { SOUND_RATE, Session } from "./netplay";
-import { cardUrl } from "./api";
+import { cardUrl, type CartridgeConsole } from "./api";
 import { ServerDisc, START } from "./disc-reader";
 import { type Axes, type CodeSet, type DiscFile, type FromWorker, type GunAim, HIDDEN_CODES, type OtherConsole, PORTS, type Ports, type RoomSnapshot, type Slots, type StartMessage, type ToWorker } from "./protocol";
 
@@ -59,6 +62,10 @@ let gpu: { present(width: number, height: number, smooth: boolean, hidden: numbe
  * pictures drawn here in software. */
 let gsClient: GsClient | null = null;
 let gsPaint: Worker | null = null;
+/** The Nintendo 64's drawing, in a worker of its own, which has the canvas. */
+let rdp: RdpClient | null = null;
+/** Its graphics card, as `RdpClient.gpu`. */
+let rdpGpu: string | null = null;
 /** What is compiled to WebAssembly (the PS2's EE and VUs, the PlayStation's
  * CPU), for the player's status; null: all interpreted. */
 let compiled: string | null = null;
@@ -214,7 +221,7 @@ function joinRoom(room: RoomSnapshot) {
       roomSound.push(sung);
       return roomSound.take(frames);
     },
-  }, ps2 !== null);
+  }, !traits.rollback);
   emu?.setTogether?.(true);
   // Rollback keeps the machine every frame: VRAM drawn here, where it is
   // read (the core fetches it before then).
@@ -249,6 +256,9 @@ let cardsTold = false;
 
 const linkedNow = (): number[] => [...(emu?.linked?.() ?? [])];
 
+/** What is linked are Game Boy cartridges in Transfer Paks, not consoles. */
+const paks = () => emu?.placeNext !== undefined && /\bpak-/.test(emu.senses ?? "");
+
 /** Tells the page which consoles are linked, when that changed. */
 function tellLinked(error?: string) {
   const ids = linkedNow();
@@ -271,7 +281,7 @@ async function link(console: OtherConsole) {
   if (!e?.prepare || !e.plug) return;
   const here = () => others.get(console.id) === other;
   const load = async () => {
-    const rom = console.rom ?? (await fetchBytes(fileUrl(console.gameId!), `bytes=0-${console.size - 1}`));
+    const rom = console.rom ?? (await fetchRom(fileUrl(console.gameId!), console.size));
     if (!rom) throw new Error("its cartridge's file was not found");
     if (console.mine) other.save = console.save ?? (console.saveId ? await fetchBytes(saveUrl(console.saveId)) : null) ?? new Uint8Array();
     if (here()) e.prepare!(console.id, rom, console.shades);
@@ -328,13 +338,22 @@ function linkInRoom(room: Session) {
     for (const id of linked.filter((l) => !others.has(l))) {
       const k = linkedNow().indexOf(id) + 1;
       room.change((m) => m.unplug!(id));
-      room.unlinked(k, linkedNow().length);
+      if (!paks()) room.unlinked(k, linkedNow().length);
     }
     for (const [id, o] of others) {
       const save = brought.get(id);
       if (!save || !o.here || o.failed || linked.includes(id)) continue;
       brought.delete(id);
       try {
+        if (paks()) {
+          // In the controller that member plays with.
+          const port = holders?.ports.findIndex((ids) => ids.includes(o.console.by)) ?? -1;
+          room.change((m) => {
+            if (port >= 0) m.placeNext?.(port);
+            m.plug!(id, save);
+          });
+          continue;
+        }
         room.change((m) => m.plug!(id, save));
         room.linked(linkedNow().length, o.console.by);
       } catch (err) {
@@ -352,6 +371,7 @@ let holders: { ports: Ports; me: number } | null = null;
 /** In a room, each sees and hears the console they play on; who holds none
  * (or several), all. */
 function showMine() {
+  if (paks()) return;
   const count = 1 + linkedNow().length;
   const mine = holders ? [0, 1, 2, 3].filter((port) => port < count && holders!.ports[port]!.includes(holders!.me)) : [];
   emu?.show?.(mine.length === 1 ? mine[0]! : PORTS);
@@ -390,8 +410,8 @@ function serverDisc(id: string, files: DiscFile[]): ServerDisc {
 /** A library's cartridge, whole. */
 const fileUrl = (id: string) => `/api/games/${encodeURIComponent(id)}/files/0`;
 
-async function fetchBytes(url: string, range?: string): Promise<Uint8Array | null> {
-  const resp = await fetch(url, { cache: "no-store", headers: range ? { range } : {} });
+async function fetchBytes(url: string): Promise<Uint8Array | null> {
+  const resp = await fetch(url, { cache: "no-store" });
   if (resp.status === 404) return null;
   if (!resp.ok) throw new Error(`${url}: HTTP ${resp.status}`);
   return new Uint8Array(await resp.arrayBuffer());
@@ -406,7 +426,7 @@ function fetchSbi(id: string): Promise<Uint8Array | null> {
 /** What the console runs on, for the player's status: drawing on the GPU,
  * code compiled. */
 function renderer(): string | null {
-  const adapter = gpu ? (gpu.renderer ?? "") : drawerGpu;
+  const adapter = gpu ? (gpu.renderer ?? "") : (drawerGpu ?? rdpGpu);
   const parts = [adapter !== null ? (adapter ? `WebGPU (${adapter})` : "WebGPU") : null, compiled];
   const shown = parts.filter((p) => p !== null);
   return shown.length > 0 ? shown.join(" · ") : null;
@@ -501,6 +521,8 @@ async function start(msg: StartMessage) {
   if (drawerStarted) {
     await drawerStarted;
     ps1?.setDrawingElsewhere(true);
+  } else if (emu.drawElsewhere && canDrawElsewhere()) {
+    useRdp(emu, await RdpClient.start(canvas, msg.webgpu));
   } else if (!gpu && !gsPaint) {
     // On the GPU, the canvas is WebGPU's: no 2D context. (With the GS
     // worker, it is that worker's.)
@@ -517,6 +539,15 @@ async function start(msg: StartMessage) {
   nextFrameAt = performance.now();
   statsAt = nextFrameAt;
   schedule(0);
+}
+
+/** The Nintendo 64 is drawn there from now on. */
+function useRdp(e: Machine, next: RdpClient) {
+  next.onError = (m) => console.error("The drawing worker failed:", m);
+  e.drawElsewhere!(next.send, next.answer);
+  rdp?.retire();
+  rdp = next;
+  rdpGpu = next.gpu;
 }
 
 /** A PlayStation or a PS2: its BIOS, its disc if any, its memory cards. */
@@ -662,14 +693,14 @@ async function startCartridge(msg: StartMessage): Promise<Machine> {
   const file = msg.files[0];
   if (!msg.cartridge || !(msg.cartridge.rom || (id && file))) throw new Error("no cartridge");
   const [module, rom] = await Promise.all([
-    import("./wasm/texel_web_cartridge.js").then(async (m) => (await m.default(), m)),
+    cartridgeModule(msg.console as CartridgeConsole),
     // (Whole: a zipped one is unpacked by parts, the server wants them named.)
-    msg.cartridge.rom ?? fetchBytes(fileUrl(id!), `bytes=0-${file!.size - 1}`),
+    msg.cartridge.rom ?? fetchRom(fileUrl(id!), file!.size),
   ]);
   if (!rom) throw new Error("the cartridge's file was not found");
   const { shades, boot } = msg.cartridge;
   const gameBoy = msg.console === "gb" || msg.console === "gbc";
-  const color = gameBoy && (shades === "color" || module.isForColor(rom));
+  const color = gameBoy && (shades === "color" || module.isForColor?.(rom) === true);
   // (None to start a Super Game Boy by.)
   const bootId = msg.console === "gba" ? boot?.gba : !gameBoy || shades === "super" ? null : boot?.[color ? "gbc" : "gb"];
   const bios = (id: string) => fetchBytes(`/api/bios/${encodeURIComponent(id)}/data`);
@@ -678,7 +709,7 @@ async function startCartridge(msg: StartMessage): Promise<Machine> {
   if (bootId && !start && msg.console === "gba") throw new Error("the console's own BIOS was not found");
   // A guest plays on the host's console: what it saved comes with its state.
   const guest = msg.room !== null && msg.room.me !== msg.room.host;
-  const program = module.programNeeded(msg.console, rom);
+  const program = module.programNeeded?.(msg.console, rom);
   if (program) {
     const has = msg.cartridge.chips[program];
     // (So does the program of its cartridge's chip, for who may not read it.)
@@ -695,7 +726,7 @@ async function startCartridge(msg: StartMessage): Promise<Machine> {
 }
 
 /** What draws now, for the page. */
-const drawing = () => ({ renderer: renderer(), precise: preciseShown(), webgpu: gpu !== null || drawerGpu !== null });
+const drawing = () => ({ renderer: renderer(), precise: preciseShown(), webgpu: gpu !== null || drawerGpu !== null || rdpGpu !== null });
 
 /** How long each step of a change of the PS2's renderer may take (ms):
  * emulation waits meanwhile. */
@@ -713,6 +744,7 @@ async function switchRenderer(on: boolean, next: OffscreenCanvas) {
   if (on && !(await webgpu())) throw new Error("this browser gives no graphics card to WebGPU");
   if (ps2) await switchPs2(ps2, on, next);
   else if (ps1) await switchPs1(ps1, on, next);
+  else if (rdp) await switchN64(emu, on, next);
   else throw new Error("this console is not drawn with WebGPU");
   canvas = next;
   // At the resolution chosen: it was lowered for what drew before.
@@ -720,6 +752,16 @@ async function switchRenderer(on: boolean, next: OffscreenCanvas) {
   setAutoScale(chosenScale);
   // Now: when paused, no frame would follow.
   draw();
+}
+
+/** What was drawn comes back here from the one before, and goes to the next. */
+async function switchN64(e: Machine, on: boolean, next: OffscreenCanvas) {
+  const client = await inTime(RdpClient.start(next, on));
+  if (on && client.gpu === null) {
+    client.retire();
+    throw new Error("drawing with WebGPU failed to start");
+  }
+  useRdp(e, client);
 }
 
 async function switchPs1(e: Emulator, on: boolean, next: OffscreenCanvas) {
@@ -843,9 +885,6 @@ function preciseShown(): boolean {
   return gpu !== null || drawer !== null;
 }
 
-/** Between two steps back, each of a tenth of a second (ms). */
-const REWIND_MS = 33;
-
 /** Goes back a step while asked to: by the page's button, or the left
  * shoulder, which such a console does not have. */
 function rewound(e: Machine): boolean {
@@ -869,7 +908,7 @@ function tick() {
   if (!emu || paused) return;
   try {
     if (rewound(emu)) {
-      schedule(REWIND_MS);
+      schedule(emu.rewindPause ?? 33);
       return;
     }
     const now = performance.now();
@@ -939,7 +978,7 @@ function advance(): boolean {
   // The GS worker, or the graphics card, behind: its frames shown first (it
   // would pile up work, and the picture lag behind the controllers). In a
   // room too: the others wait for this member as for one slow to emulate.
-  if (gsClient?.behind) return false;
+  if (gsClient?.behind || rdp?.behind) return false;
   if (net?.lockstep) {
     if (net.step()) return true;
     if (!net.idled) return false;
@@ -979,6 +1018,8 @@ function runFrame() {
   if (!emu) return;
   const started = performance.now();
   emu.runFrame();
+  // (What the game reads next would be wrong.)
+  if (rdp && emu.drawingLost) throw new Error("the drawing worker does not answer");
   const waited = disc?.waitedMs ?? 0;
   if (disc) disc.waitedMs = 0;
   const took = Math.max(0, performance.now() - started - waited) + spentMs;
@@ -1025,6 +1066,10 @@ function draw() {
   // The GS worker sizes its canvas itself.
   if (gsClient) {
     gsClient.present(viewport.width, viewport.height, smooth, hidden);
+    return;
+  }
+  if (rdp) {
+    rdp.present(viewport, smooth, hidden);
     return;
   }
   if (gsPaint && emu) {
@@ -1213,6 +1258,7 @@ async function screenshot(): Promise<Blob | null> {
     else drawings.push(new ArrayBuffer(0));
     return shot;
   }
+  if (rdp) return rdp.screenshot();
   return painter ? painter.screenshot() : null;
 }
 
@@ -1517,6 +1563,9 @@ scope.onmessage = (e: MessageEvent<ToWorker>) => {
       break;
     case "printer":
       emu?.plugPrinter?.(msg.on);
+      break;
+    case "pak":
+      emu?.setPak?.(msg.port, msg.pak);
       break;
     case "save-state":
       saveState(msg.slot).catch((err: unknown) => post({ type: "error", message: String(err) }));

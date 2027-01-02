@@ -3,7 +3,8 @@
 //! left stick (W A S D: the directions, for games that read no stick) and
 //! L1, L2; the right hand the face buttons in their diamond (I J K L) and
 //! R1, R2, or the directions (the arrows). The mouse's buttons too, while
-//! the game has it.
+//! the game has it. A Nintendo 64's controller, whose buttons are others, has
+//! a layout of its own (as on the website: frontend/src/input.ts).
 
 use texel_desktop::player::pads::Pad;
 
@@ -31,32 +32,71 @@ const KEYS: [(u32, u8); 20] = [
     (0x112, 2),  // Middle: R3
 ];
 
+/// The Nintendo 64's (its buttons' places: `texel_n64::console`).
+const N64: [(u32, u8); 18] = [
+    (103, 12), // The arrows: C.
+    (105, 1),
+    (108, 2),
+    (106, 13),
+    (20, 4), // T, F, G, H: the directions.
+    (33, 7),
+    (34, 6),
+    (35, 5),
+    (36, 15),    // J: B
+    (37, 14),    // K: A
+    (57, 8),     // Space: Z
+    (16, 10),    // Q: L
+    (18, 11),    // E: R
+    (28, 3),     // Enter: Start
+    (14, 0),     // Backspace: back in time
+    (0x110, 11), // The mouse's left button: R
+    (0x111, 10), // Right: L
+    (0x112, 2),  // Middle: C down
+];
+
 /// The left stick's keys: W, A, S, D.
 const STICK: [u32; 4] = [17, 30, 31, 32];
 
-/// The keys held.
-#[derive(Default)]
-pub struct Keys(Vec<u32>);
+/// The keys held, of those that play.
+pub struct Keys {
+    held: Vec<u32>,
+    layout: &'static [(u32, u8)],
+}
+
+impl Default for Keys {
+    fn default() -> Self {
+        Self {
+            held: Vec::new(),
+            layout: &KEYS,
+        }
+    }
+}
 
 impl Keys {
+    /// For another game: of a Nintendo 64, or not. None is held.
+    pub fn begin(&mut self, n64: bool) {
+        self.held.clear();
+        self.layout = if n64 { &N64 } else { &KEYS };
+    }
+
     pub fn key(&mut self, code: u32, pressed: bool) -> bool {
-        if !STICK.contains(&code) && !KEYS.iter().any(|(k, _)| *k == code) {
+        if !STICK.contains(&code) && !self.layout.iter().any(|(k, _)| *k == code) {
             return false;
         }
-        self.0.retain(|k| *k != code);
+        self.held.retain(|k| *k != code);
         if pressed {
-            self.0.push(code);
+            self.held.push(code);
         }
         true
     }
 
     pub fn clear(&mut self) {
-        self.0.clear();
+        self.held.clear();
     }
 
     pub fn pad(&self) -> Pad {
-        let held = KEYS.iter().filter(|(k, _)| self.0.contains(k));
-        let [up, left, down, right] = STICK.map(|k| i16::from(self.0.contains(&k)));
+        let held = self.layout.iter().filter(|(k, _)| self.held.contains(k));
+        let [up, left, down, right] = STICK.map(|k| i16::from(self.held.contains(&k)));
         let (x, y) = (right - left, down - up);
         // As far to the corners as to the sides: a stick moves in a circle.
         let far = if x != 0 && y != 0 { 90 } else { 127 };
@@ -84,6 +124,16 @@ mod tests {
         assert!(!k.key(1, true));
         k.clear();
         assert_eq!(k.pad(), Pad::default());
+    }
+
+    #[test]
+    fn the_nintendo_64_has_its_own() {
+        let mut k = Keys::default();
+        k.begin(true);
+        assert!(k.key(57, true) && k.key(17, true) && !k.key(23, true));
+        assert_eq!((k.pad().buttons, k.pad().axes), (1 << 8, [128, 1, 128, 128]));
+        k.begin(false);
+        assert!(!k.key(57, true) && k.pad() == Pad::default());
     }
 
     #[test]

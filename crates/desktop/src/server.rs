@@ -355,6 +355,22 @@ impl Link {
         Ok(self.send(Method::GET, path, None).await?.bytes().await?.to_vec())
     }
 
+    /// A file of `size` bytes: the server gives no more than 16 MB
+    /// at once of those it unpacks.
+    pub async fn whole(&self, path: &str, size: u64) -> anyhow::Result<Vec<u8>> {
+        const PART: u64 = 8 << 20;
+        let mut all = Vec::with_capacity(size as usize);
+        while (all.len() as u64) < size {
+            let from = all.len() as u64;
+            let part = self.range(path, from, PART.min(size - from)).await?;
+            if part.is_empty() {
+                break;
+            }
+            all.extend(part);
+        }
+        Ok(all)
+    }
+
     /// A part of a file.
     pub async fn range(&self, path: &str, from: u64, size: u64) -> anyhow::Result<Vec<u8>> {
         let r = self

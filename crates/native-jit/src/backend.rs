@@ -11,6 +11,9 @@ use std::rc::Rc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock, PoisonError};
 
+use texel_n64::bus::Bus as N64Bus;
+use texel_n64::cpu::Cpu as N64Cpu;
+use texel_n64::jit::Helper as N64Helper;
 use texel_ps1::bus::Bus as Ps1Bus;
 use texel_ps1::cpu::Cpu;
 use texel_ps2::Ps2;
@@ -28,6 +31,7 @@ use crate::window::{base, low};
 type Call2 = extern "C" fn(usize, u32, u32) -> u32;
 type Call4 = extern "C" fn(usize, u32, u32, u32, u32) -> u32;
 type Exec = extern "C" fn(u32, u32, u32, u32, u32) -> u32;
+type Rsp = extern "C" fn(u32, u32, u32, u32) -> u32;
 type Alone = extern "C" fn(u32, u32);
 type Lower = extern "C" fn(u32, u32, u32, u32, u32);
 type Quotient = extern "C" fn(u32, u32, u32) -> u32;
@@ -40,11 +44,15 @@ const PS1_EXEC: u32 = 3;
 const VU_LOWER: u32 = 4;
 const VU_QUOTIENT: u32 = 5;
 const EE_ALONE: u32 = 6;
+const N64_EXEC: u32 = 7;
+const N64_RSP: u32 = 8;
 
 fn helpers() -> Helpers {
     vec![
         (EE_EXEC, ee_exec as Exec as usize),
         (EE_ALONE, ee_alone as Alone as usize),
+        (N64_EXEC, n64_exec as Exec as usize),
+        (N64_RSP, n64_rsp as Rsp as usize),
         (IOP_EXEC, iop_exec as Exec as usize),
         (PS1_EXEC, ps1_exec as Exec as usize),
         (VU_LOWER, vu_lower as Lower as usize),
@@ -472,6 +480,51 @@ extern "C" fn vu_lower(vu: u32, gif: u32, gs: u32, instr: u32, pc: u32) {
 
 extern "C" fn vu_quotient(op: u32, s: u32, t: u32) -> u32 {
     texel_ps2::vu_jit::helpers::quotient(op, s, t)
+}
+
+impl texel_n64::jit::Backend for Native {
+    fn submit(&mut self, module: &[u8], _count: usize) -> u32 {
+        self.submit(module)
+    }
+    fn ready(&mut self) -> Vec<(u32, Option<Vec<u32>>)> {
+        self.ready()
+    }
+    fn call_cpu(&mut self, func: u32, cpu: &mut N64Cpu, bus: &mut N64Bus) {
+        (self.doors.two)(Self::at(func), low(cpu), low(bus));
+    }
+    fn call_rsp(&mut self, func: u32, bus: &mut N64Bus) {
+        let sp = low(&raw mut *bus.sp);
+        (self.doors.two)(Self::at(func), low(bus), sp);
+    }
+    fn release(&mut self, func: u32) {
+        self.release(func);
+    }
+    fn helper(&self, which: N64Helper) -> u32 {
+        match which {
+            N64Helper::Exec => N64_EXEC,
+            N64Helper::Rsp => N64_RSP,
+        }
+    }
+    fn tail_calls(&self) -> bool {
+        true
+    }
+}
+
+extern "C" fn n64_exec(cpu: u32, bus: u32, instr: u32, pc: u32, delay: u32) -> u32 {
+    // SAFETY: as `ee_exec`'s.
+    let (cpu, bus) = unsafe { (reach::<N64Cpu>(cpu), reach::<N64Bus>(bus)) };
+    texel_n64::jit::helpers::exec(cpu, bus, instr, pc, delay)
+}
+
+extern "C" fn n64_rsp(bus: u32, instr: u32, pc: u32, how: u32) -> u32 {
+    // SAFETY: as `ee_exec`'s. (The RSP's registers are the bus's.)
+    texel_n64::jit::helpers::rsp(unsafe { reach::<N64Bus>(bus) }, instr, pc, how)
+}
+
+/// Compiles a Nintendo 64's code from now on. It must be on the heap.
+pub fn attach_n64(system: &mut texel_n64::System) -> Result<(), String> {
+    system.set_compiler(Box::new(Native::new()?), Box::new(Native::new()?));
+    Ok(())
 }
 
 /// Compiles a VU's microprograms from now on.

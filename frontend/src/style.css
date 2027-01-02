@@ -2933,3 +2933,11 @@ main.page .error,
   color: var(--text);
   box-shadow: 0 8px 24px rgb(0 0 0 / 30%);
 }
+
+/* Which pak each of the Nintendo 64's controllers has. */
+.accessory-pak {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  margin-block: 0.4rem;
+}

@@ -239,7 +239,7 @@ impl Core for Gb {
         self.all_mut().iter_mut().for_each(|s| s.skip_clock(seconds));
     }
 
-    fn save_state(&self) -> Vec<u8> {
+    fn save_state(&mut self) -> Vec<u8> {
         match &self.consoles {
             Consoles::Two(l) => l.save_state(),
             Consoles::One(s) => s.save_state(),

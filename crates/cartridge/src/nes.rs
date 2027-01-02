@@ -136,7 +136,7 @@ impl Core for Nes {
         self.system.take_battery_written()
     }
 
-    fn save_state(&self) -> Vec<u8> {
+    fn save_state(&mut self) -> Vec<u8> {
         self.system.save_state()
     }
 
