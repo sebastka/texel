@@ -95,6 +95,11 @@ pub(crate) fn branch_stalls(micro: &[u8], pc: u32, lower: u32) -> bool {
         || three.is_some_and(|r| reads(r) && last != Some(r) && between != Some(r))
 }
 
+/// Whether an upper instruction is CLIP.
+pub(crate) fn is_clip(upper: u32) -> bool {
+    upper & 0x7FF == 0x1FF
+}
+
 /// Whether an instruction pair's lower one is XGKICK.
 pub fn is_xgkick(word: u64) -> bool {
     let (upper, lower) = ((word >> 32) as u32, word as u32);

@@ -3061,6 +3061,31 @@ The web app's files are named by their content, so an update replaces them. A pa
 
 **The desktop app finds the console's BIOS by its content**: 16 KiB files are common, so only the known one is listed from a BIOS folder.
 
+## D331: PlayStation 2: VU1 waits less and keeps fewer books (2027-01-02)
+
+The Sims read VU1's memory some 190 times a frame, and each read brought over all of VU1's state. Now only the 1 KB block read comes over. Writes still wait for VU1 as before: without that, interrupts came at other times.
+
+The VU compiler kept a history of the flags in memory for every instruction something might read, and chose the right entry as the program ran. It now works out while compiling which instruction's flags each reader sees, and keeps only those. Where a stall makes that unknowable, the history is still used. Each block is compiled twice for this, the first time only to find out.
+
+At the start of a block, the wait for a register is looked for only if the block before may have left it unfinished: one test instead of several loads and branches for each register.
+
+In software drawing, a triangle's weights are worked out once instead of for each of its eleven values, and a row ends where the triangle does.
+
+Left-out "ready at" times that have passed change nothing in a game, but they are in VU0's saved state, which rooms compare: they are still written.
+
+Frames per second, uncapped, WebGPU on, old and new builds in alternation:
+
+| Scene | Chromium | Firefox |
+| --- | --- | --- |
+| The Sims, house | 34.9 → 47.8 | 27.8 → 41.3 |
+| Asterix at the Olympic Games | 55.0 → 61.0 | 49.8 → 56.3 |
+| Midnight Club 3 | 66.9 → 69.8 | 60.3 → 63.6 |
+| From Russia with Love | 44.1 → 45.1 | 39.1 → 40.7 |
+| Downhill Jam | 48.0 → 49.3 | 45.4 → 46.5 |
+| Colin McRae Rally 2005 | 62.2 → 63.4 | 47.2 → 48.3 |
+
+Seven others gain up to 2.5% or stay the same. Software drawing is 9% faster in THPS4 and 7% in TOCA Race Driver 2. Checked: 25 scenes end in the same state as before (compiled, interpreted, VU1 on a thread), 112,000 random VU programs give the same compiled and interpreted, and the software-drawn pictures of 23 scenes are identical.
+
 ## D332: Super Nintendo and Super Famicom (2027-01-02)
 
 Our own emulator, `crates/snes`, like the other cartridge consoles: interpreted, no BIOS needed, on the website, in rooms with rollback and in the KDE app.

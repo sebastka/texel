@@ -132,6 +132,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("VU0 {what}");
     }
     eprintln!("Waits {:?}", ps2.ee.waits.stats);
+    eprintln!("VU1's queue {:?}", ps2.bus.vu1q.stats);
     if let Some(jit) = &ps2.ee.jit {
         eprintln!("EE {:?}", jit.stats);
     }

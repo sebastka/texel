@@ -1122,6 +1122,11 @@ impl Emit<'_, '_> {
                 let v = self.b.ins().vall_true(x);
                 self.flag(v);
             }
+            O::I8x16Bitmask => {
+                let x = self.popv(I8X16)?;
+                let v = self.b.ins().vhigh_bits(I32, x);
+                self.push(v);
+            }
             O::I32x4Bitmask => {
                 let x = self.popv(I32X4)?;
                 let v = self.b.ins().vhigh_bits(I32, x);
@@ -1164,6 +1169,7 @@ impl Emit<'_, '_> {
             O::I16x8ShrS => vshift!(I16X8, sshr),
             O::I16x8ShrU => vshift!(I16X8, ushr),
             O::I16x8NarrowI32x4S => vbin!(I32X4, snarrow),
+            O::I8x16NarrowI16x8S => vbin!(I16X8, snarrow),
             O::I32x4ExtMulLowI16x8S | O::I32x4ExtMulHighI16x8S => {
                 let (x, y) = self.pop2v(I16X8)?;
                 let (x, y) = if matches!(op, O::I32x4ExtMulLowI16x8S) {

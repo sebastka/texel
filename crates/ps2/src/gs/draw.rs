@@ -480,35 +480,38 @@ impl Gs {
         // Attributes are planes: their value at the first pixel, and their
         // steps per pixel and per row, from the barycentric weights'.
         let inv = 1.0 / (area * sign) as f64;
-        let attr = |f: &dyn Fn(&Vertex) -> f64| -> (f64, f64, f64) {
-            let a = f(&v[0]);
-            // Weight k is w_k / area, for the vertex opposite edge k. From
-            // the first vertex's value: what the three share stays exactly
-            // that (an alpha of 0x80 summed from its thirds came out 0x7F
-            // in places, failing an EQUAL test: holes in Tekken 4's
-            // fighters).
-            let [b, c] = [f(&v[1]) - a, f(&v[2]) - a];
-            let at = |w: [f64; 3]| b * w[1] + c * w[2];
-            (
-                a + at(w_row.map(|w| w as f64 * inv)),
-                at(step_x.map(|w| w as f64 * inv)),
-                at(step_y.map(|w| w as f64 * inv)),
-            )
-        };
+        // (Weight k is w_k / area, for the vertex opposite edge k.)
+        let weights = |w: [i64; 3]| [w[1] as f64 * inv, w[2] as f64 * inv];
+        let (w_first, w_x, w_y) = (weights(w_row), weights(step_x), weights(step_y));
         // z, r, g, b, a, s, t, q, u, v, fog.
-        let planes: [(f64, f64, f64); 11] = [
-            attr(&|q| f64::from(q.z)),
-            attr(&|q| f64::from(q.rgba[0])),
-            attr(&|q| f64::from(q.rgba[1])),
-            attr(&|q| f64::from(q.rgba[2])),
-            attr(&|q| f64::from(q.rgba[3])),
-            attr(&|q| f64::from(q.s)),
-            attr(&|q| f64::from(q.t)),
-            attr(&|q| f64::from(q.q)),
-            attr(&|q| f64::from(q.u)),
-            attr(&|q| f64::from(q.v)),
-            attr(&|q| f64::from(q.fog)),
-        ];
+        let values = |q: &Vertex| -> [f64; 11] {
+            let [r, g, b, a] = q.rgba.map(f64::from);
+            let (s, t, q_, u, v) = (q.s, q.t, q.q, q.u, q.v);
+            [
+                f64::from(q.z),
+                r,
+                g,
+                b,
+                a,
+                f64::from(s),
+                f64::from(t),
+                f64::from(q_),
+                f64::from(u),
+                f64::from(v),
+                f64::from(q.fog),
+            ]
+        };
+        let corners = [values(&v[0]), values(&v[1]), values(&v[2])];
+        let planes: [(f64, f64, f64); 11] = std::array::from_fn(|k| {
+            // From the first vertex's value: what the three share stays
+            // exactly that (an alpha of 0x80 summed from its thirds came out
+            // 0x7F in places, failing an EQUAL test: holes in Tekken 4's
+            // fighters).
+            let a = corners[0][k];
+            let [b, c] = [corners[1][k] - a, corners[2][k] - a];
+            let at = |w: [f64; 2]| b * w[0] + c * w[1];
+            (a + at(w_first), at(w_x), at(w_y))
+        });
         let flat = v[2].rgba.map(u32::from);
         // Z stays within the vertices' range: interpolated in floats and
         // truncated, a flat 0xFFFFFE came out 0xFFFFFD in places, failing
@@ -520,6 +523,7 @@ impl Gs {
         for y in py0..py1 {
             let mut w = w_row;
             let mut vals = row_vals;
+            let mut inside = false;
             for x in px0..px1 {
                 if w[0] + bias[0] >= 0 && w[1] + bias[1] >= 0 && w[2] + bias[2] >= 0 {
                     let z = vals[0].clamp(zmin, zmax) as u32;
@@ -530,6 +534,10 @@ impl Gs {
                     };
                     let tc = self.texcoord(e, vals[5], vals[6], vals[7], vals[8], vals[9]);
                     self.fragment(e, x, y, z, color, tc, vals[10] as u32);
+                    inside = true;
+                } else if inside {
+                    // Out again: the row has no more of it.
+                    break;
                 }
                 for k in 0..3 {
                     w[k] += step_x[k];

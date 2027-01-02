@@ -727,7 +727,7 @@ impl Bus {
             self.reach();
         }
         if (0x1100_8000..0x1101_0000).contains(&pa) {
-            self.sync_vu1(Why::VuMemory);
+            self.sync_vu1_memory(pa - 0x1100_8000);
         }
         if let Some(link) = &mut self.iop_link
             && (0x1C00_0000..0x1C20_0000).contains(&pa)
@@ -2354,9 +2354,18 @@ impl Bus {
     /// Runs VU1's queued work (see `vu1q`): before anything reads or
     /// changes what VU1, the GIF or the GS own.
     pub fn sync_vu1(&mut self, why: Why) {
+        self.sync_vu1_with(|b| b.vu1q.run(&mut b.vu1, &mut b.gif, &mut b.gs, why));
+    }
+
+    /// Before the EE or a DMA reads VU1's memory, at `at` in its window.
+    fn sync_vu1_memory(&mut self, at: u32) {
+        self.sync_vu1_with(|b| b.vu1q.read_memory(at, &mut b.vu1, &mut b.gif, &mut b.gs));
+    }
+
+    fn sync_vu1_with(&mut self, run: impl FnOnce(&mut Self)) {
         let foreseen = self.vu1q.signal_queued();
         let csr = self.gs.privileged.csr;
-        self.vu1q.run(&mut self.vu1, &mut self.gif, &mut self.gs, why);
+        run(self);
         // SIGNAL set by VU1's work, none in what came for it: its programs
         // make them (`Vu1Queue::signal_queued`).
         if !foreseen && !csr & self.gs.privileged.csr & 1 != 0 {

@@ -65,6 +65,9 @@ mod simd {
     pub const I32X4_ALL_TRUE: u32 = 0xA3;
     pub const I32X4_MIN_S: u32 = 0xB6;
     pub const I32X4_MAX_S: u32 = 0xB8;
+    pub const I16X8_NARROW_I32X4_S: u32 = 0x85;
+    pub const I8X16_NARROW_I16X8_S: u32 = 0x65;
+    pub const I8X16_BITMASK: u32 = 0x64;
     pub const I32X4_BITMASK: u32 = 0xA4;
     pub const I32X4_SHR_S: u32 = 0xAC;
     pub const I32X4_SUB: u32 = 0xB1;
@@ -173,6 +176,18 @@ const OUT: u32 = HELD + 1;
 const VI_L: u32 = OUT + 1;
 /// The instruction the run may not go past (`Vu::run_limit`).
 const LIMIT: u32 = VI_L + 16;
+/// The flags an instruction of the block left that a later one reads, known
+/// when compiling (see `Flag`): clip's, MAC's, status's, by its place in the
+/// block, modulo 4 (they are read by the fourth after it at the latest).
+const SEEN: u32 = LIMIT + 1;
+/// The clip flag, as the block loaded or wrote it (memory too).
+const CLIP: u32 = SEEN + 12;
+/// Whether the clip flag has not changed for four instructions: then the
+/// flag history's four are it, and are not written (`unsettle` does).
+const SETTLED: u32 = CLIP + 1;
+/// The VF registers (a bit each) whose result may not be ready yet at the
+/// cycle CYC counts from: the others' wait is not looked for.
+const PENDING: u32 = SETTLED + 1;
 /// Functions' results, besides 0 (the program ended): stopped for the
 /// interpreter; and, groups' only, on to another group's block.
 const STOPPED: i32 = 1;
@@ -217,6 +232,34 @@ const ALIGN_G: i32 = 24 << 23;
 /// Which flags go to the history (`Emitter::history`).
 const HISTORY_CLIP: u8 = 1;
 const HISTORY_ALL: u8 = 3;
+
+/// A flag register, as the flag instructions read them.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Flag {
+    Clip,
+    Mac,
+    Status,
+}
+
+/// The flags of a block's instructions that are read, found by compiling it
+/// once for nothing: when each is ready depends on the stalls.
+#[derive(Default)]
+struct Plan {
+    /// For each instruction: what of its flags goes to the history in
+    /// memory, for a flag instruction whose choice is left to run time; and
+    /// whether the clip flag's may be left out if `SETTLED`.
+    history: Vec<u8>,
+    /// What is kept in `SEEN` (bits by `Flag`).
+    kept: Vec<u8>,
+    /// For a flag instruction: the one whose flags it sees, if known.
+    source: Vec<Option<u32>>,
+    /// The block's instructions from this one on have their clip flag written
+    /// even if `SETTLED`: it is not at the block's end.
+    always: u32,
+    /// A clip flag changed in the block is read, or the history written in
+    /// part: the history must be in memory.
+    unsettle: bool,
+}
 
 /// ACC's place in `Emitter::clean`.
 const ACC: usize = 32;
@@ -588,6 +631,11 @@ pub fn compile(
             clean: UNKNOWN,
             up_clean: 0xF,
             i_known: None,
+            plan: Plan::default(),
+            planning: false,
+            ready: Vec::new(),
+            clips_from: u32::MAX,
+            held_clip: false,
         };
 
         // The PC, N, the VI register written before, the cycle count and Q's
@@ -615,6 +663,8 @@ pub fn compile(
         e.v128_const(RZ);
         e.code.local_set(KONST_RZ);
         e.no_flags_held();
+        e.code.i32_const(0).local_set(SETTLED);
+        e.code.i32_const(-1).local_set(PENDING);
         e.code.op(LOOP).op(0x40);
         e.code.block(); // the stop
         for _ in 0..n {
@@ -662,90 +712,144 @@ pub fn compile(
             // From here: depth 0 is the next block's label (or the block's
             // loop, then 1), then the stop, then the dispatch loop.
             let (stop, dispatch) = (n - 1 - k + u32::from(self_loop), n - k + u32::from(self_loop));
-            // Nothing known of the pipeline from before the block.
-            e.pipe = Pipe::new(true);
-            e.forget_registers();
-            e.i_known = None;
-            e.flags_before = true;
-            // Too many instructions for the program's budget: the
-            // interpreter's (which ends it where it should), with four left at
-            // least: the flag history may miss instructions nothing reads
-            // (`needed_after`), and those write all of it again.
-            e.code
-                .local_get(N)
-                .i32_const((b.len + 4) as i32)
-                .op(op::I32_ADD)
-                .local_get(LIMIT)
-                .op(op::I32_GT_U);
-            e.code
-                .if_()
-                .i32_const(b.start as i32)
-                .local_set(PC)
-                .i32_const(STOPPED)
-                .local_set(OUT)
-                .br(stop + 1)
-                .op(op::END);
+            // The last four instructions' flags: what the blocks after read.
+            let mut after: Vec<u8> = (0..b.len)
+                .map(|k| {
+                    if k + 4 < b.len {
+                        0
+                    } else if b.spin.is_some() {
+                        HISTORY_ALL
+                    } else {
+                        needed_after(&b.end, k + 5 - b.len, &blocks, &index, &flags_read)
+                    }
+                })
+                .collect();
+            let changes_clip = |k: u32| {
+                let w = word_at(micro, (b.start + k) & wrap);
+                crate::vu::is_clip((w >> 32) as u32) || w >> 63 == 0 && w as u32 >> 25 == 0x11
+            };
+            e.clips_from = (0..b.len).find(|&k| changes_clip(k)).unwrap_or(u32::MAX);
+            let needed = after.iter().fold(0, |a, b| a | b);
+            // Only the clip flag's, and it does not change in them.
+            let settles = needed == HISTORY_CLIP && b.len >= 4 && !(b.len - 4..b.len).any(changes_clip);
+            if settles {
+                after.fill(0);
+            }
+            e.plan = Plan {
+                history: vec![0; b.len as usize],
+                kept: vec![0; b.len as usize],
+                source: vec![None; b.len as usize],
+                always: if needed != 0 && !settles && b.len >= 4 {
+                    b.len - 4
+                } else {
+                    b.len
+                },
+                // (Written in part below.)
+                unsettle: needed != 0 && !settles && b.len < 4 && (needed != HISTORY_CLIP || e.clips_from != u32::MAX),
+            };
             let mut pc = b.start;
             let stop_at = match b.end {
                 End::Stop(at) => Some(at),
                 _ => None,
             };
-            for k in 0..b.len {
-                let w = word_at(micro, pc);
-                words.push((pc, w));
-                e.at = k;
-                // Read in its block, then (its last four) in those after.
-                let inside = (1..=4)
-                    .filter(|&j| k + j < b.len)
-                    .fold(0, |h, j| h | flags_read(pc + j));
-                e.history = if k + 4 >= b.len && b.spin.is_some() {
-                    HISTORY_ALL
-                } else if k + 4 >= b.len {
-                    inside | needed_after(&b.end, k + 5 - b.len, &blocks, &index, &flags_read)
-                } else {
-                    inside
-                };
-                let (upper, lower) = ((w >> 32) as u32, w as u32);
-                let ibit = upper & (1 << 31) != 0;
-                // A conditional branch first: the VI register the instruction
-                // before (in another block) wrote, as it was.
-                if k == 0 && !ibit && crate::vu::is_cond_branch(lower) && !crate::vu::branch_stalls(micro, pc, lower) {
-                    e.branch_cond_before(lower);
-                    e.cond_early = true;
+            let from = e.code.bytes.len();
+            for planning in [true, false] {
+                e.planning = planning;
+                e.code.bytes.truncate(from);
+                // Nothing known of the pipeline from before the block.
+                e.pipe = Pipe::new(true);
+                e.forget_registers();
+                e.i_known = None;
+                e.flags_before = true;
+                e.flags_pending = 0;
+                e.cond_early = false;
+                e.ready.clear();
+                e.held_clip = false;
+                // Too many instructions for the program's budget: the
+                // interpreter's (which ends it where it should), with four left at
+                // least: the flag history may miss instructions nothing reads
+                // (`needed_after`), and those write all of it again.
+                e.code
+                    .local_get(N)
+                    .i32_const((b.len + 4) as i32)
+                    .op(op::I32_ADD)
+                    .local_get(LIMIT)
+                    .op(op::I32_GT_U);
+                e.code
+                    .if_()
+                    .i32_const(b.start as i32)
+                    .local_set(PC)
+                    .i32_const(STOPPED)
+                    .local_set(OUT)
+                    .br(stop + 1)
+                    .op(op::END);
+                if !e.planning && e.plan.unsettle {
+                    e.unsettle();
                 }
-                // The last instruction: what it writes, for the next block.
-                if k + 1 == b.len {
-                    match crate::vu::vi_written(lower).filter(|_| !ibit) {
-                        Some(r) => {
-                            e.load_vi(r);
-                            e.code.local_set(VB_V);
-                            e.code.i32_const(r as i32).local_set(VB_R);
-                        }
-                        None => {
-                            e.code.i32_const(0).local_set(VB_R);
+                pc = b.start;
+                for k in 0..b.len {
+                    let w = word_at(micro, pc);
+                    if !e.planning {
+                        words.push((pc, w));
+                    }
+                    e.at = k;
+                    // Read in its block, then (its last four) in those after.
+                    e.history = if e.planning {
+                        0
+                    } else {
+                        e.plan.history[k as usize] | after[k as usize]
+                    };
+                    let (upper, lower) = ((w >> 32) as u32, w as u32);
+                    let ibit = upper & (1 << 31) != 0;
+                    // A conditional branch first: the VI register the instruction
+                    // before (in another block) wrote, as it was.
+                    if k == 0
+                        && !ibit
+                        && crate::vu::is_cond_branch(lower)
+                        && !crate::vu::branch_stalls(micro, pc, lower)
+                    {
+                        e.branch_cond_before(lower);
+                        e.cond_early = true;
+                    }
+                    // The last instruction: what it writes, for the next block.
+                    if k + 1 == b.len {
+                        match crate::vu::vi_written(lower).filter(|_| !ibit) {
+                            Some(r) => {
+                                e.load_vi(r);
+                                e.code.local_set(VB_V);
+                                e.code.i32_const(r as i32).local_set(VB_R);
+                            }
+                            None => {
+                                e.code.i32_const(0).local_set(VB_R);
+                            }
                         }
                     }
+                    // A conditional branch next reads the VI registers as they are
+                    // before this instruction (unless `branch_sees_result`), `Vu::vi_before`:
+                    // its condition now.
+                    let after = word_at(micro, (pc + 1) & wrap);
+                    if k + 1 < b.len
+                        && (after >> 32) as u32 & (1 << 31) == 0
+                        && crate::vu::is_cond_branch(after as u32)
+                        && (upper & (1 << 31) != 0 || !crate::vu::branch_sees_result(w as u32))
+                        && !crate::vu::branch_stalls(micro, pc + 1, after as u32)
+                    {
+                        e.branch_cond(after as u32);
+                        e.cond_early = true;
+                    }
+                    e.instruction(pc, w);
+                    if k > 0 && crate::vu::is_xgkick(word_at(micro, pc.wrapping_sub(1) & wrap)) {
+                        e.flush_kick(pc);
+                    } else if k == 0 && kick_ends_block {
+                        e.flush_kick_if_pending(pc);
+                    }
+                    pc = (pc + 1) & wrap;
                 }
-                // A conditional branch next reads the VI registers as they are
-                // before this instruction (unless `branch_sees_result`), `Vu::vi_before`:
-                // its condition now.
-                let after = word_at(micro, (pc + 1) & wrap);
-                if k + 1 < b.len
-                    && (after >> 32) as u32 & (1 << 31) == 0
-                    && crate::vu::is_cond_branch(after as u32)
-                    && (upper & (1 << 31) != 0 || !crate::vu::branch_sees_result(w as u32))
-                    && !crate::vu::branch_stalls(micro, pc + 1, after as u32)
-                {
-                    e.branch_cond(after as u32);
-                    e.cond_early = true;
-                }
-                e.instruction(pc, w);
-                if k > 0 && crate::vu::is_xgkick(word_at(micro, pc.wrapping_sub(1) & wrap)) {
-                    e.flush_kick(pc);
-                } else if k == 0 && kick_ends_block {
-                    e.flush_kick_if_pending(pc);
-                }
-                pc = (pc + 1) & wrap;
+            }
+            if settles {
+                e.code.i32_const(1).local_set(SETTLED);
+            } else if needed != 0 && b.len >= 4 {
+                e.code.i32_const(0).local_set(SETTLED);
             }
             e.flags_out();
             e.rebase();
@@ -850,6 +954,7 @@ pub fn compile(
         }
         e.code.op(op::END);
         // The stop: another group goes on from PC, or the interpreter.
+        e.unsettle();
         e.flags_before = true;
         e.flush_flags();
         e.pipeline_out();
@@ -891,7 +996,8 @@ pub fn compile(
         (V128_LOCALS, V128),
         (PROGRAM_I32_LOCALS, I32),
         (PROGRAM_V128_LOCALS, V128),
-        (2 + 16 + 1, I32),
+        // (SEEN, CLIP, SETTLED, PENDING the last.)
+        (2 + 16 + 1 + 12 + 1 + 1 + 1, I32),
     ];
     let mut funcs: Vec<(&[(u32, u8)], &Code)> = codes.iter().map(|c| (&locals[..], c)).collect();
     funcs.push((&[(1, I32)], &entry));
@@ -1059,6 +1165,11 @@ impl Emitter {
             clean: UNKNOWN,
             up_clean: 0xF,
             i_known: None,
+            plan: Plan::default(),
+            planning: false,
+            ready: Vec::new(),
+            clips_from: u32::MAX,
+            held_clip: false,
         }
     }
 }
@@ -1109,6 +1220,17 @@ struct Emitter {
     up_clean: u8,
     /// I's bits, when the block set it.
     i_known: Option<i32>,
+    plan: Plan,
+    /// The first of the two times the block is compiled: for `plan`.
+    planning: bool,
+    /// When the flags of each instruction of the block are ready: cycles
+    /// after CYC, or that at the latest (false: a wait was worked out at run
+    /// time since).
+    ready: Vec<(i32, bool)>,
+    /// The block's first instruction that changes the clip flag.
+    clips_from: u32,
+    /// CLIP holds the clip flag.
+    held_clip: bool,
 }
 
 /// Q's pending result (`Vu::pending_q`), as the compiler knows it.
@@ -1576,36 +1698,33 @@ impl Emitter {
         // Lanes reversed (w z y x): bitmask's bit 3 is x, as MAC has it.
         self.code.local_get(VX).local_get(VX);
         self.shuffle([3, 2, 1, 0]);
-        self.code.local_tee(VY);
-        // sign
-        self.simd(simd::I32X4_BITMASK);
-        self.code.i32_const(4).op(op::I32_SHL);
-        // zero: exponent 0
+        self.code.local_set(VY);
+        // Zero (exponent 0) and sign; underflow (exponent 0, mantissa not)
+        // and overflow (the largest exponent): a lane each, then a bit each.
         self.code.local_get(VY);
         self.splat_i32(EXP);
         self.simd(simd::AND);
         self.code.local_tee(VZ);
         self.splat_i32(0);
         self.simd(simd::I32X4_EQ);
-        self.code.local_tee(VX);
-        self.simd(simd::I32X4_BITMASK);
-        self.code.op(op::I32_OR);
-        // underflow: exponent 0, mantissa not
-        self.code.local_get(VX);
+        self.code.local_tee(VX).local_get(VY);
+        self.splat_i32(0);
+        self.simd(simd::I32X4_LT_S);
+        self.simd(simd::I16X8_NARROW_I32X4_S);
         self.code.local_get(VY);
-        self.splat_i32(0x007F_FFFF);
+        self.splat_i32(DENORMAL);
         self.simd(simd::AND);
         self.splat_i32(0);
-        self.simd(simd::I32X4_NE);
+        self.simd(simd::I32X4_GT_S);
+        self.code.local_get(VX);
         self.simd(simd::AND);
-        self.simd(simd::I32X4_BITMASK);
-        self.code.i32_const(8).op(op::I32_SHL).op(op::I32_OR);
-        // overflow: the largest exponent
         self.code.local_get(VZ);
         self.splat_i32(EXP);
         self.simd(simd::I32X4_EQ);
-        self.simd(simd::I32X4_BITMASK);
-        self.code.i32_const(12).op(op::I32_SHL).op(op::I32_OR);
+        self.simd(simd::I16X8_NARROW_I32X4_S);
+        self.simd(simd::I8X16_NARROW_I16X8_S);
+        self.code.local_tee(VX);
+        self.simd(simd::I8X16_BITMASK);
         self.code.local_set(FLAGS);
     }
 
@@ -1796,26 +1915,6 @@ impl Emitter {
         }
     }
 
-    /// Status's four bits for MAC's flags on the stack: any zero, any sign
-    /// << 1, any underflow << 2, any overflow << 3.
-    fn any_flags(&mut self, local: u32) {
-        self.code
-            .local_get(local)
-            .i32_const(0xF)
-            .op(op::I32_AND)
-            .i32_const(0)
-            .op(op::I32_NE);
-        for (k, bits) in [(1, 0xF0), (2, 0xF00), (3, 0xF000)] {
-            self.code
-                .local_get(local)
-                .i32_const(bits)
-                .op(op::I32_AND)
-                .i32_const(0)
-                .op(op::I32_NE);
-            self.code.i32_const(k).op(op::I32_SHL).op(op::I32_OR);
-        }
-    }
-
     /// The flags kept in LAST and ACC_* (`commit`) into `Vu::mac` and
     /// `status`: before what reads or writes them, and at the block's end.
     /// Uses FLAGS, VX, VY and VZ.
@@ -1859,7 +1958,11 @@ impl Emitter {
         self.store_i32(field(offset_of!(Vu, mac)), |c| {
             c.local_get(FLAGS);
         });
-        self.any_flags(FLAGS);
+        // Status's four: whether any lane has each (`mac_flags`' lanes).
+        self.code.local_get(VX);
+        self.splat_i32(0);
+        self.simd(simd::I32X4_NE);
+        self.simd(simd::I32X4_BITMASK);
         self.code.local_tee(LASTF);
         // One instruction: its own flags are all the sticky ones. (Those set
         // already stay so in memory.)
@@ -1925,12 +2028,116 @@ impl Emitter {
         if let Some((reg, mask, flags)) = commit {
             self.commit(reg, mask, flags);
         }
-        // The flags, for the flag instructions four cycles later: slot
-        // n % 4, and the cycle they are ready at (`Vu::flag_ready`).
+        if self.planning {
+            self.ready.push((self.pipe.now as i32 + 4, true));
+            return;
+        }
+        // The flags, for the flag instructions four cycles later: the ones
+        // they read, or slot n % 4, and the cycle they are ready at
+        // (`Vu::flag_ready`).
+        self.keep_flags();
         match self.history {
             0 => {}
+            HISTORY_CLIP if !self.plan.unsettle && self.at < self.clips_from && self.at < self.plan.always => {
+                // (Not needed in memory if it is settled.)
+                self.code.local_get(SETTLED).op(op::I32_EQZ).if_();
+                self.history_clip_out();
+                self.code.op(op::END);
+            }
             HISTORY_CLIP => self.history_clip_out(),
             _ => self.history_out(),
+        }
+    }
+
+    /// The flags of this instruction that later ones of the block read, in
+    /// `SEEN`.
+    fn keep_flags(&mut self) {
+        let kept = self.plan.kept[self.at as usize];
+        let slot = self.at % 4;
+        if kept & 1 << Flag::Clip as u8 != 0 {
+            self.load_clip();
+            self.code.local_set(SEEN + 4 * Flag::Clip as u32 + slot);
+        }
+        if kept & 1 << Flag::Mac as u8 != 0 {
+            if self.flags_pending != 0 {
+                self.code.local_get(LAST).local_set(VX);
+                self.mac_flags();
+                self.code.local_get(FLAGS);
+            } else {
+                self.flush_flags();
+                self.load_vu_i32(field(offset_of!(Vu, mac)));
+            }
+            self.code.local_set(SEEN + 4 * Flag::Mac as u32 + slot);
+        }
+        if kept & 1 << Flag::Status as u8 != 0 {
+            self.flush_flags();
+            self.load_vu_i32(field(offset_of!(Vu, status)));
+            self.code.local_set(SEEN + 4 * Flag::Status as u32 + slot);
+        }
+    }
+
+    /// The instruction of the block whose flags this one sees
+    /// (`Vu::visible_flags`): the latest whose are ready, the fourth before
+    /// it at the earliest. None: one before the block, or not known here.
+    fn flags_source(&self) -> Option<u32> {
+        for back in 1..4 {
+            let m = self.at.checked_sub(back)?;
+            let (ready, exact) = self.ready[m as usize];
+            if ready <= self.pipe.now as i32 {
+                return Some(m);
+            }
+            if !exact {
+                return None;
+            }
+        }
+        self.at.checked_sub(4)
+    }
+
+    /// Notes that this instruction reads `flag` (`Plan`).
+    fn plan_reader(&mut self, flag: Flag) {
+        let at = self.at as usize;
+        let source = self.flags_source();
+        self.plan.source[at] = source;
+        if let Some(m) = source {
+            self.plan.kept[m as usize] |= 1 << flag as u8;
+            return;
+        }
+        let what = if flag == Flag::Clip { HISTORY_CLIP } else { HISTORY_ALL };
+        for history in &mut self.plan.history[at.saturating_sub(4)..at] {
+            *history |= what;
+        }
+        if flag == Flag::Clip && self.at >= self.clips_from {
+            self.plan.unsettle = true;
+        }
+    }
+
+    /// The flag history in memory, if it was left out (`SETTLED`).
+    fn unsettle(&mut self) {
+        self.code.local_get(SETTLED).if_();
+        for slot in 0..4 {
+            let history = field(offset_of!(Vu, flag_history)) + slot * std::mem::size_of::<Flags>() as u32;
+            let vu = self.vu;
+            self.store_i32(history + field(offset_of!(Flags, clip)), |c| {
+                c.local_get(vu).mem(op::I32_LOAD, 2, field(offset_of!(Vu, clip)));
+            });
+            self.store_i32(field(offset_of!(Vu, flag_ready)) + 4 * slot, |c| {
+                c.local_get(CYC);
+            });
+        }
+        self.code.i32_const(0).local_set(SETTLED);
+        self.code.op(op::END);
+    }
+
+    /// Pushes the clip flag.
+    fn load_clip(&mut self) {
+        if !self.pipe.on {
+            self.load_vu_i32(field(offset_of!(Vu, clip)));
+        } else if self.held_clip {
+            self.code.local_get(CLIP);
+        } else {
+            self.load_vu_i32(field(offset_of!(Vu, clip)));
+            self.code.local_tee(CLIP);
+            self.held_clip = true;
         }
     }
 
@@ -2023,6 +2230,7 @@ impl Emitter {
                 None => {}
             }
         }
+        let waits = !before.is_empty();
         let issue = if before.is_empty() {
             start + known
         } else {
@@ -2031,6 +2239,8 @@ impl Emitter {
             let ready = field(offset_of!(Vu, vf_ready));
             let masks = field(offset_of!(Vu, vf_mask));
             self.code.i32_const(known as i32).local_set(T1);
+            let any = before.iter().fold(0u32, |a, &(r, _)| a | 1 << r);
+            self.code.local_get(PENDING).i32_const(any as i32).op(op::I32_AND).if_();
             for (r, m) in before {
                 self.load_vu_i32(masks + 4 * r);
                 self.code.i32_const(i32::from(m)).op(op::I32_AND).if_();
@@ -2045,15 +2255,26 @@ impl Emitter {
                 self.code.local_get(T0).local_set(T1);
                 self.code.op(op::END).op(op::END);
             }
+            self.code.op(op::END);
             self.pipe.now = start;
             self.rebase();
             self.code.local_get(CYC).local_get(T1).op(op::I32_ADD).local_set(CYC);
             0
         };
+        if waits {
+            self.waited();
+        }
         for &(r, m) in writes.iter().filter(|&&(r, _)| r != 0) {
             self.pipe.known[r] = Some((issue + crate::vu::VF_LATENCY, m));
         }
         issue
+    }
+
+    /// A wait worked out at run time went by: CYC moved by that much more.
+    fn waited(&mut self) {
+        for (_, exact) in &mut self.ready {
+            *exact = false;
+        }
     }
 
     /// The results known here go to `Vu::vf_ready` and `vf_mask`, Q's to
@@ -2063,12 +2284,29 @@ impl Emitter {
     fn rebase(&mut self) {
         let ready = field(offset_of!(Vu, vf_ready));
         let masks = field(offset_of!(Vu, vf_mask));
+        for (ready, _) in &mut self.ready {
+            *ready -= self.pipe.now as i32;
+        }
         // Ready by then at the latest, after CYC moves to now (and any wait
         // worked out at run time after: it only brings them nearer).
         let now = self.pipe.now;
+        // (Of those not written since CYC was set, what PENDING says.)
+        let (mut kept, mut set) = (0u32, 0u32);
         for r in 1..32 {
             let by = self.pipe.known[r].map_or(self.pipe.bound[r], |(at, _)| at);
             self.pipe.bound[r] = by.saturating_sub(now);
+            if by > now {
+                match self.pipe.known[r] {
+                    Some(_) => set |= 1 << r,
+                    None => kept |= 1 << r,
+                }
+            }
+        }
+        if kept == 0 {
+            self.code.i32_const(set as i32).local_set(PENDING);
+        } else {
+            self.code.local_get(PENDING).i32_const(kept as i32).op(op::I32_AND);
+            self.code.i32_const(set as i32).op(op::I32_OR).local_set(PENDING);
         }
         for r in 1..32 {
             if let Some((at, m)) = self.pipe.known[r].take() {
@@ -2148,6 +2386,7 @@ impl Emitter {
             }
             QState::Locals => {
                 self.rebase();
+                self.waited();
                 self.code.local_get(QP).if_();
                 self.code
                     .local_get(XQ)
@@ -2450,31 +2689,32 @@ impl Emitter {
         self.code.op(F32_ABS);
         self.simd(simd::F32X4_SPLAT);
         self.code.local_set(VZ);
-        // g: x>w y>w z>w (bits 0-2), l: x<-w ... (bits 0-2)
+        // Above w, and below -w: interleaved (x's two, y's, z's).
         self.code.local_get(VS).local_get(VZ);
         self.simd(simd::F32X4_GT);
-        self.simd(simd::I32X4_BITMASK);
-        self.code.i32_const(7).op(op::I32_AND).local_set(T0);
+        self.code.local_set(VX);
         self.code.local_get(VS).local_get(VZ);
         self.simd(simd::F32X4_NEG);
         self.simd(simd::F32X4_LT);
+        self.code.local_set(VY);
+        self.code.local_get(self.vu);
+        self.load_clip();
+        self.code.i32_const(6).op(op::I32_SHL);
+        self.code.local_get(VX).local_get(VY);
+        self.shuffle([0, 4, 1, 5]);
         self.simd(simd::I32X4_BITMASK);
-        self.code.i32_const(7).op(op::I32_AND).local_set(T1);
-        // Interleaved: g0 l0 g1 l1 g2 l2.
-        let clip = field(offset_of!(Vu, clip));
-        let vu = self.vu;
-        self.store_i32(clip, |c| {
-            c.local_get(vu).mem(op::I32_LOAD, 2, clip).i32_const(6).op(op::I32_SHL);
-            for (src, bit, shift) in [(T0, 1, 0), (T1, 1, 1), (T0, 2, 1), (T1, 2, 2), (T0, 4, 2), (T1, 4, 3)] {
-                c.local_get(src)
-                    .i32_const(bit)
-                    .op(op::I32_AND)
-                    .i32_const(shift)
-                    .op(op::I32_SHL)
-                    .op(op::I32_OR);
-            }
-            c.i32_const(0xFF_FFFF).op(op::I32_AND);
-        });
+        self.code.op(op::I32_OR);
+        self.code.local_get(VX).local_get(VY);
+        self.shuffle([2, 6, 3, 7]);
+        self.simd(simd::I32X4_BITMASK);
+        self.code.i32_const(3).op(op::I32_AND);
+        self.code.i32_const(4).op(op::I32_SHL).op(op::I32_OR);
+        self.code.i32_const(0xFF_FFFF).op(op::I32_AND);
+        if self.pipe.on {
+            self.code.local_tee(CLIP);
+            self.held_clip = true;
+        }
+        self.code.mem(op::I32_STORE, 2, field(offset_of!(Vu, clip)));
     }
 
     // --- Lower instructions -------------------------------------------------------
@@ -2646,18 +2886,21 @@ impl Emitter {
             }
             // Clip flag tests (on what this instruction sees), FCSET.
             0x10 => self.set_vi(1, |e| {
-                e.seen(offset_of!(Flags, clip));
+                e.seen(Flag::Clip);
                 e.code
                     .i32_const(0xFF_FFFF)
                     .op(op::I32_AND)
                     .i32_const((instr & 0xFF_FFFF) as i32)
                     .op(op::I32_EQ);
             }),
-            0x11 => self.store_i32(field(offset_of!(Vu, clip)), |c| {
-                c.i32_const((instr & 0xFF_FFFF) as i32);
-            }),
+            0x11 => {
+                self.held_clip = false;
+                self.store_i32(field(offset_of!(Vu, clip)), |c| {
+                    c.i32_const((instr & 0xFF_FFFF) as i32);
+                });
+            }
             0x12 => self.set_vi(1, |e| {
-                e.seen(offset_of!(Flags, clip));
+                e.seen(Flag::Clip);
                 e.code
                     .i32_const((instr & 0xFF_FFFF) as i32)
                     .op(op::I32_AND)
@@ -2665,7 +2908,7 @@ impl Emitter {
                     .op(op::I32_NE);
             }),
             0x13 => self.set_vi(1, |e| {
-                e.seen(offset_of!(Flags, clip));
+                e.seen(Flag::Clip);
                 e.code
                     .i32_const(instr as i32)
                     .op(op::I32_OR)
@@ -2674,14 +2917,14 @@ impl Emitter {
                 e.code.i32_const(0xFF_FFFF).op(op::I32_EQ);
             }),
             0x1C => self.set_vi(it, |e| {
-                e.seen(offset_of!(Flags, clip));
+                e.seen(Flag::Clip);
                 e.code.i32_const(0xFFF).op(op::I32_AND);
             }),
             // Status flag tests, FSSET.
             0x14..=0x17 => {
                 let imm12 = ((instr & 0x7FF) | ((instr >> 10) & 0x800)) as i32;
                 let st = |e: &mut Self| {
-                    e.seen(offset_of!(Flags, status));
+                    e.seen(Flag::Status);
                     e.code.i32_const(0xFFF).op(op::I32_AND);
                 };
                 match op_ {
@@ -2713,18 +2956,18 @@ impl Emitter {
             }
             // MAC flag tests.
             0x18 => self.set_vi(it, |e| {
-                e.seen(offset_of!(Flags, mac));
+                e.seen(Flag::Mac);
                 e.code.i32_const(0xFFFF).op(op::I32_AND);
                 e.load_vi(is);
                 e.code.op(op::I32_EQ);
             }),
             0x1A => self.set_vi(it, |e| {
-                e.seen(offset_of!(Flags, mac));
+                e.seen(Flag::Mac);
                 e.load_vi(is);
                 e.code.op(op::I32_AND);
             }),
             0x1B => self.set_vi(it, |e| {
-                e.seen(offset_of!(Flags, mac));
+                e.seen(Flag::Mac);
                 e.load_vi(is);
                 e.code.op(op::I32_OR);
             }),
@@ -2757,7 +3000,35 @@ impl Emitter {
     /// The flag word (at offset `f` in `Flags`) this instruction sees, as
     /// `Vu::visible_flags` picks its slot: n % 4, or the latest of the next
     /// three ready by `cycle`.
-    fn seen(&mut self, f: usize) {
+    fn seen(&mut self, flag: Flag) {
+        if self.planning {
+            self.plan_reader(flag);
+            self.code.i32_const(0);
+            return;
+        }
+        if let Some(m) = self.plan.source[self.at as usize] {
+            self.code.local_get(SEEN + 4 * flag as u32 + m % 4);
+            return;
+        }
+        let f = match flag {
+            Flag::Clip => offset_of!(Flags, clip),
+            Flag::Mac => offset_of!(Flags, mac),
+            Flag::Status => offset_of!(Flags, status),
+        };
+        if flag == Flag::Clip && !self.plan.unsettle {
+            self.load_clip();
+            self.code.local_set(T1);
+            self.code.local_get(SETTLED).op(op::I32_EQZ).if_();
+            self.seen_in_memory(f);
+            self.code.local_set(T1);
+            self.code.op(op::END).local_get(T1);
+        } else {
+            self.seen_in_memory(f);
+        }
+    }
+
+    /// `seen`, from the history in memory: chosen as it runs.
+    fn seen_in_memory(&mut self, f: usize) {
         let size = std::mem::size_of::<Flags>() as i32;
         let at = self.at as i32;
         self.code

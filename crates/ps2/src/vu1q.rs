@@ -58,6 +58,8 @@ mod op {
     pub const EXACT: u8 = 13;
     /// Nothing: puts VIF1's words at a multiple of 4 bytes (`Stream::align`).
     pub const PAD: u8 = 14;
+    /// A block of VU1's memory wanted (a `BLOCK` record): u8, its number.
+    pub const PEEK: u8 = 15;
 }
 
 /// Records, what comes back.
@@ -80,6 +82,22 @@ mod rec {
     /// A T bit ended VU1's program (`Vu::t_stopped`): the EE side's INTC
     /// gets VU1's interrupt when this is replayed.
     pub const T_STOP: u8 = 6;
+    /// A block of VU1's memory: u8 number, `BLOCK_LEN` bytes.
+    pub const BLOCK: u8 = 7;
+}
+
+/// The EE side's reads of VU1's memory bring a block of this many bytes over,
+/// not all of its state: The Sims reads a few words some 200 times a frame.
+const BLOCK_LEN: usize = 1024;
+
+/// Block `n` of VU1's window (micro memory, then data).
+fn block(vu: &mut Vu, n: u8) -> &mut [u8] {
+    let (at, micro) = (usize::from(n) * BLOCK_LEN, vu.micro.len());
+    if at < micro {
+        &mut vu.micro[at..at + BLOCK_LEN]
+    } else {
+        &mut vu.data[at - micro..at - micro + BLOCK_LEN]
+    }
 }
 
 /// A byte stream of tagged entries, consecutive ones of a kind merged.
@@ -307,6 +325,14 @@ fn execute(ops: &[u8], vu: &mut Vu, gif: &mut Gif, gs: &mut Gs, vif: &mut Vif, w
                     c.sized(rec::STATE, &state);
                 }
             }
+            op::PEEK => {
+                let n = r.u8();
+                if let Some(c) = d.gif.capture.as_mut() {
+                    c.tag(rec::BLOCK);
+                    c.put(&[n]);
+                    c.put(block(d.vu, n));
+                }
+            }
             t => panic!("VU1 queue: unknown operation {t}"),
         }
     }
@@ -395,6 +421,10 @@ fn replay(records: &[u8], vu: &mut Vu, gif: &mut Gif, gs: &mut Gs, mut applied: 
                 gif.forward_vu1(first, r.u32(), still);
             }
             rec::T_STOP => t_stop = true,
+            rec::BLOCK => {
+                let n = r.u8();
+                block(vu, n).copy_from_slice(r.bytes(BLOCK_LEN));
+            }
             t => panic!("VU1 queue: unknown record {t}"),
         }
     }
@@ -606,10 +636,12 @@ impl Vu1Engine {
                         follower.scan(path, data, &mut split.rest);
                     }
                     rec::KICK_END => follower.end_kick(),
-                    rec::STATE | rec::T_STOP => {
+                    rec::STATE | rec::BLOCK | rec::T_STOP => {
                         if at[0] == rec::STATE {
                             let n = r.u32() as usize;
                             r.bytes(n);
+                        } else if at[0] == rec::BLOCK {
+                            r.bytes(1 + BLOCK_LEN);
                         }
                         split.rest.put(&at[..at.len() - r.0.len()]);
                         split.rest.run = None;
@@ -959,6 +991,10 @@ pub struct Vu1Queue {
     /// The engine ran something since VU1's state was last brought back
     /// (the bus's copy is behind).
     behind: bool,
+    /// Behind, the blocks of VU1's memory (`BLOCK_LEN`) brought over since
+    /// it was given anything, a bit each; and the one the EE reads now.
+    known: u32,
+    wanted: Option<u8>,
     /// Without a backend, VU1 runs at once, on the bus's VU1; its GIF
     /// output waits for the sync all the same, recorded by this GIF (as an
     /// engine's), which never writes this GS.
@@ -982,6 +1018,8 @@ impl Default for Vu1Queue {
             sent: false,
             blanks: 0,
             behind: false,
+            known: 0,
+            wanted: None,
             path2: Gif::default(),
             signals: Vec::new(),
             signaled: 0,
@@ -1015,6 +1053,7 @@ impl Vu1Queue {
         }
         self.stats.ops += 1;
         self.behind = true;
+        self.known = 0;
     }
 
     /// Ends one: with a backend, a long batch goes.
@@ -1230,6 +1269,16 @@ impl Vu1Queue {
         }
     }
 
+    /// The EE reads VU1's memory, at `at` in its window (micro memory, then
+    /// data): what is queued runs first, and a copy behind VU1's gets the
+    /// block there.
+    pub fn read_memory(&mut self, at: u32, vu: &mut Vu, gif: &mut Gif, gs: &mut Gs) {
+        let n = (at as usize / BLOCK_LEN) as u8;
+        self.wanted = (self.behind && self.known >> n & 1 == 0).then_some(n);
+        self.run(vu, gif, gs, Why::VuMemory);
+        self.wanted = None;
+    }
+
     /// The EE side wrote VU1's memory (`at`: in its window, micro memory
     /// then data), after a sync: the engine's copy too.
     pub fn poke(&mut self, at: u32, bytes: &[u8]) {
@@ -1313,8 +1362,9 @@ impl Vu1Queue {
     }
 
     fn run_records(&mut self, vu: &mut Vu, gif: &mut Gif, gs: &mut Gs, why: Why) -> bool {
-        let report = self.backend.is_some() && self.behind && matches!(why, Why::VuMemory | Why::Save);
-        if self.is_empty() && !report {
+        let report = self.backend.is_some() && self.behind && why == Why::Save;
+        let wanted = self.wanted.take().filter(|_| self.backend.is_some());
+        if self.is_empty() && !report && wanted.is_none() {
             return false;
         }
         self.stats.syncs[why as usize] += 1;
@@ -1327,6 +1377,11 @@ impl Vu1Queue {
                 if report {
                     self.ops.tag(op::REPORT);
                     self.behind = false;
+                }
+                if let Some(n) = wanted {
+                    self.ops.tag(op::PEEK);
+                    self.ops.put(&[n]);
+                    self.known |= 1 << n;
                 }
                 self.send();
                 self.sent = false;
@@ -1705,7 +1760,7 @@ mod tests {
     #[test]
     fn engine_matches_inline() {
         let words = stream();
-        let mut runs = Vec::new();
+        let (mut runs, mut reads) = (Vec::new(), Vec::new());
         for remote in [false, true] {
             let (mut vu, mut gif, mut gs, mut vif) = (Vu::new(1), Gif::default(), Gs::default(), Vif::new(1));
             let mut q = Vu1Queue::default();
@@ -1717,10 +1772,13 @@ mod tests {
             }
             q.feed(&mut vu).start_at(0);
             q.run(&mut vu, &mut gif, &mut gs, Why::VBlank);
-            // The EE side writes a word of VU1's data, then reads it all.
-            q.run(&mut vu, &mut gif, &mut gs, Why::VuMemory);
-            vu.data[0x400..0x404].copy_from_slice(&9u32.to_le_bytes());
-            q.poke(0x4000 + 0x400, &9u32.to_le_bytes());
+            // The EE side reads a word of VU1's data, writes one, reads both.
+            q.read_memory(0x4000 + 0x100, &mut vu, &mut gif, &mut gs);
+            let read = vu.data[0x100..0x110].to_vec();
+            vu.data[0x404..0x408].copy_from_slice(&9u32.to_le_bytes());
+            q.poke(0x4000 + 0x404, &9u32.to_le_bytes());
+            q.read_memory(0x4000 + 0x400, &mut vu, &mut gif, &mut gs);
+            reads.push((read, vu.data[0x400..0x410].to_vec()));
             for part in words.chunks(5) {
                 q.vif1(&mut vif, &mut vu, part);
             }
@@ -1730,6 +1788,8 @@ mod tests {
             assert_eq!(gif.qwords[1], 4);
             runs.push((vu.data.to_vec(), bytes(&vu), bytes(&gif), bytes(&gs), bytes(&vif)));
         }
+        assert_eq!(reads[0], reads[1]);
+        assert!(reads[0].0.iter().any(|&b| b != 0) || reads[0].1[8..].iter().any(|&b| b != 0));
         assert!(runs[0].0[0x400..0x700].iter().any(|&b| b != 0), "the unpacks wrote");
         assert_eq!(runs[0], runs[1]);
     }
@@ -2007,7 +2067,7 @@ mod tests {
                 }
                 q.feed(&mut vu).t_enable(te);
                 q.vif1(&mut vif, &mut vu, &words);
-                q.run(&mut vu, &mut gif, &mut gs, Why::VuMemory);
+                q.run(&mut vu, &mut gif, &mut gs, Why::Save);
                 let at = format!("mode {mode}, TE1 {te}, moved {moved}");
                 assert_eq!((vu.data[0], vu.itop), if te { (1, 0) } else { (2, 7) }, "{at}");
                 assert_eq!(vu.after_t.is_some(), te, "{at}");
@@ -2020,7 +2080,7 @@ mod tests {
                 }
                 if te {
                     q.feed(&mut vu).start_at(1);
-                    q.run(&mut vu, &mut gif, &mut gs, Why::VuMemory);
+                    q.run(&mut vu, &mut gif, &mut gs, Why::Save);
                     assert_eq!((vu.data[0], vu.itop), (2, 7), "{at}");
                     assert!(vu.after_t.is_none(), "{at}");
                 }
