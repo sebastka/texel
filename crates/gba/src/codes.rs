@@ -4,7 +4,11 @@
 //!
 //! GameShark's and Action Replay's are encrypted, each with its own key, and
 //! nothing says which one a code is for: the right key gives rows that mean
-//! something, the other noise.
+//! something, the other noise. CodeBreaker's are when their list starts with a
+//! row that says so (`Seeds`).
+//!
+//! Codes for the button of the device itself apply for as long as they are on:
+//! switching one on and off is pressing it.
 
 use std::collections::BTreeMap;
 
@@ -52,6 +56,12 @@ pub enum Code {
     Rom {
         at: u32,
         value: u16,
+    },
+    /// The console's, 16 bits or 32.
+    Register {
+        at: u32,
+        value: u32,
+        bytes: u8,
     },
     /// Passes over the next `skip` parts unless this is so.
     If {
@@ -103,10 +113,54 @@ pub(crate) type Patched = BTreeMap<u32, u16>;
 /// Replay), or an address, `:` and 2, 4 or 8 digits; separated by spaces, new
 /// lines or `+`.
 pub fn parse(text: &str) -> Result<Vec<Code>, String> {
-    let words: Vec<&str> = text
-        .split(|c: char| c == '+' || c.is_whitespace())
+    parse_all(&[text]).swap_remove(0)
+}
+
+/// Several, of one list: the one with the list's first rows may say that the
+/// others are encrypted (wherever it is among them).
+pub fn parse_all(texts: &[&str]) -> Vec<Result<Vec<Code>, String>> {
+    let firsts: Vec<_> = texts.iter().map(|t| first_rows(t)).collect();
+    let known = firsts.iter().position(|f| matches!(f, Some((_, true))));
+    let master = known.or_else(|| firsts.iter().position(Option::is_some));
+    let seeds = master.and_then(|m| firsts[m].clone());
+    let read = |with: Option<&Seeds>| -> Vec<_> {
+        let with = |i| with.filter(|_| Some(i) != master).cloned();
+        let all = texts.iter().enumerate();
+        all.map(|(i, text)| parse_with(text, &mut with(i))).collect()
+    };
+    let plain = read(None);
+    let Some((seeds, known)) = seeds else { return plain };
+    // (What is not encrypted reads as noise, mostly.)
+    let encrypted = read(Some(&seeds));
+    let good = |all: &[Result<_, _>]| all.iter().filter(|c| c.is_ok()).count();
+    if good(&encrypted) + usize::from(known) > good(&plain) {
+        encrypted
+    } else {
+        plain
+    }
+}
+
+/// What a list's first rows encrypt the others with: one that starts with 9,
+/// alone or (`true`) with those that say which game the list is for. (Else it
+/// is for the rows of its own code.)
+fn first_rows(text: &str) -> Option<(Seeds, bool)> {
+    let mut words = words(text);
+    let first = broken_row(&mut words)?.ok().filter(|(first, _)| first >> 28 == 9)?;
+    let seeds = Seeds::new(first);
+    let mut rest = std::iter::from_fn(|| broken_row(&mut words)?.ok()).peekable();
+    let alone = rest.peek().is_none();
+    let known = rest.any(|row| seeds.decrypt(row).0 >> 28 <= 1);
+    (alone || known).then_some((seeds, known))
+}
+
+fn words(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| c == '+' || c.is_whitespace())
         .filter(|w| !w.is_empty())
-        .collect();
+}
+
+/// `seeds`: how CodeBreaker's rows are encrypted now.
+fn parse_with(text: &str, seeds: &mut Option<Seeds>) -> Result<Vec<Code>, String> {
+    let words: Vec<&str> = words(text).collect();
     let mut codes = Vec::new();
     for run in words.chunk_by(|a, b| a.contains(':') == b.contains(':')) {
         if run[0].contains(':') {
@@ -122,7 +176,7 @@ pub fn parse(text: &str) -> Result<Vec<Code>, String> {
         codes.append(&mut if run.iter().all(|w| w.len() % 8 == 0) && digits % 16 == 0 {
             sharks(&run.concat())?
         } else {
-            breakers(run)?
+            breakers(run, seeds)?
         });
     }
     if codes.is_empty() {
@@ -283,24 +337,107 @@ fn broken_row<'a>(words: &mut impl Iterator<Item = &'a str>) -> Option<Result<(u
     Some(row())
 }
 
-fn breakers(words: &[&str]) -> Result<Vec<Code>, String> {
+/// What the rows after one that starts with 9 are encrypted with.
+#[derive(Clone)]
+struct Seeds {
+    /// Each bit, and the one it changes places with.
+    swaps: [u8; 48],
+    first: [u8; 2],
+    one: (u32, u16),
+    two: (u32, u16),
+}
+
+/// The device's random numbers.
+fn random(from: &mut u32) -> u32 {
+    let mut next = || {
+        *from = from.wrapping_mul(0x41C6_4E6D).wrapping_add(0x3039);
+        *from
+    };
+    next() << 14 & 0xC000_0000 | next() >> 1 & 0x3FFF_8000 | next() >> 16 & 0x7FFF
+}
+
+/// A row's bytes, the lowest first.
+fn bytes_of((a, v): (u32, u16)) -> [u8; 6] {
+    let ([a, b, c, d], [e, f]) = (a.to_le_bytes(), v.to_le_bytes());
+    [a, b, c, d, e, f]
+}
+
+fn row_of([a, b, c, d, e, f]: [u8; 6]) -> (u32, u16) {
+    (u32::from_le_bytes([a, b, c, d]), u16::from_le_bytes([e, f]))
+}
+
+impl Seeds {
+    fn new(row: (u32, u16)) -> Self {
+        let [low, high, _, times_one, mixed, times_two] = bytes_of(row);
+        let mut swaps = std::array::from_fn(|i| i as u8);
+        let mut from = 0x1111 ^ u32::from(mixed);
+        for _ in 0..0x50 {
+            let (i, j) = (random(&mut from) % 48, random(&mut from) % 48);
+            swaps.swap(i as usize, j as usize);
+        }
+        let after = |mut from: u32, times: u8| {
+            for _ in 0..times {
+                from = random(&mut from);
+            }
+            (random(&mut from), random(&mut from) as u16)
+        };
+        Self {
+            swaps,
+            first: [low, high],
+            one: after(0x4EFA_D1C3, times_one - 0x90),
+            two: after(0xF254 ^ u32::from(times_two), times_two),
+        }
+    }
+
+    fn decrypt(&self, row: (u32, u16)) -> (u32, u16) {
+        // (Bits are counted from the address's highest byte on.)
+        const PLACES: [usize; 6] = [3, 2, 1, 0, 5, 4];
+        let mut b = bytes_of(row);
+        for (i, &j) in self.swaps.iter().enumerate().rev() {
+            let (i, j) = ((PLACES[i / 8], i % 8), (PLACES[usize::from(j / 8)], j % 8));
+            if (b[i.0] >> i.1 ^ b[j.0] >> j.1) & 1 != 0 {
+                b[i.0] ^= 1 << i.1;
+                b[j.0] ^= 1 << j.1;
+            }
+        }
+        let (a, v) = row_of(b);
+        let b = bytes_of((a ^ self.two.0, v ^ self.two.1));
+        let (a, v) = row_of([b[5] ^ b[1], b[0] ^ b[2], b[3] ^ b[1], b[3] ^ b[2], b[5], b[0] ^ b[4]]);
+        let [low, high] = self.first;
+        (
+            a ^ self.one.0 ^ u32::from_le_bytes([low, low, low, low ^ high]),
+            v ^ self.one.1 ^ u16::from_le_bytes([low, low]),
+        )
+    }
+}
+
+fn breakers(words: &[&str], seeds: &mut Option<Seeds>) -> Result<Vec<Code>, String> {
     let mut words = words.iter().copied();
     let mut parts = Parts::default();
     while let Some(row) = broken_row(&mut words) {
         let (first, value) = row?;
-        broken(first, value, &mut words, &mut parts)?;
+        let Some(s) = seeds.as_ref() else {
+            if first >> 28 == 9 {
+                *seeds = Some(Seeds::new((first, value)));
+            } else {
+                broken((first, value), || broken_row(&mut words), &mut parts).map_err(|e| {
+                    format!("{e} (if its list starts with a code whose first digit is 9, that one has to be on too)")
+                })?;
+            }
+            continue;
+        };
+        let more = || broken_row(&mut words).map(|r| r.map(|r| s.decrypt(r)));
+        broken(s.decrypt((first, value)), more, &mut parts)?;
     }
     parts.done()
 }
 
-fn broken<'a>(
-    first: u32,
-    value: u16,
-    words: &mut impl Iterator<Item = &'a str>,
+fn broken(
+    (first, value): (u32, u16),
+    mut more: impl FnMut() -> Option<Result<(u32, u16), String>>,
     parts: &mut Parts,
 ) -> Result<(), String> {
-    let mut more =
-        || broken_row(words).unwrap_or_else(|| Err(format!("{first:08X} {value:04X} needs another row after it")));
+    let mut more = || more().unwrap_or_else(|| Err(format!("{first:08X} {value:04X} needs another row after it")));
     let (kind, at) = (first >> 28, first & 0x0FFF_FFFF);
     let (value32, next) = (u32::from(value), Some(1));
     let change = |how| {
@@ -358,11 +495,6 @@ fn broken<'a>(
             value: value32,
             bytes: 2,
         }),
-        9 => {
-            return Err(format!(
-                "{first:08X} {value:04X} encrypts the codes after it, which is not known here"
-            ));
-        }
         0xA => parts.condition(test(at, value32, 2, Test::Different)?, next),
         0xB => parts.condition(test(at, value32, 2, Test::More)?, next),
         0xC => parts.condition(test(at, value32, 2, Test::Less)?, next),
@@ -442,10 +574,6 @@ fn of_the_device((a, v): Row) -> Result<bool, No> {
     Ok(v == 0x001D_C0DE)
 }
 
-fn button() -> No {
-    No::Known("this code waits for the button on the cheat device itself, which there is not here".to_owned())
-}
-
 /// An address that exists, not one of its repeats.
 fn exact(at: u32) -> Result<u32, No> {
     match at >> 24 {
@@ -512,7 +640,20 @@ fn gameshark(rows: &[Row]) -> Result<Vec<Code>, No> {
                 at: (a & 0x00FF_FFFF) << 1,
                 value: v as u16,
             }),
-            8 if v <= 0xFFFF && matches!(a >> 20 & 0xF, 1 | 2 | 0xF) => return Err(button()),
+            // (With the device's button: those that write, and one that slows
+            // the game down.)
+            8 if at == 0x00F0_0000 && v <= 0xFFFF => parts.row(),
+            8 if matches!(at >> 20, 0x21 | 0x22 | 0x31 | 0x32) => {
+                let bytes = (at >> 20 & 3) as u8;
+                if v >> (8 * u32::from(bytes)) != 0 {
+                    return Err(No::Noise);
+                }
+                parts.push(Code::Write {
+                    at: aligned(exact(at & 0x0F0F_FFFF)?, bytes),
+                    value: v,
+                    bytes,
+                });
+            }
             0xD if v <= 0xFFFF => parts.condition(same(look(at)?, v), Some(1)),
             0xE if a >> 24 == 0xE0 && a >> 16 & 0xFF != 0 => {
                 parts.condition(same(look(v)?, a & 0xFFFF), Some(a >> 16 & 0xFF));
@@ -552,9 +693,16 @@ fn action_replay(rows: &[Row]) -> Result<Vec<Code>, No> {
             continue;
         }
         if a >> 25 == 0xC6 >> 1 {
-            return Err(No::Known(
-                "this code writes to the console's hardware, which is not done here".to_owned(),
-            ));
+            let (bytes, at) = (if a >> 24 & 1 != 0 { 4 } else { 2 }, a & 0x00FF_FFFF);
+            if at >= 0x400 || at & (bytes - 1) != 0 || (bytes == 2 && v > 0xFFFF) {
+                return Err(No::Noise);
+            }
+            parts.push(Code::Register {
+                at: 0x0400_0000 | at,
+                value: v,
+                bytes: bytes as u8,
+            });
+            continue;
         }
         let (size, kind, sub) = (a >> 25 & 3, a >> 27 & 7, a >> 30);
         let at = short(a);
@@ -642,7 +790,20 @@ fn special(v: u32, rows: &mut impl Iterator<Item = Row>, parts: &mut Parts) -> R
         0x60 if v << 8 == 0 => parts.turn(),
         // (Slows the game down.)
         0x08 if v & 0xFF == 0 => parts.row(),
-        0x10 | 0x12 | 0x14 if memory(short(v)).is_ok() => return Err(button()),
+        // (With the device's button.)
+        kind @ (0x10 | 0x12 | 0x14) => {
+            let bytes = 1 << (kind >> 1 & 3);
+            let at = memory(short(v)).map_err(|_| No::Noise)?;
+            match rows.next() {
+                Some((value, 0)) if bytes == 4 || value >> (8 * u32::from(bytes)) == 0 => parts.push(Code::Write {
+                    at: aligned(at, bytes),
+                    value,
+                    bytes,
+                }),
+                Some(_) => return Err(No::Noise),
+                None => return Err(No::Known("its last row is missing: it comes in two".to_owned())),
+            }
+        }
         0x18..=0x1F => match rows.next() {
             // (The rest of the row is not looked at: some have a signature there.)
             Some((value @ 0..=0xFFFF, _)) => parts.push(Code::Rom {
@@ -726,6 +887,7 @@ pub(crate) fn apply(codes: &[Code], bus: &mut Bus, patched: &mut Patched) {
                 bus.poke(aligned(to, bytes), value, u32::from(bytes) / 2);
             }
             Code::Rom { at, value } => _ = rom.insert(at, value),
+            Code::Register { at, value, bytes } => bus.poke(at, value, u32::from(bytes) / 2),
             Code::If {
                 at,
                 value,
@@ -825,7 +987,6 @@ mod tests {
             "72003884 0001",
             "42000000 0001",
             "88000000 0001",
-            "9ABCDEF0 1234",
             "8ABCDEF012345678",
             "02000000:123",
             "ééééééé 12",
@@ -899,10 +1060,65 @@ mod tests {
             "7881A409 E2026E0D 8E883EFF 92E9660D",
             "E51E97C3 7858E4EC",
             "DEADFACE 00001234",
-            "00000000 10201234 00000012 00000000",
+            "00000000 10201234 00000012 00000001",
+            "C7000001 00000000",
         ] {
             assert!(parse(bad).is_err(), "{bad}");
         }
+    }
+
+    /// A list as published, whose first row encrypts the rest: what the same
+    /// codes are in the other version of the game, given as they are.
+    #[test]
+    fn a_list_encrypted() {
+        let all = [
+            "930CFE0E61A7+5E4E1F94523A+DB3A64369A43",
+            "E3F3DCD310A6+1A083DBCD816",
+            "D86098902576 777F4707DA29",
+        ];
+        let plain = [
+            "0000ABCD 000A",
+            "720094C0 0001 82001C16 0000",
+            "7203AA04 84F0 8203A9D4 270F",
+        ];
+        let plain: Vec<_> = plain.iter().map(|c| parse(c).unwrap()).collect();
+        let read = |list: &[&str]| parse_all(list).into_iter().collect::<Result<Vec<_>, _>>();
+        assert_eq!(read(&all).unwrap(), plain);
+        // In another order, and without the first.
+        let other = read(&[all[1], all[0], all[2]]).unwrap();
+        assert_eq!(other, [plain[1].clone(), plain[0].clone(), plain[2].clone()]);
+        assert_ne!(read(&all[1..]).ok(), Some(plain[1..].to_vec()));
+        assert!(parse("4CCE9B4542E3").unwrap_err().contains("first digit is 9"));
+        // One with rows of its own, in a list that is not encrypted.
+        let own = ["82001C16 0000", "930CFE0E61A7 D86098902576 777F4707DA29"];
+        assert_eq!(read(&own).unwrap()[1], plain[2]);
+    }
+
+    /// Which wait for the device's button, and write to registers.
+    #[test]
+    fn of_the_device() {
+        let write = |at, value, bytes| [Code::Write { at, value, bytes }];
+        assert_eq!(shark("82201234 00001234"), write(0x0200_1234, 0x1234, 2));
+        assert_eq!(shark("83101234 00000012"), write(0x0300_1234, 0x12, 1));
+        assert_eq!(
+            shark("00000000 10201234 00000012 00000000"),
+            write(0x0200_1234, 0x12, 1)
+        );
+        assert_eq!(
+            shark("C6000050 00000000 C7000008 12345678"),
+            [
+                Code::Register {
+                    at: 0x0400_0050,
+                    value: 0,
+                    bytes: 2
+                },
+                Code::Register {
+                    at: 0x0400_0008,
+                    value: 0x1234_5678,
+                    bytes: 4
+                }
+            ]
+        );
     }
 
     /// Which parts run, by their values, with so much at 02000000h.

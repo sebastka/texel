@@ -37,6 +37,10 @@ pub fn cartridges(p: Platform) -> Option<Kind> {
     Kind::from_name(p.key()).filter(|_| p.is_cartridge())
 }
 
+/// The Game Boy Advance's own BIOS, which Texel's stands in for otherwise: 16
+/// digits of its SHA-1, as the library names it.
+pub const ADVANCE_BIOS: &str = "300c20df6731a339";
+
 /// A cartridge; without a `rom`, none (see `Second`).
 #[derive(Default)]
 pub struct Cartridge {
@@ -67,7 +71,8 @@ pub struct Second {
 /// A game to play.
 pub struct Game {
     pub console: Platform,
-    /// (Empty for a cartridge.)
+    /// (Empty for a cartridge, but for a Game Boy Advance to start with its
+    /// own.)
     pub bios: Vec<u8>,
     /// The program of the cartridge's chip, when it needs one
     /// (`cartridge::Start::boot`).
@@ -154,8 +159,14 @@ pub enum Event {
     /// television's (4:3) until told.
     Ratio(f32),
     /// The consoles linked now (`Second::id`), from the second on; or why
-    /// one cannot be.
-    Linked { ids: Vec<u32>, error: Option<String> },
+    /// one cannot be. `wireless`: by adapters, not a cable.
+    Linked {
+        ids: Vec<u32>,
+        wireless: bool,
+        /// One of them, or the first, reads cards.
+        cards: bool,
+        error: Option<String>,
+    },
     /// Each second: the frames run in it, and the picture's own size.
     Speed { fps: f32, full: f32, size: (u32, u32) },
     /// The game wrote to a memory card: its image.
@@ -193,6 +204,8 @@ enum Do {
     Analog(usize),
     Light(u8),
     Point(Option<Pointer>),
+    Wireless(bool),
+    Cards(Vec<u8>, Reply<()>),
     Link(Box<Second>),
     Unlink(u32),
     Room(netplay::Room, Arc<dyn Fn(netplay::Out) + Send + Sync>),
@@ -305,6 +318,18 @@ impl Player {
     /// The sun on a cartridge's sensor, from night (0) to noon.
     pub fn light(&self, light: u8) {
         self.send(Do::Light(light));
+    }
+
+    /// Cards with dot codes for the e-Reader, from a file or a picture (a
+    /// `.pgm`): in a room, its host shows them.
+    pub fn cards(&self, file: Vec<u8>, done: impl FnOnce(Result<(), String>) + Send + 'static) {
+        self.send(Do::Cards(file, Box::new(done)));
+    }
+
+    /// Wireless adapters link the consoles, or the cable: in a room, its
+    /// host chooses.
+    pub fn wireless(&self, on: bool) {
+        self.send(Do::Wireless(on));
     }
 
     pub fn pause(&self, on: bool) {

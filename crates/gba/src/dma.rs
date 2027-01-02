@@ -91,13 +91,7 @@ impl Channel {
             1 => at.wrapping_sub(size),
             _ => at,
         };
-        // (The cartridge only counts up.)
-        let how = if (0x0800_0000..0x0E00_0000).contains(&self.from) {
-            0
-        } else {
-            self.control >> 7 & 3
-        };
-        self.from = moved(self.from, how);
+        self.from = moved(self.from, self.control >> 7 & 3);
         if !self.sound {
             self.to = moved(self.to, self.control >> 5 & 3);
         }
@@ -121,7 +115,7 @@ pub struct Dma {
 impl Dma {
     /// A save state's copies end.
     pub fn is_whole(&self) -> bool {
-        !self.busy && self.channels.iter().all(|c| c.left <= 0x1_0000) && self.ready < 16
+        !self.busy && self.channels.iter().all(|c| c.left <= 0x1_0000) && self.ready & 0x70 == 0
             // (One that is ready has something to copy.)
             && (0..4).all(|n| self.ready >> n & 1 == 0 || self.channels[n].left > 0)
     }

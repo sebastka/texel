@@ -105,6 +105,10 @@ pub struct Senses {
     pub made_for: Option<Pointer>,
     /// Up to four play it, each with a controller, on one console.
     pub four: bool,
+    /// Others can be linked by wireless adapters as well.
+    pub wireless: bool,
+    /// Reads cards with dot codes.
+    pub cards: bool,
 }
 
 /// What the Super Nintendo takes in a controller's place.
@@ -185,6 +189,11 @@ pub trait Core {
     /// The buttons held on each controller (`pad`).
     fn press(&mut self, pads: [u16; PORTS]);
     fn reset(&mut self);
+    /// The first console alone: the host's, in a room, where each member has
+    /// one.
+    fn reset_first(&mut self) {
+        self.reset();
+    }
     fn rumble(&self, _k: usize) -> bool {
         false
     }
@@ -217,8 +226,22 @@ pub trait Core {
     fn check_code(&self, _code: &str) -> Result<()> {
         Err("there are no codes for this console".to_owned())
     }
+    /// The same of a list, where one may change how the others are read.
+    fn check_codes(&self, all: &[&str]) -> Vec<Result<()>> {
+        all.iter().map(|code| self.check_code(code)).collect()
+    }
     /// The codes from now on, each checked before.
     fn set_codes(&mut self, _codes: &[&str]) {}
+
+    /// Whether one of the consoles reads cards with dot codes: it can change
+    /// as others are linked.
+    fn takes_cards(&self) -> bool {
+        false
+    }
+    /// Cards for it, from a file or a picture (a `.pgm`) of them.
+    fn show_cards(&mut self, _file: &[u8]) -> Result<()> {
+        Err("this console reads no cards".to_owned())
+    }
 
     /// Links one more console, with this cartridge (empty: none).
     fn plug(&mut self, _rom: &[u8], _look: Look) -> Result<()> {
@@ -226,6 +249,11 @@ pub trait Core {
     }
     /// Takes one away, not the first: those after it move up.
     fn unplug(&mut self, _k: usize) {}
+    /// Those linked have wireless adapters in place of the cable.
+    fn set_wireless(&mut self, _on: bool) {}
+    fn is_wireless(&self) -> bool {
+        false
+    }
 
     fn has_battery(&self, k: usize) -> bool;
     /// What the cartridge keeps, its clock at `now` (Unix, seconds).
@@ -517,6 +545,16 @@ impl Machine {
         self.core.press(self.held);
     }
 
+    /// Wireless adapters link them, or the cable.
+    pub fn set_wireless(&mut self, on: bool) {
+        self.core.set_wireless(on);
+        self.past = Past::default();
+    }
+
+    pub fn is_wireless(&self) -> bool {
+        self.core.is_wireless()
+    }
+
     /// The ids of those linked, from the second console on.
     pub fn linked(&self) -> Vec<u32> {
         self.linked.iter().map(|o| o.id).collect()
@@ -653,12 +691,16 @@ impl Machine {
     pub fn set_codes(&mut self, blocks: &str) -> Vec<(String, String)> {
         let mut refused = Vec::new();
         let mut all = Vec::new();
-        for block in blocks.split("\n\n").filter(|b| !b.trim().is_empty()) {
-            let (name, lines) = block.split_once('\n').unwrap_or((block, ""));
+        let (names, codes): (Vec<&str>, Vec<&str>) = blocks
+            .split("\n\n")
+            .filter(|b| !b.trim().is_empty())
+            .map(|block| block.split_once('\n').unwrap_or((block, "")))
+            .unzip();
+        for ((name, lines), checked) in names.into_iter().zip(&codes).zip(self.core.check_codes(&codes)) {
             // (Behind when it applies, which is always here.)
             let name = name.rsplit('\t').next().unwrap_or(name);
-            match self.core.check_code(lines) {
-                Ok(()) => all.push(lines),
+            match checked {
+                Ok(()) => all.push(*lines),
                 Err(why) => refused.push((name.to_owned(), why)),
             }
         }

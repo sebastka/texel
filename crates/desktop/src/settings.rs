@@ -35,6 +35,8 @@ pub struct Settings {
     pub mappings: BTreeMap<String, Vec<u8>>,
     /// The colours of a console's games, by its id (`consoles`).
     pub colours: BTreeMap<String, String>,
+    /// Game Boy Advances start with their own BIOS, where there is one.
+    pub advance_bios: bool,
     /// Games' own settings, by `Entry::key`.
     pub own: BTreeMap<String, GameSettings>,
 }
@@ -56,6 +58,7 @@ impl Default for Settings {
             mouse_speed: 1.0,
             mappings: BTreeMap::new(),
             colours: BTreeMap::new(),
+            advance_bios: false,
             own: BTreeMap::new(),
         }
     }

@@ -19,9 +19,13 @@ pub fn size(platform: Platform) -> Option<u64> {
     match platform {
         Platform::GameCube | Platform::Dreamcast => Some(2 << 20),
         Platform::Saturn => Some(512 << 10),
+        Platform::Gba => Some(16 << 10),
         _ => None,
     }
 }
+
+/// The Game Boy Advance's BIOS: every console has the same.
+pub const ADVANCE: &str = "300c20df6731a33952ded8c436f7f186d25d3492";
 
 /// The size of the GameCube's disc drive's firmware.
 pub const GAMECUBE_DRIVE_SIZE: u64 = 128 << 10;

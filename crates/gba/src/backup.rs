@@ -115,6 +115,17 @@ impl Backup {
         true
     }
 
+    /// Puts `data` in each place that does not start as it does already.
+    pub fn fill(&mut self, places: [usize; 2], starts: usize, data: &[u8]) {
+        for at in places {
+            if let Some(there) = self.data.get_mut(at..at + data.len())
+                && there[..starts] != data[..starts]
+            {
+                there.copy_from_slice(data);
+            }
+        }
+    }
+
     /// The console was turned off and on: a command under way is forgotten.
     pub fn rest(&mut self) {
         (self.bits, self.count, self.reading, self.block) = (0, 0, 0, 0);

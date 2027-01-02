@@ -313,6 +313,16 @@ enum Request {
     Light {
         level: u8,
     },
+    /// Cards for the e-Reader, from this file or picture (a `.pgm`):
+    /// "dotCodes" tells.
+    DotCodes {
+        file: PathBuf,
+        name: String,
+    },
+    /// Wireless adapters link the consoles, or the cable.
+    Wireless {
+        on: bool,
+    },
     /// The light gun is plugged in, which `texel_aim` aims; or not.
     Gun {
         on: bool,
@@ -383,6 +393,7 @@ impl Texel {
                     "game": e,
                     "settings": own,
                     "bios": app.bios_of(&id),
+                    "advanceBios": e.console == texel_desktop::Platform::Gba && app.has_advance_bios(),
                     "cards": app.cards_of(&e),
                     "states": app.states(&e.key),
                     "directory": app.directory(&id),
@@ -608,6 +619,16 @@ impl Texel {
             Request::Unlink { console } => self.with(|p| p.unlink(console)),
             Request::Players => Ok(json!(pads::players())),
             Request::Light { level } => self.with(|p| p.player.light(level)),
+            Request::DotCodes { file, name } => {
+                let data = std::fs::read(&file).map_err(|e| e.to_string())?;
+                let tell = self.tell.clone();
+                self.with(|p| {
+                    p.player.cards(data, move |r| {
+                        tell.tell(&json!({"event": "dotCodes", "name": name, "error": r.err()}));
+                    });
+                })
+            }
+            Request::Wireless { on } => self.with(|p| p.player.wireless(on)),
             Request::Gun { on } => self.with(|p| p.player.aim(on.then(player::Aim::default))),
             Request::Point { pointer } => self.with(|p| p.player.point_with(player::Pointer::from_name(&pointer))),
             Request::Disc { id } => {
@@ -675,7 +696,14 @@ impl Texel {
                     json!({"event": "started", "renderer": renderer, "senses": senses_of(senses)})
                 }
                 player::Event::Ratio(ratio) => json!({"event": "ratio", "ratio": ratio}),
-                player::Event::Linked { ids, error } => json!({"event": "linked", "consoles": ids, "error": error}),
+                player::Event::Linked {
+                    ids,
+                    wireless,
+                    cards,
+                    error,
+                } => {
+                    json!({"event": "linked", "consoles": ids, "wireless": wireless, "cards": cards, "error": error})
+                }
                 player::Event::Speed { fps, full, size } => {
                     json!({"event": "speed", "fps": fps, "full": full, "width": size.0, "height": size.1})
                 }
@@ -703,6 +731,8 @@ fn senses_of(s: player::Senses) -> Vec<&'static str> {
         (s.tilt, "tilt"),
         (s.gyro, "gyro"),
         (s.light, "light"),
+        (s.wireless, "wireless"),
+        (s.cards, "cards"),
         (s.zapper, "zapper"),
         (s.bare, "bare"),
         (s.links > 0, "link"),

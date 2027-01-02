@@ -57,10 +57,17 @@ export interface StartMessage {
  * the Super Game Boy, with its frame around the picture (the same). */
 export type Shades = "greens" | "greys" | "color" | "super";
 
+export interface BootRoms {
+  gb: string | null;
+  gbc: string | null;
+  gba: string | null;
+}
+
 export interface CartridgeStart {
   shades: Shades;
-  /** The boot ROMs to start by (BIOS ids), by console. */
-  boot: { gb: string | null; gbc: string | null } | null;
+  /** The boot ROMs to start by (BIOS ids), by console; the Game Boy
+   * Advance's BIOS (none: Texel's own). */
+  boot: BootRoms | null;
   /** The programs of cartridges' chips, by name: the library's (BIOS ids),
    * or those kept in the browser. */
   chips: Record<string, string | Uint8Array>;
@@ -278,6 +285,8 @@ export type ToWorker =
   /** Its mouse moved, in the canvas's pixels; its left and right buttons. */
   | { type: "mouse"; right: number; down: number; buttons: [boolean, boolean] }
   | { type: "printer"; on: boolean }
+  | { type: "wireless"; on: boolean }
+  | { type: "cards"; name: string; file: Uint8Array }
   | { type: "save-state"; slot: number }
   /** `data`: a local disc's state (gzipped), from the browser's store. */
   | { type: "load-state"; slot: number; data?: Uint8Array }
@@ -330,7 +339,9 @@ export type FromWorker =
   /** The picture's size, as it changes (a cartridge's console). */
   | { type: "size"; width: number; height: number }
   /** The consoles linked now, from the second on; or why one cannot be. */
-  | { type: "linked"; ids: number[]; error?: string }
+  | { type: "linked"; ids: number[]; wireless: boolean; cards: boolean; error?: string }
+  /** A file of cards was taken, or why not. */
+  | { type: "cards-taken"; name: string; error: string | null }
   /** Paper came out of the printer: 160 dots a line, 0 (white) to 3. */
   | { type: "print"; lines: Uint8Array }
   | { type: "swapped"; gameId: string }

@@ -482,6 +482,13 @@ FormCard.FormCardPage {
         ColoursChoice {
             system: gamePage.system
         }
+        FormCard.FormSwitchDelegate {
+            visible: !!gamePage.info.advanceBios
+            text: i18n("Start with the console's own BIOS")
+            description: i18n("For every Game Boy Advance game: its logo and chime, and the music of the few games that take their music player from it.")
+            checked: !!(Backend.call("settings") ?? {}).advanceBios
+            onToggled: Backend.call("change", {settings: {advanceBios: checked}})
+        }
         Choice {
             text: i18n("Picture")
             readonly property var shapes: ["4:3", "16:9", "fill"]

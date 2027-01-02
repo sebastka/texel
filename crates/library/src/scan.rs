@@ -384,8 +384,8 @@ pub fn scan(roots: &[Root], index_dir: &Path, dats: &crate::dat::AllDats, seen: 
                 lib.unopened.push(u);
                 continue;
             }
-            let (bios, firmware) = if root.console.is_cartridge() {
-                // (By their names, as next to the games.)
+            let (bios, firmware) = if root.console == Platform::Snes {
+                // (Its chips' programs: by their names, as next to the games.)
                 let mut files = Vec::new();
                 walk(dir, &mut files, 0);
                 (
@@ -480,8 +480,8 @@ fn scan_bios(console: Platform, dir: &Path, seen: &Seen) -> (Vec<Bios>, Vec<Firm
         // What SOURCE.md says next to a file may change without it.
         let (b, f) = match path.metadata() {
             Ok(m) if !path.with_file_name("SOURCE.md").is_file() => {
-                // ("2": raised as more is looked for in these files.)
-                let key = format!("{} bios 2\n{}\n{}", console.name(), dir.display(), path.display());
+                // ("3": raised as more is looked for in these files.)
+                let key = format!("{} bios 3\n{}\n{}", console.name(), dir.display(), path.display());
                 let found: Result<_, std::convert::Infallible> = seen.or_find(&key, &stamp(&m), || Ok(look()));
                 let Ok(found) = found;
                 found
@@ -564,6 +564,11 @@ fn bios_in(platform: Platform, dir: &Path, file: &Path) -> (Vec<Bios>, Vec<Firmw
             }
             continue;
         }
+        // (16 KiB is too common a size for anything else to be one.)
+        let advance = platform == Platform::Gba;
+        if advance && sha1 != known_bios::ADVANCE {
+            continue;
+        }
         let known = known_bios::find(platform, &sha1);
         bios.push(Bios {
             console: platform,
@@ -574,7 +579,9 @@ fn bios_in(platform: Platform, dir: &Path, file: &Path) -> (Vec<Bios>, Vec<Firmw
             sha1,
             version: known.map(|k| k.version.to_owned()),
             date: known.and_then(|k| k.date).map(str::to_owned),
-            region: known.map_or("unknown", |k| k.region).into(),
+            region: known
+                .map_or(if advance { "any" } else { "unknown" }, |k| k.region)
+                .into(),
             variant: None,
             commit: None,
         });
@@ -1839,6 +1846,23 @@ mod tests {
         };
         assert_eq!(b.file, "bios/sub/bios.zip#SCPH-1002/scph1002.bin");
         assert!(read_bios(&b).unwrap() == rom);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_small_file_is_no_game_boy_advance_bios() {
+        let dir = std::env::temp_dir().join(format!("texel-gbabios-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("other.bin"), vec![0u8; 16 << 10]).unwrap();
+        assert!(scan_bios(Platform::Gba, &dir, &Seen::default()).0.is_empty());
+        // The console's own, where there is one to try with.
+        if let Ok(own) = std::env::var("TEXEL_GBA_BIOS") {
+            std::fs::copy(own, dir.join("gba_bios.bin")).unwrap();
+            let (bios, _) = scan_bios(Platform::Gba, &dir, &Seen::default());
+            assert_eq!(bios.len(), 1);
+            assert_eq!((&*bios[0].id, &*bios[0].region), ("300c20df6731a339", "any"));
+            assert_eq!(read_bios(&bios[0]).unwrap().len(), 16 << 10);
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

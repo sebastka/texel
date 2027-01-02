@@ -1,7 +1,7 @@
 //! The instructions of 32 bits.
 
 use crate::bus::Bus;
-use crate::cpu::{C, Cpu, V};
+use crate::cpu::{C, Cpu, IRQ_OFF, V};
 
 /// The barrel shifter with an amount in the instruction: the value, and the
 /// carry out of it.
@@ -382,12 +382,88 @@ impl Cpu {
         }
     }
 
-    fn transfer_many(&mut self, bus: &mut Bus, op: u32) {
+    /// After a load of the user's registers, the next instruction still
+    /// reads them together with the mode's own, as the chip does. It is run
+    /// here. True: it was such a load too.
+    fn with_both_banks(&mut self, bus: &mut Bus) -> bool {
+        let op = bus.pipe[0];
+        let (kind, multiplies) = (op >> 25 & 7, op & 0x0F00_00F0 == 0x90);
+        // (Not those that go to another mode.)
+        let goes = match kind {
+            0 if op & 0x01B0_00F0 == 0x0120_0000 => true,
+            0 | 1 => op & 0x0010_F000 == 0x0010_F000 || op & 0x0FB0_F000 == 0x0320_F000,
+            4 => op & 0x0050_8000 == 0x0050_8000,
+            6 | 7 => true,
+            _ => false,
+        };
+        if goes || bus.irq.line && self.control & IRQ_OFF == 0 {
+            return false;
+        }
+        let one = |at: u32| 1 << (op >> at & 15);
+        // Only the first cycle does: what is read later is right.
+        let (loads, swaps) = (op & 0x0010_0000 != 0, op & 0x0FB0_0FF0 == 0x0100_0090);
+        let late = match kind {
+            0 if swaps => one(0),
+            0 if multiplies && op & 0x0020_0000 != 0 => one(0) | one(8),
+            0 if multiplies => 0,
+            0 if op & 0x90 == 0x90 => u32::from(!loads) * one(12),
+            0 if op & 0x10 != 0 && op & 0x0190_0000 != 0x0100_0000 => one(0) | one(16),
+            2 | 3 if !loads => one(12),
+            4 if !loads => op & 0xFFFF & !one(16),
+            _ => 0,
+        };
+        let writes = match kind {
+            _ if !self.holds(op >> 28) => 0,
+            0 if multiplies => one(16) | (u32::from(op & 0x0080_0000 != 0) * one(12)),
+            0 if swaps => one(12),
+            0 if op & 0x90 == 0x90 => u32::from(loads) * one(12),
+            0 | 1 if op & 0x0180_0000 != 0x0100_0000 || !loads => one(12),
+            2 | 3 if loads => one(12),
+            4 if loads && op & 0x0040_0000 == 0 => op & 0xFFFF,
+            _ => 0,
+        };
+        let mut own = [0; 7];
+        own.copy_from_slice(&self.r[8..15]);
+        let mut both = own;
+        self.as_user(|cpu| both.iter_mut().zip(&cpu.r[8..15]).for_each(|(b, u)| *b |= u));
+        for i in (0..7).filter(|i| late >> (8 + i) & 1 != 0) {
+            both[i] = own[i];
+        }
+        self.r[8..15].copy_from_slice(&both);
+        self.r[15] = self.r[15].wrapping_add(4);
+        bus.pipe[0] = bus.pipe[1];
+        bus.pipe[1] = bus.fetch32(self.r[15], std::mem::replace(&mut self.follows, true));
+        let again = kind == 4 && op & 0x0050_0000 == 0x0050_0000 && self.holds(op >> 28);
+        if again {
+            self.load_user(bus, op);
+        } else if self.holds(op >> 28) {
+            self.arm(bus, op);
+        }
+        for i in 0..7 {
+            if self.r[8 + i] == both[i] && writes >> (8 + i) & 1 == 0 {
+                self.r[8 + i] = own[i];
+            }
+        }
+        again
+    }
+
+    /// Loads the user's registers, in another mode.
+    fn load_user(&mut self, bus: &mut Bus, op: u32) {
         let base = op as usize >> 16 & 15;
+        let (list, at, moved) = self.places(op);
+        self.follows = false;
+        self.as_user(|cpu| cpu.move_many(bus, list, at, true, None));
+        bus.idle(1);
+        if op & 0x0020_0000 != 0 && base != 15 && list >> base & 1 == 0 {
+            self.r[base] = moved;
+        }
+    }
+
+    /// Of a transfer of many: which registers, where the lowest goes, and
+    /// what the base is after.
+    fn places(&self, op: u32) -> (u32, u32, u32) {
         let (before, up) = (op & 0x0100_0000 != 0, op & 0x0080_0000 != 0);
-        let (special, keep) = (op & 0x0040_0000 != 0, op & 0x0020_0000 != 0);
-        let load = op & 0x0010_0000 != 0;
-        let from = self.r[base];
+        let from = self.r[op as usize >> 16 & 15];
         // (An empty list moves R15, and the base as 16 would.)
         let list = if op & 0xFFFF == 0 { 0x8000 } else { op & 0xFFFF };
         let bytes = if op & 0xFFFF == 0 { 64 } else { 4 * list.count_ones() };
@@ -401,14 +477,29 @@ impl Cpu {
         if before == up {
             at = at.wrapping_add(4);
         }
+        (list, at, moved)
+    }
+
+    fn transfer_many(&mut self, bus: &mut Bus, op: u32) {
+        let base = op as usize >> 16 & 15;
+        let (special, keep) = (op & 0x0040_0000 != 0, op & 0x0020_0000 != 0);
+        let load = op & 0x0010_0000 != 0;
+        let (list, at, moved) = self.places(op);
         self.follows = false;
         let user = special && !(load && list & 0x8000 != 0);
-        if user {
-            self.as_user(|cpu| cpu.move_many(bus, list, at, load, None));
-            if load {
-                bus.idle(1);
+        if user && load {
+            self.load_user(bus, op);
+            // (A whole cartridge of such loads is no program.)
+            for _ in 0..4 {
+                if !self.with_both_banks(bus) {
+                    break;
+                }
             }
-            if keep && base != 15 && !(load && list >> base & 1 != 0) {
+            return;
+        }
+        if user {
+            self.as_user(|cpu| cpu.move_many(bus, list, at, false, None));
+            if keep && base != 15 {
                 self.r[base] = moved;
             }
             return;

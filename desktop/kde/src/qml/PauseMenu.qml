@@ -153,7 +153,8 @@ FocusScope {
                     onClicked: report.open()
                 }
                 Controls.Button {
-                    visible: !menu.together
+                    // (In a room, the host's own console.)
+                    visible: !menu.together || (menu.player.cartridge && Backend.room.me === Backend.room.host)
                     text: i18nc("@action:button Restart the console", "Restart")
                     icon.name: "system-reboot-symbolic"
                     onClicked: restart.open()
@@ -428,7 +429,7 @@ FocusScope {
     Kirigami.PromptDialog {
         id: restart
         title: i18nc("@title:window", "Restart the Console")
-        subtitle: i18n("What is not saved in the game will be lost.")
+        subtitle: menu.together && menu.player.linked ? i18n("What is not saved in the game will be lost. The others' consoles go on.") : i18n("What is not saved in the game will be lost.")
         standardButtons: Kirigami.Dialog.Cancel
         customFooterActions: Kirigami.Action {
             text: i18nc("@action:button", "Restart")

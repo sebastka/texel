@@ -64,6 +64,8 @@ public:
     /// A PlayStation save's icon (16×16 RGBA, base64), for an Image.
     Q_INVOKABLE QString icon(const QString &rgba) const;
     /// A file of the application's for this run only.
+    /// A file of cards with dot codes, for "dotCodes": a picture as a .pgm.
+    Q_INVOKABLE QString cardFile(const QUrl &url) const;
     Q_INVOKABLE QString temporary(const QString &name) const;
     /// A slot for a save state, in words.
     Q_INVOKABLE QString slot(int slot) const;

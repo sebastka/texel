@@ -51,6 +51,10 @@ Kirigami.AbstractApplicationWindow {
     property var consoles: []
     property var others: []
     readonly property bool linked: consoles.length > 0
+    /// By wireless adapters, not a cable.
+    property bool wireless: false
+    /// One of them reads cards with dot codes.
+    property bool cards: false
     /// The light gun is plugged in; the sun on the cartridge's sensor.
     property bool gun: false
     /// In a controller's place, on a Super Nintendo: "mouse", "scope",
@@ -294,8 +298,13 @@ Kirigami.AbstractApplicationWindow {
             case "ratio":
                 root.ratio = data.ratio;
                 break;
+            case "dotCodes":
+                root.say(data.error ? i18nc("%1: a file, %2: why", "%1: %2", data.name, data.error) : i18nc("%1: a file", "%1: the e-Reader reads it when it asks for a card", data.name));
+                break;
             case "linked":
                 root.consoles = data.consoles;
+                root.wireless = data.wireless;
+                root.cards = data.cards;
                 if (root.together || data.error) {
                     root.others = root.others.filter(o => data.consoles.includes(o.id));
                 }

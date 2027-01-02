@@ -13,7 +13,7 @@ import { TRAITS } from "./consoles";
 import { PLATFORMS, brandMenu, brandOf, isCartridgeConsole, isCartridges, isDiscConsole, isPlatform, isPlayed, platformName, type Brand } from "./platforms";
 import { accessories, type Choice } from "./accessories";
 import { codesPanel } from "./codes";
-import type { CodeSet, OtherConsole, Shades } from "./protocol";
+import type { BootRoms, CodeSet, OtherConsole, Shades } from "./protocol";
 import {
   NO_INTRO_EXPLAINED,
   REDUMP_EXPLAINED,
@@ -299,8 +299,9 @@ function renderRoom() {
       else renderRoomLocal({ ...room.game, local: room.game.local });
       return;
     }
-    // A cartridge: its console from its details.
-    if (!bios) {
+    // A cartridge (a Game Boy Advance may have a BIOS): its console from its
+    // details.
+    if (!bios || bios === ADVANCE_BIOS) {
       stopPlayer();
       void api.game(game).then(
         (d) => {
@@ -1715,6 +1716,10 @@ const SHADES: readonly Shades[] = ["greens", "greys", "color", "super"];
  * Color. */
 const SUPER_KEY = "texel.gbc.super";
 const BOOT_KEY = "texel.gb.boot";
+const ADVANCE_BOOT_KEY = "texel.gba.boot";
+/** The Game Boy Advance's own BIOS, which Texel's stands in for otherwise:
+ * its id, 16 digits of its SHA-1. */
+const ADVANCE_BIOS = "300c20df6731a339";
 
 /** How Game Boy games start, in this browser: the colours of the old ones,
  * and whether by the console's own start. */
@@ -1738,11 +1743,12 @@ function saveShades(shades: Shades) {
 
 /** The consoles' boot ROMs in the library (the usual ones, not another
  * model's or a prototype's). */
-function bootRoms(): { gb: string | null; gbc: string | null } {
+function bootRoms(): BootRoms {
   const of = (console: Platform, name: RegExp) => listedBios.find((b) => b.console === console && name.test(biosFileName(b.file)))?.id ?? null;
   return {
     gb: of("gb", /^\[BIOS\] Nintendo Game Boy Boot ROM \(World\)( \(Rev \w+\))?\.\w+$/),
     gbc: of("gbc", /^\[BIOS\] Nintendo Game Boy Color Boot ROM \(World\)( \(Rev \w+\))?\.\w+$/),
+    gba: listedBios.find((b) => b.id === ADVANCE_BIOS)?.id ?? null,
   };
 }
 
@@ -1854,6 +1860,7 @@ function cartridgePlaySection(id: string, platform: CartridgeConsole, ...below: 
     { onchange: () => saveShades(select.value as Shades) },
     ...options.map(([value, label]) => h("option", { value, selected: value === shades }, label)),
   ) as HTMLSelectElement;
+  const advance = h("input", { type: "checkbox", checked: loadFlag(ADVANCE_BOOT_KEY, false), onchange: () => saveFlag(ADVANCE_BOOT_KEY, advance.checked) }) as HTMLInputElement;
   const start = h("input", { type: "checkbox", checked: boot, onchange: () => saveFlag(BOOT_KEY, start.checked) }) as HTMLInputElement;
   return h(
     "section.panel",
@@ -1882,6 +1889,14 @@ function cartridgePlaySection(id: string, platform: CartridgeConsole, ...below: 
             { title: "The logo and its chime, from your console's boot ROM. Cartridges with a wrong logo stop there, as on the console." },
             start,
             "Start with the console's logo",
+          )
+        : null,
+      platform === "gba" && bootRoms().gba
+        ? h(
+            "label.check",
+            { title: "Your console's BIOS instead of Texel's: its logo and chime, and the music of the few games that take their music player from it. In a room, everyone's console starts with it." },
+            advance,
+            "Start with the console's own BIOS",
           )
         : null,
     ),
@@ -3042,6 +3057,7 @@ function renderCartridge(id: string, platform: CartridgeConsole, roomGame = fals
   /** The ids of those linked now, from the second console on, and how many
    * can be. */
   let linked: number[] = [];
+  let wireless = false;
   let most = 1;
   let twoPads = shades === "super" || TRAITS[platform].twoPads;
   const lock = () => {
@@ -3050,12 +3066,13 @@ function renderCartridge(id: string, platform: CartridgeConsole, roomGame = fals
     states.button.disabled = busy;
     if (busy) states.panel.hidden = true;
     rewind.disabled = inRoom();
-    reset.disabled = inRoom() && room!.members.size > 1;
+    reset.title = inRoom() && linked.length > 0 ? "Restarts your console; those linked to it go on." : "";
     extras.printer.lock(busy);
     extras.codes.lock(inRoom());
     extras.gun.lock(inRoom());
     extras.pointers.lock(inRoom());
     extras.sun.lock(inRoom());
+    extras.cards.lock(inRoom() && !room!.isHost);
   };
   const titleOf = (game: string) => {
     const t = titles.get(game) ?? games.find((g) => g.id === game)?.title;
@@ -3091,6 +3108,7 @@ function renderCartridge(id: string, platform: CartridgeConsole, roomGame = fals
         consoles: [...here].map(([id, game], k) => ({ id, text: `Player ${k + 2}${game ? `: ${titleOf(game) ?? "a cartridge"}` : bare}.`, may: true })),
         more: here.size < most,
       });
+    extras.link.isWireless(wireless, !inRoom() || room!.isHost);
     lock();
   };
   /** Another console with this cartridge (empty: none), `by` a member in a
@@ -3158,6 +3176,8 @@ function renderCartridge(id: string, platform: CartridgeConsole, roomGame = fals
     plugGun: (on) => player?.plugGun(on),
     pointWith: (pointer) => player?.pointWith(pointer),
     plugPrinter: (on) => player?.plugPrinter(on),
+    setWireless: (on) => player?.setWireless(on),
+    showCards: (name, file) => player?.showCards(name, file),
     seen: (view) => player?.setSeen(view),
     setCodes: (codes) => player?.setCodes({ codes, overclock: 100, ramMiB: 2, wide: false, noGteWidescreen: false }),
   });
@@ -3211,7 +3231,10 @@ function renderCartridge(id: string, platform: CartridgeConsole, roomGame = fals
         showLink();
         tilts.hidden = !senses.includes("tilt") && !senses.includes("gyro");
       },
-      onLinked: (ids, error) => {
+      onCards: (name, error) => extras.cards.taken(name, error),
+      onLinked: (ids, error, adapters, cards) => {
+        extras.takesCards(cards);
+        wireless = adapters;
         linked = ids;
         // (One that could not be linked, or those a room did away with.)
         if (error !== null || inRoom()) for (const id of here.keys()) if (!ids.includes(id)) here.delete(id);
@@ -3251,8 +3274,11 @@ function renderCartridge(id: string, platform: CartridgeConsole, roomGame = fals
     name.textContent = shownTitle(g.title);
     document.title = `${shownTitle(g.title)} · Texel`;
     if (r) void local.update("roms", r.hash, (x) => (x.playedAt = Date.now()));
-    playing = { game: own ?? id, bios: "", codes: null, local: r ? cartridgeIdentity(r) : null };
-    const start = { shades, boot: boot && !room ? bootRoms() : null, chips, rom, save: me ? null : (r?.save ?? null), name: r?.file ?? "" };
+    // (A room's members all have the host's.)
+    const advance = platform !== "gba" ? null : guest ? room?.game?.bios || null : loadFlag(ADVANCE_BOOT_KEY, false) ? bootRoms().gba : null;
+    playing = { game: own ?? id, bios: advance ?? "", codes: null, local: r ? cartridgeIdentity(r) : null };
+    const gameBoys = boot && !room ? bootRoms() : { gb: null, gbc: null };
+    const start = { shades, boot: { ...gameBoys, gba: advance }, chips, rom, save: me ? null : (r?.save ?? null), name: r?.file ?? "" };
     if (guest && room) {
       attach(room);
       await p.startCartridge(platform, g, start, room.snapshot());

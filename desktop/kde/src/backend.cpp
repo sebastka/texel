@@ -7,6 +7,7 @@
 #include <QClipboard>
 #include <QCoreApplication>
 #include <QDir>
+#include <QFile>
 #include <QGuiApplication>
 #include <QImage>
 #include <QJSEngine>
@@ -197,6 +198,31 @@ QString Backend::temporary(const QString &name) const
 {
     static const QTemporaryDir dir;
     return dir.filePath(name);
+}
+
+QString Backend::cardFile(const QUrl &url) const
+{
+    QImage image(url.toLocalFile());
+    if (image.isNull()) {
+        return url.toLocalFile();
+    }
+    // (What is transparent is paper, and the reader's light red.)
+    image = image.convertToFormat(QImage::Format_ARGB32);
+    const QString to = temporary(u"card.pgm"_s);
+    QFile file(to);
+    if (!file.open(QIODevice::WriteOnly)) {
+        return url.toLocalFile();
+    }
+    file.write("P5 " + QByteArray::number(image.width()) + ' ' + QByteArray::number(image.height()) + " 255\n");
+    for (int y = 0; y < image.height(); ++y) {
+        const auto *from = reinterpret_cast<const QRgb *>(image.constScanLine(y));
+        QByteArray row(image.width(), Qt::Uninitialized);
+        for (int x = 0; x < image.width(); ++x) {
+            row[x] = char(255 - qAlpha(from[x]) * (255 - qRed(from[x])) / 255);
+        }
+        file.write(row);
+    }
+    return to;
 }
 
 QString Backend::slot(int slot) const

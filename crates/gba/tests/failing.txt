@@ -1,97 +1,44 @@
 # The test ROMs that fail, with how much of each passes, or the number of the
 # test at which it stops. Any other result fails `cargo test`.
 #
-# mgba/timing, mgba/timers: how long the BIOS's Div, Sqrt, ArcTan and CpuSet
-# take (Texel has its own BIOS), and timers of one cycle.
+# mgba/timing, mgba/sio-timing, nba/haltcnt, alyosha/timing: how long the
+# BIOS's Div, Sqrt, ArcTan and CpuSet take (Texel has its own BIOS; with the
+# console's, `TEXEL_GBA_BIOS`, they pass but for a cycle of nba/haltcnt).
 # mgba/video-4: backgrounds turned on and off at each line.
-# alyosha: what happens to the cycle when the processor, a copy and an
-# interrupt want the bus at once.
+# alyosha/Bus: what a copy finds where nothing is, after data was read.
+# alyosha/fifo_dma: a cycle of the sound's copies.
+# nba/ppu/ram-access-timing: the picture's own use of video memory, which
+# holds the processor up for a cycle here and there, is left out.
 # "shows": a picture or numbers that are not known to be right, or that
 # differ a little from a photograph of the console's (nba).
 
-alyosha/Bus/DMA_CPU_Bus_Interaction test 1
+alyosha/Bus/DMA_IWRAM_Bus test 1
 alyosha/Bus/DMA_OAM_Bus test 1
 alyosha/Bus/LDRSH_misaligned test 1
-alyosha/Bus/Unused_location_update_bus test 1
-alyosha/DMA/DMA_ROM_Fixed test 242
-alyosha/DMA/DMA_pause_timing_ROM_to_IWRAM test 113
-alyosha/DMA/DMA_pause_timing_end_1 test 118
-alyosha/DMA/DMA_pause_timing_end_2 test 1
-alyosha/DMA/DMA_pause_timing_end_3 test 118
-alyosha/DMA/DMA_pause_timing_end_4 test 1
-alyosha/DMA/DMA_pause_timing_mid_1 test 118
-alyosha/DMA/DMA_pause_timing_mid_2 test 1
-alyosha/Interactions/Halt_DMA_IRQ test 224
+alyosha/Interactions/Halt_DMA_IRQ test 24
 alyosha/Interactions/Halt_DMA_IRQ_Read_OAM test 224
-alyosha/Interactions/Halt_IRQ test 120
-alyosha/Interactions/Internal_Cycle_DMA_IRQ test 246
-alyosha/Interactions/Internal_Cycle_DMA_IRQ_7 test 248
-alyosha/Interactions/Internal_Cycle_DMA_IRQ_ST test 246
-alyosha/Interactions/Internal_Cycle_DMA_IRQ_ST_p3 test 8
-alyosha/Interactions/Internal_Cycle_DMA_IRQ_br1_IWRAM test 90
-alyosha/Interactions/Internal_Cycle_DMA_IRQ_nop_IWRAM test 94
-alyosha/Interactions/Internal_Cycle_DMA_MUL_IRQ test 6
-alyosha/Interactions/Internal_Cycle_DMA_Mul test 41
-alyosha/LDM/LDM_ALU test 0
-alyosha/LDM/LDM_ALU_IMM test 0
-alyosha/LDM/LDM_ALU_Store test 0
-alyosha/LDM/LDM_Bx test 0
-alyosha/LDM/LDM_LD test 0
-alyosha/LDM/LDM_MUL_UL_32 test 0
-alyosha/LDM/LDM_MUL_UL_SL test 0
-alyosha/LDM/LDM_Swap test 0
-alyosha/Serial/serial_read_data test 2
-alyosha/Serial/serial_time test 146
-alyosha/Serial/serial_time_2 test 147
-alyosha/Serial/serial_time_2M test 210
-alyosha/Serial/serial_time_2M_2 test 211
-alyosha/Serial/serial_time_2M_3 test 212
-alyosha/Serial/serial_time_3 test 148
-alyosha/Serial/serial_time_start_bit test 1
 alyosha/fifo_dma/fifo test 2
 alyosha/fifo_dma/fifo_2 test 80
 alyosha/fifo_dma/fifo_3 test 174
 alyosha/fifo_dma/fifo_4 test 124
 alyosha/fifo_dma/fifo_6 test 118
-alyosha/fifo_dma/fifo_dma_disable_4 test 66
-alyosha/irq/BL_IRQ_2 test 244
-alyosha/irq/IE test 3
-alyosha/irq/IF test 6
-alyosha/irq/IRQ_sub_2 test 220
-alyosha/irq/IRQ_sub_2_slow test 0
-alyosha/irq/halt_pc test 1
-alyosha/irq/halt_pc_2 test 216
+alyosha/irq/IRQ_sub_slow test 240
+alyosha/irq/halt_pc_2 test 204
 alyosha/irq/halt_pc_3 test 237
 alyosha/irq/halt_pc_4 test 240
-alyosha/memory/VRAM_8_bit_writes test 0
-alyosha/ppu/Sprite_Disable_Midline shows b7cbc7077e27adab
-alyosha/ppu/Sprite_Disable_on_VRAM_Access shows b7cbc7077e27adab
-alyosha/ppu/Sprite_Last_VRAM_Access shows b3e7efe49b179793
+alyosha/ppu/Sprite_Disable_Midline shows 35f6e629cb68ad2f
+alyosha/ppu/Sprite_Disable_on_VRAM_Access shows 35f6e629cb68ad2f
+alyosha/ppu/Sprite_Last_VRAM_Access shows 10f99743997a17e7
 alyosha/ppu/Sprite_Last_VRAM_Access_Free shows fc9bb4a1f9c4a533
-alyosha/ppu/start_up test 126
-alyosha/ppu/start_up_vbl test 136
-alyosha/ppu/start_up_vbl_irq test 0
-alyosha/ppu/start_up_vbl_irq_halt test 0
-alyosha/ppu/stripes_x_offset shows 526ebd9a5a55c99f
-alyosha/prefetcher/bounday_test_1 test 33
-alyosha/prefetcher/prefetcher_branch_thumb_2 test 19
-alyosha/prefetcher/prefetcher_branch_thumb_3 test 45
-alyosha/prefetcher/prefetcher_branch_thumb_4 test 55
-alyosha/prefetcher/prefetcher_branch_thumb_6 test 181
+alyosha/ppu/stripes_x_offset shows 1fa8f73525868cef
 alyosha/prefetcher/prefetcher_branch_thumb_arm_3 test 102
-alyosha/prefetcher/prefetcher_dma test 53
-alyosha/prefetcher/prefetcher_full_arm test 51
-alyosha/prefetcher/prefetcher_full_arm_2 test 105
-alyosha/prefetcher/prefetcher_full_thumb test 49
 alyosha/psr/psr test 250
 alyosha/timer/timer test 3
-alyosha/timer/timer_disable test 2
 alyosha/timer/timer_reset test 1
-alyosha/timing/cpy_data_bios test 191
-alyosha/timing/dma_from_bios test 9
-alyosha/timing/prefetch_enable test 187
+alyosha/timing/cpy_data_bios test 199
+alyosha/timing/dma_from_bios test 67
 alyosha/unsafe/branches_3 test 1
-alyosha/unsafe/prefetcher_branch_thumb_arm_2 test 73
+alyosha/unsafe/prefetcher_branch_thumb_arm_2 test 80
 destoer/cond_invalid/cond_invalid shows 913eba1ad2c46285
 destoer/dma_priority/dma_priority shows 364d907f571d46f9
 destoer/experimental/irq_delay/irq_delay shows 3f4e9d9f43c62903
@@ -100,20 +47,17 @@ destoer/experimental/pcmxx/pcmxx shows 04cae58d3d3169df
 destoer/experimental/timer_change/timer_change shows 0bcc8bf4bb9a2e9f
 destoer/if_ack/if_ack shows 8bab2d6dafcb2b43
 destoer/isr/isr shows bf854b322d94171d
-destoer/line_timing/line_timing shows 77709e93398275ab
-destoer/lyc_midline/lyc_midline shows cdf5bb1fe295ade7
+destoer/line_timing/line_timing shows 80162bf299b60c4f
+destoer/lyc_midline/lyc_midline shows 936d89cf7e8cc031
 destoer/window_midframe/window_midframe shows 00a8c0fdce4b5be4
 mgba/misc-edge 7/12
-mgba/timers 846/936
+mgba/sio-timing 0/4
 mgba/timing 1880/2020
 mgba/video-4 2398 pixels differ
 nba/bus/128kb-boundary/128kb-boundary ?/?
 nba/dma/burst-into-tears/burst-into-tears 0/3
-nba/dma/force-nseq-access/force-nseq-access 0/2
-nba/dma/latch/latch 3/4
-nba/haltcnt/haltcnt 2/6
+nba/haltcnt/haltcnt 4/6
 nba/ppu/greenswap/greenswap ?/?
 nba/ppu/ram-access-timing/ram-access-timing ?/?
 nba/ppu/sprite-hmosaic/sprite-hmosaic ?/?
 nba/ppu/status-irq-dma/status-irq-dma ?/?
-nba/timer/tick-before-reload/tick-before-reload 0/2

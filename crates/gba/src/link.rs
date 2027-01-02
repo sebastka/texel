@@ -1,11 +1,14 @@
-//! Two to four consoles with a cable between them, run in step: the first
-//! one leads.
+//! Two to four consoles with a cable between them, or wireless adapters, run
+//! in step: the first one leads.
 
 use crate::sio::{Mode, Place, Sio};
+use crate::wireless::{self, Adapter};
 use crate::{Error, FRAME, System};
 
 /// As many as a cable takes.
 pub const MOST: usize = 4;
+/// Without a cable, one runs so many cycles at once: packets take longer.
+const AT_ONCE: i64 = 512;
 
 pub struct Link {
     consoles: Vec<System>,
@@ -35,6 +38,7 @@ impl Link {
             return false;
         }
         self.consoles.push(console);
+        self.set_wireless(self.is_wireless());
         // (Where the one the furthest behind is.)
         self.ahead.push(self.least());
         true
@@ -50,7 +54,18 @@ impl Link {
         if self.consoles.len() > 1 {
             return Ok(self);
         }
-        Err(Box::new(self.consoles.remove(0)))
+        let mut first = self.consoles.remove(0);
+        set_adapter(&mut first, false);
+        Err(Box::new(first))
+    }
+
+    /// Wireless adapters are plugged in instead of the cable.
+    pub fn set_wireless(&mut self, on: bool) {
+        self.consoles.iter_mut().for_each(|c| set_adapter(c, on));
+    }
+
+    pub fn is_wireless(&self) -> bool {
+        self.consoles[0].bus.adapter.is_some()
     }
 
     fn least(&self) -> i64 {
@@ -60,12 +75,17 @@ impl Link {
     /// All run for a frame's time (their pictures end when they do).
     pub fn run_frame(&mut self) {
         let count = self.consoles.len();
+        let wireless = self.is_wireless();
         // (Also after one was turned off and on, or loaded.)
         for (id, c) in self.consoles.iter_mut().enumerate() {
-            c.bus.sio.plug(Place {
-                id: id as u8,
-                consoles: count as u8,
-            });
+            if wireless {
+                c.bus.sio.unplug();
+            } else {
+                c.bus.sio.plug(Place {
+                    id: id as u8,
+                    consoles: count as u8,
+                });
+            }
             c.bus.cable = true;
         }
         let mut left = i64::from(FRAME);
@@ -85,7 +105,14 @@ impl Link {
             let limit = (0..count).filter(|&j| j != k).map(until).min().unwrap_or(1);
             let one = &mut self.consoles[k];
             let before = one.bus.now;
-            one.run_on(limit.max(1));
+            if wireless {
+                let most = before + limit.max(AT_ONCE as u64);
+                while one.bus.now < most && !one.bus.cable {
+                    one.run_on(most - one.bus.now);
+                }
+            } else {
+                one.run_on(limit.max(1));
+            }
             let ran = (one.bus.now - before) as i64;
             if k == 0 {
                 self.ahead[1..].iter_mut().for_each(|a| *a -= ran);
@@ -98,6 +125,7 @@ impl Link {
             }
         }
         for c in &mut self.consoles {
+            c.bus.cable = false;
             c.bus.done = false;
             c.end_frame();
         }
@@ -105,6 +133,9 @@ impl Link {
 
     /// The port of one of them was written to.
     fn look(&mut self, k: usize) {
+        if self.is_wireless() {
+            return wireless::serve(&mut self.consoles, k);
+        }
         let ports: Vec<Sio> = self.consoles.iter().map(|c| c.bus.sio.clone()).collect();
         for (j, c) in self.consoles.iter_mut().enumerate() {
             c.bus.sio.see(&ports, j);
@@ -185,7 +216,16 @@ impl Link {
                 return Err(e);
             }
         }
+        // (All of them have adapters, or none.)
+        self.set_wireless(self.is_wireless());
         self.ahead = all;
         Ok(())
+    }
+}
+
+fn set_adapter(c: &mut System, on: bool) {
+    if on != c.bus.adapter.is_some() {
+        c.bus.adapter = on.then(Adapter::default);
+        c.bus.follow_adapter();
     }
 }

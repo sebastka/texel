@@ -244,18 +244,24 @@ const others = new Map<number, Other>();
 const brought = new Map<number, Uint8Array>();
 /** The ids of those linked, as last told. */
 let linkedTold = "";
+let wirelessTold = false;
+let cardsTold = false;
 
 const linkedNow = (): number[] => [...(emu?.linked?.() ?? [])];
 
 /** Tells the page which consoles are linked, when that changed. */
 function tellLinked(error?: string) {
   const ids = linkedNow();
+  const wireless = emu?.isWireless?.() ?? false;
   const now = ids.join();
-  if (now === linkedTold && error === undefined) return;
+  const cards = emu?.takesCards?.() ?? false;
+  const same = wireless === wirelessTold && cards === cardsTold;
+  if (now === linkedTold && same && error === undefined) return;
   linkedTold = now;
+  [wirelessTold, cardsTold] = [wireless, cards];
   if (net && !net.ended) showMine();
   else emu?.show?.(PORTS);
-  post({ type: "linked", ids, error });
+  post({ type: "linked", ids, wireless, cards, error });
 }
 
 /** One more console: in a room, linked once its save is here too (see
@@ -665,9 +671,11 @@ async function startCartridge(msg: StartMessage): Promise<Machine> {
   const gameBoy = msg.console === "gb" || msg.console === "gbc";
   const color = gameBoy && (shades === "color" || module.isForColor(rom));
   // (None to start a Super Game Boy by.)
-  const bootId = shades === "super" ? null : boot?.[color ? "gbc" : "gb"];
+  const bootId = msg.console === "gba" ? boot?.gba : !gameBoy || shades === "super" ? null : boot?.[color ? "gbc" : "gb"];
   const bios = (id: string) => fetchBytes(`/api/bios/${encodeURIComponent(id)}/data`);
-  let start = gameBoy && bootId ? await bios(bootId) : null;
+  let start = bootId ? await bios(bootId) : null;
+  // (The others of a room have it: one without would compute something else.)
+  if (bootId && !start && msg.console === "gba") throw new Error("the console's own BIOS was not found");
   // A guest plays on the host's console: what it saved comes with its state.
   const guest = msg.room !== null && msg.room.me !== msg.room.host;
   const program = module.programNeeded(msg.console, rom);
@@ -1452,6 +1460,10 @@ scope.onmessage = (e: MessageEvent<ToWorker>) => {
       void Promise.allSettled([saveMemoryCards(true), disc?.close()]).then(() => post({ type: "stopped" }));
       break;
     case "reset":
+      if (net && !net.ended && emu?.resetFirst) {
+        if (net.isHost) net.change((m) => m.resetFirst!());
+        break;
+      }
       emu?.reset();
       disc?.jumped(START);
       break;
@@ -1482,6 +1494,26 @@ scope.onmessage = (e: MessageEvent<ToWorker>) => {
       break;
     case "mouse":
       moveMouse(msg.right, msg.down, msg.buttons);
+      break;
+    case "cards": {
+      let error: string | null = null;
+      const show = (m: Machine) => {
+        try {
+          m.showCards!(msg.file);
+        } catch (err) {
+          error = err instanceof Error ? err.message : String(err);
+        }
+      };
+      if (!emu?.showCards) break;
+      if (!net || net.ended) show(emu);
+      else if (net.isHost) net.change(show);
+      post({ type: "cards-taken", name: msg.name, error });
+      break;
+    }
+    case "wireless":
+      if (!net || net.ended) emu?.setWireless?.(msg.on);
+      else if (net.isHost) net.change((m) => m.setWireless?.(msg.on));
+      tellLinked();
       break;
     case "printer":
       emu?.plugPrinter?.(msg.on);

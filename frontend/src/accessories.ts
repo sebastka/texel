@@ -18,6 +18,10 @@ export interface AccessoriesParts {
   cartridges: () => Promise<Choice[]>;
   /** Empty: a console without one. */
   link: (id: string) => void;
+  /** Wireless adapters in place of the cable, or not. */
+  setWireless: (on: boolean) => void;
+  /** A file of cards for the e-Reader, or a picture as a PGM. */
+  showCards: (name: string, file: Uint8Array) => void;
   /** One of `LinkState.consoles`. */
   unlink: (id: number) => void;
   plugPrinter: (on: boolean) => void;
@@ -271,6 +275,69 @@ function sunSection(set: (light: number) => void) {
     element,
     lock(on: boolean) {
       range.disabled = on;
+    },
+  };
+}
+
+// --- Cards with dot codes ---------------------------------------------------------
+
+/** A file of cards as the console takes it: a picture as a PGM, the light of
+ * the reader being red. */
+async function cardFile(file: File): Promise<Uint8Array> {
+  const picture = await createImageBitmap(file).catch(() => null);
+  if (!picture) return new Uint8Array(await file.arrayBuffer());
+  const { width, height } = picture;
+  if (width * height > 64e6) throw new Error("This picture is too large: cut it down to the dot code.");
+  const canvas = new OffscreenCanvas(width, height);
+  const c = canvas.getContext("2d")!;
+  // (What is transparent is paper.)
+  c.fillStyle = "white";
+  c.fillRect(0, 0, width, height);
+  c.drawImage(picture, 0, 0);
+  const { data } = c.getImageData(0, 0, width, height);
+  const head = new TextEncoder().encode(`P5 ${width} ${height} 255\n`);
+  const pgm = new Uint8Array(head.length + width * height);
+  pgm.set(head);
+  for (let i = 0; i < width * height; i++) pgm[head.length + i] = data[4 * i]!;
+  return pgm;
+}
+
+function cardsSection(show: (name: string, file: Uint8Array) => void) {
+  const told = h("p.small", { hidden: true, role: "status" });
+  const say = (text: string) => {
+    told.textContent = text;
+    told.hidden = false;
+  };
+  const input = h("input", {
+    type: "file",
+    multiple: true,
+    hidden: true,
+    accept: ".raw,.bin,.pgm,image/*",
+    onchange: () => {
+      const files = [...(input.files ?? [])].sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+      input.value = "";
+      void (async () => {
+        for (const f of files) show(f.name, await cardFile(f));
+      })().catch((err: unknown) => say(err instanceof Error ? err.message : String(err)));
+    },
+  }) as HTMLInputElement;
+  const button = h("button.ghost.small-button", { type: "button", onclick: () => input.click() }, "Choose cards…") as HTMLButtonElement;
+  return {
+    element: h(
+      "section.accessory",
+      {},
+      h("h3", {}, "Cards"),
+      h("p.muted.small", {}, "Files of dot codes (.raw, .bin), or a picture of one strip alone, upright. They are pulled through one after the other when the e-Reader asks for a card."),
+      button,
+      input,
+      told,
+    ),
+    lock(on: boolean) {
+      button.disabled = on;
+      button.title = on ? "In a room, its host shows the cards." : "";
+    },
+    taken(name: string, error: string | null) {
+      say(error ? `${name}: ${error}.` : `${name}: ready.`);
     },
   };
 }
@@ -532,9 +599,24 @@ function linkSection(parts: AccessoriesParts) {
     " for games that several can play from one cartridge: choose “Single-Pak”, or what the game calls it, and it is sent over the cable.",
   );
   let mayBeBare = false;
+  const wireless = h("input", { type: "checkbox", onchange: () => parts.setWireless(wireless.checked) }) as HTMLInputElement;
+  const adapters = h(
+    "label.check.small",
+    { hidden: true, title: "For games that ask for wireless adapters, and instead of the cable. Before the games look for each other." },
+    wireless,
+    " Wireless adapters instead of the cable",
+  );
   const list = h("ul.linked-consoles", { hidden: true });
   return {
-    element: h("section.accessory", {}, h("h3", {}, "Link cable"), text, list, form, bare, error),
+    element: h("section.accessory", {}, h("h3", {}, "Link cable"), text, list, form, bare, adapters, error),
+    setWireless(has: boolean) {
+      adapters.hidden = !has;
+    },
+    /** What links them now; `may`: this player can choose. */
+    isWireless(on: boolean, may: boolean) {
+      wireless.checked = on;
+      wireless.disabled = !may;
+    },
     /** Whether other consoles can be without a cartridge. */
     setBare(on: boolean) {
       mayBeBare = on;
@@ -577,6 +659,7 @@ export function accessories(parts: AccessoriesParts) {
   const gun = gunSection(parts.game, parts.plugGun);
   const pointers = pointerSection(parts.game, parts.pointWith);
   const sun = sunSection(parts.setLight);
+  const cards = cardsSection(parts.showCards);
   const codes = codesSection(parts.game, parts.codes, parts.setCodes);
   return {
     panel,
@@ -587,9 +670,17 @@ export function accessories(parts: AccessoriesParts) {
     gun,
     pointers,
     sun,
+    cards,
+    /** One of the consoles reads cards, or none any more. */
+    takesCards(on: boolean) {
+      if (on === cards.element.isConnected) return;
+      if (on) panel.prepend(cards.element);
+      else cards.element.remove();
+    },
     has(senses: string[]) {
       panel.replaceChildren(
         ...(senses.includes("camera") ? [cameraSection(parts.seen)] : []),
+        ...(senses.includes("cards") ? [cards.element] : []),
         ...(senses.includes("light") ? [sun.element] : []),
         ...(senses.includes("zapper") ? [gun.element] : []),
         ...(senses.includes("pointers") ? [pointers.element] : []),
@@ -598,6 +689,7 @@ export function accessories(parts: AccessoriesParts) {
         ...(senses.includes("printer") ? [printer.element] : []),
       );
       link.setBare(senses.includes("bare"));
+      link.setWireless(senses.includes("wireless"));
       button.hidden = !panel.childElementCount;
       if (senses.includes("zapper")) gun.begin();
       if (senses.includes("pointers")) pointers.begin(POINTERS.find((p) => p.pointer && senses.includes(`for-${p.pointer}`))?.pointer ?? null);

@@ -5,16 +5,17 @@
 //! - `!`: a picture, `OUT01.png` and so on,
 //! - `?`: the registers, `@HEX`: 32 bytes of memory,
 //! - `off`, `on`: without the codes, and with them again,
+//! - `card:FILE`: a card for the e-Reader,
 //! - `dump:FILE`: the large memory, `sound:FILE`: the sound since the start.
 //!
 //! `BIOS`: a console's own to run it with. `CODES`: cheat codes. `SAVE`:
 //! what the cartridge keeps, a `.sav`. `LINK`: a second console with the same
 //! ROM and a cable (`3`, `4`: as many consoles; `empty`, `empty4`: the others
-//! without a cartridge); `1:A` and `2:A` are for one of them only.
+//! without a cartridge; `WIRELESS`: adapters instead of the cable); `1:A` and `2:A` are for one of them only.
 
 use std::io::Read;
 
-use texel_gba::{HEIGHT, System, WIDTH, button, codes, link::Link};
+use texel_gba::{HEIGHT, System, WIDTH, button, card, codes, link::Link};
 
 fn read(file: &str) -> Vec<u8> {
     let data = std::fs::read(file).unwrap();
@@ -106,7 +107,7 @@ fn main() {
         let how = std::env::var("LINK").unwrap_or_default();
         let other = || {
             if how.starts_with("empty") {
-                System::empty().unwrap()
+                System::empty(bios.as_deref()).unwrap()
             } else {
                 console()
             }
@@ -116,6 +117,7 @@ fn main() {
         for _ in 2..count {
             assert!(link.add(other()), "four at most");
         }
+        link.set_wireless(std::env::var_os("WIRELESS").is_some());
         Consoles::Two(Box::new(link))
     } else {
         Consoles::One(Box::new(console()))
@@ -141,6 +143,9 @@ fn main() {
                 .map(|at| all.all()[last].debug_read(at))
                 .collect();
             std::fs::write(file, bytes).unwrap();
+        } else if let Some(file) = what.strip_prefix("card:") {
+            let cards = card::Card::read(&std::fs::read(file).unwrap()).expect("no card");
+            all.all().iter_mut().find(|s| s.has_cards()).unwrap().show_cards(cards);
         } else if let Some(file) = what.strip_prefix("sound:") {
             let bytes: Vec<u8> = sound.drain(..).flat_map(i16::to_le_bytes).collect();
             std::fs::write(file, bytes).unwrap();

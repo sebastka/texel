@@ -221,6 +221,7 @@ impl App {
             firmware: Vec::new(),
             chips,
             cartridges: true,
+            advance_bios: self.bios_file(texel_player::ADVANCE_BIOS).is_file(),
         })
     }
 

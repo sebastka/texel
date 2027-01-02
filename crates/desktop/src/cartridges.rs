@@ -802,6 +802,30 @@ impl App {
         Ok((e, cartridge))
     }
 
+    /// Whether a Game Boy Advance's own BIOS is at hand, here or on the
+    /// server.
+    pub fn has_advance_bios(&self) -> bool {
+        let known = self.known();
+        known.library.bios.iter().any(|b| b.id == player::ADVANCE_BIOS) || known.bios_on_server(player::ADVANCE_BIOS)
+    }
+
+    /// The BIOS to start a cartridge's console with (empty: Texel's, or none
+    /// at all). For a room, one everybody can have.
+    pub(crate) fn cartridge_bios(&self, p: Platform, in_room: bool) -> String {
+        let at_hand = || {
+            if in_room {
+                self.known().bios_on_server(player::ADVANCE_BIOS)
+            } else {
+                self.has_advance_bios()
+            }
+        };
+        if p == Platform::Gba && self.settings().advance_bios && at_hand() {
+            player::ADVANCE_BIOS.to_owned()
+        } else {
+            String::new()
+        }
+    }
+
     /// A game's colours, as chosen for its console.
     pub(crate) fn colours(&self, p: Platform) -> player::Colours {
         let chosen = self.settings().colours.get(p.key()).cloned();

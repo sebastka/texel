@@ -47,7 +47,9 @@ export interface Callbacks {
    * crates/web-cartridge). */
   onSenses?: (senses: string[]) => void;
   /** The consoles linked now, from the second on; or why one cannot be. */
-  onLinked?: (ids: number[], error: string | null) => void;
+  onLinked?: (ids: number[], error: string | null, wireless: boolean, cards: boolean) => void;
+  /** A file of cards was taken, or why not. */
+  onCards?: (name: string, error: string | null) => void;
   /** Paper came out of the printer (160 dots a line, 0 to 3). */
   onPrint?: (lines: Uint8Array) => void;
 }
@@ -327,6 +329,14 @@ export class Player {
       screen.classList.remove("aimed");
     };
     this.send({ type: "gun", aim: { x: -1, y: -1, trigger: false, second: false } });
+  }
+
+  showCards(name: string, file: Uint8Array) {
+    this.send({ type: "cards", name, file });
+  }
+
+  setWireless(on: boolean) {
+    this.send({ type: "wireless", on });
   }
 
   plugPrinter(on: boolean) {
@@ -615,10 +625,13 @@ export class Player {
       case "size":
         this.screen.style.setProperty("--ratio", `${msg.width} / ${msg.height}`);
         break;
+      case "cards-taken":
+        this.cb.onCards?.(msg.name, msg.error);
+        break;
       case "linked":
         this.single = !msg.ids.length;
         this.input.seats.setPlayers(msg.ids.length + 1);
-        this.cb.onLinked?.(msg.ids, msg.error ?? null);
+        this.cb.onLinked?.(msg.ids, msg.error ?? null, msg.wireless, msg.cards);
         break;
       case "print":
         this.cb.onPrint?.(msg.lines);

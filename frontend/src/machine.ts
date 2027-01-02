@@ -70,7 +70,16 @@ export interface Machine {
   plug?(id: number, save: Uint8Array): void;
   unplug?(id: number): void;
   linked?(): Uint32Array;
+  /** Cards with dot codes, where one of the consoles reads them: a file of
+   * them, or a picture (a PGM). */
+  takesCards?(): boolean;
+  showCards?(file: Uint8Array): void;
+  /** They have wireless adapters in place of the cable. */
+  setWireless?(on: boolean): void;
+  isWireless?(): boolean;
   show?(which: number): void;
+  /** The first console alone: the host's, in a room. */
+  resetFirst?(): void;
   /** In a room: nothing of this computer's own counts. */
   setTogether?(on: boolean): void;
   /** Cheat and patch codes; those refused, and why. */

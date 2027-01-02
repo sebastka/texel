@@ -517,14 +517,20 @@ fn now_ms() -> u64 {
 
 /// Whether rooms can play this game with this BIOS: a game of the
 /// library with a BIOS of its console (the PlayStation's or the PS2's), or a
-/// cartridge, which needs none.
+/// cartridge, which needs none (a Game Boy Advance may have its own).
 fn playable(lib: &crate::library::Library, game: &str, bios: &str) -> bool {
     if bios.is_empty() {
         return lib.game(game).is_some_and(|g| on_cartridge(g.console));
     }
     lib.game(game)
         .zip(lib.bios(bios))
-        .is_some_and(|(g, b)| g.console == b.console)
+        .is_some_and(|(g, b)| g.console == b.console && takes_bios(g.console))
+}
+
+/// The consoles a room gives a BIOS: of those with cartridges, the Game Boy
+/// Advance only, which can also do without.
+fn takes_bios(p: Platform) -> bool {
+    !on_cartridge(p) || p == Platform::Gba
 }
 
 /// The consoles whose cartridges rooms play.
@@ -598,18 +604,17 @@ fn loadable(lib: &crate::library::Library, p: &LoadRequest) -> Result<Loadable, 
         };
     };
     let (console, identity) = local_identity(local, &p.game).ok_or("This disc's description is not valid.")?;
-    if on_cartridge(console) {
-        return if p.bios.is_empty() {
-            Ok(Loadable::Local {
-                identity,
-                open_bios: false,
-                library_bios: false,
-            })
-        } else {
-            Err("Cartridges play without a BIOS.")
-        };
+    if on_cartridge(console) && p.bios.is_empty() {
+        return Ok(Loadable::Local {
+            identity,
+            open_bios: false,
+            library_bios: false,
+        });
     }
-    if let Some(hash) = p.bios.strip_prefix("local:") {
+    if !takes_bios(console) {
+        return Err("This console's cartridges play without a BIOS.");
+    }
+    if let Some(hash) = p.bios.strip_prefix("local:").filter(|_| !on_cartridge(console)) {
         return if is_hex(hash) {
             Ok(Loadable::Local {
                 identity,
@@ -1108,7 +1113,7 @@ async fn link(state: &AppState, code: &str, from: u8, msg: &serde_json::Map<Stri
     let host = room.host;
     let refusal = match (&room.playing, &checked) {
         (None, _) => Some("No game is running to link a console to."),
-        (Some(p), _) if !p.bios.is_empty() => Some("This console has no link cable here."),
+        (Some(p), _) if !p.bios.is_empty() && !p.is_advance(&lib) => Some("This console has no link cable here."),
         (Some(p), _) if request.is_some() && p.is_full(&lib, from) => {
             Some("No more consoles can be linked to the host's.")
         }
@@ -1678,6 +1683,14 @@ mod tests {
                 bios("open1", Console::Ps1, Some("OpenBIOS")),
                 bios("scph", Console::Ps1, None),
                 bios("ps2", Console::Ps2, None),
+                crate::library::Bios {
+                    console: Platform::Gba,
+                    ..bios("advance", Console::Ps1, None)
+                },
+                crate::library::Bios {
+                    console: Platform::Gbc,
+                    ..bios("color", Console::Ps1, None)
+                },
             ],
             ..Default::default()
         };
@@ -1707,15 +1720,22 @@ mod tests {
             local: None,
         };
         assert!(loadable(&lib, &library).is_err());
-        // A cartridge, by its checksum and size, without a BIOS.
-        let cartridge = |hash: &str, bios: &str| {
+        // A cartridge, by its checksum and size, without a BIOS, but for the
+        // Game Boy Advance's.
+        let of = |console: &str, hash: &str, bios: &str| {
             let request = LoadRequest {
                 game: hash.to_owned(),
                 bios: bios.to_owned(),
-                local: Some(json!({ "console": "gbc", "size": 32768, "hash": hash })),
+                local: Some(json!({ "console": console, "size": 32768, "hash": hash })),
             };
             loadable(&lib, &request).is_ok()
         };
+        let cartridge = |hash: &str, bios: &str| of("gbc", hash, bios);
+        assert!(!cartridge("rom-0123abcd-8000", "color"));
+        assert!(of("gba", "rom-0123abcd-8000", ""));
+        assert!(of("gba", "rom-0123abcd-8000", "advance"));
+        assert!(!of("gba", "rom-0123abcd-8000", "color"));
+        assert!(!of("gba", "rom-0123abcd-8000", &format!("local:{HASH}")));
         assert!(cartridge("rom-0123abcd-8000", ""));
         assert!(!cartridge("rom-0123abcd-8000", "scph"));
         assert!(!cartridge(HASH, ""));

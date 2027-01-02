@@ -36,6 +36,22 @@ reset:
 @ What games read from the BIOS is the last word the processor fetched there.
 @ Some know what it is after the start, in an interrupt and after a call: the
 @ addresses marked below, and what stands there, are the console's.
+@ What a call is for. (Nothing below may move: save states are made while games
+@ wait in here.)
+find:
+    cmp r12, #(table_end - table) / 4
+    movhs r12, #(table_end - table) / 4 - 1
+    adr r11, table
+    ldr r12, [r11, r12, lsl #2]
+    mrs r11, spsr
+    stmfd sp!, {r11}
+    @ The caller's interrupts stay as they were; its stack is used.
+    and r11, r11, #0x80
+    orr r11, r11, #0x1F
+    msr cpsr_cxsf, r11
+    stmfd sp!, {r2, lr}
+    b start
+
     .org 0xE4
     .word 0xE129F000    @ after the start
 
@@ -53,31 +69,26 @@ interrupt:
 call:
     stmfd sp!, {r11, r12, lr}
     ldrb r12, [lr, #-2] @ seen after an interrupt: the call's number
-    cmp r12, #(table_end - table) / 4
-    movhs r12, #(table_end - table) / 4 - 1
-    adr r11, table
-    ldr r12, [r11, r12, lsl #2]
-    mrs r11, spsr
-    stmfd sp!, {r11}
-    @ The caller's interrupts stay as they were; its stack is used.
-    and r11, r11, #0x80
-    orr r11, r11, #0x1F
-    msr cpsr_cxsf, r11
-    stmfd sp!, {r2, lr}
-    b go
-back:
+    b find
+    .org 0x164
+start:
+    nop                 @ (A call takes as long as with the console's own.)
+    adr lr, 1f
+    bx r12
+1:  nop                 @ (here: an interrupt that ends a wait shows it)
     ldmfd sp!, {r2, lr}
-    b finish
+    nop
+waited:
+    nop
+    b 2f
     .org 0x188
 done:
     movs pc, lr
     nop
     .word 0xE3A02004    @ seen after a call
 
-go:
-    adr lr, back
-    bx r12
-finish:
+    nop
+2:  nop
     mov r12, #0xD3
     msr cpsr_cxsf, r12
     ldmfd sp!, {r11}
@@ -87,7 +98,7 @@ finish:
 
 table:
     .word soft_reset, ram_reset, halt, stop
-    .word wait_interrupt, wait_vblank, div, div_arm
+    .word wait_for, wait_for_vblank, div, div_arm
     .word sqrt, arctan, arctan2, cpu_set
     .word cpu_fast_set, checksum, bg_affine, obj_affine
     .word bit_unpack, lz_bytes, lz_halves, huffman
@@ -278,6 +289,7 @@ custom_halt:
 
 @ 04, 05: until the game's handler noted one of r1's interrupts at 03007FF8;
 @ r0: not one from before.
+@ (As it was: save states may be in there. See `wait_for`.)
 wait_vblank:
     mov r0, #1
     mov r1, #1
@@ -2014,3 +2026,35 @@ all_answer:
     bx lr
 
     .ltorg
+
+@ 04, 05 again, going on after the interrupt as soon as the console does. Only
+@ r0 to r3 and r12 are sure to outlast a game's handler: some count in r11.
+@ (r12's low byte is the 0 written.)
+wait_for_vblank:
+    mov r0, #1
+    mov r1, #1
+wait_for:
+    mov r3, #1
+    mov r12, #IO
+    teq r0, #0
+    strb r12, [r12, #0x208]
+    ldrh r2, [r12, #-8]
+    and r0, r1, r2
+    bic r2, r2, r0
+    strh r2, [r12, #-8]
+    strb r3, [r12, #0x208]
+    movne r0, #0
+    cmp r0, #0
+    bxne lr
+1:  strb r12, [r12, #0x301]
+    b 2f                @ (The game's handler comes after this one: it has to
+2:                      @ find interrupts on, some put back what they find.)
+    strb r12, [r12, #0x208]
+    ldrh r2, [r12, #-8]
+    ands r0, r1, r2
+    bic r2, r2, r0
+    strh r2, [r12, #-8]
+    strb r3, [r12, #0x208]
+    beq 1b
+    ldmfd sp!, {r2, lr} @ (`start`'s, by a shorter way)
+    b waited

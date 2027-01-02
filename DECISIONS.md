@@ -3041,6 +3041,26 @@ The web app's files are named by their content, so an update replaces them. A pa
 - **Never reloaded by itself**: a game or a room may be under way.
 - **Checked** in Chromium on a server of its own, its files replaced under an open page: the notice, then the game after Reload; PlayStation and PlayStation 2 games start as before.
 
+## D330: what the Game Boy Advance still lacked (2027-01-02)
+
+**The console's own BIOS** can be chosen on a game's page and in the desktop app; Texel's own stays the default, as it is free and enough for nearly all games. Two games take their music player from the console's and are silent without it. In a room everyone runs the host's: its code lets the members load the BIOS like the game, if the host has an account.
+
+**Cheat codes**: encrypted CodeBreaker lists are decrypted, codes that wait for the device's button act while they are switched on, and codes may write to registers. Codes that change the encryption (DEADFACE) are refused: nobody published any, and their tables are only in the device.
+
+**Reset in a room** restarts the host's own console; the linked ones go on, as they would on a table.
+
+**Wireless adapters** are linked like the cable, inside one machine that every member runs, so only buttons travel. They are a choice beside the cable, since a console has one or the other plugged in. One cartridge for all stays with the cable: over the adapter it needs the program inside Nintendo's adapter.
+
+**The e-Reader** reads cards from raw or decoded files, or from a picture of the dot code. No cards come with Texel.
+
+**The Game Boy Player's rumble** reaches the gamepad for the games that look for the Player at their start.
+
+**Exact cycles**: reading ahead from the cartridge, copies, interrupts, timers and the serial port follow what public tests measured on consoles, and calls of Texel's BIOS take as long as the console's. 151 of 200 test ROMs pass instead of 81, for about 1% of speed. Two lessons from games: a game's interrupt handler may change r4 to r11, so the BIOS's wait keeps nothing there; and the handler has to find interrupts switched on, since some put back what they find. Two interrupts a cycle apart each come at their own time.
+
+**No compiler**: a frame takes under 1 ms of 16.7 in WebAssembly, and a good part of that is picture and sound.
+
+**The desktop app finds the console's BIOS by its content**: 16 KiB files are common, so only the known one is listed from a BIOS folder.
+
 ## D332: Super Nintendo and Super Famicom (2027-01-02)
 
 Our own emulator, `crates/snes`, like the other cartridge consoles: interpreted, no BIOS needed, on the website, in rooms with rollback and in the KDE app.

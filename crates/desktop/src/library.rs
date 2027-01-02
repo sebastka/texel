@@ -684,7 +684,7 @@ impl Known {
 
     /// The BIOSes a room's game may use: the server's.
     pub fn bios_on_server(&self, id: &str) -> bool {
-        self.remote.bioses.iter().any(|b| b.id == id)
+        self.remote.bioses.iter().any(|b| b.id == id) || (id == texel_player::ADVANCE_BIOS && self.remote.advance_bios)
     }
 
     pub fn bios(&self, id: &str) -> Option<&BiosEntry> {
@@ -891,7 +891,7 @@ impl App {
                         // (Its games' chips' programs.)
                         bios.clone_from(&settings.bioses);
                     }
-                    if console.console().is_some() {
+                    if console.console().is_some() || console == Platform::Gba {
                         bios.clone_from(&settings.bioses);
                         bios.extend(Some(open.join(console.key())).filter(|own| own.is_dir()));
                     }

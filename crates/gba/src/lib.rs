@@ -9,27 +9,35 @@ mod apu;
 mod arm;
 mod backup;
 mod bus;
+pub mod card;
 mod cart;
 mod clock;
 pub mod codes;
 mod cpu;
 mod dma;
+mod eye;
 pub mod link;
 mod memory;
 mod multiply;
+mod player;
 mod ppu;
 mod sio;
 mod synth;
 mod thumb;
 mod timer;
+mod wireless;
 
 pub use backup::Save;
 pub use cart::{Header, Sensor};
 
 use bus::Bus;
+use card::Card;
 use cart::Cart;
 use codes::Code;
 use cpu::Cpu;
+use eye::Eye;
+use player::Player;
+use wireless::Adapter;
 
 /// Clocks a second, of the processor and all else.
 pub const CLOCK: u32 = 16_777_216;
@@ -62,9 +70,10 @@ const OWN_BIOS: &[u8] = include_bytes!("bios/bios.bin");
 const BIOS_SIZE: usize = 0x4000;
 /// Where it waits for a game over the cable (`await_game`).
 const AWAIT_GAME: u32 = 0x1800;
-/// `hash` of it from before it did: nothing else differs, and states made
-/// with it go on.
-const OWN_BIOS_BEFORE: u64 = 0x7158_E220_6C36_C7F5;
+/// `hash` of it from before it did, and from before its calls took as long as
+/// the console's: what games wait in is where it was, and states made with
+/// them go on.
+const OWN_BIOS_BEFORE: [u64; 2] = [0x7158_E220_6C36_C7F5, 0x6BE6_EB03_4B3C_0E34];
 /// Seconds from 1970 to 2000, where the cartridges' clocks start.
 const YEAR_2000: u64 = 946_684_800;
 
@@ -103,6 +112,24 @@ struct StateRef<'a> {
     bus: &'a Bus,
 }
 
+/// What was added to save states since the first, behind the rest: those from
+/// before end there.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct Extra {
+    player: Player,
+    adapter: Option<Adapter>,
+    eye: Option<Eye>,
+    moment: bus::Moment,
+}
+
+impl Extra {
+    fn is_whole(&self) -> bool {
+        self.player.is_whole()
+            && self.adapter.as_ref().is_none_or(Adapter::is_whole)
+            && self.eye.as_ref().is_none_or(Eye::is_whole)
+    }
+}
+
 #[derive(serde::Deserialize)]
 struct State {
     rom: u64,
@@ -139,6 +166,13 @@ fn hash(data: &[u8]) -> u64 {
     })
 }
 
+/// Texel's, whole.
+fn own_bios() -> Vec<u8> {
+    let mut whole = OWN_BIOS.to_vec();
+    whole.resize(BIOS_SIZE, 0);
+    whole
+}
+
 impl System {
     /// `bios`: the console's own, which then starts as it does; without one,
     /// the game starts as it would after.
@@ -148,16 +182,15 @@ impl System {
 
     /// One without a cartridge: it waits for another to send it a game over
     /// the cable, as those do that several can play from one cartridge.
-    pub fn empty() -> Result<Self, Error> {
-        Self::with(Header::none(), &[], None)
+    pub fn empty(bios: Option<&[u8]>) -> Result<Self, Error> {
+        Self::with(Header::none(), &[], bios)
     }
 
     fn with(header: Header, rom: &[u8], bios: Option<&[u8]>) -> Result<Self, Error> {
         if bios.is_some_and(|b| b.len() != BIOS_SIZE) {
             return Err(Error::BadBios);
         }
-        let mut whole = bios.unwrap_or(OWN_BIOS).to_vec();
-        whole.resize(BIOS_SIZE, 0);
+        let whole = bios.map_or_else(own_bios, <[u8]>::to_vec);
         let bios_hash = hash(&whole);
         let mut system = Self {
             rom_hash: hash(rom),
@@ -191,9 +224,11 @@ impl System {
             to.take_over(from, now);
         }
         let synth = std::mem::take(&mut self.bus.apu.synth);
-        let keys = self.bus.held();
+        let (keys, adapter) = (self.bus.held(), self.bus.adapter.is_some());
         self.bus = Bus::new(cart, self.bus.bios.clone());
         self.bus.press(keys);
+        self.bus.adapter = adapter.then(Adapter::default);
+        self.bus.follow_adapter();
         self.bus.apu.resume(synth);
         self.start();
     }
@@ -221,6 +256,13 @@ impl System {
 
     fn end_frame(&mut self) {
         self.bus.apu.end_frame(self.bus.now);
+        if !self.bus.sio.is_plugged() {
+            self.bus.player.look(&self.bus.ppu.frame);
+        }
+        if let Some(a) = &mut self.bus.adapter {
+            a.frame();
+            self.bus.follow_adapter();
+        }
         codes::apply(&self.codes, &mut self.bus, &mut self.patched);
     }
 
@@ -244,6 +286,7 @@ impl System {
         if self.bus.wakes() {
             self.bus.irq.halted = false;
             self.bus.irq.stopped = false;
+            self.bus.wake();
         } else {
             self.bus.wait(limit);
         }
@@ -255,7 +298,7 @@ impl System {
     }
 
     pub fn rumble(&self) -> bool {
-        self.bus.cart.rumble()
+        self.bus.cart.rumble() || self.bus.player.vibrates(self.bus.now)
     }
 
     pub fn has_tilt(&self) -> bool {
@@ -264,6 +307,17 @@ impl System {
 
     pub fn has_gyro(&self) -> bool {
         self.header.sensor == Some(Sensor::Gyro)
+    }
+
+    /// It is the e-Reader.
+    pub fn has_cards(&self) -> bool {
+        self.bus.cart.eye.is_some()
+    }
+
+    /// More cards for it, pulled through one after the other once the game
+    /// looks. False: so many are waiting already.
+    pub fn show_cards(&mut self, cards: Vec<Card>) -> bool {
+        self.bus.cart.eye.as_mut().is_some_and(|e| e.show(cards))
     }
 
     pub fn has_light(&self) -> bool {
@@ -361,6 +415,9 @@ impl System {
 
     pub fn set_battery(&mut self, data: &[u8]) -> Result<(), Error> {
         if self.bus.cart.backup.set(data) {
+            if self.bus.cart.eye.is_some() {
+                Eye::measure(&mut self.bus.cart.backup);
+            }
             Ok(())
         } else {
             Err(Error::BadBattery)
@@ -407,10 +464,20 @@ impl System {
             cpu: &self.cpu,
             bus: &self.bus,
         };
-        postcard::to_extend(&state, out).unwrap_or_default()
+        let extra = Extra {
+            player: self.bus.player.clone(),
+            adapter: self.bus.adapter.clone(),
+            eye: self.bus.cart.eye.clone(),
+            moment: self.bus.moment.clone(),
+        };
+        postcard::to_extend(&state, out)
+            .and_then(|out| postcard::to_extend(&extra, out))
+            .unwrap_or_default()
     }
 
-    /// One of the same game, with the same BIOS.
+    /// One of the same game. With the same BIOS, but that one made with
+    /// Texel's goes on with it where the console's own is there: it then
+    /// stays in place of it.
     pub fn load_state(&mut self, data: &[u8]) -> Result<(), Error> {
         let Some(rest) = data.strip_prefix(STATE_MAGIC) else {
             return Err(Error::BadState("not one of a Game Boy Advance".to_owned()));
@@ -422,19 +489,39 @@ impl System {
         if version != STATE_VERSION {
             return Err(Error::BadState(format!("format {version}, not {STATE_VERSION}")));
         }
-        let mut state: State = postcard::from_bytes(rest).map_err(|e| Error::BadState(e.to_string()))?;
+        let bad = |e: postcard::Error| Error::BadState(e.to_string());
+        let (mut state, rest): (State, _) = postcard::take_from_bytes(rest).map_err(bad)?;
+        let extra: Extra = if rest.is_empty() {
+            Extra::default()
+        } else {
+            postcard::from_bytes(rest).map_err(bad)?
+        };
         if state.rom != self.rom_hash {
             return Err(Error::StateMismatch);
         }
-        let before = state.bios == OWN_BIOS_BEFORE && !self.has_bios;
-        if state.bios != self.bios_hash && !before {
-            return Err(Error::BadState("made with another BIOS".to_owned()));
+        let own = self.has_bios.then(own_bios);
+        let own_hash = own.as_ref().map_or(self.bios_hash, |b| hash(b));
+        let of_own = state.bios == own_hash || OWN_BIOS_BEFORE.contains(&state.bios);
+        if state.bios != self.bios_hash && !of_own {
+            let why = if self.has_bios {
+                "made with another BIOS"
+            } else {
+                "made with the console's own BIOS, which the game has to be started with"
+            };
+            return Err(Error::BadState(why.to_owned()));
         }
         let now = state.bus.now;
-        if !state.bus.is_whole() || !state.bus.cart.take_rom(&self.bus.cart, now) {
+        if !state.bus.is_whole() || !extra.is_whole() || !state.bus.cart.take_rom(&self.bus.cart, now) {
             return Err(Error::BadState("damaged".to_owned()));
         }
+        if let Some(own) = own.filter(|_| of_own) {
+            (self.bus.bios, self.bios_hash, self.has_bios) = (own.into(), own_hash, false);
+        }
         state.bus.bios = self.bus.bios.clone();
+        (state.bus.player, state.bus.adapter) = (extra.player, extra.adapter);
+        state.bus.moment = extra.moment;
+        state.bus.follow_adapter();
+        state.bus.cart.eye = self.bus.cart.eye.as_ref().map(|_| extra.eye.unwrap_or_default());
         state.bus.ppu.frame = std::mem::take(&mut self.bus.ppu.frame);
         state.bus.apu.resume(std::mem::take(&mut self.bus.apu.synth));
         state.bus.cart.backup.written = true;
@@ -473,14 +560,93 @@ mod tests {
         rom[0xB2] = 0x96;
         let mut s = System::new(&rom, None).unwrap();
         s.run_frame();
-        let now = std::mem::replace(&mut s.bios_hash, OWN_BIOS_BEFORE);
+        let now = std::mem::replace(&mut s.bios_hash, OWN_BIOS_BEFORE[1]);
         let before = s.save_state();
         s.bios_hash = now;
         s.load_state(&before).unwrap();
+        // (Nor did they end with what came later.)
+        let extra = postcard::to_extend(&Extra::default(), Vec::new()).unwrap();
+        s.load_state(before.strip_suffix(&*extra).unwrap()).unwrap();
         assert!(s.save_state() != before);
         s.bios_hash = 1;
         let another = s.save_state();
         s.bios_hash = now;
         assert!(s.load_state(&another).is_err());
+    }
+
+    /// VBlankIntrWait comes back though the game's handler keeps none of
+    /// the registers that are its caller's to keep, and the handler finds
+    /// interrupts on (Pirates of the Caribbean puts back what it finds).
+    #[test]
+    fn waits_outlast_handlers() {
+        let program: [u32; 31] = [
+            0xE3A0_C301, // mov r12, #0x04000000
+            0xE28F_0030, // add r0, pc, #0x30 (the handler)
+            0xE50C_0004, // str r0, [r12, #-4]
+            0xE3A0_0CA0, // mov r0, #0xA000
+            0xE380_0028, // orr r0, r0, #0x28 (both of line 160)
+            0xE1CC_00B4, // strh r0, [r12, #4]
+            0xE3A0_0005, // mov r0, #5
+            0xE58C_0200, // str r0, [r12, #0x200]
+            0xE58C_0208, // str r0, [r12, #0x208]
+            0xEF05_0000, // swi 5
+            0xE3A0_6403, // mov r6, #0x03000000
+            0xE596_7000, // ldr r7, [r6]
+            0xE287_7001, // add r7, r7, #1
+            0xE586_7000, // str r7, [r6]
+            0xEAFF_FFF9, // b (the swi)
+            0xE280_1C02, // the handler: add r1, r0, #0x200
+            0xE1D1_20B2, // ldrh r2, [r1, #2]
+            0xE1C1_20B2, // strh r2, [r1, #2]
+            0xE140_20B8, // strh r2, [r0, #-8]
+            0xE591_4008, // ldr r4, [r1, #8]
+            0xE3A0_5403, // mov r5, #0x03000000
+            0xE585_4004, // str r4, [r5, #4]
+            0xE3A0_4000, // mov r4, #0, and so on
+            0xE3A0_5000,
+            0xE3A0_6000,
+            0xE3A0_7000,
+            0xE3A0_8000,
+            0xE3A0_9000,
+            0xE3A0_A000,
+            0xE3A0_B000,
+            0xE12F_FF1E, // bx lr
+        ];
+        let mut rom = vec![0; 0x200];
+        rom[..4].copy_from_slice(&0xEA00_002Eu32.to_le_bytes());
+        rom[0xB2] = 0x96;
+        for (to, op) in rom[0xC0..].as_chunks_mut::<4>().0.iter_mut().zip(program) {
+            to.copy_from_slice(&op.to_le_bytes());
+        }
+        let mut s = System::new(&rom, None).unwrap();
+        for _ in 0..30 {
+            s.run_frame();
+        }
+        assert!(s.debug_read(0x0300_0000) > 20);
+        assert_eq!(s.debug_read(0x0300_0004), 1);
+    }
+
+    /// Texel's BIOS takes over from the console's with a state made with it;
+    /// not the other way round.
+    #[test]
+    fn states_choose_texels_bios() {
+        let mut rom = vec![0; 0x200];
+        rom[..4].copy_from_slice(&0xEAFF_FFFEu32.to_le_bytes());
+        rom[0xB2] = 0x96;
+        let mut theirs = vec![0; BIOS_SIZE];
+        theirs[..4].copy_from_slice(&0xEAFF_FFFEu32.to_le_bytes());
+        let mut own = System::new(&rom, None).unwrap();
+        let mut other = System::new(&rom, Some(&theirs)).unwrap();
+        own.run_frame();
+        other.run_frame();
+        let (a, b) = (own.save_state(), other.save_state());
+        assert!(own.load_state(&b).is_err());
+        other.load_state(&b).unwrap();
+        other.load_state(&a).unwrap();
+        assert!(other.save_state() == a);
+        assert!(!other.has_bios);
+        other.reset();
+        own.reset();
+        assert!(other.save_state() == own.save_state());
     }
 }

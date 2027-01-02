@@ -58,6 +58,9 @@ pub struct Sio {
     incoming: [u16; 4],
     /// This console started one, which the others do not know of yet.
     pub started: bool,
+    /// The wireless adapter is plugged in.
+    #[serde(skip)]
+    pub has_adapter: bool,
 }
 
 impl Sio {
@@ -106,7 +109,7 @@ impl Sio {
         let before = self.place.is_none_or(|p| p.id > 0);
         let outside = 0b1001 | u16::from(self.together) << 1 | u16::from(before) << 2;
         match (self.mode(), self.place) {
-            (Mode::Normal { .. }, _) => 0b0001 | u16::from(self.held || self.place.is_none()) << 2,
+            (Mode::Normal { .. }, _) => 0b0001 | u16::from(self.hears_up()) << 2,
             (Mode::General, None) => self.rcnt & 15,
             (Mode::General, Some(_)) => {
                 let out = self.rcnt >> 4 & 15;
@@ -132,8 +135,24 @@ impl Sio {
             }
             Mode::Uart => v & 0x7F8F | 0x20,
             // (Nothing holds the other side's wire down.)
-            _ => v & 0x7F8B | u16::from(self.held || self.place.is_none()) << 2,
+            _ => v & 0x7F8B | u16::from(self.hears_up()) << 2,
         }
+    }
+
+    /// The wire from the other side is up, between transfers of 8 or 32 bits.
+    fn hears_up(&self) -> bool {
+        if self.has_adapter {
+            // (Ready or not: it answers this console's wire with the
+            // opposite, or with the same while the clock is its own.)
+            (self.cnt & 8 != 0) == (self.cnt & 1 == 0)
+        } else {
+            self.held || self.place.is_none()
+        }
+    }
+
+    /// The wire that resets the wireless adapter is held up, by hand.
+    pub fn resets(&self) -> bool {
+        self.mode() == Mode::General && self.rcnt & 0x22 == 0x22
     }
 
     pub fn write(&mut self, reg: u32, v: u16, mask: u16) -> Change {
@@ -177,7 +196,9 @@ impl Sio {
                 Change::Nothing
             };
         }
-        if old & START != 0 {
+        // (It waited for the other's clock, and goes by its own now.)
+        let turned = matches!(self.mode(), Mode::Normal { .. }) && self.cnt & !old & 1 != 0;
+        if old & START != 0 && !turned {
             return Change::Nothing;
         }
         match self.mode() {
@@ -188,7 +209,7 @@ impl Sio {
                 self.started = true;
                 let bits = if long { 32 } else { 8 };
                 // (It takes a moment to start.)
-                Change::Start(2 + bits * if self.cnt & 2 != 0 { 8 } else { 64 })
+                Change::Start(6 + bits * if self.cnt & 2 != 0 { 8 } else { 64 })
             }
             Mode::Multiplayer => match self.place {
                 Some(p) if p.id == 0 => {
@@ -220,7 +241,7 @@ impl Sio {
         self.cnt &= !START;
         match self.mode() {
             Mode::Normal { long: true } => self.data[..2].copy_from_slice(&self.incoming[..2]),
-            Mode::Normal { long: false } => self.send = self.incoming[0] & 0xFF,
+            Mode::Normal { long: false } => self.send = self.send & 0xFF00 | self.incoming[0] & 0xFF,
             Mode::Multiplayer => {
                 self.data = self.incoming;
                 let id = self.place.map_or(0, |p| u16::from(p.id));
@@ -237,6 +258,13 @@ impl Sio {
         if self.place != Some(place) {
             self.place = Some(place);
             self.started = false;
+        }
+    }
+
+    /// Out of the cable.
+    pub fn unplug(&mut self) {
+        if self.place.take().is_some() {
+            (self.together, self.held, self.started) = (false, false, false);
         }
     }
 
@@ -270,6 +298,25 @@ impl Sio {
             mode @ Mode::Normal { .. } => mode == other.mode() && self.cnt & (START | 1) == START,
             _ => false,
         }
+    }
+
+    /// It waits for another's clock, for 32 bits.
+    pub fn awaits(&self) -> bool {
+        self.mode() == (Mode::Normal { long: true }) && self.cnt & (START | 1) == START
+    }
+
+    /// What it sends then.
+    pub fn word(&self) -> u32 {
+        u32::from(self.data[0]) | u32::from(self.data[1]) << 16
+    }
+
+    /// The same, if it sends so many bits.
+    pub fn sends_word(&self) -> Option<u32> {
+        (self.mode() == (Mode::Normal { long: true })).then(|| self.word())
+    }
+
+    pub fn bring_word(&mut self, word: u32) {
+        self.bring([word as u16, (word >> 16) as u16, 0, 0]);
     }
 
     /// What all get in a multiplayer transfer: what each who takes part

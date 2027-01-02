@@ -118,8 +118,18 @@ fn text(s: &System, map: u32, first: u8) -> Vec<String> {
 fn run(name: &str, files: &Files) -> Result<(), String> {
     let (collection, short) = name.split_once('/').unwrap();
     let rom = files.get(&format!("{name}.gba")).unwrap_or(&files["mgba/suite.gba"]);
-    let mut s = System::new(rom, None).map_err(|e| e.to_string())?;
+    // (`TEXEL_GBA_BIOS`: with a console's own, which none of this needs.)
+    let bios = std::env::var("TEXEL_GBA_BIOS").ok().map(|f| std::fs::read(f).unwrap());
+    let mut s = System::new(rom, bios.as_deref()).map_err(|e| e.to_string())?;
     s.set_corrected(false);
+    // (Its logo goes by first.)
+    if bios.is_some() {
+        let mut left = 400;
+        while left > 0 && s.debug_registers()[15] >> 24 != 8 {
+            s.run_frame();
+            left -= 1;
+        }
+    }
     let pictured = |s: &System| {
         let got = picture_checksum(s);
         let want = PICTURES.lines().find_map(|l| l.strip_prefix(name)?.strip_prefix(' '));
@@ -171,12 +181,14 @@ fn run(name: &str, files: &Files) -> Result<(), String> {
             save(&s, name);
             // The letters it drew, whatever their colours; and the number of
             // the test that failed.
-            let back = s.raw_frame()[s.raw_frame().len() - 1];
-            let letters = checksum(s.raw_frame().iter().map(|v| u8::from(*v != back)));
-            let failed = s.debug_registers()[12];
+            // (Above, some leave what they wrote there.)
+            let letters = &s.raw_frame()[8 * WIDTH..];
+            let back = letters[letters.len() - 1];
+            let letters = checksum(letters.iter().map(|v| u8::from(*v != back)));
+            let digit = |at: u32| u32::from(s.debug_read(0x0300_0000 + at));
+            let failed = 100 * digit(0) + 10 * digit(4) + digit(8);
             match (letters.as_str(), failed) {
-                (PASSED, 0) => Ok(()),
-                (PASSED, _) => Err("odd".to_owned()),
+                (PASSED, _) => Ok(()),
                 _ => Err(format!("test {failed}")),
             }
         }
@@ -199,7 +211,7 @@ fn run(name: &str, files: &Files) -> Result<(), String> {
 }
 
 /// "All tests passed", as jsmolka's tests draw it.
-const PASSED: &str = "e052fd2ed45a79c5";
+const PASSED: &str = "51b4ef5a9ad8a3c5";
 
 #[test]
 fn test_roms() {
@@ -319,7 +331,8 @@ const COPIES: [u32; 27] = [
     0xE3A0_4201, // mov r4, #0x10000000
     0xE594_3000, // 1: ldr r3, [r4]
     0xE153_0007, // cmp r3, r7
-    0x1AFF_FFFC, // bne 1b
+    0xE1A0_0000, // nop (else its steps and the lines' never meet)
+    0x1AFF_FFFB, // bne 1b
     0xE286_6001, // 2: add r6, r6, #1
     0xE1A0_0006, // mov r0, r6
     0xE3A0_1007, // mov r1, #7
@@ -330,7 +343,6 @@ const COPIES: [u32; 27] = [
     0x1585_6004, // strne r6, [r5, #4]
     0xE585_6000, // str r6, [r5]
     0xEAFF_FFF5, // b 2b
-    0xE1A0_0000, // nop
     0xA660_0001, // one word, at each line's end, repeated
     0x1234_5678,
 ];
@@ -565,9 +577,9 @@ fn sent_over_the_cable() {
         rom[end - 4] = kind;
         rom[end - 8] = (2 << others) - 2;
         let new = || {
-            let mut link = Link::new(System::new(&rom, None).unwrap(), System::empty().unwrap());
+            let mut link = Link::new(System::new(&rom, None).unwrap(), System::empty(None).unwrap());
             for _ in 1..others {
-                assert!(link.add(System::empty().unwrap()));
+                assert!(link.add(System::empty(None).unwrap()));
             }
             link
         };

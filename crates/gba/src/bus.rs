@@ -6,10 +6,13 @@ use serde::{Deserialize, Serialize};
 use crate::apu::Apu;
 use crate::cart::Cart;
 use crate::dma::{Dma, start};
+use crate::eye::Eye;
 use crate::memory::Memory;
+use crate::player::Player;
 use crate::ppu::{HBLANK, LINE, LINES, Ppu};
 use crate::sio::{Change, Sio};
 use crate::timer::Timer;
+use crate::wireless::{self, Adapter};
 
 const NEVER: u64 = u64::MAX;
 /// The register at 4000800h as the console's start leaves it.
@@ -37,6 +40,10 @@ const EVENTS: usize = 8;
 /// (Some games wait in a loop for what one leaves there.)
 const COPIED: u32 = 1;
 
+/// Among the copies that are ready: the processor was held up between two of
+/// its accesses.
+const HELD: u8 = 0x80;
+
 pub mod interrupt {
     pub const VBLANK: u16 = 1;
     pub const HBLANK: u16 = 1 << 1;
@@ -45,6 +52,7 @@ pub mod interrupt {
     pub const SERIAL: u16 = 1 << 7;
     pub const DMA: u16 = 1 << 8;
     pub const KEYS: u16 = 1 << 12;
+    pub const CARTRIDGE: u16 = 1 << 13;
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -76,6 +84,27 @@ struct Prefetch {
     count: u32,
     /// When the one after them comes.
     next: u64,
+}
+
+/// Between two of the processor's accesses.
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct Moment {
+    /// A copy used the bus: the processor's next access to the cartridge does
+    /// not go on from its last.
+    pub cut: bool,
+    /// An interrupt there is at this time came too late for the instruction
+    /// that starts.
+    pub late: u64,
+    /// When the processor last saw that there is one.
+    irq_since: u64,
+    /// The cartridge was read ahead of the processor since it went on
+    /// elsewhere, rather than only for it.
+    ahead: bool,
+    /// Where the cartridge is for a copy, and whether it has to be told anew.
+    counter: u32,
+    anew: bool,
+    /// An interrupt that comes after the one that is about to, and when.
+    then: Option<(u16, u64)>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -128,6 +157,15 @@ pub struct Bus {
     /// The serial port was written to: for `link` to look.
     #[serde(skip)]
     pub cable: bool,
+    /// (In save states apart: see `Extra`.)
+    #[serde(skip)]
+    pub player: Player,
+    /// Plugged into the port, rather than a cable. (As the player's.)
+    #[serde(skip)]
+    pub adapter: Option<Adapter>,
+    /// (As the player's.)
+    #[serde(skip)]
+    pub moment: Moment,
 }
 
 impl Bus {
@@ -166,6 +204,9 @@ impl Bus {
             events_run: 0,
             effects: 0,
             cable: false,
+            player: Player::default(),
+            adapter: None,
+            moment: Moment::default(),
         };
         bus.set_waits();
         bus.at(Event::Picture, HBLANK);
@@ -179,7 +220,11 @@ impl Bus {
         self.sio.after_boot();
         self.posted = 1;
         self.bios_latch = 0xE129_F000;
-        self.ppu.start_line(126, 0);
+        // (As measured: cycles into line 126, and the timers' divider.)
+        self.now = 4096 + 9;
+        let line = self.now - 828;
+        self.ppu.start_line(126, line);
+        self.at(Event::Picture, line + HBLANK);
     }
 
     /// The parts of a save state fit together.
@@ -228,7 +273,19 @@ impl Bus {
     #[inline(never)]
     fn idle_until(&mut self, end: u64) {
         loop {
-            self.copies();
+            if self.gives_way() {
+                self.dma.ready &= !HELD;
+                if self.dma.ready != 0 {
+                    self.run_copies();
+                }
+                // (As in `copies_first`, before the next access.)
+                if self.now > end && self.moment.irq_since > end {
+                    self.moment.late = self.now;
+                    if self.moment.irq_since > end + 1 {
+                        self.dma.ready |= HELD;
+                    }
+                }
+            }
             if self.now >= end {
                 return;
             }
@@ -246,7 +303,9 @@ impl Bus {
     /// Lets time go by in which nothing happens.
     pub fn skip(&mut self, cycles: u64) {
         self.now += cycles;
-        self.prefetch.next += cycles;
+        if self.prefetch.next != 0 {
+            self.prefetch.next += cycles;
+        }
     }
 
     /// The processor waits for an interrupt: to the next event, or `limit`
@@ -254,7 +313,10 @@ impl Bus {
     pub fn wait(&mut self, limit: u64) {
         self.now = self.now.max(self.next.min(self.now.saturating_add(limit)));
         self.run_events();
-        self.copies();
+        self.dma.ready &= !HELD;
+        if self.dma.ready != 0 {
+            self.run_copies();
+        }
     }
 
     #[inline(never)]
@@ -271,8 +333,17 @@ impl Bus {
                 0 => self.picture(at),
                 1..=4 => self.timer_ends(which - 1, at),
                 5 => {
+                    if self.hears_player() && self.sio.awaits() {
+                        self.player.hears(self.sio.word(), at);
+                    }
+                    let sent = self.sio.sends_word();
                     if self.sio.finish() {
                         self.interrupt(interrupt::SERIAL, at);
+                    }
+                    if let (Some(a), Some(word)) = (&mut self.adapter, sent) {
+                        // (Answered with the others': see `link`.)
+                        self.cable |= a.hears(word);
+                        self.follow_adapter();
                     }
                 }
                 6 => {
@@ -295,24 +366,40 @@ impl Bus {
 
     /// What `which` stands for happened.
     pub fn interrupt(&mut self, which: u16, at: u64) {
-        let seen = at + 1;
-        if self.irq.raised != 0 && self.irq.raised_at != seen {
-            self.raise();
+        let (mut which, mut seen) = (which, at + 1);
+        // (Each at its own time: a wait would end too soon.)
+        if self.irq.raised != 0 && seen < self.irq.raised_at {
+            std::mem::swap(&mut which, &mut self.irq.raised);
+            std::mem::swap(&mut seen, &mut self.irq.raised_at);
         }
-        self.irq.raised |= which;
-        self.irq.raised_at = seen;
+        if self.irq.raised == 0 || self.irq.raised_at == seen {
+            self.irq.raised |= which;
+            self.irq.raised_at = seen;
+        } else if let Some((more, when)) = &mut self.moment.then {
+            *more |= which;
+            *when = seen.min(*when);
+        } else {
+            self.moment.then = Some((which, seen));
+        }
         self.plan_interrupts();
     }
 
     fn raise(&mut self) {
         self.irq.waiting |= std::mem::take(&mut self.irq.raised);
         self.tell(self.irq.raised_at);
+        if let Some((which, at)) = self.moment.then.take() {
+            self.irq.raised = which;
+            self.irq.raised_at = at;
+            self.plan_interrupts();
+        }
     }
 
     /// Something of the interrupts changed at `at`: the processor sees it two
     /// cycles later.
     fn tell(&mut self, at: u64) {
         let line = self.irq.master && self.irq.enabled & self.irq.waiting != 0;
+        // (What takes it back does so a cycle after it is written.)
+        let at = at + u64::from(!line);
         match self.irq.soon {
             [None, _] if line != self.irq.line => self.irq.soon[0] = Some((at + 2, line)),
             [Some((_, next)), None] if line != next => self.irq.soon[1] = Some((at + 2, line)),
@@ -336,6 +423,9 @@ impl Bus {
         if let [Some((when, line)), next] = self.irq.soon
             && when <= at
         {
+            if line && !self.irq.line {
+                self.moment.irq_since = when;
+            }
             self.irq.line = line;
             self.irq.soon = [next, None];
         }
@@ -351,6 +441,18 @@ impl Bus {
         // (Stopped, only what does not need the clock.)
         let all = if self.irq.stopped { all & 0x3080 } else { all };
         all != 0
+    }
+
+    /// It did: the processor goes on two cycles later (one for the
+    /// picture's), with what it has next, unless it knew of the interrupt
+    /// already.
+    pub fn wake(&mut self) {
+        let seen = self.irq.line;
+        let picture = self.irq.enabled & self.irq.waiting & 7 != 0;
+        self.idle(if picture { 1 } else { 2 });
+        if !seen {
+            self.moment.late = self.now;
+        }
     }
 
     /// The keys held: bits as KEYINPUT has them, 1 for pressed.
@@ -387,10 +489,10 @@ impl Bus {
             self.hblank = true;
             self.ppu.end_line();
             if self.status & 0x10 != 0 {
-                self.interrupt(interrupt::HBLANK, at + 1);
+                self.interrupt(interrupt::HBLANK, at + 4);
             }
             if self.ppu.line < 160 {
-                self.ask_copies(start::HBLANK, at);
+                self.ask_copies(start::HBLANK, at + 1);
             }
             self.at(Event::Picture, self.ppu.started + LINE);
             return;
@@ -399,13 +501,16 @@ impl Bus {
         let line = (self.ppu.line + 1) % LINES;
         self.ppu.start_line(line, at);
         self.at(Event::Picture, at + HBLANK);
+        if self.cart.eye.as_mut().is_some_and(Eye::tick) {
+            self.interrupt(interrupt::CARTRIDGE, at);
+        }
         match line {
             160 => {
                 self.done = true;
                 if self.status & 8 != 0 {
-                    self.interrupt(interrupt::VBLANK, at + 1);
+                    self.interrupt(interrupt::VBLANK, at + 3);
                 }
-                self.ask_copies(start::VBLANK, at);
+                self.ask_copies(start::VBLANK, at + 3);
             }
             162 if self.dma.channels[3].starts() == start::SPECIAL => {
                 self.dma.channels[3].control &= 0x7FFF;
@@ -415,7 +520,7 @@ impl Bus {
             _ => {}
         }
         if self.is_line_chosen() && self.status & 0x20 != 0 {
-            self.interrupt(interrupt::LINE, at + 2);
+            self.interrupt(interrupt::LINE, at + 4);
         }
     }
 
@@ -492,10 +597,15 @@ impl Bus {
             t.reload = t.reload & !mask | v & mask;
         } else if mask & 0xFF != 0 {
             let was = self.timers[n].is_on();
+            let last = !was && self.timers[n].count(self.now) == 0xFFFF;
             self.timers[n].control = v as u8 & if n == 0 { 0xC3 } else { 0xC7 };
             if !was && self.timers[n].is_on() {
                 // It takes a moment to start.
                 self.timers[n].start(self.now + 2);
+                // (Before it takes what to start from, it counts once.)
+                if last && v & 7 == 0 {
+                    self.timer_ended(n, self.now + 1);
+                }
             }
         }
         for n in 0..4 {
@@ -568,29 +678,47 @@ impl Bus {
         }
     }
 
-    /// Runs the copies that are ready, if any.
+    /// Some copies are ready, and the bus is the processor's.
     #[inline(always)]
-    fn copies(&mut self) {
-        if self.dma.ready != 0 && !self.dma.busy {
+    fn gives_way(&self) -> bool {
+        self.dma.ready != 0 && !self.dma.busy
+    }
+
+    /// Runs the copies that are ready, and then the processor's access.
+    #[inline(never)]
+    fn copies_first<T>(&mut self, access: impl FnOnce(&mut Self) -> T) -> T {
+        let (from, held) = (self.now, self.dma.ready & HELD != 0);
+        self.dma.ready &= !HELD;
+        if self.dma.ready != 0 {
             self.run_copies();
         }
+        let v = access(self);
+        // An interrupt takes two of the processor's cycles to reach it, and
+        // it had none while it was held up: this was the first.
+        if held || self.moment.irq_since > from + 1 {
+            self.moment.late = self.now;
+        }
+        v
     }
 
     #[inline(never)]
     fn run_copies(&mut self) {
         self.dma.busy = true;
         self.effects += 1;
-        self.pass(1);
-        for c in &mut self.dma.channels {
-            c.first = true;
-        }
         while self.dma.ready != 0 {
-            let n = self.dma.ready.trailing_zeros() as usize;
-            self.copy(n);
+            self.pass(1);
+            for c in &mut self.dma.channels {
+                c.first = true;
+            }
+            while self.dma.ready != 0 {
+                let n = self.dma.ready.trailing_zeros() as usize;
+                self.copy(n);
+            }
+            self.pass(1);
         }
-        self.pass(1);
         self.dma.busy = false;
         self.fetched |= COPIED;
+        self.moment.cut = true;
     }
 
     /// Copies by channel `n` until it is done, or one before it is ready.
@@ -601,12 +729,20 @@ impl Bus {
             let follows = !std::mem::replace(&mut c.first, false);
             // (Nothing is read of the BIOS, nor below: what was last.)
             let reads = from >= 0x0200_0000;
+            // (The cartridge counts by itself, up, from where it starts anew:
+            // that is what comes, wherever the channel goes.)
+            let counted = (0x0800_0000..0x0E00_0000).contains(&from);
+            let follows = follows && !(counted && self.moment.anew);
+            let source = if counted && follows { self.moment.counter } else { from };
+            let size = if words { 4 } else { 2 };
+            self.moment.counter = source.wrapping_add(size);
+            self.moment.anew = !counted || from.wrapping_add(size) & 0x1_FFFF == 0;
             // The second of two accesses to the cartridge goes on from the
             // first.
             let after = follows || from >> 24 >= 8 && to >> 24 >= 8;
             if words {
                 if reads {
-                    let v = self.read32(from, follows);
+                    let v = self.read32(source, follows);
                     self.dma.channels[n].latch = v;
                 } else {
                     self.pass(1);
@@ -616,7 +752,7 @@ impl Bus {
                 self.dma.latch = v;
             } else {
                 if reads {
-                    let v = self.read16(from, follows);
+                    let v = self.read16(source, follows);
                     self.dma.channels[n].latch = v | v << 16;
                 } else {
                     self.pass(1);
@@ -634,6 +770,7 @@ impl Bus {
                 break;
             }
             if self.dma.ready.trailing_zeros() != n as u32 {
+                c.first = true;
                 return;
             }
         }
@@ -689,20 +826,44 @@ impl Bus {
     fn stop_prefetch(&mut self) {
         if self.prefetch.on {
             self.advance_prefetch();
-            if self.prefetch.count < 8 && self.prefetch.next == self.now + 1 {
+            if self.prefetch.next == self.now + 1 {
                 self.pass(1);
             }
             self.prefetch.on = false;
         }
     }
 
-    /// What was read ahead until now.
+    /// What was read ahead until now. With eight there it stops until all are
+    /// used: `next` is 0 then.
     #[inline(always)]
     fn advance_prefetch(&mut self) {
+        if self.prefetch.next > self.now || self.prefetch.next == 0 {
+            return;
+        }
         let one = u64::from(self.cycles(self.prefetch.head, false, true));
-        while self.prefetch.count < 8 && self.prefetch.next <= self.now {
-            self.prefetch.count += 1;
+        while self.prefetch.next <= self.now {
+            if self.prefetch.head.wrapping_add(2 * self.prefetch.count) & 0x1_FFFF == 0 {
+                // Nor does it go on past 128 KiB by itself: it keeps asking.
+                self.prefetch.next = self.now + one - (self.now - self.prefetch.next) % one;
+                return;
+            }
+            self.prefetch.count = (self.prefetch.count + 1).min(8);
             self.prefetch.next += one;
+            if self.prefetch.count == 8 {
+                self.prefetch.next = 0;
+                return;
+            }
+        }
+    }
+
+    /// Before the processor goes on elsewhere. If that is what would be read
+    /// next, it still starts anew if that has not begun to come.
+    #[inline(always)]
+    pub fn leave(&mut self) {
+        if self.prefetch.on {
+            self.advance_prefetch();
+            let one = u64::from(self.cycles(self.prefetch.head, false, true));
+            self.prefetch.on = self.moment.ahead || self.prefetch.next != self.now + one;
         }
     }
 
@@ -712,11 +873,7 @@ impl Bus {
             return (0, 0, 0);
         }
         self.advance_prefetch();
-        let wait = if self.prefetch.count < 8 {
-            self.prefetch.next - self.now
-        } else {
-            0
-        };
+        let wait = self.prefetch.next.saturating_sub(self.now);
         (self.prefetch.head, self.prefetch.count, wait)
     }
 
@@ -726,30 +883,32 @@ impl Bus {
         let halves = 1 + u32::from(long);
         if self.prefetch.on && self.prefetch.head == at {
             self.advance_prefetch();
-            let one = self.cycles(at, false, true);
-            let full = self.prefetch.count == 8;
+            let one = u64::from(self.cycles(at, false, true));
+            self.moment.ahead |= self.prefetch.next != self.now + one;
             if self.prefetch.count >= halves {
                 self.prefetch.count -= halves;
+                self.prefetch.head = at.wrapping_add(2 * halves);
                 self.pass(1);
-                if full {
-                    self.prefetch.next = self.now + u64::from(one);
-                }
-            } else {
+                return;
+            }
+            if self.prefetch.next != 0 && at & 0x1_FFFF != 0 {
                 // The rest as it comes.
                 let missing = halves - self.prefetch.count;
-                let end = self.prefetch.next + u64::from((missing - 1) * one);
+                let end = self.prefetch.next + u64::from(missing - 1) * one;
                 self.prefetch.count = 0;
-                self.prefetch.next = end + u64::from(one);
+                self.prefetch.next = end + one;
+                self.prefetch.head = at.wrapping_add(2 * halves);
                 self.pass((end - self.now) as u32);
+                return;
             }
-            self.prefetch.head = at.wrapping_add(2 * halves);
-            return;
         }
+        let stopped = self.prefetch.on;
         self.stop_prefetch();
         // (Each 128 KiB start anew.)
-        let follows = follows && at & 0x1_FFFF != 0;
+        let follows = follows && !stopped && at & 0x1_FFFF != 0 && !std::mem::take(&mut self.moment.cut);
         self.pass(self.cycles(at, long, follows));
         if self.waitcnt & 0x4000 != 0 {
+            self.moment.ahead = false;
             let one = self.cycles(at, false, true);
             self.prefetch = Prefetch {
                 on: true,
@@ -764,7 +923,9 @@ impl Bus {
 
     #[inline(always)]
     pub fn fetch16(&mut self, at: u32, follows: bool) -> u32 {
-        self.copies();
+        if self.gives_way() {
+            return self.copies_first(|bus| bus.fetch16(at, follows));
+        }
         (self.fetched, self.words) = (at, false);
         match at >> 24 {
             8..=0xD => {
@@ -789,7 +950,9 @@ impl Bus {
 
     #[inline(always)]
     pub fn fetch32(&mut self, at: u32, follows: bool) -> u32 {
-        self.copies();
+        if self.gives_way() {
+            return self.copies_first(|bus| bus.fetch32(at, follows));
+        }
         (self.fetched, self.words) = (at, true);
         match at >> 24 {
             3 => {
@@ -830,7 +993,8 @@ impl Bus {
     /// What is read where nothing is: what was last on the bus.
     #[inline(never)]
     fn nothing(&self) -> u32 {
-        if self.dma.busy || self.fetched & COPIED != 0 {
+        // (A copy finds there what the processor left.)
+        if self.fetched & COPIED != 0 {
             return self.dma.latch;
         }
         let [before, last] = self.pipe;
@@ -852,7 +1016,9 @@ impl Bus {
     /// A word, whatever the address' last bits.
     #[inline(always)]
     pub fn read32(&mut self, at: u32, follows: bool) -> u32 {
-        self.copies();
+        if self.gives_way() {
+            return self.copies_first(|bus| bus.read32(at, follows));
+        }
         match at >> 24 {
             3 => {
                 self.pass(1);
@@ -870,7 +1036,9 @@ impl Bus {
     /// Half a word, whatever the address' last bit.
     #[inline(always)]
     pub fn read16(&mut self, at: u32, follows: bool) -> u32 {
-        self.copies();
+        if self.gives_way() {
+            return self.copies_first(|bus| bus.read16(at, follows));
+        }
         match at >> 24 {
             3 => {
                 self.pass(1);
@@ -887,7 +1055,9 @@ impl Bus {
 
     #[inline(always)]
     pub fn read8(&mut self, at: u32, follows: bool) -> u32 {
-        self.copies();
+        if self.gives_way() {
+            return self.copies_first(|bus| bus.read8(at, follows));
+        }
         match at >> 24 {
             3 => {
                 self.pass(1);
@@ -905,7 +1075,7 @@ impl Bus {
     /// `size`: 0 for 8 bits, 1 for 16, 2 for 32.
     fn read_cart(&mut self, at: u32, size: u32, follows: bool) -> u32 {
         self.stop_prefetch();
-        let follows = follows && at & 0x1_FFFF != 0;
+        let follows = follows && (self.dma.busy || at & 0x1_FFFF != 0 && !std::mem::take(&mut self.moment.cut));
         self.pass(self.cycles(at, size == 2, follows));
         if at >= 0x0E00_0000 {
             let v = u32::from(self.cart.read_save(at));
@@ -969,7 +1139,9 @@ impl Bus {
 
     #[inline(always)]
     pub fn write32(&mut self, at: u32, v: u32, follows: bool) {
-        self.copies();
+        if self.gives_way() {
+            return self.copies_first(|bus| bus.write32(at, v, follows));
+        }
         self.effects += 1;
         match at >> 24 {
             3 => {
@@ -986,7 +1158,9 @@ impl Bus {
 
     #[inline(always)]
     pub fn write16(&mut self, at: u32, v: u16, follows: bool) {
-        self.copies();
+        if self.gives_way() {
+            return self.copies_first(|bus| bus.write16(at, v, follows));
+        }
         self.effects += 1;
         match at >> 24 {
             3 => {
@@ -1003,7 +1177,9 @@ impl Bus {
 
     #[inline(always)]
     pub fn write8(&mut self, at: u32, v: u8, follows: bool) {
-        self.copies();
+        if self.gives_way() {
+            return self.copies_first(|bus| bus.write8(at, v, follows));
+        }
         self.effects += 1;
         match at >> 24 {
             3 => {
@@ -1087,6 +1263,24 @@ impl Bus {
         self.events[Event::Serial as usize].saturating_sub(self.now)
     }
 
+    /// The game knows of the Game Boy Player, and has nothing else plugged in.
+    fn hears_player(&self) -> bool {
+        self.player.is_known() && !self.sio.is_plugged() && self.adapter.is_none()
+    }
+
+    /// The adapter may have something to tell, with the clock its own.
+    pub fn follow_adapter(&mut self) {
+        self.sio.has_adapter = self.adapter.is_some();
+        if let Some(a) = &self.adapter
+            && a.is_ready()
+            && self.sio.awaits()
+            && self.events[Event::Serial as usize] == NEVER
+        {
+            self.sio.bring_word(a.sends());
+            self.transfer(wireless::PAUSE);
+        }
+    }
+
     /// Writes one of the two memories from outside, `size` as for reads.
     pub fn poke(&mut self, at: u32, v: u32, size: u32) {
         self.effects += 1;
@@ -1097,6 +1291,7 @@ impl Bus {
             (3, 0) => self.small.write8(at, v as u8),
             (3, 1) => self.small.write16(at, v as u16),
             (3, _) => self.small.write32(at, v),
+            (4, _) if at & 0x00FF_FFFF < 0x400 => self.write_registers(at, v, size),
             _ => {}
         }
     }
@@ -1137,7 +1332,7 @@ impl Bus {
                 })
             }
             0x120..0x130 | 0x134..0x160 => self.sio.read(reg),
-            0x130 => Some(self.keys),
+            0x130 => Some(self.keys & !self.player.keys()),
             0x132 => Some(self.keycnt),
             0x200 => Some(self.irq.enabled),
             0x202 => Some(self.irq.waiting),
@@ -1208,9 +1403,28 @@ impl Bus {
             0x100..0x110 => self.write_timer(reg, v, mask),
             0x120..0x130 | 0x134..0x160 => {
                 self.cable = true;
+                let waited = self.sio.awaits();
                 match self.sio.write(reg, v, mask) {
-                    Change::Nothing => {}
-                    Change::Start(cycles) => self.transfer(cycles),
+                    // (The player's, a frame later.)
+                    Change::Nothing if !waited && self.sio.awaits() && self.hears_player() => {
+                        let word = self.player.sends();
+                        self.sio.bring_word(word);
+                        self.transfer(u64::from(crate::FRAME));
+                    }
+                    Change::Nothing => {
+                        if let Some(a) = &mut self.adapter {
+                            if self.sio.resets() {
+                                a.reset();
+                            }
+                            self.follow_adapter();
+                        }
+                    }
+                    Change::Start(cycles) => {
+                        if let Some(a) = &self.adapter {
+                            self.sio.bring_word(a.sends());
+                        }
+                        self.transfer(cycles);
+                    }
                     Change::Stop => self.at(Event::Serial, NEVER),
                 }
             }
@@ -1223,6 +1437,10 @@ impl Bus {
                 self.tell(self.now);
             }
             0x202 => {
+                // (What comes as it is written is taken back as well.)
+                while self.irq.raised != 0 && self.irq.raised_at <= self.now + 1 {
+                    self.raise();
+                }
                 self.irq.waiting &= !(v & mask);
                 self.tell(self.now);
             }

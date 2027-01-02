@@ -128,6 +128,10 @@ impl Core for Gb {
         self.all_mut().iter_mut().for_each(System::reset);
     }
 
+    fn reset_first(&mut self) {
+        self.all_mut()[0].reset();
+    }
+
     fn rumble(&self, k: usize) -> bool {
         self.all().get(k).is_some_and(System::rumble)
     }

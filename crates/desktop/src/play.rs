@@ -249,7 +249,7 @@ impl App {
             let state = slot.as_ref().map(|s| self.read_state(&entry, s.slot)).transpose()?;
             let playing = self.start(
                 Start {
-                    bios: String::new(),
+                    bios: self.cartridge_bios(entry.console, room.is_some()),
                     disc: None,
                     cartridge: Some(self.insert(&entry)?),
                     names: Default::default(),
@@ -343,7 +343,7 @@ impl App {
     ) -> anyhow::Result<Playing> {
         let room = self.room().context("this is no longer in a room")?;
         let game = room.game().context("the room plays no game now")?;
-        if game.bios.is_empty() {
+        if game.bios.is_empty() || game.bios == player::ADVANCE_BIOS {
             return self.play_room_cartridge(&room, &game, events);
         }
         let known = self.known();
@@ -443,7 +443,7 @@ impl App {
         let playing = self.start(
             Start {
                 entry,
-                bios: String::new(),
+                bios: game.bios.clone(),
                 disc: None,
                 cartridge: Some(cartridge),
                 names: Default::default(),
@@ -512,7 +512,7 @@ impl App {
         let key = cartridge.as_ref().map(|c| c.key.clone()).filter(|k| !k.is_empty());
         let game = player::Game {
             console: s.entry.console,
-            bios: if cartridge.is_some() {
+            bios: if s.bios.is_empty() {
                 Vec::new()
             } else {
                 self.read_bios(&s.bios)?
@@ -568,7 +568,9 @@ impl App {
                     player::Event::Speed { fps, size, .. } => app.record_speed(*fps, *size),
                     player::Event::Failed(why) => app.record_log("error", "game", why),
                     // (One that could not be linked is not in use.)
-                    player::Event::Linked { ids, error: Some(_) } if app.room().is_none() => {
+                    player::Event::Linked {
+                        ids, error: Some(_), ..
+                    } if app.room().is_none() => {
                         if let Some(r) = &mut *lock(&app.running) {
                             r.others.retain(|o| ids.contains(&o.0));
                         }
@@ -597,7 +599,8 @@ impl App {
                 self.file_codes(&s.entry.id)
             }),
             cards,
-            bios: s.bios,
+            // (A cartridge's states are not tied to one.)
+            bios: if s.entry.cartridge { String::new() } else { s.bios },
             shared: s.shared,
             entry: s.entry,
             player,
@@ -660,9 +663,20 @@ impl App {
         };
         let cartridge = lock(&self.running)
             .as_ref()
-            .and_then(|r| Some((r.entry.clone(), r.cartridge.clone()?)));
-        if let Some((entry, key)) = cartridge {
-            let game = self.as_room_cartridge(&entry, &key);
+            .and_then(|r| Some((r.entry.clone(), r.cartridge.clone()?, r.bios.clone())));
+        if let Some((entry, key, bios)) = cartridge {
+            if !bios.is_empty() && !self.known().bios_on_server(&bios) {
+                self.problem(
+                    "The others cannot play this with you: the server does not have the console's own BIOS. Start the \
+                     game again without it."
+                        .to_owned(),
+                );
+                return;
+            }
+            let game = RoomGame {
+                bios,
+                ..self.as_room_cartridge(&entry, &key)
+            };
             let mut running = lock(&self.running);
             if let Some(r) = running.as_mut().filter(|r| r.cartridge.as_ref() == Some(&key)) {
                 // (Consoles linked on this computer go.)

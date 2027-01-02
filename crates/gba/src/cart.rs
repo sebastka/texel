@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::Error;
 use crate::backup::{Backup, Save};
 use crate::clock::Clock;
+use crate::eye::Eye;
 
 /// The most ROM the console can address.
 const WINDOW: usize = 0x200_0000;
@@ -20,6 +21,8 @@ pub enum Sensor {
     Gyro,
     /// The sun.
     Light,
+    /// The dot codes of cards.
+    Cards,
 }
 
 /// What a cartridge says of itself, and what it is found to have.
@@ -104,6 +107,8 @@ impl Header {
                 "KYG" | "KHP" => Some(Sensor::Tilt),
                 // The three Boktai.
                 "U3I" | "U32" | "U33" => Some(Sensor::Light),
+                // The e-Reader, and Japan's first one.
+                "PSA" | "PEA" => Some(Sensor::Cards),
                 _ => None,
             },
             repeats: game.starts_with('F') && rom.len() <= 0x40_0000,
@@ -182,6 +187,9 @@ pub struct Cart {
     wired: bool,
     film: Option<Film>,
     pub inputs: Inputs,
+    /// (Kept beside the state: see `Extra`.)
+    #[serde(skip)]
+    pub eye: Option<Eye>,
     /// The tilt as it was measured, and how far into asking for it.
     measured: [u16; 2],
     asked: u8,
@@ -201,15 +209,23 @@ impl Cart {
             }
             Film { command: [0; 4], parts }
         });
+        let mut backup = Backup::new(header.save);
+        let eye = (header.sensor == Some(Sensor::Cards)).then(Eye::default);
+        if eye.is_some() {
+            Eye::measure(&mut backup);
+        }
         Self {
             repeats: header.repeats && rom.len().is_power_of_two(),
             rom,
-            backup: Backup::new(header.save),
+            backup,
+            eye,
             clock: header.clock.then(Clock::default),
             sensor: header.sensor,
             has_rumble: header.rumble,
             wires: Wires::default(),
-            wired: header.clock || header.rumble || matches!(header.sensor, Some(Sensor::Gyro | Sensor::Light)),
+            wired: header.clock
+                || header.rumble
+                || matches!(header.sensor, Some(Sensor::Gyro | Sensor::Light | Sensor::Cards)),
             film,
             inputs: Inputs::default(),
             measured: [0x3A0; 2],
@@ -279,10 +295,13 @@ impl Cart {
     /// Whether reading here is not reading the ROM.
     #[inline(always)]
     pub fn is_wired(&self, at: u32) -> bool {
-        self.wired && at & 0x01FF_FFF0 == 0xC0
+        self.wired && (at & 0x01FF_FFF0 == 0xC0 || Eye::is_at(at) && self.eye.is_some())
     }
 
     pub fn read_wires(&mut self, at: u32) -> u32 {
+        if let Some(eye) = self.eye.as_ref().filter(|_| Eye::is_at(at)) {
+            return u32::from(eye.read(at));
+        }
         if !self.wires.readable {
             return self.read16(at);
         }
@@ -320,6 +339,9 @@ impl Cart {
     pub fn write_rom(&mut self, at: u32, v: u16, now: u64) {
         if let Some(film) = &mut self.film {
             film.write(at, v, self.rom.len() as u32);
+        }
+        if let Some(eye) = self.eye.as_mut().filter(|_| Eye::is_at(at)) {
+            eye.write(at, v);
         }
         if !self.wired || at & 0x01FF_FFF0 != 0xC0 {
             return;
@@ -378,7 +400,8 @@ impl Cart {
                 _ => 0xFF,
             };
         }
-        self.backup.read(at)
+        let seen = self.eye.as_ref().and_then(|e| e.read8(at));
+        seen.unwrap_or_else(|| self.backup.read(at))
     }
 
     pub fn write_save(&mut self, at: u32, v: u8) {
@@ -396,7 +419,9 @@ impl Cart {
             }
             return;
         }
-        self.backup.write(at, v);
+        if !self.eye.as_mut().is_some_and(|e| e.write8(at, v)) {
+            self.backup.write(at, v);
+        }
     }
 
     /// Whether an address of the ROM's last third is the EEPROM's.

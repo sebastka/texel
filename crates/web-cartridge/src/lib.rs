@@ -68,7 +68,7 @@ impl CartridgeEmulator {
     /// "printer", "link" (and "four": three others can be), "codes", "gyro",
     /// "light", "zapper", "bare" (those need no cartridge), "pointers" (see
     /// `pointWith`; "for-mouse" and such: this game is made for it),
-    /// "pads" (four controllers), by spaces.
+    /// "pads" (four controllers), "wireless", "cards", by spaces.
     #[wasm_bindgen(getter)]
     pub fn senses(&self) -> String {
         let s = self.machine.core().senses();
@@ -85,6 +85,8 @@ impl CartridgeEmulator {
             (s.bare, "bare"),
             (s.pointers, "pointers"),
             (s.four, "pads"),
+            (s.wireless, "wireless"),
+            (s.cards, "cards"),
         ]
         .into_iter()
         .filter(|(has, _)| *has)
@@ -244,6 +246,12 @@ impl CartridgeEmulator {
         self.machine.core_mut().reset();
     }
 
+    /// The first console alone.
+    #[wasm_bindgen(js_name = resetFirst)]
+    pub fn reset_first(&mut self) {
+        self.machine.core_mut().reset_first();
+    }
+
     // Other consoles.
 
     /// Keeps another console's cartridge at hand (empty: it has none), under
@@ -264,6 +272,29 @@ impl CartridgeEmulator {
 
     pub fn unplug(&mut self, id: u32) {
         self.machine.unplug(id);
+    }
+
+    /// One of the consoles reads cards with dot codes.
+    #[wasm_bindgen(js_name = takesCards)]
+    pub fn takes_cards(&self) -> bool {
+        self.machine.core().takes_cards()
+    }
+
+    /// Cards for it, from a file or a picture (a `.pgm`) of them.
+    #[wasm_bindgen(js_name = showCards)]
+    pub fn show_cards(&mut self, file: &[u8]) -> Result<(), JsError> {
+        self.machine.core_mut().show_cards(file).map_err(error)
+    }
+
+    /// Wireless adapters link them, or the cable.
+    #[wasm_bindgen(js_name = setWireless)]
+    pub fn set_wireless(&mut self, on: bool) {
+        self.machine.set_wireless(on);
+    }
+
+    #[wasm_bindgen(js_name = isWireless)]
+    pub fn is_wireless(&self) -> bool {
+        self.machine.is_wireless()
     }
 
     /// The ids of those linked, from the second console on.

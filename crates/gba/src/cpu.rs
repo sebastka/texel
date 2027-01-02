@@ -207,6 +207,7 @@ impl Cpu {
     /// Goes on at `to`. R15 is then an instruction short, for the one that
     /// branches to end as any other.
     pub fn branch(&mut self, bus: &mut Bus, to: u32) {
+        bus.leave();
         if self.thumb {
             let to = to & !1;
             bus.pipe[0] = bus.fetch16(to, false);
@@ -254,7 +255,9 @@ impl Cpu {
     }
 
     fn interrupt(&mut self, bus: &mut Bus) {
-        // The instruction that was next is fetched past, and dropped.
+        // The instruction that was next is fetched past, and dropped. (It goes
+        // on from the last whatever came between.)
+        bus.moment.cut = false;
         let back = self.next().wrapping_add(4);
         if self.thumb {
             bus.fetch16(self.r[15], self.follows);
@@ -268,7 +271,7 @@ impl Cpu {
     /// Runs an instruction, or enters an interrupt.
     #[inline(always)]
     pub fn step(&mut self, bus: &mut Bus) {
-        if bus.irq.line && self.control & IRQ_OFF == 0 {
+        if bus.irq.line && self.control & IRQ_OFF == 0 && bus.moment.late != bus.now {
             self.interrupt(bus);
             return;
         }

@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Controls as Controls
+import QtQuick.Dialogs
 import QtQuick.Layouts
 import org.kde.kirigami as Kirigami
 
@@ -105,6 +106,38 @@ Controls.ScrollView {
         }
 
         Kirigami.Heading {
+            visible: cards.visible
+            level: 4
+            text: i18nc("@title:group", "Cards")
+        }
+        Controls.Label {
+            Layout.fillWidth: true
+            visible: cards.visible
+            wrapMode: Text.Wrap
+            text: i18n("Files of dot codes (.raw, .bin), or a picture of one strip alone, upright. They are pulled through one after the other when the e-Reader asks for a card.")
+        }
+        Controls.Button {
+            id: cards
+            visible: root.has("cards") || root.player.cards
+            // (In a room, its host shows them.)
+            enabled: !root.player.together || root.host
+            text: i18nc("@action:button", "Choose Cards…")
+            icon.name: "document-open-symbolic"
+            onClicked: chooser.open()
+        }
+        FileDialog {
+            id: chooser
+            title: i18nc("@title:window", "Choose Cards")
+            fileMode: FileDialog.OpenFiles
+            nameFilters: [i18n("Cards (*.raw *.bin *.pgm *.png *.bmp *.jpg *.jpeg *.webp)"), i18n("All files (*)")]
+            onAccepted: {
+                for (const url of selectedFiles) {
+                    Backend.call("dotCodes", {file: Backend.cardFile(url), name: decodeURIComponent(url.toString().split("/").pop())});
+                }
+            }
+        }
+
+        Kirigami.Heading {
             visible: gun.visible
             level: 4
             text: i18nc("@title:group", "Light Gun")
@@ -183,6 +216,14 @@ Controls.ScrollView {
                     onClicked: root.unplug(other.modelData.id)
                 }
             }
+        }
+        Controls.CheckBox {
+            visible: root.has("wireless")
+            // (In a room, its host chooses.)
+            enabled: !root.player.together || root.host
+            text: i18nc("@option:check", "Wireless adapters instead of the cable, for games that ask for them")
+            checked: root.player.wireless
+            onToggled: Backend.call("wireless", {on: checked})
         }
         Kirigami.SearchField {
             id: search

@@ -222,6 +222,8 @@ pub(crate) struct Remote {
     pub chips: Vec<RemoteChip>,
     /// It keeps what games save in their cartridges.
     pub cartridges: bool,
+    /// It has the Game Boy Advance's BIOS (`texel_player::ADVANCE_BIOS`).
+    pub advance_bios: bool,
 }
 
 /// The server signed in to.
@@ -631,7 +633,11 @@ impl App {
                 firmware,
                 chips: chips_among(&chips),
                 cartridges: false,
+                advance_bios: false,
             };
+            // (Not in the list above, which older versions of this read.)
+            let every: Vec<serde_json::Value> = link.json("bios?all=true").await.unwrap_or_default();
+            remote.advance_bios = every.iter().any(|b| b["id"] == texel_player::ADVANCE_BIOS);
             for p in crate::cartridges::played().filter(|p| p.is_cartridge()) {
                 let what = format!("cartridges-{}", p.key());
                 // (Older servers have none.)

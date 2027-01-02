@@ -49,6 +49,7 @@ struct Cartridge {
     others: Vec<Beside>,
     /// The ids of those linked, as last told.
     told: Vec<u32>,
+    told_wireless: bool,
     /// The light gun is plugged in.
     gun: bool,
     /// What is, in a controller's place, when alone.
@@ -86,7 +87,11 @@ impl Cartridge {
             look: game.settings.colours,
             name: given.name,
             zone: crate::clock::zone(),
-            boot: game.program.take(),
+            // (Its chip's program, or its console's own BIOS.)
+            boot: game
+                .program
+                .take()
+                .or_else(|| Some(std::mem::take(&mut game.bios)).filter(|b| !b.is_empty())),
         };
         let mut machine = cartridge::Machine::new(kind, &given.rom, &start, now())?;
         if let Some(save) = given.save {
@@ -101,6 +106,7 @@ impl Cartridge {
             key: given.key,
             others: Vec::new(),
             told: Vec::new(),
+            told_wireless: false,
             gun: false,
             pointer: None,
         })
@@ -129,9 +135,17 @@ impl Cartridge {
     /// Tells which consoles are linked, when that changed.
     fn tell(&mut self, events: &(dyn Fn(Event) + Send + Sync), error: Option<String>) {
         let ids = self.machine.linked();
-        if ids != self.told || error.is_some() {
+        let wireless = self.machine.is_wireless();
+        if ids != self.told || wireless != self.told_wireless || error.is_some() {
             self.told.clone_from(&ids);
-            events(Event::Linked { ids, error });
+            self.told_wireless = wireless;
+            let cards = self.machine.core().takes_cards();
+            events(Event::Linked {
+                ids,
+                wireless,
+                cards,
+                error,
+            });
         }
     }
 
@@ -942,6 +956,19 @@ pub fn run(
             };
             let in_step = session.as_ref().is_some_and(|s| s.started() || s.waiting());
             match d {
+                // (The host's console, with the cartridge in it.)
+                Do::Reset if in_step && matches!(machine, Machine::Cartridge(_)) => {
+                    if let Some(s) = &mut session {
+                        let mut seat = Seat {
+                            machine: &mut machine,
+                            video,
+                            sound: &mut samples,
+                            show: false,
+                            rewinds: &mut rewinds,
+                        };
+                        s.change(&mut seat, |m| m.with(|c| c.machine.core_mut().reset_first()));
+                    }
+                }
                 // The others would wait too.
                 Do::Pause(_) | Do::Reset | Do::Load(..) | Do::Disc(..) if in_step => {}
                 Do::Room(room, out) => {
@@ -1011,6 +1038,50 @@ pub fn run(
                             c.machine.core_mut().point_with(pointer);
                         }
                     }
+                }
+                Do::Wireless(on) => match &mut session {
+                    Some(s) if s.is_host() => {
+                        let mut seat = Seat {
+                            machine: &mut machine,
+                            video,
+                            sound: &mut samples,
+                            show: false,
+                            rewinds: &mut rewinds,
+                        };
+                        s.change(&mut seat, |m| m.with(|c| c.machine.set_wireless(on)));
+                    }
+                    // (Its host chooses.)
+                    Some(_) => {}
+                    None => {
+                        if let Machine::Cartridge(c) = &mut machine {
+                            c.machine.set_wireless(on);
+                            c.tell(events, None);
+                        }
+                    }
+                },
+                Do::Cards(file, told) => {
+                    let mut done = Err("its host shows the cards".to_owned());
+                    match &mut session {
+                        Some(s) if s.is_host() => {
+                            let mut seat = Seat {
+                                machine: &mut machine,
+                                video,
+                                sound: &mut samples,
+                                show: false,
+                                rewinds: &mut rewinds,
+                            };
+                            s.change(&mut seat, |m| {
+                                m.with(|c| done = c.machine.core_mut().show_cards(&file));
+                            });
+                        }
+                        Some(_) => {}
+                        None => {
+                            if let Machine::Cartridge(c) = &mut machine {
+                                done = c.machine.core_mut().show_cards(&file);
+                            }
+                        }
+                    }
+                    told(done);
                 }
                 Do::Link(second) => {
                     if let Machine::Cartridge(c) = &mut machine {
